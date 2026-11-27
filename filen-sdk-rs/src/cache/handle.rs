@@ -19,23 +19,28 @@ use crate::{
 	fs::HasUUID,
 	io::{RemoteDirectory, RemoteFile},
 	socket::ListenerHandle,
-	sync::lock::LOCK_RELEASE_SETTLE_BOUND,
 };
 use filen_types::fs::StableUuid;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use crate::cache::open_sqlite;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use crate::cache::opfs::CachePool;
 use crate::cache::{
-	CacheControlMessage, CacheError, CacheState, RootKey, SyncRootCallback,
+	CacheControlMessage, CacheError, RootKey, SyncRootCallback,
 	search::ReadTask,
 	state::{
 		CacheThreadEvent, CatchUp, CatchUpRequest, ManualEvent, ResyncReach, RootListener,
 		WorkerChannels, WorkerSenders,
 	},
+};
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::cache::{
+	js_impl::CacheStatusMessage,
+	tabs::{StatusWire, TabWorker, WorkerNotice, run_tab_worker},
+};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use crate::{
+	cache::{CacheState, open_sqlite},
+	sync::lock::LOCK_RELEASE_SETTLE_BOUND,
 };
 
 /// How long [`spawn_cache_worker`] waits for the new worker's init ack before presuming it dead.
@@ -101,6 +106,8 @@ pub enum ResyncProgress {
 	},
 	/// Every root listed (or was skipped); the worker is diffing and committing the listings into
 	/// the cache. No finer-grained progress — on very large listings this phase can take a while.
+	/// Reported again as the apply goes on (after each root's diff, every 50,000 events applied,
+	/// and before the commit), as a sign that the worker still makes progress.
 	Applying,
 	/// The attempt ended — always fired once per [`Started`](Self::Started), so a consumer's
 	/// spinner can never hang. `converged: true` means the convergence committed with nothing
@@ -116,8 +123,49 @@ pub enum ResyncProgress {
 /// status callback. Survives worker restarts — every (re)spawn clones it.
 pub(crate) struct CacheConfig {
 	path: PathBuf,
-	/// `Arc` so each respawned worker's status-bridge task can reuse the same app callback.
-	status_callback: Arc<dyn Fn(Vec<CacheMessage>) + Send + Sync + 'static>,
+	status: StatusSink,
+}
+
+/// Where a worker's status messages go. On the web a tab whose worker follows another tab's
+/// (see `cache::tabs`) gets the owner's messages as their JS mirror, whose errors are only their
+/// messages: the JS binding takes them as they are, while a Rust callback gets what it can carry.
+// `Arc` so each respawned worker's status-bridge task can reuse the same app callback.
+#[derive(Clone)]
+enum StatusSink {
+	Core(Arc<dyn Fn(Vec<CacheMessage>) + Send + Sync + 'static>),
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	Mirror(Arc<dyn Fn(Vec<CacheStatusMessage>) + Send + Sync + 'static>),
+}
+
+impl StatusSink {
+	fn deliver(&self, messages: Vec<CacheMessage>) {
+		match self {
+			Self::Core(callback) => callback(messages),
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			Self::Mirror(callback) => callback(messages.into_iter().map(Into::into).collect()),
+		}
+	}
+
+	/// Deliver what the owner tab mirrored. A Rust callback gets progress and deleted roots; the
+	/// owner's errors are logged instead, since they cannot be rebuilt as [`CacheError`]s.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	fn deliver_mirror(&self, messages: Vec<StatusWire>) {
+		match self {
+			Self::Mirror(callback) => callback(messages.into_iter().map(Into::into).collect()),
+			Self::Core(callback) => {
+				let mut core = Vec::with_capacity(messages.len());
+				for message in messages {
+					match message.into_core() {
+						Ok(message) => core.push(message),
+						Err(errors) => tracing::warn!("the cache owner tab reported {errors:?}"),
+					}
+				}
+				if !core.is_empty() {
+					callback(core);
+				}
+			}
+		}
+	}
 }
 
 /// The per-[`Client`] cache slot: the stored configuration plus a WEAK reference to the live
@@ -136,8 +184,10 @@ pub(crate) struct CacheSlot {
 	/// path including panics (the unwind runs `SignalOnDrop`, which sends — and logs — the
 	/// panic). On wasm, panics ABORT the
 	/// worker without unwinding, leaking the sender: a post-init trap leaves this signal
-	/// permanently pending, so the cache is unrecoverable without a page reload (the in-memory
-	/// DB died with the worker anyway); init-time failures are bounded by the spawn ack timeout.
+	/// permanently pending, so the cache is unrecoverable without a page reload; init-time
+	/// failures are bounded by the spawn ack timeout. Also on wasm, a worker that owns the cache
+	/// for other tabs fires it as soon as this tab's handles are gone, and keeps serving them: there
+	/// the Web Lock, not this signal, keeps two workers off the DB (see `cache::tabs`).
 	finished: Option<tokio::sync::watch::Receiver<bool>>,
 	/// The exit signal of the worker `worker` points at, spawned here or joined from another
 	/// `Client` (see [`CacheWorkerShared::exited`]): what [`Client::settle_cache_worker`] waits on
@@ -188,8 +238,10 @@ pub(crate) struct CacheWorkerShared {
 	next_registration_id: AtomicU64,
 	/// `Some` until either the shared state drops (last handle gone) or [`Client::flush_cache`]
 	/// takes it — inert handles outliving a flush must not keep the websocket subscribed (and
-	/// decrypting every drive event) for a dead worker.
-	listener_handle: std::sync::Mutex<Option<ListenerHandle>>,
+	/// decrypting every drive event) for a dead worker. Shared with the status bridge on the web,
+	/// which registers it when a follower worker becomes the owner, and keeps it for a worker that
+	/// owns the cache for other tabs after this tab's handles are gone. `None` for a follower.
+	listener_handle: Arc<std::sync::Mutex<Option<ListenerHandle>>>,
 	/// Whether the worker's latest attempt to converge its roots could reach the server (see
 	/// [`Client::cache_unreachable`]), and whether its socket listener is live.
 	reach: Arc<ResyncReach>,
@@ -349,6 +401,27 @@ impl Client {
 		cache_path: PathBuf,
 		status_callback: impl Fn(Vec<CacheMessage>) + Send + Sync + 'static,
 	) -> Result<(), Error> {
+		self.configure_cache_with(cache_path, StatusSink::Core(Arc::new(status_callback)))
+			.await
+	}
+
+	/// [`configure_cache`](Client::configure_cache) with the JS status mirror's callback, which
+	/// also takes what an owner tab mirrors to a follower whole.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub(crate) async fn configure_cache_mirrored(
+		&self,
+		cache_path: PathBuf,
+		status_callback: impl Fn(Vec<CacheStatusMessage>) + Send + Sync + 'static,
+	) -> Result<(), Error> {
+		self.configure_cache_with(cache_path, StatusSink::Mirror(Arc::new(status_callback)))
+			.await
+	}
+
+	async fn configure_cache_with(
+		&self,
+		cache_path: PathBuf,
+		status: StatusSink,
+	) -> Result<(), Error> {
 		let mut slot = self.cache_slot.lock().await;
 		if slot.worker.upgrade().is_some() {
 			return Err(Error::custom(
@@ -358,7 +431,7 @@ impl Client {
 		}
 		slot.config = Some(Arc::new(CacheConfig {
 			path: cache_path,
-			status_callback: Arc::new(status_callback),
+			status,
 		}));
 		Ok(())
 	}
@@ -676,12 +749,15 @@ async fn spawn_cache_worker(
 	// `add_event_listener` below. The worker loop is async, so the resync listings are awaited in
 	// place on the host runtime — no captured runtime handle, no `block_on`.
 	let worker_client = client.clone();
-	// For the worker's exit, which waits for its lock releases.
+	// For the worker's exit, which waits for its lock releases (on the web, the owner's does).
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	let lock_client = client.clone();
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	let (notices, mut notice_receiver) = tokio::sync::mpsc::unbounded_channel::<WorkerNotice>();
 	crate::runtime::spawn_async(move || async move {
 		// Declared first so it drops LAST — the exit signal fires only after `CacheState` (and its
 		// SQLite connection) is gone, on every exit path including a native panic's unwind.
-		let _exit_signal = SignalOnDrop(finished_sender);
+		let exit_signal = SignalOnDrop(finished_sender);
 		// BEFORE opening the DB: a worker the spawner has already abandoned must not init (see
 		// the flag's declaration). Its channel senders just drop, which nobody awaits anymore.
 		if abandoned_for_worker.load(Ordering::Acquire) {
@@ -690,72 +766,101 @@ async fn spawn_cache_worker(
 			);
 			return;
 		}
-		// On the web the DB lives in OPFS, in the account's pool, which this worker installs first.
-		// Declared before `state` so it drops after it: dropping the pool releases its files,
-		// which needs the connection closed.
+		// On the web the DB lives in OPFS and is shared by the account's tabs: this worker owns it
+		// or follows the tab that does (see `cache::tabs`), and may hand `exit_signal` back early.
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-		let pool = match CachePool::install(root_uuid).await {
-			Ok(pool) => pool,
-			Err(e) => {
-				if res_sender.send(Err(e)).is_err() {
-					tracing::debug!(
-						"cache init result receiver dropped before the OPFS pool failed to install; worker exiting"
-					);
-				}
-				return;
-			}
-		};
-		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-		let opened = pool.open(&cache_path);
+		{
+			let worker = TabWorker {
+				account: root_uuid,
+				path: cache_path,
+				client: worker_client,
+				channels,
+				ack: res_sender,
+				notices,
+			};
+			run_tab_worker(worker, exit_signal).await;
+		}
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-		let opened = open_sqlite(&cache_path);
-		let initialized = opened
-			.map_err(|e| {
-				Error::custom_with_source(
-					ErrorKind::Internal,
-					e,
-					Some("Failed to open SQLite database"),
-				)
-			})
-			.and_then(|db| CacheState::new(db, root_uuid, worker_client, channels));
-		let state = match initialized {
-			Ok((state, callback)) => {
-				if res_sender.send(Ok(callback)).is_err() {
-					// The spawning future was dropped (e.g. cancelled) before it received the
-					// init result, so nobody is waiting. Exit the worker cleanly instead of
-					// panicking.
-					tracing::debug!(
-						"cache init result receiver dropped before init completed; worker exiting"
-					);
+		{
+			let _exit_signal = exit_signal;
+			let initialized = open_sqlite(&cache_path)
+				.map_err(|e| {
+					Error::custom_with_source(
+						ErrorKind::Internal,
+						e,
+						Some("Failed to open SQLite database"),
+					)
+				})
+				.and_then(|db| CacheState::new(db, root_uuid, worker_client, channels));
+			let state = match initialized {
+				Ok((state, callback)) => {
+					if res_sender.send(Ok(Some(callback))).is_err() {
+						// The spawning future was dropped (e.g. cancelled) before it received the
+						// init result, so nobody is waiting. Exit the worker cleanly instead of
+						// panicking.
+						tracing::debug!(
+							"cache init result receiver dropped before init completed; worker exiting"
+						);
+						return;
+					}
+					state
+				}
+				Err(e) => {
+					if res_sender.send(Err(e)).is_err() {
+						tracing::debug!(
+							"cache init result receiver dropped before init failed; worker exiting"
+						);
+					}
 					return;
 				}
-				state
-			}
-			Err(e) => {
-				if res_sender.send(Err(e)).is_err() {
-					tracing::debug!(
-						"cache init result receiver dropped before init failed; worker exiting"
-					);
-				}
-				return;
-			}
-		};
+			};
 
-		state.run().await;
-		// A resync's drive lock is let go on this runtime, whose end would cancel its release.
-		lock_client
-			.settle_lock_releases(LOCK_RELEASE_SETTLE_BOUND)
-			.await;
+			state.run().await;
+			// A resync's drive lock is let go on this runtime, whose end would cancel its release.
+			lock_client
+				.settle_lock_releases(LOCK_RELEASE_SETTLE_BOUND)
+				.await;
+		}
 	});
 	slot.finished = Some(finished_receiver);
 
 	// Bridge the worker's status channel to the app callback. The bridge handle is intentionally
 	// dropped (detached): the loop ends on its own when the worker drops `msg_sender` — on
 	// shutdown or if the worker dies — at which point `recv()` returns `None`.
-	let status_callback = config.status_callback.clone();
+	let status = config.status.clone();
+	let listener_handle = Arc::new(std::sync::Mutex::new(None));
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	let (bridge_client, bridge_listener) = (client.clone(), Arc::clone(&listener_handle));
 	drop(crate::runtime::spawn_task_maybe_send(async move {
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		loop {
+			tokio::select! {
+				msg = msg_receiver.recv() => match msg {
+					Some(msg) => status.deliver(msg),
+					None => break,
+				},
+				Some(notice) = notice_receiver.recv() => match notice {
+					WorkerNotice::Mirror(messages) => status.deliver_mirror(messages),
+					// A follower took over the cache: it hears of remote changes from here on.
+					WorkerNotice::BecameOwner(callback) => {
+						match bridge_client.add_event_listener_sync(callback, None).await {
+							Ok(handle) => {
+								*bridge_listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+							}
+							Err(e) => {
+								tracing::error!("the cache could not listen for remote changes: {e}");
+								status.deliver_mirror(vec![StatusWire::Errors(vec![format!(
+									"the cache could not listen for remote changes: {e}"
+								)])]);
+							}
+						}
+					}
+				},
+			}
+		}
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		while let Some(msg) = msg_receiver.recv().await {
-			status_callback(msg);
+			status.deliver(msg);
 		}
 	}));
 
@@ -767,6 +872,7 @@ async fn spawn_cache_worker(
 	// and one that got past the check exits at its failed ack send — but a straggler frozen
 	// MID-init can still briefly overlap a successor; native therefore KEEPS the exit signal
 	// (see the timeout arm) so respawns wait stragglers out.
+	// `None` from a web worker that follows another tab's: it registers no socket listener.
 	let callback = match ack_timeout(CACHE_INIT_ACK_TIMEOUT, res_receiver).await {
 		Ok(Ok(Ok(callback))) => callback,
 		// `CacheState::new` failed (or the worker died before reporting); the thread is
@@ -814,7 +920,10 @@ async fn spawn_cache_worker(
 	// On failure, returning drops the just-spawned worker's senders, which disconnects its
 	// control channel; the worker treats that as a clean shutdown, and the slot retains its exit
 	// signal for the next caller to wait out.
-	let listener_handle = client.add_event_listener_sync(callback, None).await?;
+	if let Some(callback) = callback {
+		let handle = client.add_event_listener_sync(callback, None).await?;
+		*listener_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+	}
 	let WorkerSenders {
 		control,
 		manual_events,
@@ -828,7 +937,7 @@ async fn spawn_cache_worker(
 		read_task_sender: read_tasks,
 		resync_applying,
 		next_registration_id: AtomicU64::new(0),
-		listener_handle: std::sync::Mutex::new(Some(listener_handle)),
+		listener_handle,
 		reach,
 		catch_up_sender: catch_ups,
 		stop_listing,
@@ -1082,7 +1191,7 @@ impl SyncRootHandle {
 				read_task_sender,
 				resync_applying: tokio::sync::watch::Sender::new(false).subscribe(),
 				next_registration_id: AtomicU64::new(0),
-				listener_handle: std::sync::Mutex::new(None),
+				listener_handle: Arc::default(),
 				reach,
 				catch_up_sender,
 				stop_listing: tokio::sync::watch::Sender::new(false),
@@ -1124,7 +1233,7 @@ mod tests {
 				read_task_sender,
 				resync_applying: tokio::sync::watch::Sender::new(false).subscribe(),
 				next_registration_id: AtomicU64::new(0),
-				listener_handle: std::sync::Mutex::new(None),
+				listener_handle: Arc::default(),
 				reach: Arc::default(),
 				catch_up_sender: tokio::sync::mpsc::unbounded_channel().0,
 				stop_listing,

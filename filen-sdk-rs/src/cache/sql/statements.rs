@@ -108,6 +108,10 @@ pub(crate) const WATERMARK_KEY: &str = "last_drive_message_id";
 /// a corrupt row, or a failed persist — so a resync recovers it even across a restart). Set to `1`;
 /// cleared by the resync.
 pub(crate) const NEEDS_RESYNC_KEY: &str = "needs_resync";
+/// Key for the epoch of the latest tab that owned this web cache DB (see `cache::tabs`): each new
+/// owner claims one above it. No seed row; absent reads as none.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) const OWNER_EPOCH_KEY: &str = "owner_epoch";
 /// Key for the sync roots whose whole subtree the cache holds, and the watermark it holds them at
 /// (see `listed_roots_on` in `sql/event`). Absent or NULL when it holds none. Like `needs_resync` it has
 /// no seed row, so a DB written before it existed reads as holding none.

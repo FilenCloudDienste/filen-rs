@@ -11,8 +11,7 @@
 //! - The handles are exclusive. While one worker holds the pool, no other context (a second tab,
 //!   a second worker) can open it. sahpool also holds a `.lock` file in the pool directory for its
 //!   whole lifetime, which fails a second context fast instead of letting it build a disjoint
-//!   pool. A second tab of the same account therefore fails cache init with
-//!   [`ErrorKind::InvalidState`].
+//!   pool. The tabs of an account therefore share one owner of the pool (see `cache::tabs`).
 //! - There is no shared memory between connections, so the DB cannot use WAL; it keeps SQLite's
 //!   rollback journal (see `CacheState::init_db`).
 //!
@@ -23,7 +22,7 @@
 //! belong to the worker that created it and cannot be used from another one. A later worker that
 //! reused the name would find the earlier worker's registration and fail to register its own.
 
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, path::Path, time::Duration};
 
 use rusqlite::{
 	Connection, OpenFlags,
@@ -31,8 +30,10 @@ use rusqlite::{
 };
 use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolCfgBuilder, OpfsSAHPoolUtil, install};
 use uuid::Uuid;
-use wasm_bindgen::JsValue;
-use web_sys::js_sys::Reflect;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use wasmtimer::{std::Instant, tokio::sleep};
+use web_sys::js_sys::{Function, Promise, Reflect, global};
 
 use crate::{Error, ErrorKind, cache::sqlite::open_sqlite_with_flags_and_vfs};
 
@@ -52,25 +53,39 @@ pub(super) struct CachePool {
 impl CachePool {
 	/// Install the pool of `account` on this worker.
 	///
+	/// The worker installs it once it holds the account's owner lock (see `cache::tabs`), so a
+	/// pool still in use belongs to the previous owner, whose sync access handles the browser has
+	/// yet to release: the install is retried, backing off from 50 ms to 1 s, for up to `budget`.
+	///
 	/// Fails with [`ErrorKind::CacheStorageUnavailable`] when this browser context has no usable
 	/// OPFS (some private windows and partitioned contexts), and with [`ErrorKind::InvalidState`]
-	/// when another context holds the pool.
-	pub(super) async fn install(account: Uuid) -> Result<Self, Error> {
+	/// when the pool is still held after `budget`.
+	pub(super) async fn install(account: Uuid, budget: Duration) -> Result<Self, Error> {
 		let vfs_name = format!("filen-sdk-cache-{account}-{}", Uuid::new_v4().simple());
 		let config = OpfsSAHPoolCfgBuilder::new()
 			.vfs_name(&vfs_name)
 			.directory(&format!(".filen-sdk-cache-{account}"))
 			.build();
-		// Not the default VFS: the cache opens its file through this name, and nothing else in the
-		// module should land in the pool.
-		let util = install::<WasmOsCallback>(&config, false)
-			.await
-			.map_err(install_error)?;
-		Ok(Self {
-			util,
-			vfs_name,
-			opened: Cell::new(false),
-		})
+		let give_up = Instant::now() + budget;
+		let mut backoff = Duration::from_millis(50);
+		loop {
+			// Not the default VFS: the cache opens its file through this name, and nothing else in
+			// the module should land in the pool.
+			match install::<WasmOsCallback>(&config, false).await {
+				Ok(util) => {
+					return Ok(Self {
+						util,
+						vfs_name,
+						opened: Cell::new(false),
+					});
+				}
+				Err(error) if is_busy(&error) && Instant::now() + backoff < give_up => {
+					sleep(backoff).await;
+					backoff = (backoff * 2).min(Duration::from_secs(1));
+				}
+				Err(error) => return Err(install_error(error)),
+			}
+		}
 	}
 
 	/// Open (creating it if needed) the database `path` in the pool, once per pool: sahpool keeps
@@ -102,10 +117,84 @@ impl Drop for CachePool {
 	}
 }
 
+/// Check that this browser context has OPFS with sync access handles, before the worker joins the
+/// election for the account's owner lock. A tab without them cannot own the cache, and the tabs it
+/// shares its locks with (a private window's) cannot either: as a follower it would answer its tab
+/// and see the cause only once promoted, or as an owner that never answers. It fails at once
+/// instead, with the error [`CachePool::install`] would give.
+///
+/// `navigator.storage.getDirectory()` has to resolve and `FileSystemFileHandle` has to have
+/// `createSyncAccessHandle`. Fails with [`ErrorKind::CacheStorageUnavailable`] when either is
+/// missing or the browser refuses this context storage access; any other rejection of
+/// `getDirectory()` fails as the install would on it.
+pub(super) async fn preflight() -> Result<(), Error> {
+	let scope = global();
+	let get_directory = property(&scope, &["navigator", "storage"]).and_then(|storage| {
+		let get_directory = Reflect::get(&storage, &JsValue::from_str("getDirectory")).ok()?;
+		Some((storage, get_directory.dyn_into::<Function>().ok()?))
+	});
+	let sync_access = property(
+		&scope,
+		&[
+			"FileSystemFileHandle",
+			"prototype",
+			"createSyncAccessHandle",
+		],
+	)
+	.is_some_and(|create| create.is_function());
+	let Some((storage, get_directory)) = get_directory.filter(|_| sync_access) else {
+		return Err(install_error(OpfsSAHError::NotSupported));
+	};
+	let root = get_directory
+		.call0(&storage)
+		.and_then(|promise| promise.dyn_into::<Promise>());
+	match root {
+		Ok(promise) => JsFuture::from(promise).await.map(drop),
+		Err(error) => Err(error),
+	}
+	.map_err(|value| {
+		install_error(OpfsSAHError::Opfs {
+			operation: "get OPFS root",
+			message: js_error_text(&value),
+			value,
+		})
+	})
+}
+
+/// The value at `path` under `value`, if each step is an object that has it.
+fn property(value: &JsValue, path: &[&str]) -> Option<JsValue> {
+	path.iter().try_fold(value.clone(), |value, key| {
+		Reflect::get(&value, &JsValue::from_str(key))
+			.ok()
+			.filter(|value| !value.is_undefined() && !value.is_null())
+	})
+}
+
+/// The `name: message` of a JS exception, or its text when it has neither.
+fn js_error_text(value: &JsValue) -> String {
+	let message = Reflect::get(value, &JsValue::from_str("message"))
+		.ok()
+		.and_then(|message| message.as_string());
+	match (js_error_name(value), message) {
+		(Some(name), Some(message)) => format!("{name}: {message}"),
+		(_, Some(message)) => message,
+		_ => value.as_string().unwrap_or_else(|| format!("{value:?}")),
+	}
+}
+
 /// The message of the error for a browser context without usable OPFS, whose kind is
 /// [`ErrorKind::CacheStorageUnavailable`]. filen-web tells it apart to show that search is
 /// unavailable.
 const OPFS_UNAVAILABLE: &str = "persistent cache storage is unavailable in this browser context";
+
+/// Whether an install failed on a sync access handle held elsewhere, the `.lock` lease first.
+///
+/// On the name alone, as [`held_elsewhere`] decides it, so an `InvalidStateError` that means
+/// something else is retried too, for the whole budget, before it fails.
+fn is_busy(error: &OpfsSAHError) -> bool {
+	matches!(error, OpfsSAHError::Opfs { value, .. }
+		if js_error_name(value).as_deref().is_some_and(held_elsewhere))
+}
 
 /// Map a failed install onto the crate's error.
 ///

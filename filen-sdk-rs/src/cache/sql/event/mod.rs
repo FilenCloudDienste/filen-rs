@@ -381,6 +381,46 @@ impl CacheState {
 		Ok(())
 	}
 
+	/// Claim the owner epoch of a tab that just opened this DB to serve the other tabs (see
+	/// `cache::tabs`): one above the last owner's, and at least `now_ms`, so epochs keep rising even
+	/// across a schema wipe that lost the stored one. Read and written in one transaction.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) fn claim_owner_epoch(&self, now_ms: u64) -> Result<u64, Box<CacheError>> {
+		let tx = self
+			.db
+			.unchecked_transaction()
+			.map_err(|e| db_err(e, "claiming the owner epoch"))?;
+		let stored: Option<Option<i64>> = tx
+			.prepare_cached(super::statements::CACHE_META_GET)
+			.and_then(|mut stmt| {
+				stmt.query_row(params![super::statements::OWNER_EPOCH_KEY], |row| {
+					row.get::<_, Option<i64>>(CACHE_META_VALUE)
+				})
+				.optional()
+			})
+			.map_err(|e| db_err(e, "reading the owner epoch"))?;
+		let next = stored
+			.flatten()
+			.and_then(|last| u64::try_from(last).ok())
+			.map_or(0, |last| last.saturating_add(1))
+			.max(now_ms);
+		// SQLite stores a signed 64-bit integer; an epoch past it cannot be stored, which no clock
+		// reaches.
+		let stored = i64::try_from(next).map_err(|_| {
+			Box::new(CacheError::Serialization(format!(
+				"the owner epoch {next} does not fit the cache DB"
+			)))
+		})?;
+		tx.execute(
+			super::statements::CACHE_META_SET,
+			params![super::statements::OWNER_EPOCH_KEY, stored],
+		)
+		.map_err(|e| db_err(e, "writing the owner epoch"))?;
+		tx.commit()
+			.map_err(|e| db_err(e, "committing the owner epoch"))?;
+		Ok(next)
+	}
+
 	/// Whether a resync has been durably requested. Read by both the per-drain `maybe_run_resync` and the
 	/// startup gap-check; cleared atomically with the watermark advance in [`commit_resync_synthetics`].
 	pub(crate) fn needs_resync(&self) -> Result<bool, Box<CacheError>> {

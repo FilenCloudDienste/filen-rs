@@ -67,7 +67,7 @@ const SEARCH_COUNT_CHILDREN: &str = include_str!("../raw/search_count_children.s
 /// cached lives under it), a subdir scope walks the recursive CTE, and non-recursive mode is a
 /// parent lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(super) enum Scope {
+pub(crate) enum Scope {
 	/// Carries the account-root uuid — bound as the climb stop-anchor so each result's parent
 	/// path is computed relative to the account root.
 	Account(Uuid),
@@ -81,7 +81,7 @@ pub(super) enum Scope {
 /// into each request. Ranges and totals are `u64` so the request reads the same on every target;
 /// they convert back with [`from_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(super) enum ReadRequest {
+pub(crate) enum ReadRequest {
 	/// The match count alone (the engine's initial total).
 	Count {
 		scope: Scope,
@@ -104,7 +104,7 @@ pub(super) enum ReadRequest {
 
 /// The answer to a [`ReadRequest`], one variant per request shape.
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(super) enum ReadReply {
+pub(crate) enum ReadReply {
 	Count(u64),
 	Window {
 		hits: Vec<SearchHit>,
@@ -252,6 +252,27 @@ pub(crate) struct ReadTask {
 }
 
 impl ReadTask {
+	/// A task for `request`, answered on `reply`: how the cache owner tab serves another tab's
+	/// forwarded read on its connection.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) fn new(
+		request: ReadRequest,
+		reply: tokio::sync::oneshot::Sender<Result<ReadReply, String>>,
+	) -> Self {
+		Self { request, reply }
+	}
+
+	/// The request and its reply channel: how a follower tab forwards the read to the owner.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) fn into_parts(
+		self,
+	) -> (
+		ReadRequest,
+		tokio::sync::oneshot::Sender<Result<ReadReply, String>>,
+	) {
+		(self.request, self.reply)
+	}
+
 	/// Run the request on `conn` and send the reply. A receiver that gave up (the engine timed
 	/// out or exited) is not an error here.
 	pub(crate) fn serve(self, conn: &Connection) {

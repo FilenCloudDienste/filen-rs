@@ -32,6 +32,9 @@ pub mod search;
 mod sql;
 mod sqlite;
 mod state;
+// One cache DB shared by every tab on the web. Its cores also build for the native unit tests.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+mod tabs;
 
 // `CacheControlMessage` is the INTERNAL worker control protocol — the public API exposes it only
 // through `Client::{configure_cache, add_sync_root, flush_cache}` and

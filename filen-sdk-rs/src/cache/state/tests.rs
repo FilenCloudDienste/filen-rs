@@ -15,6 +15,7 @@ use crate::fs::{
 use crate::socket::{DecryptedDriveEvent, FolderRestore, FolderSubCreated};
 use chrono::DateTime;
 use filen_types::{api::v3::dir::color::DirColor, crypto::EncryptedString, fs::ParentUuid};
+use futures::executor::block_on;
 use rusqlite::functions::FunctionFlags;
 use stage::{ListingFailed, StageSink, StageWrite};
 use std::borrow::Cow;
@@ -924,6 +925,15 @@ fn planned_events(state: &CacheState, root: Uuid) -> Vec<CacheEvent<'static>> {
 }
 
 impl CacheState {
+	/// [`Self::finalize_resync`], driven to its end on this thread: it awaits nothing but its own
+	/// yields between chunks, so it needs no runtime, and runs inside a tokio test's too.
+	fn finalize_resync_now(
+		&mut self,
+		listing: ResyncListing,
+	) -> Result<ResyncRetry, Box<CacheError>> {
+		block_on(self.finalize_resync(listing))
+	}
+
 	/// Apply `synthetics` as one chunk of a root's plan, outside any plan: the chunk apply alone.
 	fn apply_synthetics_direct(
 		&mut self,
@@ -969,13 +979,14 @@ impl CacheState {
 				(*root, !dirs.is_empty() || !files.is_empty())
 			})
 			.collect();
-		self.apply_resync(
+		block_on(self.apply_resync(
 			&roots,
 			partial,
 			file_root_heads,
 			remote_under_lock,
 			mark_resync,
-		)
+			&mut ApplyBeat::new(),
+		))
 	}
 }
 
@@ -1837,7 +1848,7 @@ fn finalize_resync_drops_a_server_deleted_root() {
 
 	// The locked listing reported B not-found (deleted server-side); nothing else to list or skip.
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: Vec::new(),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
@@ -1886,7 +1897,7 @@ fn finalize_resync_drops_a_root_listed_inside_a_dropped_root() {
 	state.set_test_sync_roots(sync_roots);
 
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: staged(
 				&state,
 				vec![(
@@ -1935,7 +1946,7 @@ fn finalize_resync_keeps_a_root_listed_outside_the_dropped_root_it_was_cached_in
 	state.set_test_sync_roots(sync_roots);
 
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: staged(
 				&state,
 				vec![(
@@ -1995,7 +2006,7 @@ fn finalize_resync_retries_a_root_listed_under_a_dir_cached_inside_the_dropped_r
 	state.set_test_sync_roots(sync_roots);
 
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: staged(
 				&state,
 				vec![(
@@ -2050,7 +2061,7 @@ fn finalize_resync_all_transient_failure_preserves_watermark_and_flag() {
 	// The locked block got the lock + snapshot id (remote_under_lock = 100) but every root then failed
 	// transiently: nothing listed, nothing deleted, `any_transient` set.
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: Vec::new(),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
@@ -2137,7 +2148,7 @@ fn a_root_refused_for_memory_arms_no_retry_while_the_other_root_applies() {
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::NextTrigger));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, None, since).unwrap();
@@ -2195,7 +2206,7 @@ fn a_root_that_fails_to_materialize_beside_a_refused_root_keeps_the_retry_timer(
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, None, since).unwrap();
@@ -2227,7 +2238,7 @@ fn a_resync_with_every_root_refused_for_memory_keeps_the_watermark_and_arms_no_r
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::NextTrigger));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, None, since).unwrap();
@@ -2267,7 +2278,7 @@ fn a_transient_listing_failure_still_arms_the_retry_timer() {
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, transport, since).unwrap();
@@ -2292,7 +2303,7 @@ fn a_memory_refusal_beside_a_transient_failure_still_arms_the_retry_timer() {
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, None, since).unwrap();
@@ -2320,7 +2331,7 @@ fn a_resync_with_every_root_failed_transiently_is_not_reported_converged() {
 		remote_under_lock: 100,
 	};
 
-	let finalized = state.finalize_resync(listing);
+	let finalized = state.finalize_resync_now(listing);
 	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
 	let since = state.reach.mark();
 	state.settle_resync(finalized, None, since).unwrap();
@@ -3795,6 +3806,48 @@ fn account_root_evict_with_survivors_marks_needs_resync() {
 	assert!(
 		state.needs_resync().unwrap(),
 		"survivor re-convergence durably scheduled"
+	);
+}
+
+/// A root added and evicted again in one control burst, as a cache owner tab evicts a
+/// registration only an earlier owner held, is evicted and not listed.
+#[test]
+fn a_root_added_and_evicted_in_one_burst_is_evicted_without_a_listing() {
+	let (mut state, producer) = CacheState::new_in_memory_with_producer();
+	let a = cache_dir(1, state.root_uuid);
+	let fa = cache_file(10, a.uuid, 100);
+	state.upsert_dirs(once(&a)).unwrap();
+	state.upsert_files(once(&fa)).unwrap();
+	state.set_test_sync_roots(HashMap::new());
+	assert!(!state.needs_resync().unwrap());
+
+	let (evict_ack, mut evict_rx) = tokio::sync::oneshot::channel();
+	producer
+		.control
+		.send(CacheControlMessage::RemoveRegistration {
+			key: RootKey::Dir(a.uuid),
+			registration_id: 0,
+			evict: true,
+			ack: Some(evict_ack),
+		})
+		.unwrap();
+	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
+	drive(
+		state.process_control_burst(CacheControlMessage::AddSyncRoot {
+			key: RootKey::Dir(a.uuid),
+			registration_id: 0,
+			listener: RootListener::Events(Box::new(|_| {})),
+			ack,
+		}),
+	);
+
+	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))));
+	assert!(matches!(evict_rx.try_recv(), Ok(Ok(true))));
+	assert!(!item_exists(&state, fa.uuid), "the subtree is evicted");
+	assert!(!state.sync_roots.contains_key(&a.uuid));
+	assert!(
+		!state.needs_resync().unwrap(),
+		"no convergence is scheduled for the removed root"
 	);
 }
 
@@ -5375,7 +5428,7 @@ fn adding_a_root_whose_last_resync_failed_relists_it() {
 	state.set_test_sync_roots(only_root(root.uuid));
 	list_root(&mut state, &root, Vec::new(), 100);
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: Vec::new(),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
@@ -5979,7 +6032,7 @@ fn finalize_listings(
 	}
 	state.set_test_sync_roots(registered);
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: staged(state, per_root_raw),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
@@ -6192,7 +6245,7 @@ fn a_dir_moved_from_a_partly_stored_whole_drive_root_into_a_nested_root_makes_it
 	state.upsert_dirs(once(&sub)).unwrap();
 	state.set_test_sync_roots(registered);
 	state
-		.finalize_resync(ResyncListing {
+		.finalize_resync_now(ResyncListing {
 			per_root_raw: staged(
 				&state,
 				vec![
@@ -6331,18 +6384,17 @@ fn a_resync_applies_its_listing_with_the_applying_flag_raised() {
 		)
 		.unwrap();
 
-	state
-		.apply_resync_listing(ResyncListing {
-			per_root_raw: Vec::new(),
-			file_root_heads: Vec::new(),
-			deleted_file_roots: Vec::new(),
-			file_transient: Vec::new(),
-			deleted_roots: Vec::new(),
-			any_transient: false,
-			memory_refused: Vec::new(),
-			remote_under_lock: 100,
-		})
-		.unwrap();
+	block_on(state.apply_resync_listing(ResyncListing {
+		per_root_raw: Vec::new(),
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: false,
+		memory_refused: Vec::new(),
+		remote_under_lock: 100,
+	}))
+	.unwrap();
 
 	assert_eq!(
 		state.watermark().unwrap(),
@@ -6562,15 +6614,15 @@ fn a_root_whose_cache_changed_under_its_staged_listing_is_left_to_the_next_resyn
 	// Staged without its record, as it matched the cache; then the cache loses it.
 	state.delete_items(once(under_a.uuid)).unwrap();
 
-	let applied = state
-		.apply_resync(
-			&[(a.uuid, true), (b.uuid, true)],
-			&[],
-			Vec::new(),
-			100,
-			false,
-		)
-		.unwrap();
+	let applied = block_on(state.apply_resync(
+		&[(a.uuid, true), (b.uuid, true)],
+		&[],
+		Vec::new(),
+		100,
+		false,
+		&mut ApplyBeat::new(),
+	))
+	.unwrap();
 
 	assert_eq!(applied, ResyncApplied::SkippedRoots);
 	assert!(!item_exists(&state, under_a.uuid), "A is not applied");
@@ -6604,7 +6656,7 @@ fn finalize_resync_leaves_a_root_whose_listing_lost_records_to_a_dropped_root() 
 	registered.insert(gone_root.uuid, Box::new(|_| {}));
 	state.set_test_sync_roots(registered);
 
-	let finalized = state.finalize_resync(ResyncListing {
+	let finalized = state.finalize_resync_now(ResyncListing {
 		per_root_raw: staged(
 			&state,
 			vec![(
@@ -7061,5 +7113,68 @@ async fn a_resync_stopped_by_full_storage_runs_again_at_the_next_trigger() {
 	assert!(
 		state.resync_retry.is_some(),
 		"the lock failure arms the timer"
+	);
+}
+
+/// Apply a resync of two roots, one new file staged under each, with `beat`, and return the
+/// progress it reported.
+fn apply_two_roots_reporting(beat: &mut ApplyBeat) -> Vec<ResyncProgress> {
+	let mut state = CacheState::new_in_memory();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	let account = state.root_uuid;
+	let a = cache_dir(1, account);
+	let b = cache_dir(2, account);
+	state.upsert_dirs([&a, &b].into_iter()).unwrap();
+	let mut registered: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+	registered.insert(a.uuid, Box::new(|_| {}));
+	registered.insert(b.uuid, Box::new(|_| {}));
+	state.set_test_sync_roots(registered);
+	state.reset_resync_stage().unwrap();
+	stage_cacheables(&state, a.uuid, &[], &[cache_file(3, a.uuid, 100)]);
+	stage_cacheables(&state, b.uuid, &[], &[cache_file(4, b.uuid, 100)]);
+
+	let applied = block_on(state.apply_resync(
+		&[(a.uuid, true), (b.uuid, true)],
+		&[],
+		Vec::new(),
+		100,
+		false,
+		beat,
+	))
+	.unwrap();
+
+	assert_eq!(applied, ResyncApplied::Whole);
+	let mut reports = Vec::new();
+	while let Ok(messages) = msg_rx.try_recv() {
+		reports.extend(messages.into_iter().filter_map(|message| match message {
+			CacheMessage::ResyncProgress(progress) => Some(progress),
+			_ => None,
+		}));
+	}
+	reports
+}
+
+/// The apply reports that it applies after each root's diff and before it commits, however few
+/// events it applies: each of those phases is as long as a chunk on a large drive, and on the web
+/// the owner tab relays each report to the other tabs, as a sign that its worker still makes
+/// progress.
+#[test]
+fn a_resync_s_apply_reports_it_applies_after_each_root_s_diff_and_before_its_commit() {
+	assert_eq!(
+		apply_two_roots_reporting(&mut ApplyBeat::new()),
+		vec![ResyncProgress::Applying; 3],
+		"two diffs and the commit; two events report nothing more"
+	);
+}
+
+/// The apply also reports that it applies each time its beat has counted as many events, across
+/// its roots.
+#[test]
+fn a_resync_s_apply_reports_it_applies_each_time_its_beat_has_counted_enough_events() {
+	assert_eq!(
+		apply_two_roots_reporting(&mut ApplyBeat::every(2)),
+		vec![ResyncProgress::Applying; 4],
+		"one event under each root, two in all: one report beside the phases' three"
 	);
 }

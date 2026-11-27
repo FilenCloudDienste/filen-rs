@@ -75,7 +75,7 @@ pub enum SearchItemType {
 /// pre-folding would corrupt needles like "İstanbul", whose lowercase inserts a combining dot),
 /// an empty/absent needle collapsed to `None`.
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(super) struct CompiledFilter {
+pub(crate) struct CompiledFilter {
 	pub(super) needle: Option<String>,
 	pub(super) item_type: SearchItemType,
 	pub(super) recursive: bool,
@@ -83,7 +83,7 @@ pub(super) struct CompiledFilter {
 }
 
 impl CompiledFilter {
-	pub(super) fn compile(config: &SearchConfig) -> Self {
+	pub(crate) fn compile(config: &SearchConfig) -> Self {
 		let needle = config
 			.name
 			.as_deref()

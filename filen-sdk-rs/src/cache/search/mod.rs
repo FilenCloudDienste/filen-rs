@@ -94,7 +94,12 @@ mod hydrate;
 // Wasm routes read queries through the worker's connection; export both the task type and the
 // matcher registration so the worker can set up the same `filen_name_matches` function.
 pub(crate) use hydrate::ReadTask;
+// The read's request and reply, as data a follower tab forwards to the cache owner tab.
 pub(in crate::cache) use hydrate::register_name_matches;
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) use hydrate::{ReadReply, ReadRequest};
+#[cfg(test)]
+pub(crate) use {config::CompiledFilter, hydrate::Scope};
 // Reused by `cache::enumerate` (the sync engine's whole-subtree snapshot): the same read-only
 // connection opener and 22-column hydration the search windows use. Gated exactly like
 // `enumerate` — `sync-engine` and native only, since `enumerate` opens its own connection, which

@@ -153,9 +153,10 @@ impl JsClient {
 	/// Pre-warm the cache: store the DB name and the global status listener on the client.
 	/// PURE STORAGE — the worker starts with the first sync root. Its SQLite DB, `cache_path`,
 	/// lives in OPFS, in a pool of the account's own, so it survives a reload and the startup
-	/// resync reconciles it with the drive. Where the browser context has no usable OPFS (some
-	/// private windows), the first sync root fails with `CacheStorageUnavailable`, and where
-	/// another tab holds the account's pool, with `InvalidState`.
+	/// resync reconciles it with the drive. The account's tabs share it: one tab's worker holds it
+	/// and serves the others, which forward their searches to it and get its status messages
+	/// too, and another takes over when that tab goes. Where the browser context has no usable
+	/// OPFS (some private windows), the first sync root fails with `CacheStorageUnavailable`.
 	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "configureCache")]
 	pub async fn configure_cache(
 		&self,
@@ -183,8 +184,8 @@ impl JsClient {
 
 		let this = self.inner();
 		do_on_commander(move || async move {
-			this.configure_cache(PathBuf::from(cache_path), move |messages| {
-				let _ = sender.send(messages.into_iter().map(Into::into).collect());
+			this.configure_cache_mirrored(PathBuf::from(cache_path), move |messages| {
+				let _ = sender.send(messages);
 			})
 			.await
 		})

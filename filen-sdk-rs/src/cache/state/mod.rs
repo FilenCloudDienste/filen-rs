@@ -33,6 +33,8 @@ use reach::ReachMark;
 // current-thread tokio runtime (tokio::time available); on wasm it is a web worker with no tokio
 // runtime, so wasmtimer drives the retry timer.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::{future::poll_fn, task::Poll};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use tokio::time::{Instant as TimerInstant, sleep_until};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasmtimer::{std::Instant as TimerInstant, tokio::sleep_until};
@@ -728,6 +730,31 @@ async fn resync_retry_sleep(deadline: Option<TimerInstant>) {
 	}
 }
 
+/// Let whatever the caller is polled beside run before it goes on. On the web that takes a timer:
+/// a task that wakes itself runs again in a microtask, before the worker's event loop delivers
+/// what arrived meanwhile (another tab asking who owns the cache, a new follower's hello), which
+/// a timer's callback, a task of that loop, runs after.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+async fn yield_once() {
+	crate::util::sleep(Duration::ZERO).await;
+}
+
+/// Return `Pending` once, waking at once, so whatever the caller is polled beside runs before it
+/// goes on, without tokio's `yield_now`: the tests drive the apply on no runtime.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+async fn yield_once() {
+	let mut yielded = false;
+	poll_fn(|cx| {
+		if yielded {
+			return Poll::Ready(());
+		}
+		yielded = true;
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	})
+	.await;
+}
+
 /// Holds a [`CacheState::resync_applying`] flag set while it lives and clears it when dropped, so
 /// the search engines resume their refreshes however the apply ends, a panic unwinding out of it
 /// included.
@@ -745,6 +772,40 @@ impl ApplyingFlag {
 impl Drop for ApplyingFlag {
 	fn drop(&mut self) {
 		self.0.send_replace(false);
+	}
+}
+
+/// How many events a resync's apply writes between two reports that it applies: one chunk's
+/// worth. A chunk takes about 1.5 s on a native file-backed DB, and on OPFS tens of seconds, well
+/// below a follower tab's patience with an owner that reports no progress (`tabs::BUSY_CEILING`).
+/// The apply also reports after each root's diff, and before it commits, whatever the count.
+const APPLY_BEAT_EVENTS: usize = crate::cache::sql::CHUNK_SIZE;
+
+/// When a resync's apply reports `Applying` again (see [`CacheState::announce_applying`]): once
+/// every [`APPLY_BEAT_EVENTS`] events it applied, counted across its roots and passes. Counted by
+/// events rather than by time, so a small apply's chunks report nothing.
+struct ApplyBeat {
+	every: usize,
+	since: usize,
+}
+
+impl ApplyBeat {
+	fn new() -> Self {
+		Self::every(APPLY_BEAT_EVENTS)
+	}
+
+	fn every(every: usize) -> Self {
+		Self { every, since: 0 }
+	}
+
+	/// Count `applied` events more. Whether a report is due.
+	fn count(&mut self, applied: usize) -> bool {
+		self.since = self.since.saturating_add(applied);
+		if self.since < self.every {
+			return false;
+		}
+		self.since = 0;
+		true
 	}
 }
 
@@ -829,15 +890,18 @@ pub(crate) type SocketCallback = Box<dyn Fn(&DecryptedSocketEvent<'_>) + Send + 
 /// The channel ends a cache worker runs on. Its spawner builds them, keeping the other ends (see
 /// [`WorkerSenders`]), so the handle side's senders exist before, and independently of, the
 /// worker's state.
+///
+/// On the web, the tab roles (`cache::tabs`) reach into the handle side's ends: a follower serves
+/// them by forwarding to another tab, and an owner splices itself between them and the state.
 pub(crate) struct WorkerChannels {
-	control: UnboundedReceiver<CacheControlMessage>,
-	events: tokio::sync::mpsc::Receiver<CacheThreadEvent>,
+	pub(in crate::cache) control: UnboundedReceiver<CacheControlMessage>,
+	pub(in crate::cache) events: tokio::sync::mpsc::Receiver<CacheThreadEvent>,
 	/// The socket callback's end of `events` (see [`CacheState::new`]).
 	socket_events: tokio::sync::mpsc::Sender<CacheThreadEvent>,
-	read_tasks: UnboundedReceiver<ReadTask>,
+	pub(in crate::cache) read_tasks: UnboundedReceiver<ReadTask>,
 	catch_ups: UnboundedReceiver<CatchUpRequest>,
-	stop: tokio::sync::watch::Receiver<bool>,
-	status: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+	pub(in crate::cache) stop: tokio::sync::watch::Receiver<bool>,
+	pub(in crate::cache) status: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
 	resync_applying: tokio::sync::watch::Sender<bool>,
 	reach: Arc<ResyncReach>,
 }
@@ -1402,13 +1466,17 @@ impl CacheState {
 	/// A root whose plan needs a record its listing was staged without (see
 	/// [`write_stage`](crate::cache::sql::diff::write_stage)) is not applied: its error is surfaced,
 	/// the commit keeps `needs_resync` set, and the answer is [`ResyncApplied::SkippedRoots`].
-	fn apply_resync(
+	///
+	/// The apply reports `Applying` again as `beat` says, and lets what is polled beside the state
+	/// run each time (see [`ApplyBeat`]).
+	async fn apply_resync(
 		&mut self,
 		per_root: &[(Uuid, bool)],
 		partial: &[Uuid],
 		file_root_heads: Vec<RemoteFile>,
 		remote_under_lock: u64,
 		mark_resync: bool,
+		beat: &mut ApplyBeat,
 	) -> Result<ResyncApplied, Box<CacheError>> {
 		let db_err =
 			|e: rusqlite::Error, context: &str| Box::new(CacheError::db(e, context.to_string()));
@@ -1431,6 +1499,8 @@ impl CacheState {
 			removed += self
 				.plan_resync(anchor)
 				.map_err(|e| db_err(e, "computing resync diff"))?;
+			// A root's diff is one statement over its whole subtree, as long as a chunk or longer.
+			Self::announce_applying(&self.msg_sender).await;
 			if let Some(uuid) = self
 				.first_unstaged_upsert(anchor)
 				.map_err(|e| db_err(e, "checking the resync plan"))?
@@ -1494,9 +1564,12 @@ impl CacheState {
 			.collect();
 		for pass in PlanPass::ALL {
 			for &anchor in &planned {
-				self.apply_planned(anchor, pass, all_roots_listed)?;
+				self.apply_planned(anchor, pass, all_roots_listed, beat)
+					.await?;
 			}
 		}
+		// And so is what follows: the heads, the watermark's commit and the drain.
+		Self::announce_applying(&self.msg_sender).await;
 		self.apply_file_root_heads(file_root_heads)?;
 		// The watermark jump + flag write commit LAST — strictly after every synthetic landed —
 		// so a crash anywhere above leaves the old watermark and a detectable gap (the durable
@@ -1541,12 +1614,14 @@ impl CacheState {
 	/// its own transaction, and dispatches to the sync-root callbacks post-commit, like the drain.
 	/// The caller commits the watermark AFTER all of it. The per-chunk work is delegated to
 	/// [`apply_synthetic_chunk`](Self::apply_synthetic_chunk), which multi-row-batches the dominant
-	/// simple-upsert case.
-	fn apply_planned(
+	/// simple-upsert case. After a chunk's dispatch, the apply reports `Applying` again if `beat`
+	/// says it is due.
+	async fn apply_planned(
 		&mut self,
 		anchor: Uuid,
 		pass: PlanPass,
 		all_roots_listed: bool,
+		beat: &mut ApplyBeat,
 	) -> Result<(), Box<CacheError>> {
 		let db_err = |e: rusqlite::Error, what: &str| Box::new(CacheError::db(e, what.to_string()));
 		// Dispatch owners, resolved ONCE per anchor instead of one ancestry CTE per event:
@@ -1566,6 +1641,7 @@ impl CacheState {
 				.read_plan_chunk(anchor, pass, after, crate::cache::sql::CHUNK_SIZE)
 				.map_err(|e| vec![*e])
 				.and_then(|chunk| {
+					let count = chunk.events.len();
 					let mut events = chunk.events.into_iter().peekable();
 					let dispatch =
 						self.apply_synthetic_chunk(&mut events, &anchor_owners, all_roots_listed)?;
@@ -1575,15 +1651,18 @@ impl CacheState {
 							"dropping applied records from the resync stage".to_string(),
 						)]
 					})?;
-					Ok((chunk.last, dispatch))
+					Ok((chunk.last, dispatch, count))
 				});
 			match applied {
-				Ok((last, dispatch_buffer)) => {
+				Ok((last, dispatch_buffer, count)) => {
 					self.db.execute_batch("COMMIT").map_err(|e| {
 						let _ = self.db.execute_batch("ROLLBACK");
 						db_err(e, "commit synthetic apply chunk")
 					})?;
 					self.dispatch_batch(dispatch_buffer);
+					if beat.count(count) {
+						Self::announce_applying(&self.msg_sender).await;
+					}
 					match last {
 						Some(last) => after = last,
 						None => return Ok(()),
@@ -2127,6 +2206,10 @@ impl CacheState {
 			}
 			message = self.control_receiver.try_recv();
 		}
+		// A root removed again in the same burst needs no listing: a cache owner tab registers one
+		// only to evict it (see `cache::tabs`).
+		new_dir_roots.retain(|uuid| self.sync_roots.contains_key(uuid));
+		new_file_roots.retain(|stable| self.file_roots.contains_key(stable));
 		if !new_dir_roots.is_empty() && !self.converge_listed_roots(&new_dir_roots).await {
 			// Durably schedule the convergence FIRST: the adds were already acked Ok, and a
 			// transient resync failure returns Ok after only a log — without the flag the new
@@ -3510,8 +3593,8 @@ impl CacheState {
 			}
 		};
 
-		Self::send_resync_progress(&self.msg_sender, ResyncProgress::Applying);
-		let finalized = self.apply_resync_listing(listing);
+		Self::announce_applying(&self.msg_sender).await;
+		let finalized = self.apply_resync_listing(listing).await;
 		// A finalize that returned before its commit, or failed, left the stage in place.
 		self.discard_resync_stage();
 		self.settle_resync(finalized, transport, since)
@@ -3560,14 +3643,26 @@ impl CacheState {
 		let _ = msg_sender.try_send(vec![CacheMessage::ResyncProgress(progress)]);
 	}
 
+	/// Report `Applying` before an apply, and again between its chunks (see [`ApplyBeat`]), and
+	/// let what is polled beside the state run once. On the web an owner tab relays the report to
+	/// the other tabs from the loop the state runs in, which each chunk of the apply blocks: they
+	/// take each report as a sign that the owner makes progress, and wait for it instead of
+	/// calling it unresponsive (see `tabs::follower`).
+	pub(in crate::cache) async fn announce_applying(
+		msg_sender: &tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+	) {
+		Self::send_resync_progress(msg_sender, ResyncProgress::Applying);
+		yield_once().await;
+	}
+
 	/// [`finalize_resync`](Self::finalize_resync) with [`Self::resync_applying`] raised for as long
 	/// as it runs, so the search engines hold their window refreshes until the apply is done.
-	fn apply_resync_listing(
+	async fn apply_resync_listing(
 		&mut self,
 		listing: ResyncListing,
 	) -> Result<ResyncRetry, Box<CacheError>> {
 		let _applying = ApplyingFlag::raise(&self.resync_applying);
-		self.finalize_resync(listing)
+		self.finalize_resync(listing).await
 	}
 
 	/// Apply the outcome of [`run_resync`]'s locked listing: drop any sync roots the server reported
@@ -3595,7 +3690,10 @@ impl CacheState {
 	/// [`CacheError::SyncRootListingRefused`]. The answer is [`ResyncRetry::NextTrigger`] when they
 	/// are the only roots left to retry, and [`ResyncRetry::Timer`] otherwise: a root that failed
 	/// any other way, its sync-root node failing to materialize included, keeps the timer.
-	fn finalize_resync(&mut self, listing: ResyncListing) -> Result<ResyncRetry, Box<CacheError>> {
+	async fn finalize_resync(
+		&mut self,
+		listing: ResyncListing,
+	) -> Result<ResyncRetry, Box<CacheError>> {
 		let ResyncListing {
 			per_root_raw,
 			file_root_heads,
@@ -3739,13 +3837,16 @@ impl CacheState {
 		// progress but keeps `needs_resync` SET in the same transaction, so the skipped roots are
 		// durably retried by a later drain instead of stranded stale (or, for a freshly added
 		// root, stranded empty) until the next unrelated gap.
-		let applied = self.apply_resync(
-			&per_root,
-			&partial,
-			file_root_heads,
-			remote_under_lock,
-			any_transient,
-		)?;
+		let applied = self
+			.apply_resync(
+				&per_root,
+				&partial,
+				file_root_heads,
+				remote_under_lock,
+				any_transient,
+				&mut ApplyBeat::new(),
+			)
+			.await?;
 		Ok(retry(needs_timer || applied == ResyncApplied::SkippedRoots))
 	}
 

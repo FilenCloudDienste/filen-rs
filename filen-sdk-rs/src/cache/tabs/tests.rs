@@ -1,0 +1,1672 @@
+//! The tab cores over the in-memory bus and locks, with a fake cache state behind the owner.
+
+use std::{cell::Cell, cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+
+use tokio::{
+	sync::{
+		mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
+		oneshot, watch,
+	},
+	task::{JoinHandle, LocalSet, spawn_local},
+};
+use uuid::Uuid;
+
+use super::{
+	PeerId, Scope, StatusWire, WorkerNotice,
+	bus::{Bus, Port, fake::FakeBus},
+	follower::{Carry, FollowerExit, FollowerIo, run_follower},
+	lock::{
+		Locks,
+		fake::{FakeGuard, FakeLocks},
+	},
+	owner::{OwnerIo, OwnerSplice, run_owner},
+	wire::{
+		AddErrorWire, DecodeError, Frame, KindWire, Msg, ProgressWire, Sender, decode, encode, post,
+	},
+};
+use crate::{
+	Error, ErrorKind,
+	cache::{
+		CacheControlMessage, CacheError, CacheState, ResyncProgress, RootKey,
+		handle::CacheMessage,
+		search::{
+			CompiledFilter, ReadReply, ReadRequest, ReadTask, Scope as SearchScope, SearchConfig,
+		},
+		state::{RootListener, WorkerChannels, WorkerSenders},
+	},
+};
+
+const ACCOUNT: Uuid = Uuid::from_u128(1);
+const ROOT: Uuid = Uuid::from_u128(2);
+/// A root the fake state refuses, as gone from the drive.
+const MISSING: Uuid = Uuid::from_u128(3);
+/// A root the fake state acknowledges and drops at once, as deleted server-side right after.
+const ENDED: Uuid = Uuid::from_u128(4);
+/// A root the fake state registers and never acknowledges, as one waiting out a long resync.
+const SLOW: Uuid = Uuid::from_u128(5);
+const USER_VERSION: i64 = 7;
+
+/// The registrations the fake cache state holds: id to key and ping sender.
+type Registered = Rc<RefCell<HashMap<u64, (RootKey, UnboundedSender<()>)>>>;
+
+/// A cache state that registers every ping listener but [`MISSING`]'s and [`ENDED`]'s, reporting a
+/// listing's progress for each, and answers every read with a count of 42, until it is shut down
+/// or its control channel closes.
+async fn fake_state(mut channels: WorkerChannels, registered: Registered) {
+	// The acknowledgements of [`SLOW`]'s registrations, held unanswered.
+	let mut held = Vec::new();
+	loop {
+		tokio::select! {
+			message = channels.control.recv() => match message {
+				Some(CacheControlMessage::AddSyncRoot { key, registration_id, listener, ack }) => {
+					if key == RootKey::Dir(MISSING) {
+						let _ = ack.send(Err(Box::new(CacheError::InvalidSyncRoot {
+							uuid: MISSING,
+							message: "gone".to_owned(),
+						})));
+					} else if key == RootKey::Dir(ENDED) {
+						let _ = ack.send(Ok(()));
+					} else if key == RootKey::Dir(SLOW) {
+						if let RootListener::Ping(ping) = listener {
+							registered.borrow_mut().insert(registration_id, (key, ping));
+						}
+						held.push(ack);
+					} else if let RootListener::Ping(ping) = listener {
+						registered.borrow_mut().insert(registration_id, (key, ping));
+						let _ = channels.status.try_send(vec![progress()]);
+						let _ = ack.send(Ok(()));
+					}
+				}
+				Some(CacheControlMessage::RemoveRegistration { registration_id, ack, .. }) => {
+					let had = registered.borrow_mut().remove(&registration_id).is_some();
+					if let Some(ack) = ack {
+						let _ = ack.send(Ok(had));
+					}
+				}
+				Some(CacheControlMessage::Shutdown) => return,
+				// The real state applies what it buffered first.
+				None => {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+					return;
+				}
+			},
+			Some(task) = channels.read_tasks.recv() => {
+				let (_, reply) = task.into_parts();
+				let _ = reply.send(Ok(ReadReply::Count(42)));
+			},
+		}
+	}
+}
+
+fn progress() -> CacheMessage {
+	CacheMessage::ResyncProgress(ResyncProgress::Listing {
+		root: ROOT,
+		root_index: 1,
+		root_count: 1,
+		bytes_downloaded: 0,
+		total_bytes: None,
+	})
+}
+
+/// One tab: its handle side's senders and its worker's channels.
+struct Tab {
+	channels: WorkerChannels,
+	senders: WorkerSenders,
+	status: mpsc::Receiver<Vec<CacheMessage>>,
+	_stop: watch::Sender<bool>,
+}
+
+fn tab() -> Tab {
+	let (status, status_receiver) = mpsc::channel(100);
+	let (stop, stop_receiver) = watch::channel(false);
+	let (channels, senders) = WorkerChannels::new(
+		status,
+		stop_receiver,
+		watch::channel(false).0,
+		Arc::default(),
+	);
+	Tab {
+		channels,
+		senders,
+		status: status_receiver,
+		_stop: stop,
+	}
+}
+
+#[derive(Clone, Default)]
+struct Net {
+	bus: FakeBus,
+	locks: FakeLocks,
+}
+
+fn scope() -> Scope {
+	Scope::new(ACCOUNT)
+}
+
+struct OwnerRun {
+	registered: Registered,
+	local_done: Rc<Cell<bool>>,
+	task: JoinHandle<()>,
+}
+
+fn start_owner(
+	net: &Net,
+	mut channels: WorkerChannels,
+	epoch: u64,
+	carry: Option<Carry>,
+) -> OwnerRun {
+	let splice = OwnerSplice::splice(&mut channels);
+	if let Some(carry) = carry {
+		splice.carry_in(carry);
+	}
+	let registered = Registered::default();
+	let cache_run = fake_state(channels, Rc::clone(&registered));
+	let local_done = Rc::new(Cell::new(false));
+	let done = Rc::clone(&local_done);
+	let Net { bus, locks } = net.clone();
+	let task = spawn_local(async move {
+		let scope = scope();
+		let io = OwnerIo {
+			hello: bus.open(&scope.hello_channel(), true).unwrap(),
+			inbox: bus.open(&scope.owner_inbox(epoch), true).unwrap(),
+			scope: &scope,
+			peer: PeerId(1000 + epoch),
+			epoch,
+			user_version: USER_VERSION,
+			bus: &bus,
+			locks: &locks,
+		};
+		run_owner(io, splice, cache_run, move || done.set(true)).await;
+	});
+	OwnerRun {
+		registered,
+		local_done,
+		task,
+	}
+}
+
+type FollowerRun = JoinHandle<(FollowerExit<FakeGuard>, WorkerChannels)>;
+
+fn start_follower(
+	net: &Net,
+	mut channels: WorkerChannels,
+	peer: u64,
+	user_version: i64,
+) -> (FollowerRun, UnboundedReceiver<WorkerNotice>) {
+	let (notices, notice_receiver) = unbounded_channel();
+	let Net { bus, locks } = net.clone();
+	let task = spawn_local(async move {
+		let scope = scope();
+		let peer = PeerId(peer);
+		let _peer_lock = locks.try_acquire(&scope.peer_lock(peer)).await.unwrap();
+		let io = FollowerIo {
+			hello: bus.open(&scope.hello_channel(), true).unwrap(),
+			inbox: bus.open(&scope.peer_inbox(peer), true).unwrap(),
+			scope: &scope,
+			peer,
+			user_version,
+			bus: &bus,
+			locks: &locks,
+			notices: &notices,
+		};
+		let exit = run_follower(io, &mut channels).await;
+		(exit, channels)
+	});
+	(task, notice_receiver)
+}
+
+/// Register a search on `uuid` under `id` through `senders`.
+async fn add(
+	senders: &WorkerSenders,
+	id: u64,
+	uuid: Uuid,
+) -> (Result<(), Box<CacheError>>, UnboundedReceiver<()>) {
+	let (ping, pinged) = unbounded_channel();
+	let (ack, answer) = oneshot::channel();
+	senders
+		.control
+		.send(CacheControlMessage::AddSyncRoot {
+			key: RootKey::Dir(uuid),
+			registration_id: id,
+			listener: RootListener::Ping(ping),
+			ack,
+		})
+		.unwrap();
+	(answer.await.unwrap(), pinged)
+}
+
+fn remove(senders: &WorkerSenders, id: u64) {
+	senders
+		.control
+		.send(CacheControlMessage::RemoveRegistration {
+			key: RootKey::Dir(ROOT),
+			registration_id: id,
+			evict: false,
+			ack: None,
+		})
+		.unwrap();
+}
+
+/// Evict the registration `id` on [`ROOT`] through `senders`, answered on the receiver.
+fn evict(senders: &WorkerSenders, id: u64) -> oneshot::Receiver<Result<bool, Box<CacheError>>> {
+	let (ack, answer) = oneshot::channel();
+	senders
+		.control
+		.send(CacheControlMessage::RemoveRegistration {
+			key: RootKey::Dir(ROOT),
+			registration_id: id,
+			evict: true,
+			ack: Some(ack),
+		})
+		.unwrap();
+	answer
+}
+
+async fn count(senders: &WorkerSenders) -> Result<ReadReply, String> {
+	count_later(senders).await.unwrap()
+}
+
+/// Send a count read through `senders`, answered on the receiver.
+fn count_later(senders: &WorkerSenders) -> oneshot::Receiver<Result<ReadReply, String>> {
+	let (reply, answer) = oneshot::channel();
+	let request = ReadRequest::Count {
+		scope: SearchScope::Account(ACCOUNT),
+		filter: CompiledFilter::compile(&SearchConfig::new()),
+	};
+	senders
+		.read_tasks
+		.send(ReadTask::new(request, reply))
+		.unwrap();
+	answer
+}
+
+/// Let every task run what it can, a millisecond of the paused clock at a time.
+async fn settle() {
+	for _ in 0..20 {
+		tokio::time::sleep(Duration::from_millis(1)).await;
+	}
+}
+
+fn pings(pinged: &mut UnboundedReceiver<()>) -> usize {
+	std::iter::from_fn(|| pinged.try_recv().ok()).count()
+}
+
+fn message(error: Box<CacheError>) -> String {
+	let error = Error::custom_with_source(error.registration_kind(), *error, None::<&str>);
+	format!("{:?} {error}", error.kind())
+}
+
+async fn in_local(test: impl Future<Output = ()>) {
+	LocalSet::new().run_until(test).await;
+}
+
+#[test]
+fn every_message_survives_the_wire_and_others_are_told_apart() {
+	let request = ReadRequest::Count {
+		scope: SearchScope::Subtree(ROOT),
+		filter: CompiledFilter::compile(&SearchConfig::new().with_name("a")),
+	};
+	let bodies = vec![
+		Msg::Add {
+			reg: 1,
+			key: RootKey::Dir(ROOT).into(),
+		},
+		Msg::Remove { reg: 2 },
+		Msg::Evict {
+			reg: 3,
+			key: RootKey::Dir(ROOT).into(),
+		},
+		Msg::Read { req: 4, request },
+		Msg::Bye,
+		Msg::WhoOwns,
+		Msg::AddAck {
+			reg: 5,
+			result: Err(AddErrorWire::Unavailable {
+				uuid: ROOT,
+				kind: KindWire::Reqwest,
+				message: "offline".to_owned(),
+			}),
+		},
+		Msg::EvictAck {
+			reg: 6,
+			result: Ok(true),
+		},
+		Msg::ReadReply {
+			req: 7,
+			result: Ok(ReadReply::Count(u64::MAX)),
+		},
+		Msg::Ping { reg: 8 },
+		Msg::RegistrationEnded { reg: 9 },
+		Msg::OwnerReady {
+			user_version: USER_VERSION,
+		},
+		Msg::OwnerLeaving,
+		Msg::Status {
+			messages: vec![StatusWire::Errors(vec!["e".to_owned()])],
+		},
+	];
+	for (seq, body) in (0..).zip(bodies) {
+		let frame = Frame {
+			from: 1,
+			epoch: 2,
+			seq,
+			body,
+		};
+		let bytes = encode(&frame).unwrap();
+		// From an odd offset, as a copy out of a message would be aligned at random.
+		let mut unaligned = vec![0u8];
+		unaligned.extend_from_slice(&bytes);
+		assert_eq!(decode(&unaligned[1..]).unwrap(), frame);
+	}
+
+	let mut bytes = encode(&Frame {
+		from: 1,
+		epoch: 2,
+		seq: 0,
+		body: Msg::Bye,
+	})
+	.unwrap();
+	let mut foreign = bytes.clone();
+	foreign[0] = b'X';
+	assert!(matches!(decode(&foreign), Err(DecodeError::Foreign)));
+	let mut other_version = bytes.clone();
+	other_version[4] = 99;
+	assert!(matches!(
+		decode(&other_version),
+		Err(DecodeError::Skew {
+			from: Sender::Follower
+		})
+	));
+	let owners = skewed(&owner_ready(1));
+	assert!(matches!(
+		decode(&owners),
+		Err(DecodeError::Skew {
+			from: Sender::Owner
+		})
+	));
+	let last = bytes.len() - 1;
+	bytes.truncate(last);
+	assert!(matches!(
+		decode(&bytes),
+		Err(DecodeError::Skew {
+			from: Sender::Follower
+		})
+	));
+	assert!(matches!(
+		decode(&bytes[..7]),
+		Err(DecodeError::Skew {
+			from: Sender::Follower
+		})
+	));
+}
+
+/// `frame` as a tab of another protocol version would send it.
+fn skewed(frame: &Frame) -> Vec<u8> {
+	let mut bytes = encode(frame).unwrap();
+	bytes[4] = 99;
+	bytes
+}
+
+#[test]
+fn a_refused_registration_keeps_its_variant_and_kind_across_tabs() {
+	let unavailable = CacheError::SyncRootUnavailable {
+		uuid: ROOT,
+		error: Error::custom(ErrorKind::Reqwest, "offline"),
+	};
+	let crossed = AddErrorWire::from_cache_error(&unavailable).into_cache_error(RootKey::Dir(ROOT));
+	assert!(matches!(
+		crossed,
+		CacheError::SyncRootUnavailable { uuid: ROOT, .. }
+	));
+	assert_eq!(crossed.registration_kind(), ErrorKind::Reqwest);
+
+	let invalid = CacheError::InvalidSyncRoot {
+		uuid: ROOT,
+		message: "trashed".to_owned(),
+	};
+	let crossed = AddErrorWire::from_cache_error(&invalid).into_cache_error(RootKey::Dir(ROOT));
+	assert!(
+		matches!(&crossed, CacheError::InvalidSyncRoot { message, .. } if message == "trashed")
+	);
+}
+
+#[test]
+fn a_mirrored_status_reaches_a_rust_callback_as_far_as_it_can() {
+	let progress = CacheMessage::ResyncProgress(ResyncProgress::Listing {
+		root: ROOT,
+		root_index: 1,
+		root_count: 2,
+		bytes_downloaded: 3,
+		total_bytes: None,
+	});
+	let mirrored = StatusWire::from(&progress).into_core().unwrap();
+	assert_eq!(format!("{mirrored:?}"), format!("{progress:?}"));
+	let errors = CacheMessage::Error(vec![CacheError::Serialization("bad".to_owned())]);
+	assert_eq!(StatusWire::from(&errors).into_core().unwrap_err().len(), 1);
+}
+
+#[test]
+fn an_owner_claims_an_epoch_above_the_last_and_not_below_the_clock() {
+	let state = CacheState::new_in_memory();
+	assert_eq!(state.claim_owner_epoch(1000).unwrap(), 1000);
+	assert_eq!(state.claim_owner_epoch(5).unwrap(), 1001);
+	assert_eq!(state.claim_owner_epoch(5000).unwrap(), 5000);
+}
+
+#[test]
+fn every_name_derives_from_the_account_alone() {
+	let scope = scope();
+	let prefix = format!("filen-sdk-cache:{ACCOUNT}");
+	assert_eq!(scope.lock_name(), prefix);
+	assert_eq!(scope.hello_channel(), format!("{prefix}:hello"));
+	assert_eq!(scope.owner_inbox(3), format!("{prefix}:o:3"));
+	assert_eq!(scope.peer_inbox(PeerId(4)), format!("{prefix}:p:4"));
+	assert_eq!(scope.peer_lock(PeerId(4)), format!("{prefix}:peer:4"));
+	assert_ne!(Scope::new(Uuid::from_u128(9)), scope);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_registers_reads_and_is_pinged_through_the_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+
+		let (added, mut pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		assert_eq!(count(&follower.senders).await, Ok(ReadReply::Count(42)));
+		let (refused, _) = add(&follower.senders, 1, MISSING).await;
+		assert!(matches!(
+			*refused.unwrap_err(),
+			CacheError::InvalidSyncRoot { uuid: MISSING, .. }
+		));
+
+		settle().await;
+		pings(&mut pinged);
+		let (_, ping) = owner.registered.borrow().values().next().cloned().unwrap();
+		ping.send(()).unwrap();
+		ping.send(()).unwrap();
+		settle().await;
+		assert_eq!(
+			pings(&mut pinged),
+			1,
+			"two pings within 100 ms reach the follower as one, then"
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert_eq!(pings(&mut pinged), 1, "the held-back one");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_owner_gets_every_registration_but_the_removed_ones_and_each_re_reads() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let first_tab = tab();
+		let first = start_owner(&net, first_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (kept, mut kept_pings) = add(&follower.senders, 0, ROOT).await;
+		kept.unwrap();
+		let (removed, _) = add(&follower.senders, 1, ROOT).await;
+		removed.unwrap();
+		remove(&follower.senders, 1);
+		settle().await;
+		assert_eq!(first.registered.borrow().len(), 1);
+		pings(&mut kept_pings);
+
+		// The first owner dies without a word.
+		first.task.abort();
+		drop(lock);
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let second_tab = tab();
+		let second = start_owner(&net, second_tab.channels, 2, None);
+		settle().await;
+		let keys: Vec<RootKey> = second
+			.registered
+			.borrow()
+			.values()
+			.map(|(key, _)| *key)
+			.collect();
+		assert_eq!(keys, vec![RootKey::Dir(ROOT)]);
+		assert_eq!(
+			pings(&mut kept_pings),
+			1,
+			"one synthetic ping on the owner change"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_ignores_an_add_after_its_remove_and_frames_of_another_epoch() {
+	in_local(async {
+		let net = Net::default();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let scope = scope();
+		let _peer = net
+			.locks
+			.try_acquire(&scope.peer_lock(PeerId(5)))
+			.await
+			.unwrap();
+		let port = net.bus.open(&scope.owner_inbox(1), false).unwrap();
+		let frame = |epoch, seq, body| Frame {
+			from: 5,
+			epoch,
+			seq,
+			body,
+		};
+		post(&port, &frame(1, 0, Msg::Remove { reg: 3 }));
+		post(
+			&port,
+			&frame(
+				1,
+				1,
+				Msg::Add {
+					reg: 3,
+					key: RootKey::Dir(ROOT).into(),
+				},
+			),
+		);
+		post(
+			&port,
+			&frame(
+				0,
+				2,
+				Msg::Add {
+					reg: 4,
+					key: RootKey::Dir(ROOT).into(),
+				},
+			),
+		);
+		settle().await;
+		assert!(owner.registered.borrow().is_empty());
+		post(
+			&port,
+			&frame(
+				1,
+				3,
+				Msg::Add {
+					reg: 4,
+					key: RootKey::Dir(ROOT).into(),
+				},
+			),
+		);
+		settle().await;
+		assert_eq!(owner.registered.borrow().len(), 1);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_frame_from_the_owner_makes_every_search_re_read() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, mut pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		settle().await;
+		pings(&mut pinged);
+		let (_, ping) = owner.registered.borrow().values().next().cloned().unwrap();
+
+		net.bus.lose_on(&scope().peer_inbox(PeerId(1)));
+		ping.send(()).unwrap();
+		settle().await;
+		net.bus.deliver_all();
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert_eq!(pings(&mut pinged), 0, "the lost ping");
+		assert_eq!(count(&follower.senders).await, Ok(ReadReply::Count(42)));
+		assert_eq!(pings(&mut pinged), 1, "the gap before the read's reply");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_the_owner_ends_ends_the_search_but_an_owner_death_does_not() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (ended, mut ended_pings) = add(&follower.senders, 0, ROOT).await;
+		ended.unwrap();
+		let (kept, mut kept_pings) = add(&follower.senders, 1, ROOT).await;
+		kept.unwrap();
+		settle().await;
+
+		// The root is deleted server-side: the state drops the first registration's listener.
+		let first = *owner.registered.borrow().keys().min().unwrap();
+		owner.registered.borrow_mut().remove(&first);
+		settle().await;
+		while ended_pings.try_recv().is_ok() {}
+		assert!(ended_pings.recv().await.is_none(), "terminal");
+
+		owner.task.abort();
+		drop(lock);
+		settle().await;
+		while kept_pings.try_recv().is_ok() {}
+		assert!(
+			kept_pings
+				.try_recv()
+				.is_err_and(|e| e == mpsc::error::TryRecvError::Empty)
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_outlives_its_tab_for_its_followers_but_not_a_flush() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		drop(local.senders);
+		settle().await;
+		assert!(owner.local_done.get(), "the tab's slot is told at once");
+		assert!(
+			!owner.task.is_finished(),
+			"while the follower holds a registration"
+		);
+		remove(&follower.senders, 0);
+		settle().await;
+		assert!(owner.task.is_finished(), "and no longer");
+
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 2, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 2, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		local
+			.senders
+			.control
+			.send(CacheControlMessage::Shutdown)
+			.unwrap();
+		settle().await;
+		assert!(
+			owner.task.is_finished(),
+			"a flush ends it with a follower registered"
+		);
+		assert!(!owner.local_done.get());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_gone_without_a_word_loses_its_registrations() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		settle().await;
+		assert_eq!(owner.registered.borrow().len(), 1);
+		// The task's peer lock drops with it, as the browser releases a dead tab's.
+		run.abort();
+		settle().await;
+		assert!(!net.locks.is_held(&scope().peer_lock(PeerId(1))));
+		assert!(owner.registered.borrow().is_empty());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_mirrors_its_status_to_its_tab_and_followers_and_replays_the_last_progress() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let mut owner_tab = tab();
+		let _owner = start_owner(&net, owner_tab.channels, 1, None);
+		let first = tab();
+		let (_first_run, mut first_notices) = start_follower(&net, first.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&first.senders, 0, ROOT).await;
+		added.unwrap();
+		settle().await;
+		let mirrored = |notice| {
+			matches!(
+				notice,
+				Ok(WorkerNotice::Mirror(messages))
+					if matches!(&messages[..], [StatusWire::Progress(_)])
+			)
+		};
+		assert!(
+			matches!(owner_tab.status.try_recv(), Ok(batch) if matches!(&batch[..], [CacheMessage::ResyncProgress(_)])),
+			"the owner's own tab gets the batch"
+		);
+		assert!(mirrored(first_notices.try_recv()), "a follower gets its mirror");
+
+		let second = tab();
+		let (_second_run, mut second_notices) =
+			start_follower(&net, second.channels, 2, USER_VERSION);
+		settle().await;
+		assert!(
+			mirrored(second_notices.try_recv()),
+			"a follower that asks who owns gets the last progress"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_evicts_through_the_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		assert!(matches!(evict(&follower.senders, 0).await, Ok(Ok(true))));
+		assert!(owner.registered.borrow().is_empty());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_eviction_waiting_on_a_dead_owner_is_carried_out_by_the_next() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let first_tab = tab();
+		let first = start_owner(&net, first_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		first.task.abort();
+		drop(lock);
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let evicted = evict(&follower.senders, 0);
+		settle().await;
+		// Its own tab keeps it running.
+		let second_tab = tab();
+		let second = start_owner(&net, second_tab.channels, 2, None);
+		assert!(
+			matches!(evicted.await, Ok(Ok(true))),
+			"evicted, though the second owner never held the registration"
+		);
+		assert!(second.registered.borrow().is_empty());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_promoted_follower_carries_out_the_eviction_it_waited_on() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let first_tab = tab();
+		let first = start_owner(&net, first_tab.channels, 1, None);
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 4, ROOT).await;
+		added.unwrap();
+		first.task.abort();
+		let evicted = evict(&follower.senders, 4);
+		settle().await;
+		drop(lock);
+
+		let (exit, channels) = run.await.unwrap();
+		let FollowerExit::Promoted {
+			guard: _guard,
+			carry,
+		} = exit
+		else {
+			panic!("the follower was granted the lock");
+		};
+		assert_eq!(carry.evicts.len(), 1);
+		let promoted = start_owner(&net, channels, 2, Some(carry));
+		assert!(matches!(evicted.await, Ok(Ok(true))));
+		assert!(promoted.registered.borrow().is_empty());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_ended_before_its_add_was_acknowledged_is_acknowledged_then_ended() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let _owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+
+		let (added, mut pinged) = add(&follower.senders, 0, ENDED).await;
+		added.unwrap();
+		while pinged.try_recv().is_ok() {}
+		assert!(pinged.recv().await.is_none(), "terminal");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_waiting_on_a_dead_owner_is_answered_by_the_next() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let first_tab = tab();
+		let first = start_owner(&net, first_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+
+		first.task.abort();
+		drop(lock);
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let read = count_later(&follower.senders);
+		settle().await;
+		// Its own tab keeps it running.
+		let second_tab = tab();
+		let _second = start_owner(&net, second_tab.channels, 2, None);
+		assert_eq!(read.await.unwrap(), Ok(ReadReply::Count(42)));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_asking_an_owner_that_shuts_down_is_answered_by_the_next() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let first = start_owner(&net, local.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+
+		// No follower holds a registration, so the state shuts down with the tab's last handle,
+		// and the add and the read reach the owner while it does.
+		drop(local.senders);
+		let (ping, _pinged) = unbounded_channel();
+		let (ack, added) = oneshot::channel();
+		follower
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 0,
+				listener: RootListener::Ping(ping),
+				ack,
+			})
+			.unwrap();
+		let read = count_later(&follower.senders);
+		settle().await;
+		assert!(first.task.is_finished());
+
+		// Its own tab keeps it running.
+		let second_tab = tab();
+		let second = start_owner(&net, second_tab.channels, 2, None);
+		added.await.unwrap().unwrap();
+		assert_eq!(read.await.unwrap(), Ok(ReadReply::Count(42)));
+		assert_eq!(second.registered.borrow().len(), 1);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_refuses_callbacks_and_another_versions_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let _owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION + 1);
+		let (ack, answer) = oneshot::channel();
+		follower
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 0,
+				listener: RootListener::Events(Box::new(|_| {})),
+				ack,
+			})
+			.unwrap();
+		let refused = message(answer.await.unwrap().unwrap_err());
+		assert!(
+			refused.starts_with("InvalidState") && refused.contains("only in the tab that holds"),
+			"{refused}"
+		);
+
+		settle().await;
+		let (added, _) = add(&follower.senders, 1, ROOT).await;
+		let refused = message(added.unwrap_err());
+		assert!(refused.contains("different app version"), "{refused}");
+		assert!(matches!(
+			notices.try_recv(),
+			Ok(WorkerNotice::Mirror(messages)) if matches!(&messages[..], [StatusWire::Errors(_)])
+		));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_ignores_a_follower_of_another_version_but_not_its_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let owner_tab = tab();
+		let _owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		let (added, _) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		// A stale tab still open across a deploy asks who owns, among compatible frames.
+		hello.post(&skewed(&Frame {
+			from: 7,
+			epoch: 0,
+			seq: 0,
+			body: Msg::WhoOwns,
+		}));
+		post(
+			&hello,
+			&Frame {
+				from: 8,
+				epoch: 1,
+				seq: 0,
+				body: Msg::WhoOwns,
+			},
+		);
+		settle().await;
+		let (added, _) = add(&follower.senders, 1, ROOT).await;
+		added.unwrap();
+		assert_eq!(count(&follower.senders).await, Ok(ReadReply::Count(42)));
+
+		hello.post(&skewed(&owner_frame(2, 0, Msg::OwnerLeaving)));
+		settle().await;
+		let (added, _) = add(&follower.senders, 2, ROOT).await;
+		let refused = message(added.unwrap_err());
+		assert!(refused.contains("different app version"), "{refused}");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_fails_what_waits_on_an_unresponsive_or_absent_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		// An owner that announced itself and froze.
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(
+			&hello,
+			&Frame {
+				from: 9,
+				epoch: 1,
+				seq: 0,
+				body: Msg::OwnerReady {
+					user_version: USER_VERSION,
+				},
+			},
+		);
+		settle().await;
+		let begin = tokio::time::Instant::now();
+		let read = count_later(&follower.senders);
+		let (added, _) = add(&follower.senders, 0, ROOT).await;
+		assert!(message(added.unwrap_err()).contains("not responding"));
+		assert_eq!(
+			begin.elapsed().as_secs(),
+			10,
+			"asked after 5 s, given 5 s to answer"
+		);
+		assert_eq!(
+			sent(&mut inbox).last(),
+			Some(&Msg::Remove { reg: 0 }),
+			"the owner is told to drop the registration it may still make"
+		);
+		assert_eq!(
+			read.await.unwrap(),
+			Err("the cache owner tab is not responding".to_owned()),
+			"a read fails with it"
+		);
+		assert!(notices.try_recv().is_ok());
+
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 2, USER_VERSION);
+		let begin = tokio::time::Instant::now();
+		let (added, _) = add(&follower.senders, 0, ROOT).await;
+		assert!(message(added.unwrap_err()).contains("no tab could open"));
+		assert_eq!(begin.elapsed().as_secs(), 15);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_promoted_follower_carries_its_registrations_to_its_own_state() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let first_tab = tab();
+		let first = start_owner(&net, first_tab.channels, 1, None);
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, mut pinged) = add(&follower.senders, 4, ROOT).await;
+		added.unwrap();
+		first.task.abort();
+		drop(lock);
+
+		let (exit, channels) = run.await.unwrap();
+		let FollowerExit::Promoted {
+			guard: _guard,
+			carry,
+		} = exit
+		else {
+			panic!("the follower was granted the lock");
+		};
+		assert_eq!(carry.regs.len(), 1);
+		let promoted = start_owner(&net, channels, 2, Some(carry));
+		settle().await;
+		let (key, ping) = promoted
+			.registered
+			.borrow()
+			.get(&4)
+			.cloned()
+			.expect("under the tab's own id");
+		assert_eq!(key, RootKey::Dir(ROOT));
+		pings(&mut pinged);
+		ping.send(()).unwrap();
+		assert_eq!(pings(&mut pinged), 1, "with the search's own ping sender");
+		assert_eq!(count(&follower.senders).await, Ok(ReadReply::Count(42)));
+	})
+	.await;
+}
+
+/// A frame of the hand-driven owner of `epoch`.
+fn owner_frame(epoch: u64, seq: u64, body: Msg) -> Frame {
+	Frame {
+		from: 9,
+		epoch,
+		seq,
+		body,
+	}
+}
+
+fn owner_ready(epoch: u64) -> Frame {
+	owner_frame(
+		epoch,
+		0,
+		Msg::OwnerReady {
+			user_version: USER_VERSION,
+		},
+	)
+}
+
+/// The frames a follower sent to an owner's `inbox` so far.
+fn sent(inbox: &mut impl Port) -> Vec<Msg> {
+	std::iter::from_fn(|| inbox.inbox().try_recv().ok())
+		.map(|bytes| decode(&bytes).unwrap().body)
+		.collect()
+}
+
+fn progress_status(progress: ProgressWire) -> Msg {
+	Msg::Status {
+		messages: vec![StatusWire::Progress(progress)],
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_relays_that_it_applies_before_the_apply_blocks_its_worker() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		let mut listener = net.bus.open(&scope.hello_channel(), true).unwrap();
+		let mut owner_tab = tab();
+		let splice = OwnerSplice::splice(&mut owner_tab.channels);
+		let channels = owner_tab.channels;
+		let relayed = Rc::new(RefCell::new(Vec::new()));
+		let seen = Rc::clone(&relayed);
+		let cache_run = async move {
+			CacheState::announce_applying(&channels.status).await;
+			// The apply runs from here on without yielding: what the owner relays before it is
+			// all the other tabs hear until it is done.
+			seen.borrow_mut().extend(
+				std::iter::from_fn(|| listener.inbox().try_recv().ok())
+					.map(|bytes| decode(&bytes).unwrap().body),
+			);
+		};
+		let Net { bus, locks } = net.clone();
+		let io = OwnerIo {
+			hello: bus.open(&scope.hello_channel(), true).unwrap(),
+			inbox: bus.open(&scope.owner_inbox(1), true).unwrap(),
+			scope: &scope,
+			peer: PeerId(1001),
+			epoch: 1,
+			user_version: USER_VERSION,
+			bus: &bus,
+			locks: &locks,
+		};
+		run_owner(io, splice, cache_run, || {}).await;
+		assert_eq!(
+			*relayed.borrow(),
+			vec![
+				Msg::OwnerReady {
+					user_version: USER_VERSION,
+				},
+				progress_status(ProgressWire::Applying),
+			]
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_waits_out_an_owner_applying_a_resync_for_as_long_as_it_reports_progress() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let _inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let to_follower = net.bus.open(&scope.peer_inbox(PeerId(1)), false).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		post(
+			&hello,
+			&owner_frame(1, 1, progress_status(ProgressWire::Applying)),
+		);
+		settle().await;
+		while notices.try_recv().is_ok() {}
+
+		let mut read = count_later(&follower.senders);
+		let (ping, _pinged) = unbounded_channel();
+		let (ack, mut added) = oneshot::channel();
+		follower
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 0,
+				listener: RootListener::Ping(ping),
+				ack,
+			})
+			.unwrap();
+		// Fifteen minutes of apply, past the ceiling, with a report between its chunks each minute.
+		for seq in 2..17 {
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			post(
+				&hello,
+				&owner_frame(1, seq, progress_status(ProgressWire::Applying)),
+			);
+		}
+		settle().await;
+		assert!(read.try_recv().is_err(), "the read still waits");
+		assert!(added.try_recv().is_err(), "and so does the registration");
+		assert!(
+			std::iter::from_fn(|| notices.try_recv().ok()).all(|notice| matches!(
+				notice,
+				WorkerNotice::Mirror(messages)
+					if messages == [StatusWire::Progress(ProgressWire::Applying)]
+			)),
+			"nothing but the reports is passed on"
+		);
+
+		// The apply ends: the owner says so, then answers what queued behind it.
+		post(
+			&hello,
+			&owner_frame(
+				1,
+				17,
+				progress_status(ProgressWire::Finished { converged: true }),
+			),
+		);
+		post(
+			&to_follower,
+			&owner_frame(
+				1,
+				0,
+				Msg::ReadReply {
+					req: 0,
+					result: Ok(ReadReply::Count(42)),
+				},
+			),
+		);
+		post(
+			&to_follower,
+			&owner_frame(
+				1,
+				1,
+				Msg::AddAck {
+					reg: 0,
+					result: Ok(()),
+				},
+			),
+		);
+		settle().await;
+		assert_eq!(read.try_recv().unwrap(), Ok(ReadReply::Count(42)));
+		assert!(matches!(added.try_recv(), Ok(Ok(()))));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_fails_what_waits_on_an_owner_that_holds_its_busy_lock_with_no_progress() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		// An owner trapped in its apply: its worker runs no more, and its locks stay held.
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		post(
+			&hello,
+			&owner_frame(1, 1, progress_status(ProgressWire::Applying)),
+		);
+		settle().await;
+		while notices.try_recv().is_ok() {}
+
+		let begin = tokio::time::Instant::now();
+		let read = count_later(&follower.senders);
+		let (ping, _pinged) = unbounded_channel();
+		let (ack, added) = oneshot::channel();
+		follower
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 0,
+				listener: RootListener::Ping(ping),
+				ack,
+			})
+			.unwrap();
+		let read = tokio::time::timeout(Duration::from_secs(700), read)
+			.await
+			.expect("the read is failed, not left waiting");
+		assert_eq!(
+			read.unwrap(),
+			Err("the cache owner tab is not responding".to_owned())
+		);
+		assert_eq!(
+			begin.elapsed().as_secs(),
+			600,
+			"once ten minutes passed with no report from the owner"
+		);
+		let added = added.await.unwrap().unwrap_err();
+		assert!(message(added).contains("not responding"));
+		assert!(
+			matches!(
+				notices.try_recv(),
+				Ok(WorkerNotice::Mirror(messages))
+					if messages == [StatusWire::Errors(vec!["the cache owner tab is not responding".to_owned()])]
+			),
+			"the tab is told"
+		);
+		assert_eq!(
+			sent(&mut inbox).last(),
+			Some(&Msg::Remove { reg: 0 }),
+			"the owner is told to drop the registration it may still make"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_holds_its_busy_lock_from_a_resync_s_start_to_its_end() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		let mut owner_tab = tab();
+		let splice = OwnerSplice::splice(&mut owner_tab.channels);
+		let channels = owner_tab.channels;
+		let locks = net.locks.clone();
+		let busy = scope.busy_lock();
+		let cache_run = async move {
+			let finished = ResyncProgress::Finished { converged: true };
+			settle().await;
+			assert!(!locks.is_held(&busy), "free before a resync");
+			channels.status.try_send(vec![progress()]).unwrap();
+			settle().await;
+			assert!(locks.is_held(&busy), "held from the listing on");
+			CacheState::announce_applying(&channels.status).await;
+			settle().await;
+			assert!(locks.is_held(&busy), "and while it applies");
+			channels
+				.status
+				.try_send(vec![CacheMessage::ResyncProgress(finished)])
+				.unwrap();
+			settle().await;
+			assert!(!locks.is_held(&busy), "let go once it finished");
+		};
+		let Net { bus, locks } = net.clone();
+		let io = OwnerIo {
+			hello: bus.open(&scope.hello_channel(), true).unwrap(),
+			inbox: bus.open(&scope.owner_inbox(1), true).unwrap(),
+			scope: &scope,
+			peer: PeerId(1001),
+			epoch: 1,
+			user_version: USER_VERSION,
+			bus: &bus,
+			locks: &locks,
+		};
+		run_owner(io, splice, cache_run, || {}).await;
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_joins_while_the_owner_applies_waits_for_it() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		// An owner blocked in an apply since before the follower started: it answers nothing, and
+		// its report that it applies went out before the follower listened.
+		let _lock = net.locks.try_acquire(scope.lock_name()).await.unwrap();
+		let busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let to_follower = net.bus.open(&scope.peer_inbox(PeerId(1)), false).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let mut read = count_later(&follower.senders);
+		tokio::time::sleep(Duration::from_secs(300)).await;
+		assert!(read.try_recv().is_err(), "the read still waits");
+		assert!(notices.try_recv().is_err(), "nothing is reported");
+
+		// The apply ends: the owner answers the question it was asked.
+		drop(busy);
+		post(&hello, &owner_ready(1));
+		settle().await;
+		assert_eq!(sent(&mut inbox).len(), 1, "the read, sent to the owner");
+		post(
+			&to_follower,
+			&owner_frame(
+				1,
+				0,
+				Msg::ReadReply {
+					req: 0,
+					result: Ok(ReadReply::Count(42)),
+				},
+			),
+		);
+		settle().await;
+		assert_eq!(read.try_recv().unwrap(), Ok(ReadReply::Count(42)));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_joins_an_owner_trapped_in_its_apply_fails_what_waits_after_the_ceiling() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		// Trapped before the follower started: it never announces itself to it.
+		let _lock = net.locks.try_acquire(scope.lock_name()).await.unwrap();
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let begin = tokio::time::Instant::now();
+		let read = tokio::time::timeout(Duration::from_secs(700), count_later(&follower.senders))
+			.await
+			.expect("the read is failed, not left waiting");
+		assert_eq!(
+			read.unwrap(),
+			Err("the cache owner tab is not responding".to_owned())
+		);
+		assert_eq!(begin.elapsed().as_secs(), 600);
+		assert!(notices.try_recv().is_ok(), "the tab is told");
+		let begin = tokio::time::Instant::now();
+		assert_eq!(
+			count(&follower.senders).await,
+			Err("the cache owner tab is not responding".to_owned())
+		);
+		assert_eq!(begin.elapsed().as_secs(), 0, "a new one is refused at once");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_asked_after_the_no_owner_limit_waits_for_an_owner_that_resyncs_unannounced() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		// An owner far into a long apply when the tab opens: it reads the follower's question only
+		// between two chunks.
+		let _lock = net.locks.try_acquire(scope.lock_name()).await.unwrap();
+		let busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let to_follower = net.bus.open(&scope.peer_inbox(PeerId(1)), false).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		tokio::time::sleep(Duration::from_secs(20)).await;
+		let mut read = count_later(&follower.senders);
+		settle().await;
+		assert!(
+			read.try_recv().is_err(),
+			"past the no-owner limit, it asks the busy lock instead of refusing"
+		);
+
+		// Between two chunks the owner answers who owns, with its latest progress, and reports
+		// again after each chunk, for twelve minutes in all.
+		tokio::time::sleep(Duration::from_secs(10)).await;
+		post(&hello, &owner_ready(1));
+		post(
+			&hello,
+			&owner_frame(1, 1, progress_status(ProgressWire::Applying)),
+		);
+		settle().await;
+		assert_eq!(sent(&mut inbox).len(), 1, "the read, sent to the owner");
+		for seq in 2..14 {
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			post(
+				&hello,
+				&owner_frame(1, seq, progress_status(ProgressWire::Applying)),
+			);
+		}
+		settle().await;
+		assert!(read.try_recv().is_err(), "the read still waits");
+
+		drop(busy);
+		post(
+			&hello,
+			&owner_frame(
+				1,
+				14,
+				progress_status(ProgressWire::Finished { converged: true }),
+			),
+		);
+		post(
+			&to_follower,
+			&owner_frame(
+				1,
+				0,
+				Msg::ReadReply {
+					req: 0,
+					result: Ok(ReadReply::Count(42)),
+				},
+			),
+		);
+		settle().await;
+		assert_eq!(read.try_recv().unwrap(), Ok(ReadReply::Count(42)));
+		assert!(
+			std::iter::from_fn(|| notices.try_recv().ok()).all(|notice| matches!(
+				notice,
+				WorkerNotice::Mirror(messages) if matches!(&messages[..], [StatusWire::Progress(_)])
+			)),
+			"no error is reported"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_missed_the_owner_s_report_that_it_applies_waits_for_it() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		let _lock = net.locks.try_acquire(scope.lock_name()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let _inbox = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		// It resyncs, and its report that it applies was dropped.
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let mut read = count_later(&follower.senders);
+		tokio::time::sleep(Duration::from_secs(300)).await;
+		assert!(read.try_recv().is_err(), "the read still waits");
+		assert!(notices.try_recv().is_err(), "nothing is reported");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_s_registration_that_times_out_is_removed_from_the_owner() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// Its own tab keeps it running.
+		let owner_tab = tab();
+		let owner = start_owner(&net, owner_tab.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+
+		let begin = tokio::time::Instant::now();
+		let (added, _) = add(&follower.senders, 0, SLOW).await;
+		assert!(message(added.unwrap_err()).contains("no cache owner answered"));
+		assert_eq!(begin.elapsed().as_secs(), 60);
+		settle().await;
+		assert!(
+			owner.registered.borrow().is_empty(),
+			"the owner does not keep it for nobody"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_a_new_owner_refuses_ends_the_search() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut second = net.bus.open(&scope.owner_inbox(2), true).unwrap();
+		let to_follower = net.bus.open(&scope.peer_inbox(PeerId(1)), false).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		let (ping, mut pinged) = unbounded_channel();
+		let (ack, mut added) = oneshot::channel();
+		follower
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 0,
+				listener: RootListener::Ping(ping),
+				ack,
+			})
+			.unwrap();
+		settle().await;
+		post(
+			&to_follower,
+			&owner_frame(
+				1,
+				0,
+				Msg::AddAck {
+					reg: 0,
+					result: Ok(()),
+				},
+			),
+		);
+		settle().await;
+		assert!(matches!(added.try_recv(), Ok(Ok(()))));
+
+		// The next owner finds the root gone.
+		post(&hello, &owner_frame(1, 1, Msg::OwnerLeaving));
+		post(&hello, &owner_ready(2));
+		settle().await;
+		assert_eq!(
+			sent(&mut second),
+			vec![Msg::Add {
+				reg: 0,
+				key: RootKey::Dir(ROOT).into(),
+			}]
+		);
+		post(
+			&to_follower,
+			&owner_frame(
+				2,
+				0,
+				Msg::AddAck {
+					reg: 0,
+					result: Err(AddErrorWire::InvalidSyncRoot {
+						uuid: ROOT,
+						message: "gone".to_owned(),
+					}),
+				},
+			),
+		);
+		settle().await;
+		while pinged.try_recv().is_ok() {}
+		assert_eq!(
+			pinged.try_recv(),
+			Err(mpsc::error::TryRecvError::Disconnected),
+			"terminal"
+		);
+	})
+	.await;
+}

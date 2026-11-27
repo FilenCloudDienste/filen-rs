@@ -511,6 +511,8 @@ web-sys = { version = "0.3.107", default-features = false, features = [
 	# (multi_threaded.rs); AbortSignal is otherwise only pulled in transitively.
 	"AbortController",
 	"AbortSignal",
+	# the cache's tabs talk over it (cache/tabs/bus.rs)
+	"BroadcastChannel",
 ] }
 # tracing Layer for wasm: console + Performance API (avoids fmt's Instant::now() panic)
 wasm-tracing = "2"
