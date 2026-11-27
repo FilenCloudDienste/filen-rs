@@ -8,6 +8,13 @@
 	// stable in 1.95
 	cfg_select
 )]
+// `std::alloc::set_alloc_error_hook`, which `js::wasm_hooks` uses to report a failed allocation on
+// wasm, where the default hook's message goes nowhere before the trap (rustc's `-Zoom=panic` is
+// not on this toolchain).
+#![cfg_attr(
+	all(target_family = "wasm", target_os = "unknown"),
+	feature(alloc_error_hook)
+)]
 #![allow(type_alias_bounds)]
 // `Client::extract_archive`'s future nests deep enough that computing its layout overflows the
 // default limit of 128 queries in an optimized build.

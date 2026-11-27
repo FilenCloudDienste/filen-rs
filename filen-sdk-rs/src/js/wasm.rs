@@ -14,7 +14,7 @@ use crate::{Error, job::JobControl, js::ManagedFuture};
 	wasm_bindgen::prelude::wasm_bindgen(start)
 )]
 pub fn main_js() -> Result<(), JsValue> {
-	console_error_panic_hook::set_once();
+	super::wasm_hooks::install();
 	#[cfg(debug_assertions)]
 	crate::obs::try_init(crate::auth::http::LogLevel::Debug);
 	#[cfg(not(debug_assertions))]

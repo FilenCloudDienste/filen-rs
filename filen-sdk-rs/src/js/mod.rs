@@ -36,6 +36,12 @@ pub(crate) mod test_support;
 mod uniffi;
 #[cfg(feature = "wasm-full")]
 mod wasm;
+#[cfg(all(
+	target_family = "wasm",
+	target_os = "unknown",
+	any(feature = "wasm-full", feature = "service-worker")
+))]
+mod wasm_hooks;
 
 #[allow(unused_imports)]
 pub(crate) use categories::{
