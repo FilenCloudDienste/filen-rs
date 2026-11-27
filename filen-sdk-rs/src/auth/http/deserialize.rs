@@ -78,27 +78,14 @@ impl WireFormat for Msgpack {
 	fn decode<Res: DeserializeOwned>(
 		bytes: &[u8],
 	) -> Result<FilenResponse<'_, Res>, RetryError<Error>> {
-		from_msgpack_slice(bytes).map_err(|e| {
-			let truncated = msgpack_error_is_truncation(&e);
-			RetryError::from_retryable(
-				truncated,
-				Error::custom_with_source(
-					ErrorKind::Response,
-					e,
-					Some(format!(
-						"Failed to deserialize msgpack response ({} bytes)",
-						bytes.len()
-					)),
-				),
-			)
-		})
+		from_msgpack_slice(bytes).map_err(|e| msgpack_decode_error(e, bytes.len()))
 	}
 }
 
 /// The gateway msgpack-encodes the same string-keyed structures as its JSON responses (uuids as
 /// hyphenated strings, not 16-byte arrays), so format-sensitive types like [`uuid::Uuid`] must be
 /// decoded in human-readable mode.
-fn from_msgpack_slice<'de, T>(bytes: &'de [u8]) -> Result<T, rmp_serde::decode::Error>
+pub(crate) fn from_msgpack_slice<'de, T>(bytes: &'de [u8]) -> Result<T, rmp_serde::decode::Error>
 where
 	T: Deserialize<'de>,
 {
@@ -109,7 +96,7 @@ where
 /// A decode failure that ran out of bytes means the transport handed us a truncated body (the
 /// gateway never streams partial documents), so redriving the request is the fix. A
 /// malformed-but-complete body fails on other variants and stays non-retryable.
-fn msgpack_error_is_truncation(e: &rmp_serde::decode::Error) -> bool {
+pub(crate) fn msgpack_error_is_truncation(e: &rmp_serde::decode::Error) -> bool {
 	use rmp_serde::decode::Error as DecodeError;
 	match e {
 		DecodeError::InvalidMarkerRead(io) | DecodeError::InvalidDataRead(io) => {
@@ -119,24 +106,51 @@ fn msgpack_error_is_truncation(e: &rmp_serde::decode::Error) -> bool {
 	}
 }
 
+/// Maps a msgpack decode failure of a `body_len`-byte body: truncation is retryable, anything
+/// else is not.
+pub(crate) fn msgpack_decode_error(
+	e: rmp_serde::decode::Error,
+	body_len: usize,
+) -> RetryError<Error> {
+	let truncated = msgpack_error_is_truncation(&e);
+	RetryError::from_retryable(
+		truncated,
+		Error::custom_with_source(
+			ErrorKind::Response,
+			e,
+			Some(format!(
+				"Failed to deserialize msgpack response ({body_len} bytes)"
+			)),
+		),
+	)
+}
+
+/// Maps an envelope's API error: the server's `internal_error` is transient and retried, every
+/// other code is final.
+pub(crate) fn response_error_into_retry(e: ResponseError) -> RetryError<Error> {
+	match e {
+		ResponseError::ApiError { message, code } if code.as_deref() == Some("internal_error") => {
+			RetryError::Retry(ResponseError::ApiError { message, code }.into())
+		}
+		e => RetryError::NoRetry(e.into()),
+	}
+}
+
+/// Unwraps a decoded envelope's `data`, mapping a failed envelope with
+/// [`response_error_into_retry`].
+pub(crate) fn response_into_data<T>(
+	response: FilenResponse<'_, T>,
+) -> Result<T, RetryError<Error>> {
+	ResponseIntoData::into_data(response).map_err(response_error_into_retry)
+}
+
 /// Decodes `bytes` into the answer's `data`: a body cut short and the server's `internal_error`
 /// answer are worth sending the request again for, a document that does not decode into `Res` and
 /// any other error answer are not.
 fn decode_response<W: WireFormat, Res: DeserializeOwned>(
 	bytes: &[u8],
 ) -> Result<Res, RetryError<Error>> {
-	let response: FilenResponse<Res> = W::decode(bytes)?;
-	match ResponseIntoData::into_data(response) {
-		Ok(data) => Ok(data),
-		Err(ResponseError::ApiError { message, code })
-			if code.as_deref() == Some("internal_error") =>
-		{
-			Err(RetryError::Retry(
-				ResponseError::ApiError { message, code }.into(),
-			))
-		}
-		Err(e) => Err(RetryError::NoRetry(e.into())),
-	}
+	response_into_data(W::decode(bytes)?)
 }
 
 /// Where a stack of format `W` decodes each attempt's body to, inside the retry loop. The stack
@@ -431,6 +445,35 @@ mod tests {
 		for carried in [ResponseType::Standard, ResponseType::Large] {
 			assert_eq!(sent_response_type::<Json>(carried), ResponseType::Standard);
 			assert_eq!(sent_response_type::<Msgpack>(carried), ResponseType::Large);
+		}
+	}
+
+	/// A failed envelope is retried only for the server's `internal_error`.
+	#[test]
+	fn failed_envelope_retries_only_internal_error() {
+		let decode = |code: &str| {
+			let bytes = rmp_serde::to_vec(&serde_json::json!({
+				"status": false,
+				"message": "failed",
+				"code": code,
+			}))
+			.unwrap();
+			super::response_into_data(
+				super::from_msgpack_slice::<FilenResponse<UuidHolder>>(&bytes).unwrap(),
+			)
+		};
+
+		match decode("internal_error") {
+			Err(RetryError::Retry(e)) => {
+				assert_eq!(e.server_code().as_deref(), Some("internal_error"))
+			}
+			other => panic!("internal_error must be Retry, got {other:?}"),
+		}
+		match decode("folder_not_found") {
+			Err(RetryError::NoRetry(e)) => {
+				assert_eq!(e.server_code().as_deref(), Some("folder_not_found"))
+			}
+			other => panic!("folder_not_found must be NoRetry, got {other:?}"),
 		}
 	}
 }
