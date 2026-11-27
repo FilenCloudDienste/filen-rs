@@ -28,7 +28,10 @@ use uuid::Uuid;
 use crate::cache::{
 	CacheControlMessage, CacheError, CacheState, RootKey, SyncRootCallback,
 	search::ReadTask,
-	state::{CacheThreadEvent, CatchUp, CatchUpRequest, ManualEvent, ResyncReach, RootListener},
+	state::{
+		CacheThreadEvent, CatchUp, CatchUpRequest, ManualEvent, ResyncReach, RootListener,
+		WorkerChannels, WorkerSenders,
+	},
 };
 
 /// How long [`spawn_cache_worker`] waits for the new worker's init ack before presuming it dead.
@@ -650,6 +653,11 @@ async fn spawn_cache_worker(
 	let (stop_listing, stop) = tokio::sync::watch::channel(false);
 	let (resync_applying_sender, resync_applying) = tokio::sync::watch::channel(false);
 	let exited = finished_receiver.clone();
+	let reach = Arc::new(ResyncReach::new(Arc::clone(
+		client.unauthed().state().socket_connections(),
+	)));
+	let (channels, senders) =
+		WorkerChannels::new(msg_sender, stop, resync_applying_sender, Arc::clone(&reach));
 
 	let root_uuid = client.root().uuid();
 	let cache_path = config.path.clone();
@@ -678,34 +686,9 @@ async fn spawn_cache_worker(
 			);
 			return;
 		}
-		let state = match CacheState::new(
-			&cache_path,
-			root_uuid,
-			msg_sender,
-			worker_client,
-			stop,
-			resync_applying_sender,
-		) {
-			Ok((
-				state,
-				callback,
-				control_sender,
-				event_sender,
-				read_task_sender,
-				reach,
-				catch_up_sender,
-			)) => {
-				if res_sender
-					.send(Ok((
-						callback,
-						control_sender,
-						event_sender,
-						read_task_sender,
-						reach,
-						catch_up_sender,
-					)))
-					.is_err()
-				{
+		let state = match CacheState::new(&cache_path, root_uuid, worker_client, channels) {
+			Ok((state, callback)) => {
+				if res_sender.send(Ok(callback)).is_err() {
 					// The spawning future was dropped (e.g. cancelled) before it received the
 					// init result, so nobody is waiting. Exit the worker cleanly instead of
 					// panicking.
@@ -752,42 +735,41 @@ async fn spawn_cache_worker(
 	// and one that got past the check exits at its failed ack send — but a straggler frozen
 	// MID-init can still briefly overlap a successor; native therefore KEEPS the exit signal
 	// (see the timeout arm) so respawns wait stragglers out.
-	let (callback, control_sender, manual_event_sender, read_task_sender, reach, catch_up_sender) =
-		match ack_timeout(CACHE_INIT_ACK_TIMEOUT, res_receiver).await {
-			Ok(Ok(Ok(parts))) => parts,
-			// `CacheState::new` failed (or the worker died before reporting); the thread is
-			// already exiting on its own and stays reapable via the slot.
-			Ok(Ok(Err(e))) => return Err(e),
-			Ok(Err(_)) => {
-				return Err(Error::custom(
-					ErrorKind::Internal,
-					"cache worker thread exited before initialization completed",
-				));
+	let callback = match ack_timeout(CACHE_INIT_ACK_TIMEOUT, res_receiver).await {
+		Ok(Ok(Ok(callback))) => callback,
+		// `CacheState::new` failed (or the worker died before reporting); the thread is
+		// already exiting on its own and stays reapable via the slot.
+		Ok(Ok(Err(e))) => return Err(e),
+		Ok(Err(_)) => {
+			return Err(Error::custom(
+				ErrorKind::Internal,
+				"cache worker thread exited before initialization completed",
+			));
+		}
+		Err(_) => {
+			tracing::error!(
+				"cache worker did not acknowledge initialization within {CACHE_INIT_ACK_TIMEOUT:?}; presuming it dead"
+			);
+			// Tell a late starter to exit at entry instead of initializing onto a DB a
+			// successor may be using (stored BEFORE any successor can spawn — the slot lock is
+			// still held).
+			abandoned.store(true, Ordering::Release);
+			// NATIVE: keep the exit signal — a stalled-but-alive worker that got PAST the
+			// abandoned check still owns the DB file and always fires the signal eventually
+			// (unwind included), so the next add/flush waits it out rather than overlapping
+			// it. WASM: a dead worker can never fire the signal (panic=abort leaks it, no
+			// unwinding) and a late starter exits at the abandoned check, so clearing it here
+			// is what keeps the cache recoverable.
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			{
+				slot.finished = None;
 			}
-			Err(_) => {
-				tracing::error!(
-					"cache worker did not acknowledge initialization within {CACHE_INIT_ACK_TIMEOUT:?}; presuming it dead"
-				);
-				// Tell a late starter to exit at entry instead of initializing onto a DB a
-				// successor may be using (stored BEFORE any successor can spawn — the slot lock is
-				// still held).
-				abandoned.store(true, Ordering::Release);
-				// NATIVE: keep the exit signal — a stalled-but-alive worker that got PAST the
-				// abandoned check still owns the DB file and always fires the signal eventually
-				// (unwind included), so the next add/flush waits it out rather than overlapping
-				// it. WASM: a dead worker can never fire the signal (panic=abort leaks it, no
-				// unwinding) and a late starter exits at the abandoned check, so clearing it here
-				// is what keeps the cache recoverable.
-				#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-				{
-					slot.finished = None;
-				}
-				return Err(Error::custom(
-					ErrorKind::Internal,
-					"cache worker did not initialize in time (worker startup failure?)",
-				));
-			}
-		};
+			return Err(Error::custom(
+				ErrorKind::Internal,
+				"cache worker did not initialize in time (worker startup failure?)",
+			));
+		}
+	};
 
 	// Register the socket listener inline via `add_event_listener_sync`, which inserts the callback
 	// into the routing table and returns its handle WITHOUT awaiting a connect ack. `add_event_listener`
@@ -797,29 +779,29 @@ async fn spawn_cache_worker(
 	// the callback is live in the table, so every event the socket subsequently receives is delivered
 	// to the worker (we subscribe to ALL event types with `None` so it advances its watermark
 	// correctly). A registration error still surfaces synchronously and aborts the spawn.
-	match client.add_event_listener_sync(callback, None).await {
-		Ok(listener_handle) => Ok(Arc::new(CacheWorkerShared {
-			db_path,
-			control_sender,
-			manual_event_sender,
-			read_task_sender,
-			resync_applying,
-			next_registration_id: AtomicU64::new(0),
-			listener_handle: std::sync::Mutex::new(Some(listener_handle)),
-			reach,
-			catch_up_sender,
-			stop_listing,
-			exited,
-		})),
-		Err(e) => {
-			// Listener registration failed — dropping the just-spawned worker's senders
-			// disconnects its control channel, which it treats as a clean shutdown; the slot
-			// retains the JoinHandle for the next caller to reap.
-			drop(control_sender);
-			drop(manual_event_sender);
-			Err(e)
-		}
-	}
+	// On failure, returning drops the just-spawned worker's senders, which disconnects its
+	// control channel; the worker treats that as a clean shutdown, and the slot retains its exit
+	// signal for the next caller to wait out.
+	let listener_handle = client.add_event_listener_sync(callback, None).await?;
+	let WorkerSenders {
+		control,
+		manual_events,
+		read_tasks,
+		catch_ups,
+	} = senders;
+	Ok(Arc::new(CacheWorkerShared {
+		db_path,
+		control_sender: control,
+		manual_event_sender: manual_events,
+		read_task_sender: read_tasks,
+		resync_applying,
+		next_registration_id: AtomicU64::new(0),
+		listener_handle: std::sync::Mutex::new(Some(listener_handle)),
+		reach,
+		catch_up_sender: catch_ups,
+		stop_listing,
+		exited,
+	}))
 }
 
 /// How a cache worker hears of remote changes, for the sync passes of the roots it serves: whether

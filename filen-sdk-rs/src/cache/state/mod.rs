@@ -804,25 +804,90 @@ fn handle_read_task(
 	}
 }
 
-type InitResult = (
-	CacheState,
-	Box<dyn Fn(&DecryptedSocketEvent<'_>) + Send + 'static>,
-	UnboundedSender<CacheControlMessage>,
-	tokio::sync::mpsc::Sender<CacheThreadEvent>,
-	UnboundedSender<ReadTask>,
-	Arc<ResyncReach>,
-	UnboundedSender<CatchUpRequest>,
-);
+/// The socket listener a worker hands back to its spawner to register: it routes every socket
+/// event onto the worker's event channel.
+pub(crate) type SocketCallback = Box<dyn Fn(&DecryptedSocketEvent<'_>) + Send + 'static>;
+
+/// The channel ends a cache worker runs on. Its spawner builds them, keeping the other ends (see
+/// [`WorkerSenders`]), so the handle side's senders exist before, and independently of, the
+/// worker's state.
+pub(crate) struct WorkerChannels {
+	control: UnboundedReceiver<CacheControlMessage>,
+	events: tokio::sync::mpsc::Receiver<CacheThreadEvent>,
+	/// The socket callback's end of `events` (see [`CacheState::new`]).
+	socket_events: tokio::sync::mpsc::Sender<CacheThreadEvent>,
+	read_tasks: UnboundedReceiver<ReadTask>,
+	catch_ups: UnboundedReceiver<CatchUpRequest>,
+	stop: tokio::sync::watch::Receiver<bool>,
+	status: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+	resync_applying: tokio::sync::watch::Sender<bool>,
+	reach: Arc<ResyncReach>,
+}
+
+/// The spawner's ends of the channels [`WorkerChannels::new`] builds.
+pub(crate) struct WorkerSenders {
+	pub(crate) control: UnboundedSender<CacheControlMessage>,
+	/// Manual events (`list_dir_recursive`) onto the channel the socket callback feeds.
+	pub(crate) manual_events: tokio::sync::mpsc::Sender<CacheThreadEvent>,
+	pub(crate) read_tasks: UnboundedSender<ReadTask>,
+	pub(crate) catch_ups: UnboundedSender<CatchUpRequest>,
+}
+
+impl WorkerChannels {
+	/// A worker's channels, around the ends whose other side the spawner hands elsewhere: the status
+	/// batches (to the app's status callback), the stop signal and the resync-applying watch (to the
+	/// shared handle state), and the reach the shared state reads.
+	pub(crate) fn new(
+		status: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+		stop: tokio::sync::watch::Receiver<bool>,
+		resync_applying: tokio::sync::watch::Sender<bool>,
+		reach: Arc<ResyncReach>,
+	) -> (Self, WorkerSenders) {
+		let (event_sender, events) = tokio::sync::mpsc::channel(EVENT_SHED_CAP);
+		let (control_sender, control) = tokio::sync::mpsc::unbounded_channel();
+		let (read_task_sender, read_tasks) = tokio::sync::mpsc::unbounded_channel();
+		let (catch_up_sender, catch_ups) = tokio::sync::mpsc::unbounded_channel();
+		let channels = Self {
+			control,
+			events,
+			socket_events: event_sender.clone(),
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		};
+		let senders = WorkerSenders {
+			control: control_sender,
+			manual_events: event_sender,
+			read_tasks: read_task_sender,
+			catch_ups: catch_up_sender,
+		};
+		(channels, senders)
+	}
+}
 
 impl CacheState {
+	/// Open the cache DB at `cache_path` and set up a worker's state on `channels`, returning it
+	/// with the socket callback the spawner registers.
 	pub(crate) fn new(
 		cache_path: &Path,
 		root_uuid: Uuid,
-		msg_sender: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
 		client: Arc<Client>,
-		stop: tokio::sync::watch::Receiver<bool>,
-		resync_applying: tokio::sync::watch::Sender<bool>,
-	) -> Result<InitResult, crate::Error> {
+		channels: WorkerChannels,
+	) -> Result<(Self, SocketCallback), crate::Error> {
+		let WorkerChannels {
+			control,
+			events,
+			socket_events,
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		} = channels;
 		let connection = open_sqlite(cache_path).map_err(|e| {
 			crate::Error::custom_with_source(
 				ErrorKind::Internal,
@@ -831,17 +896,13 @@ impl CacheState {
 			)
 		})?;
 
-		let (event_sender, event_receiver) = tokio::sync::mpsc::channel(EVENT_SHED_CAP);
-		let (control_sender, control_receiver) = tokio::sync::mpsc::unbounded_channel();
-		let (read_task_sender, read_task_receiver) = tokio::sync::mpsc::unbounded_channel();
-		let (catch_up_sender, catch_up_receiver) = tokio::sync::mpsc::unbounded_channel();
 		let shed = Arc::new(AtomicBool::new(false));
 
 		let mut cache_state = CacheState {
 			db: connection,
-			event_receiver,
-			control_receiver: PeekableReceiver::new(control_receiver),
-			msg_sender,
+			event_receiver: events,
+			control_receiver: PeekableReceiver::new(control),
+			msg_sender: status,
 			shed: shed.clone(),
 			root_uuid,
 			// Placeholder; `init_db` (called below) replaces it with the real account-root rowid.
@@ -850,20 +911,17 @@ impl CacheState {
 			sync_roots: HashMap::new(),
 			file_roots: HashMap::new(),
 			head_fetch_failures: HashMap::new(),
-			reach: Arc::new(ResyncReach::new(Arc::clone(
-				client.unauthed().state().socket_connections(),
-			))),
+			reach: Arc::clone(&reach),
 			resync: Some(ResyncDeps { client }),
 			resync_retry: None,
 			short_roots: None,
-			read_tasks: Some(read_task_receiver),
+			read_tasks: Some(read_tasks),
 			gap_check: GapCheck::AwaitingSubscription,
-			catch_ups: Some(catch_up_receiver),
+			catch_ups: Some(catch_ups),
 			caught_up_at: None,
 			stop: Some(stop),
 			resync_applying,
 		};
-		let reach = cache_state.reach.clone();
 
 		cache_state.init_db().map_err(|e| {
 			crate::Error::custom_with_source(
@@ -884,20 +942,12 @@ impl CacheState {
 			)
 		})?;
 
-		// The callback owns the event sender + the shed latch, and records the listener's liveness on
-		// `reach`; a clone of `event_sender` is returned for `SyncRootHandle` to inject Manual events
-		// (list_dir_recursive) onto the same channel.
-		let callback = make_socket_event_callback(event_sender.clone(), shed, Arc::clone(&reach));
+		// The callback owns the socket's event sender + the shed latch, and records the listener's
+		// liveness on `reach`; the spawner keeps another sender on the same channel for Manual
+		// events (list_dir_recursive).
+		let callback = make_socket_event_callback(socket_events, shed, reach);
 
-		Ok((
-			cache_state,
-			Box::new(callback),
-			control_sender,
-			event_sender,
-			read_task_sender,
-			reach,
-			catch_up_sender,
-		))
+		Ok((cache_state, Box::new(callback)))
 	}
 
 	pub(crate) async fn run(mut self) {
