@@ -54,6 +54,18 @@ pub enum CacheError {
 		uuid: uuid::Uuid,
 		error: FilenSdkError,
 	},
+	/// A resync could not list the registered sync root `uuid` because the listing needs more
+	/// memory than the client can grant ([`ErrorKind::InsufficientMemory`]), so the root stays as
+	/// it was cached (unpopulated if it was never listed) and the resync does not converge.
+	/// `error` is the underlying SDK error, also this error's `source()`. The worker does not
+	/// retry it on a timer, since a listing of the same subtree fails the same way: the next
+	/// resync trigger tries it again, and surfaces this error again if it is refused again. The
+	/// resync stays pending, so every batch of socket events the worker applies is such a
+	/// trigger, as are a sync-root registration, an event gap, a gap-check and a restart.
+	SyncRootListingRefused {
+		uuid: uuid::Uuid,
+		error: FilenSdkError,
+	},
 }
 
 impl CacheError {
@@ -85,13 +97,18 @@ impl CacheError {
 		Self::SyncRootUnavailable { uuid, error }
 	}
 
+	pub(crate) fn sync_root_listing_refused(uuid: uuid::Uuid, error: FilenSdkError) -> Self {
+		Self::SyncRootListingRefused { uuid, error }
+	}
+
 	/// The kind of the [`FilenSdkError`] that rejecting a sync-root registration with this error
 	/// carries: the underlying error's own kind when the check could not be made, so a server
 	/// that could not be reached reads as [`ErrorKind::Reqwest`] like any other request, and
 	/// [`ErrorKind::InvalidState`] for every other refusal.
 	pub(crate) fn registration_kind(&self) -> ErrorKind {
 		match self {
-			Self::SyncRootUnavailable { error, .. } => error.kind(),
+			Self::SyncRootUnavailable { error, .. }
+			| Self::SyncRootListingRefused { error, .. } => error.kind(),
 			Self::FileCacheableConversion(_)
 			| Self::DirCacheableConversion(_)
 			| Self::DB(_)
@@ -128,6 +145,9 @@ impl std::fmt::Display for CacheError {
 			Self::SyncRootUnavailable { uuid, error } => {
 				write!(f, "sync root {uuid} could not be validated: {error}")
 			}
+			Self::SyncRootListingRefused { uuid, error } => {
+				write!(f, "sync root {uuid} could not be listed: {error}")
+			}
 		}
 	}
 }
@@ -138,7 +158,8 @@ impl std::error::Error for CacheError {
 			Self::DB(db) => Some(&db.error),
 			Self::FileCacheableConversion(e) => Some(&e.error),
 			Self::DirCacheableConversion(e) => Some(&e.error),
-			Self::SyncRootUnavailable { error, .. } => Some(error),
+			Self::SyncRootUnavailable { error, .. }
+			| Self::SyncRootListingRefused { error, .. } => Some(error),
 			Self::Serialization(_)
 			| Self::SyncRootCallbackPanic(_)
 			| Self::InvalidSyncRoot { .. } => None,
@@ -202,5 +223,27 @@ mod tests {
 			CacheError::serialization("boom").registration_kind(),
 			ErrorKind::InvalidState
 		);
+	}
+
+	/// A sync root whose listing was refused for memory names the root and keeps the refusal as its
+	/// source, with the refusal's kind.
+	#[test]
+	fn a_listing_refused_for_memory_names_its_root_and_keeps_the_refusal() {
+		let uuid = uuid::Uuid::from_u128(7);
+		let refused = CacheError::sync_root_listing_refused(
+			uuid,
+			FilenSdkError::custom(ErrorKind::InsufficientMemory, "response too large"),
+		);
+		assert_eq!(
+			refused.to_string(),
+			format!(
+				"sync root {uuid} could not be listed: Error of kind InsufficientMemory: context: response too large"
+			)
+		);
+		assert_eq!(refused.registration_kind(), ErrorKind::InsufficientMemory);
+		let source = std::error::Error::source(&refused)
+			.and_then(|source| source.downcast_ref::<FilenSdkError>())
+			.expect("the refusal is the source");
+		assert_eq!(source.kind(), ErrorKind::InsufficientMemory);
 	}
 }

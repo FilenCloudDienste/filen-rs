@@ -300,7 +300,7 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::*;
-	use crate::cache::CacheError;
+	use crate::{ErrorKind, cache::CacheError, error::FilenSdkError};
 
 	#[test]
 	fn cache_messages_map_to_their_ffi_mirrors() {
@@ -321,6 +321,28 @@ mod tests {
 			panic!("expected SyncRootsDeleted, got {deleted:?}");
 		};
 		assert_eq!(roots, vec![uuid]);
+	}
+
+	/// A sync root refused for memory reaches JS as its display string, which names the root and the
+	/// refusal.
+	#[test]
+	fn a_listing_refused_for_memory_maps_to_its_display_string() {
+		let uuid = Uuid::from_u128(7);
+		let message = CacheStatusMessage::from(CacheMessage::Error(vec![
+			CacheError::SyncRootListingRefused {
+				uuid,
+				error: FilenSdkError::custom(ErrorKind::InsufficientMemory, "response too large"),
+			},
+		]));
+		let CacheStatusMessage::Errors { errors } = message else {
+			panic!("expected Errors, got {message:?}");
+		};
+		assert_eq!(
+			errors,
+			[format!(
+				"sync root {uuid} could not be listed: Error of kind InsufficientMemory: context: response too large"
+			)]
+		);
 	}
 
 	#[test]

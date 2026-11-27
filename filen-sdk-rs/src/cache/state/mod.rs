@@ -30,6 +30,8 @@ use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
+use reach::ReachMark;
+
 // The worker is hosted by `runtime::spawn_async`: on native that is a dedicated thread's
 // current-thread tokio runtime (tokio::time available); on wasm it is a web worker with no tokio
 // runtime, so wasmtimer drives the retry timer.
@@ -127,8 +129,9 @@ const EVENT_SHED_CAP: usize = 50_000;
 /// the server still says it sends them, each release then reaches the resync up to a lease late.
 const RESYNC_LOCK_MAX_SLEEP: Duration = Duration::from_secs(2);
 const RESYNC_LOCK_PATIENT_ATTEMPTS: usize = 60;
-/// After a patient acquisition still times out (or any listing failure), the worker waits this
-/// long before re-attempting — so even a quiet account with no further events re-tries.
+/// After a patient acquisition still times out (or any listing failure but a refusal for memory,
+/// see [`RootSkips`]), the worker waits this long before re-attempting — so even a quiet account
+/// with no further events re-tries.
 const RESYNC_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a catch-up that reached the server answers every later one (see
 /// [`CacheState::catch_up`]): the sync engine's default safety-net interval, so each pair's
@@ -183,8 +186,11 @@ struct ResyncListing {
 	deleted_file_roots: Vec<StableUuid>,
 	/// Roots the server reported definitively gone — `finalize_resync` evicts their subtrees.
 	deleted_roots: Vec<Uuid>,
-	/// At least one DIR root failed with a transient (non-not-found) error this pass.
+	/// At least one DIR root failed with a transient (non-not-found) error this pass, a refusal
+	/// for memory aside.
 	any_transient: bool,
+	/// DIR roots whose listing was refused for memory, each with its refusal (see [`RootSkips`]).
+	memory_refused: Vec<(Uuid, crate::Error)>,
 	/// FILE lineages whose head fetch failed transiently; folded into the failure ledger by
 	/// `finalize_resync` (the island that builds this has no `&mut self`).
 	file_transient: Vec<StableUuid>,
@@ -192,11 +198,47 @@ struct ResyncListing {
 	remote_under_lock: u64,
 }
 
-/// Keep `error` as an attempt's transport failure when it is one and the attempt has none yet.
-fn note_transport(transport: &mut Option<crate::Error>, error: crate::Error) {
-	if transport.is_none() && error.kind().reached_no_server() {
-		*transport = Some(error);
+/// The DIR roots one resync pass skipped on a failure that may pass: they are retried, not dropped.
+#[derive(Default)]
+struct RootSkips {
+	/// At least one root failed with a transient (non-not-found) error other than a refusal for
+	/// memory.
+	any_transient: bool,
+	/// The first transport failure among them: an attempt it leaves unconverged could not reach
+	/// the server.
+	transport: Option<crate::Error>,
+	/// Roots whose listing needs more memory than the client can grant
+	/// ([`ErrorKind::InsufficientMemory`]). They keep the resync unconverged like a transient
+	/// failure, but arm no retry timer: listing the same subtree again fails the same way, and
+	/// each attempt holds the drive lock and downloads the listing up to the refusal. The next
+	/// resync trigger retries them instead: with `needs_resync` left set, that is the next drain
+	/// of socket events (see [`CacheState::maybe_run_resync`]) as well as a sync-root
+	/// registration, an event gap, a gap-check or a restart.
+	memory_refused: Vec<(Uuid, crate::Error)>,
+}
+
+impl RootSkips {
+	fn note(&mut self, root: Uuid, error: crate::Error) {
+		if error.kind() == ErrorKind::InsufficientMemory {
+			self.memory_refused.push((root, error));
+			return;
+		}
+		self.any_transient = true;
+		if self.transport.is_none() && error.kind().reached_no_server() {
+			self.transport = Some(error);
+		}
 	}
+}
+
+/// What an unconverged resync leaves to bring the next attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResyncRetry {
+	/// Re-attempt after [`RESYNC_RETRY_INTERVAL`].
+	Timer,
+	/// Every root the resync left unconverged was refused for memory: arm no timer, and leave the
+	/// retry to the next resync trigger, the next event drain included (see
+	/// [`RootSkips::memory_refused`]).
+	NextTrigger,
 }
 
 /// The outcome of one pass of per-lineage head fetches: the heads that resolved, and the lineages
@@ -2890,9 +2932,10 @@ impl CacheState {
 	/// than a short attempt that gives up: giving up re-acquired with a fresh lock uuid each
 	/// retry, forfeiting our place behind the unbounded FS-op acquirers and starving the resync
 	/// under contention. If even the patient acquisition times out, nothing is committed — it
-	/// durably marks `needs_resync` and arms [`RESYNC_RETRY_INTERVAL`]; any listing failure does
-	/// the same. The listing reads happen UNDER the lock; events are NOT drained then (that would
-	/// advance the watermark past the snapshot id being committed).
+	/// durably marks `needs_resync` and arms [`RESYNC_RETRY_INTERVAL`]; any listing failure but a
+	/// refusal for memory does the same (see [`RootSkips`]). The listing reads happen UNDER the
+	/// lock; events are NOT drained then (that would advance the watermark past the snapshot id
+	/// being committed).
 	///
 	/// CONTRACT: `list_dir_recursive` is a single `dir/download` of the whole subtree, so
 	/// the returned tree is ANCESTOR-CLOSED — every returned item's parent chain up to the sync root is
@@ -3095,12 +3138,10 @@ impl CacheState {
 			// set, and notifies the app. Kept distinct from a transient skip so a deleted root is
 			// removed rather than re-listed (and re-failed) forever.
 			let mut deleted_roots: Vec<Uuid> = Vec::new();
-			// Set when a root fails with a NON-not-found (network/server) error. `finalize_resync` uses it
-			// to keep an all-transient resync from advancing the watermark past a gap it never reconciled.
-			let mut any_transient = false;
-			// The first transport failure among them: an attempt it leaves unconverged could not
-			// reach the server.
-			let mut transport = None;
+			// The roots that fail with a NON-not-found (network/server) error. `finalize_resync` uses
+			// them to keep an all-transient resync from advancing the watermark past a gap it never
+			// reconciled.
+			let mut skips = RootSkips::default();
 			for (root_index, root) in sync_roots.iter().enumerate() {
 				let root_node: Option<RemoteDirectory> = if *root == account_root {
 					// The account root always exists and resyncs via `client.root()`, not `get_dir`.
@@ -3138,8 +3179,7 @@ impl CacheState {
 							tracing::debug!(
 								"resync: skipping sync root {root} (get_dir failed: {e})"
 							);
-							any_transient = true;
-							note_transport(&mut transport, e);
+							skips.note(*root, e);
 							continue;
 						}
 					}
@@ -3197,18 +3237,23 @@ impl CacheState {
 					}
 					Err(e) => {
 						tracing::debug!("resync: skipping sync root {root} (listing failed: {e})");
-						any_transient = true;
-						note_transport(&mut transport, e);
+						skips.note(*root, e);
 					}
 				}
 			}
 			let file_heads = Self::fetch_file_root_heads(&deps.client, &file_roots).await;
+			let RootSkips {
+				any_transient,
+				transport,
+				memory_refused,
+			} = skips;
 			let listing = ResyncListing {
 				per_root_raw,
 				file_root_heads: file_heads.heads,
 				deleted_file_roots: file_heads.deleted,
 				deleted_roots,
 				any_transient,
+				memory_refused,
 				// A transiently-skipped file-root head keeps `needs_resync` set exactly like a
 				// transiently-skipped dir root: its offline-window change has no listing diff to
 				// re-detect it, so only the durable flag brings the retry. Folded into the
@@ -3273,19 +3318,40 @@ impl CacheState {
 		};
 
 		Self::send_resync_progress(&self.msg_sender, ResyncProgress::Applying);
-		let result = self.finalize_resync(listing);
-		// `converged` is read back from the durable flag — the engine's own definition of "work
-		// remains": a partial or all-transient resync keeps it set (or re-marks it) in the same
-		// transaction that commits any progress, so `Ok` + a clear flag is exactly "nothing
-		// pending".
-		let converged = result.is_ok() && matches!(self.needs_resync(), Ok(false));
+		let finalized = self.finalize_resync(listing);
+		self.settle_resync(finalized, transport, since)
+	}
+
+	/// Report how a finalized resync ended and schedule what brings the next attempt.
+	///
+	/// `converged` is read back from the durable flag — the engine's own definition of "work
+	/// remains": a partial or all-transient resync keeps it set (or re-marks it) in the same
+	/// transaction that commits any progress, so `Ok` + a clear flag is exactly "nothing pending".
+	/// An unconverged resync arms the retry timer unless every root it left was refused for memory.
+	fn settle_resync(
+		&mut self,
+		finalized: Result<ResyncRetry, Box<CacheError>>,
+		transport: Option<crate::Error>,
+		since: ReachMark,
+	) -> Result<(), Box<CacheError>> {
+		let converged = finalized.is_ok() && matches!(self.needs_resync(), Ok(false));
 		match transport {
 			Some(error) if !converged => self.reach.failed(since, error),
 			_ => self.reach.reached(),
 		}
 		Self::send_resync_progress(&self.msg_sender, ResyncProgress::Finished { converged });
-		self.schedule_retry_if_unconverged(converged);
-		result
+		let retry = finalized
+			.as_ref()
+			.map_or(ResyncRetry::Timer, |retry| *retry);
+		if !converged && retry == ResyncRetry::NextTrigger {
+			tracing::debug!(
+				"resync: not converged, every unlisted root refused for memory; waiting for the next trigger"
+			);
+			self.resync_retry = None;
+		} else {
+			self.schedule_retry_if_unconverged(converged);
+		}
+		finalized.map(drop)
 	}
 
 	/// Best-effort resync-progress emission: lossy `try_send` like every status-channel message,
@@ -3313,18 +3379,25 @@ impl CacheState {
 	///
 	/// `any_transient` records that at least one root failed with a NON-not-found (network/server) error.
 	/// If NO root listed successfully yet something failed transiently, the resync reconciled nothing it
-	/// can trust: it leaves `needs_resync` set and does NOT advance the watermark, so a later cycle retries.
+	/// can trust: it sets `needs_resync` (the gap-check starts a resync without it) and does NOT advance
+	/// the watermark, so a later cycle retries.
 	/// Committing an empty convergence here would advance the watermark past — and clear the resync flag
 	/// for — a gap that was never healed (silent data loss). An empty config or an all-roots-deleted resync
 	/// has `any_transient == false`, so it still commits + advances the watermark, keeping the gap-check
 	/// from looping.
-	fn finalize_resync(&mut self, listing: ResyncListing) -> Result<(), Box<CacheError>> {
+	///
+	/// `memory_refused` roots count as transient for all of the above, and each is surfaced as a
+	/// [`CacheError::SyncRootListingRefused`]. The answer is [`ResyncRetry::NextTrigger`] when they
+	/// are the only roots left to retry, and [`ResyncRetry::Timer`] otherwise: a root that failed
+	/// any other way, its sync-root node failing to materialize included, keeps the timer.
+	fn finalize_resync(&mut self, listing: ResyncListing) -> Result<ResyncRetry, Box<CacheError>> {
 		let ResyncListing {
 			per_root_raw,
 			file_root_heads,
 			deleted_file_roots,
 			mut deleted_roots,
 			any_transient,
+			memory_refused,
 			file_transient,
 			remote_under_lock,
 		} = listing;
@@ -3334,6 +3407,15 @@ impl CacheState {
 		self.forget_listed_roots()?;
 		let any_transient = any_transient
 			| self.note_head_fetch_round(&file_root_heads, &deleted_file_roots, &file_transient);
+		let memory_refused_any = !memory_refused.is_empty();
+		if memory_refused_any {
+			self.surface_errors(
+				memory_refused
+					.into_iter()
+					.map(|(root, error)| CacheError::sync_root_listing_refused(root, error))
+					.collect(),
+			);
+		}
 		// Same rule as `deleted_roots`, for lineages: a not-found is definitive, so reap
 		// unconditionally and before the commit decision below.
 		self.reap_deleted_file_roots(deleted_file_roots);
@@ -3341,10 +3423,13 @@ impl CacheState {
 			self.take_roots_listed_inside(per_root_raw, &mut deleted_roots)?;
 		if deferred {
 			// The deferred roots need the retry even when the flag did not start this resync (the
-			// gap-check runs one without it), and the early return below leaves the flag as it is.
+			// gap-check runs one without it).
 			self.mark_needs_resync()?;
 		}
 		let any_transient = any_transient | deferred;
+		// Whether anything but a refusal for memory left work for the retry timer.
+		let mut needs_timer = any_transient;
+		let any_transient = any_transient | memory_refused_any;
 		// Remove the deleted roots' cached subtrees (the cascade trigger recurses) so we don't leak items
 		// under a root that no longer gates membership, then drop them from the active set + notify. The
 		// account root is never in `deleted_roots` (it is never `get_dir`'d and cannot be deleted).
@@ -3363,16 +3448,27 @@ impl CacheState {
 						"deleting server-deleted sync-root subtrees".to_string(),
 					));
 					self.mark_needs_resync_surfacing_errors();
+					needs_timer = true;
 				}
 			}
 		}
+		let retry = |needs_timer: bool| {
+			if memory_refused_any && !needs_timer {
+				ResyncRetry::NextTrigger
+			} else {
+				ResyncRetry::Timer
+			}
+		};
 
-		// An all-transient resync must not advance the watermark / clear the flag.
+		// An all-transient resync must not advance the watermark / clear the flag. It sets the flag
+		// rather than leaving it as it is: the gap-check runs a resync without it, and a clear flag
+		// would report the resync converged and leave no event drain to retry it.
 		if per_root_raw.is_empty() && file_root_heads.is_empty() && any_transient {
 			tracing::debug!(
-				"resync: every sync root failed to list transiently; leaving needs_resync set for retry"
+				"resync: every sync root failed to list transiently; setting needs_resync for retry"
 			);
-			return Ok(());
+			self.mark_needs_resync()?;
+			return Ok(retry(needs_timer));
 		}
 
 		// Convert each root's listing to owned cacheables (a non-cacheable record is surfaced, not
@@ -3402,6 +3498,7 @@ impl CacheState {
 				};
 				if let Err(err) = materialized {
 					errors.push(err);
+					needs_timer = true;
 					continue;
 				}
 			}
@@ -3435,7 +3532,8 @@ impl CacheState {
 			file_root_heads,
 			remote_under_lock,
 			any_transient,
-		)
+		)?;
+		Ok(retry(needs_timer))
 	}
 
 	/// Membership gate: is the upsert target's `parent` inside any configured sync root? An

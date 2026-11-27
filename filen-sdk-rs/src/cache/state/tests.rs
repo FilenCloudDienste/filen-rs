@@ -1731,6 +1731,7 @@ fn finalize_resync_drops_a_server_deleted_root() {
 			file_transient: Vec::new(),
 			deleted_roots: vec![b.uuid],
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -1784,6 +1785,7 @@ fn finalize_resync_drops_a_root_listed_inside_a_dropped_root() {
 			file_transient: Vec::new(),
 			deleted_roots: vec![trashed.uuid],
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -1829,6 +1831,7 @@ fn finalize_resync_keeps_a_root_listed_outside_the_dropped_root_it_was_cached_in
 			file_transient: Vec::new(),
 			deleted_roots: vec![trashed.uuid],
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -1885,6 +1888,7 @@ fn finalize_resync_retries_a_root_listed_under_a_dir_cached_inside_the_dropped_r
 			file_transient: Vec::new(),
 			deleted_roots: vec![trashed.uuid],
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -1931,6 +1935,7 @@ fn finalize_resync_all_transient_failure_preserves_watermark_and_flag() {
 			file_transient: Vec::new(),
 			deleted_roots: Vec::new(),
 			any_transient: true,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -1943,6 +1948,293 @@ fn finalize_resync_all_transient_failure_preserves_watermark_and_flag() {
 	assert!(
 		state.needs_resync().unwrap(),
 		"needs_resync must stay set so a later cycle retries"
+	);
+}
+
+/// Two sync roots for the resync-retry tests: A listed with one child dir, B registered beside it.
+/// `needs_resync` starts clear, as when the gap-check starts the resync, so each test sees the flag
+/// the resync itself leaves.
+fn two_roots_one_listed() -> (CacheState, Uuid, Uuid) {
+	let mut state = CacheState::new_in_memory();
+	let a = cache_dir(1, state.root_uuid);
+	let b = cache_dir(2, state.root_uuid);
+	state.upsert_dirs([&a, &b].into_iter()).unwrap();
+	let mut sync_roots: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+	sync_roots.insert(a.uuid, Box::new(|_| {}));
+	sync_roots.insert(b.uuid, Box::new(|_| {}));
+	state.set_test_sync_roots(sync_roots);
+	(state, a.uuid, b.uuid)
+}
+
+/// The `converged` answer of every `Finished` report sent so far.
+fn finished_reports(msg_rx: &mut tokio::sync::mpsc::Receiver<Vec<CacheMessage>>) -> Vec<bool> {
+	let mut finished = Vec::new();
+	while let Ok(messages) = msg_rx.try_recv() {
+		for message in messages {
+			if let CacheMessage::ResyncProgress(ResyncProgress::Finished { converged }) = message {
+				finished.push(converged);
+			}
+		}
+	}
+	finished
+}
+
+/// A's listing, with one child dir (uuid 3).
+fn root_a_listing(state: &CacheState, a: Uuid) -> RootListing {
+	(
+		a,
+		Some(listed_dir(1, state.root_uuid)),
+		vec![listed_dir(3, a)],
+		Vec::new(),
+	)
+}
+
+fn memory_refusal() -> crate::Error {
+	crate::Error::custom(
+		ErrorKind::InsufficientMemory,
+		"failed to allocate memory for the response body",
+	)
+}
+
+/// A resync whose only unlisted root was refused for memory arms no retry timer: listing it again
+/// would fail the same way. It still leaves `needs_resync` set for the next trigger, applies the
+/// root that listed, and reports the refused root.
+#[test]
+fn a_root_refused_for_memory_arms_no_retry_while_the_other_root_applies() {
+	let (mut state, a, b) = two_roots_one_listed();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	let listing = ResyncListing {
+		per_root_raw: vec![root_a_listing(&state, a)],
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: false,
+		memory_refused: vec![(b, memory_refusal())],
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::NextTrigger));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, None, since).unwrap();
+
+	assert_eq!(state.resync_retry, None, "no retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
+	assert!(
+		item_exists(&state, Uuid::from_u128(3)),
+		"the root that listed is applied"
+	);
+	let mut refused = Vec::new();
+	let mut finished = Vec::new();
+	while let Ok(messages) = msg_rx.try_recv() {
+		for message in messages {
+			match message {
+				CacheMessage::Error(errors) => {
+					for error in errors {
+						if let CacheError::SyncRootListingRefused { uuid, error } = error {
+							refused.push((uuid, error.kind()));
+						}
+					}
+				}
+				CacheMessage::ResyncProgress(ResyncProgress::Finished { converged }) => {
+					finished.push(converged);
+				}
+				CacheMessage::ResyncProgress(_) | CacheMessage::SyncRootsDeleted(_) => {}
+			}
+		}
+	}
+	assert_eq!(refused, [(b, ErrorKind::InsufficientMemory)]);
+	assert_eq!(finished, [false], "the resync reports itself unconverged");
+}
+
+/// A root whose sync-root node fails to materialize keeps the retry timer even when the only other
+/// unlisted root was refused for memory: only refusals for memory wait for the next trigger.
+#[test]
+fn a_root_that_fails_to_materialize_beside_a_refused_root_keeps_the_retry_timer() {
+	let (mut state, a, b) = two_roots_one_listed();
+	let listing = ResyncListing {
+		per_root_raw: vec![(
+			a,
+			Some(undecodable_dir(1, state.root_uuid)),
+			vec![listed_dir(3, a)],
+			Vec::new(),
+		)],
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: false,
+		memory_refused: vec![(b, memory_refusal())],
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, None, since).unwrap();
+
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
+	assert!(
+		!item_exists(&state, Uuid::from_u128(3)),
+		"the root that failed to materialize is not applied"
+	);
+}
+
+/// A resync every root of which was refused for memory keeps the watermark, sets the flag for the
+/// next trigger, reports itself unconverged, and arms no retry timer.
+#[test]
+fn a_resync_with_every_root_refused_for_memory_keeps_the_watermark_and_arms_no_retry() {
+	let (mut state, a, b) = two_roots_one_listed();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	state.set_watermark(50).unwrap();
+	let listing = ResyncListing {
+		per_root_raw: Vec::new(),
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: false,
+		memory_refused: vec![(a, memory_refusal()), (b, memory_refusal())],
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::NextTrigger));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, None, since).unwrap();
+
+	assert_eq!(state.resync_retry, None, "no retry timer is armed");
+	assert_eq!(state.watermark().unwrap(), Some(50));
+	assert!(state.needs_resync().unwrap(), "needs_resync is set");
+	assert_eq!(
+		finished_reports(&mut msg_rx),
+		[false],
+		"the resync reports itself unconverged"
+	);
+}
+
+/// A transient listing failure (a request that did not reach the server) still arms the retry timer.
+#[test]
+fn a_transient_listing_failure_still_arms_the_retry_timer() {
+	let (mut state, a, b) = two_roots_one_listed();
+	let mut skips = RootSkips::default();
+	skips.note(
+		b,
+		crate::Error::custom(ErrorKind::Reqwest, "error sending request"),
+	);
+	let RootSkips {
+		any_transient,
+		transport,
+		memory_refused,
+	} = skips;
+	let listing = ResyncListing {
+		per_root_raw: vec![root_a_listing(&state, a)],
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient,
+		memory_refused,
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, transport, since).unwrap();
+
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
+}
+
+/// A root refused for memory beside a root that failed transiently: the transient one still needs the
+/// timer.
+#[test]
+fn a_memory_refusal_beside_a_transient_failure_still_arms_the_retry_timer() {
+	let (mut state, _, b) = two_roots_one_listed();
+	let listing = ResyncListing {
+		per_root_raw: Vec::new(),
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: true,
+		memory_refused: vec![(b, memory_refusal())],
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, None, since).unwrap();
+
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync is set");
+}
+
+/// A resync started without the flag, as the gap-check starts one, whose every root failed
+/// transiently sets the flag and reports itself unconverged, so the retry has work to find.
+#[test]
+fn a_resync_with_every_root_failed_transiently_is_not_reported_converged() {
+	let (mut state, _, _) = two_roots_one_listed();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	state.set_watermark(50).unwrap();
+	let listing = ResyncListing {
+		per_root_raw: Vec::new(),
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: Vec::new(),
+		any_transient: true,
+		memory_refused: Vec::new(),
+		remote_under_lock: 100,
+	};
+
+	let finalized = state.finalize_resync(listing);
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
+	let since = state.reach.mark();
+	state.settle_resync(finalized, None, since).unwrap();
+
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+	assert_eq!(state.watermark().unwrap(), Some(50));
+	assert!(state.needs_resync().unwrap(), "needs_resync is set");
+	assert_eq!(
+		finished_reports(&mut msg_rx),
+		[false],
+		"the resync reports itself unconverged"
+	);
+}
+
+/// A root skipped for memory is kept apart from the transient skips, and is not a transport failure.
+#[test]
+fn a_root_skipped_for_memory_is_kept_apart_from_the_transient_skips() {
+	let root = Uuid::from_u128(9);
+	let mut skips = RootSkips::default();
+	skips.note(root, memory_refusal());
+	assert!(!skips.any_transient);
+	assert!(skips.transport.is_none());
+	assert_eq!(
+		skips
+			.memory_refused
+			.iter()
+			.map(|(uuid, error)| (*uuid, error.kind()))
+			.collect::<Vec<_>>(),
+		[(root, ErrorKind::InsufficientMemory)]
+	);
+
+	skips.note(
+		root,
+		crate::Error::custom(ErrorKind::Reqwest, "error sending request"),
+	);
+	assert!(skips.any_transient);
+	assert_eq!(
+		skips.transport.as_ref().map(crate::Error::kind),
+		Some(ErrorKind::Reqwest)
 	);
 }
 
@@ -4920,9 +5212,13 @@ fn adding_a_root_whose_last_resync_failed_relists_it() {
 			file_transient: Vec::new(),
 			deleted_roots: Vec::new(),
 			any_transient: true,
+			memory_refused: Vec::new(),
 			remote_under_lock: 200,
 		})
 		.unwrap();
+	// The failed resync sets the flag for its retry. Clear it, so that what the add marks is the
+	// relist the forgotten listing asks for.
+	state.clear_needs_resync().unwrap();
 	state.set_test_sync_roots(HashMap::new());
 
 	assert!(add_root_relists(&mut state, root.uuid));
@@ -5515,6 +5811,7 @@ fn finalize_listings(
 			file_transient: Vec::new(),
 			deleted_roots: Vec::new(),
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
@@ -5739,6 +6036,7 @@ fn a_dir_moved_from_a_partly_stored_whole_drive_root_into_a_nested_root_makes_it
 			file_transient: Vec::new(),
 			deleted_roots: Vec::new(),
 			any_transient: false,
+			memory_refused: Vec::new(),
 			remote_under_lock: 100,
 		})
 		.unwrap();
