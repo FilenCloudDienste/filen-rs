@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::{fmt::Debug, num::NonZeroUsize};
 
 use filen_types::api::{response::FilenResponse, v3::dir::download};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -225,7 +225,43 @@ fn dir_download_items_decode_at_every_split_as_the_buffered_decoder_does() {
 			"favorited": 1,
 		})
 	};
-	let body = envelope(
+	let body = two_level_listing(dir, file);
+	let reference = from_msgpack_slice::<FilenResponse<download::Response>>(&body)
+		.unwrap()
+		.into_data()
+		.unwrap();
+	assert_every_split_decodes_as::<download::Directory<'static>, download::File<'static>>(
+		&body,
+		&reference.dirs,
+		&reference.files,
+	);
+}
+
+/// Decodes `body` split in two at every offset, a batch per item, and checks the decoded dirs
+/// and files against the buffered decoder's, compared by their `Debug` output since the wire
+/// types have no `PartialEq`.
+fn assert_every_split_decodes_as<D, F>(body: &[u8], reference_dirs: &[D], reference_files: &[F])
+where
+	D: DeserializeOwned + Debug,
+	F: DeserializeOwned + Debug,
+{
+	for split in 0..=body.len() {
+		let (head, tail) = body.split_at(split);
+		let decoded = decode::<D, F>([head, tail], limits(1)).unwrap();
+		assert_eq!(format!("{:?}", decoded.dirs), format!("{reference_dirs:?}"));
+		assert_eq!(
+			format!("{:?}", decoded.files),
+			format!("{reference_files:?}")
+		);
+	}
+}
+
+/// A listing of a dir with one subdir and two files, rows built by `dir` and `file`.
+fn two_level_listing(
+	dir: impl Fn(&str, &str) -> serde_json::Value,
+	file: impl Fn(&str) -> serde_json::Value,
+) -> Vec<u8> {
+	envelope(
 		map(&[
 			(
 				"folders",
@@ -246,27 +282,84 @@ fn dir_download_items_decode_at_every_split_as_the_buffered_decoder_does() {
 			),
 		]),
 		false,
+	)
+}
+
+#[test]
+fn shared_dir_download_items_decode_at_every_split_as_the_buffered_decoder_does() {
+	// the sharer encrypted the names to the account's public key, as base64 RSA ciphertext
+	let body = two_level_listing(
+		|uuid, parent| {
+			serde_json::json!({
+				"uuid": uuid,
+				"name": "cnNhLWVuY3J5cHRlZC1uYW1l",
+				"parent": parent,
+				"timestamp": 1_700_000_000,
+			})
+		},
+		|uuid| {
+			serde_json::json!({
+				"uuid": uuid,
+				"metadata": "cnNhLWVuY3J5cHRlZC1tZXRh",
+				"timestamp": 1_700_000_000_000_u64,
+				"chunks": "3",
+				"chunksSize": 3_145_728,
+				"bucket": "filen-1",
+				"region": "de-1",
+				"parent": "00000000-0000-0000-0000-000000000002",
+				"version": 2,
+			})
+		},
 	);
-	let reference = from_msgpack_slice::<FilenResponse<download::Response>>(&body)
+	let reference = from_msgpack_slice::<FilenResponse<download::shared::Response>>(&body)
 		.unwrap()
 		.into_data()
 		.unwrap();
-	for split in 0..=body.len() {
-		let (head, tail) = body.split_at(split);
-		let decoded = decode::<download::Directory<'static>, download::File<'static>>(
-			[head, tail],
-			limits(1),
-		)
+	assert_eq!(reference.dirs.len(), 2);
+	assert_eq!(reference.files.len(), 2);
+	assert_every_split_decodes_as::<
+		download::shared::Directory<'static>,
+		download::shared::File<'static>,
+	>(&body, &reference.dirs, &reference.files);
+}
+
+#[test]
+fn link_dir_download_items_decode_at_every_split_as_the_buffered_decoder_does() {
+	// link rows carry no color, favorited, stableUUID or size
+	let body = two_level_listing(
+		|uuid, parent| {
+			serde_json::json!({
+				"uuid": uuid,
+				"name": "002encrypted-name",
+				"parent": parent,
+				"timestamp": 1_700_000_000,
+			})
+		},
+		|uuid| {
+			serde_json::json!({
+				"uuid": uuid,
+				"metadata": "002encrypted-meta",
+				"timestamp": 1_700_000_000_000_u64,
+				"chunks": 3,
+				"chunksSize": "3145728",
+				"bucket": "filen-1",
+				"region": "de-1",
+				"parent": "00000000-0000-0000-0000-000000000002",
+				"version": 2,
+			})
+		},
+	);
+	let reference = from_msgpack_slice::<FilenResponse<download::link::Response>>(&body)
+		.unwrap()
+		.into_data()
 		.unwrap();
-		assert_eq!(
-			format!("{:?}", decoded.dirs),
-			format!("{:?}", reference.dirs)
-		);
-		assert_eq!(
-			format!("{:?}", decoded.files),
-			format!("{:?}", reference.files)
-		);
-	}
+	assert_eq!(reference.dirs.len(), 2);
+	assert_eq!(reference.dirs[0].parent, None);
+	assert_eq!(reference.files.len(), 2);
+	assert_every_split_decodes_as::<
+		download::link::Directory<'static>,
+		download::link::File<'static>,
+	>(&body, &reference.dirs, &reference.files);
 }
 
 #[test]

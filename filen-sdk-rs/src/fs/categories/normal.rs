@@ -1,7 +1,4 @@
-use std::{
-	borrow::Cow,
-	sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::{borrow::Cow, sync::Arc};
 
 use filen_types::{
 	api::v3::dir::download,
@@ -11,24 +8,25 @@ use filen_types::{
 use rayon::iter::ParallelIterator;
 
 use crate::{
-	Error, ErrorKind, api,
+	Error, api,
 	auth::{
 		Client,
-		http::{
-			ProgressCallback, dyn_progress,
-			msgpack_stream::{ListingBatch, ListingSink, SinkStop},
-		},
+		http::{ProgressCallback, dyn_progress, msgpack_stream::ListingSink},
 	},
 	crypto::shared::MetaCrypter,
 	fs::{
 		HasParent, HasUUID,
-		categories::{Category, DirType, NonRootItemType, fs::CategoryFS},
+		categories::{
+			Category, DirType, NonRootItemType,
+			collect::{CollectingSink, ListingDecrypter},
+			fs::CategoryFS,
+		},
 		dir::RootDirectory,
 		file::meta::FileMeta,
 	},
 	io::{RemoteDirectory, RemoteFile},
 	runtime::{blocking_join, do_cpu_intensive},
-	util::{IntoMaybeParallelIterator, MaybeSendBoxFuture},
+	util::IntoMaybeParallelIterator,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -108,10 +106,9 @@ pub(crate) async fn list_recursive_parent_uuid(
 	parent_uuid: Uuid,
 	progress: Option<&ProgressCallback<'_>>,
 ) -> Result<(Vec<RemoteDirectory>, Vec<RemoteFile>), Error> {
-	let sink = CollectingSink {
+	let sink = CollectingSink::new(NormalDecrypter {
 		crypter: client.crypter(),
-		listing: Mutex::default(),
-	};
+	});
 	let listed = list_recursive_into(client, parent_uuid, &sink, progress).await;
 	sink.into_listing(listed)
 }
@@ -139,90 +136,23 @@ where
 	.await
 }
 
-/// A sink that decrypts each batch and collects the whole listing, in the server's order.
-struct CollectingSink<C> {
+/// Decrypts the owner surface's listed items with the account's keys.
+struct NormalDecrypter<C> {
 	crypter: Arc<C>,
-	listing: Mutex<CollectedListing>,
 }
 
-#[derive(Default)]
-struct CollectedListing {
-	dirs: Vec<RemoteDirectory>,
-	files: Vec<RemoteFile>,
-	/// Why the sink stopped the listing, if it did.
-	error: Option<Error>,
-}
-
-impl<C> CollectingSink<C> {
-	fn lock(&self) -> MutexGuard<'_, CollectedListing> {
-		self.listing.lock().unwrap_or_else(PoisonError::into_inner)
-	}
-
-	/// The listing once the request returned `listed`: the sink's own error, if it stopped the
-	/// listing, comes before the request's.
-	fn into_listing(
-		self,
-		listed: Result<(), Error>,
-	) -> Result<(Vec<RemoteDirectory>, Vec<RemoteFile>), Error> {
-		let CollectedListing { dirs, files, error } = self
-			.listing
-			.into_inner()
-			.unwrap_or_else(PoisonError::into_inner);
-		if let Some(error) = error {
-			return Err(error);
-		}
-		listed?;
-		Ok((dirs, files))
-	}
-
-	/// Appends a converted batch to its list, or stops the listing when its memory cannot be had.
-	fn append<T>(
-		&self,
-		items: Vec<T>,
-		list: fn(&mut CollectedListing) -> &mut Vec<T>,
-	) -> Result<(), SinkStop> {
-		let mut listing = self.lock();
-		if let Err(e) = list(&mut listing).try_reserve(items.len()) {
-			listing.error = Some(Error::custom_with_source(
-				ErrorKind::InsufficientMemory,
-				e,
-				Some("failed to allocate memory for the listing"),
-			));
-			return Err(SinkStop);
-		}
-		list(&mut listing).extend(items);
-		Ok(())
-	}
-}
-
-impl<C> ListingSink for CollectingSink<C>
-where
-	C: MetaCrypter,
-{
+impl<C: MetaCrypter> ListingDecrypter for NormalDecrypter<C> {
 	type Dir = download::Directory<'static>;
 	type File = download::File<'static>;
+	type DecryptedDir = RemoteDirectory;
+	type DecryptedFile = RemoteFile;
 
-	fn reset(&self) {
-		*self.lock() = CollectedListing::default();
+	fn decrypt_dirs(&self, dirs: Vec<Self::Dir>) -> Vec<RemoteDirectory> {
+		decrypt_dirs(dirs, &*self.crypter)
 	}
 
-	fn on_batch(
-		&self,
-		batch: ListingBatch<Self::Dir, Self::File>,
-	) -> MaybeSendBoxFuture<'_, Result<(), SinkStop>> {
-		Box::pin(async move {
-			let crypter = &*self.crypter;
-			match batch {
-				ListingBatch::Dirs(dirs) => {
-					let dirs = do_cpu_intensive(|| decrypt_dirs(dirs, crypter)).await;
-					self.append(dirs, |listing| &mut listing.dirs)
-				}
-				ListingBatch::Files(files) => {
-					let files = do_cpu_intensive(|| decrypt_files(files, crypter)).await;
-					self.append(files, |listing| &mut listing.files)
-				}
-			}
-		})
+	fn decrypt_files(&self, files: Vec<Self::File>) -> Vec<RemoteFile> {
+		decrypt_files(files, &*self.crypter)
 	}
 }
 

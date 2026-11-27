@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use filen_types::{
 	api::v3::{
-		dir::color::DirColor,
+		dir::{color::DirColor, download},
 		shared::{
 			in_item::{self, SharedItemDirIn, SharedItemFileIn},
 			in_root::{SharedRootDirIn, SharedRootFileIn},
@@ -30,7 +30,11 @@ use crate::{
 	crypto::shared::MetaCrypter,
 	fs::{
 		HasUUID,
-		categories::{Category, DirType, fs::CategoryFS},
+		categories::{
+			Category, DirType,
+			collect::{CollectingSink, ListingDecrypter},
+			fs::CategoryFS,
+		},
 		dir::meta::DirectoryMeta,
 		file::meta::FileMeta,
 	},
@@ -108,6 +112,59 @@ impl CategoryFS for Shared {
 				files: resp.files,
 				dirs: resp.dirs,
 			})
+	}
+}
+
+/// Decrypts the items of a dir shared with the account, whose metadata the sharer encrypted to
+/// the account's public key.
+struct SharerDecrypter<'a> {
+	private_key: &'a PrivateKey,
+}
+
+impl ListingDecrypter for SharerDecrypter<'_> {
+	type Dir = download::shared::Directory<'static>;
+	type File = download::shared::File<'static>;
+	type DecryptedDir = SharedDirectory;
+	type DecryptedFile = SharedListedFile;
+
+	/// Drops the listed dir itself, the one without a parent.
+	fn decrypt_dirs(&self, dirs: Vec<Self::Dir>) -> Vec<SharedDirectory> {
+		dirs.into_maybe_par_iter()
+			.filter_map(|d| {
+				Some(SharedDirectory::from_dir_info(DirInfo {
+					uuid: d.uuid,
+					parent: d.parent?,
+					color: DirColor::Default,
+					timestamp: d.timestamp,
+					metadata: DirectoryMeta::blocking_from_rsa_encrypted(d.meta, self.private_key),
+				}))
+			})
+			.collect()
+	}
+
+	fn decrypt_files(&self, files: Vec<Self::File>) -> Vec<SharedListedFile> {
+		files
+			.into_maybe_par_iter()
+			.map(|f| {
+				let meta =
+					FileMeta::blocking_from_rsa_encrypted(f.metadata, self.private_key, f.version)
+						.into_owned_cow();
+
+				RemoteFile::from_meta(
+					f.uuid,
+					// shared-in surfaces never carry a stable id on the wire
+					(),
+					f.parent.into(),
+					f.chunks_size,
+					f.chunks,
+					f.region.into_owned(),
+					f.bucket.into_owned(),
+					f.timestamp,
+					false,
+					meta,
+				)
+			})
+			.collect()
 	}
 }
 
@@ -530,65 +587,20 @@ async fn list_dir_recursive_contents(
 		));
 	}
 
-	let response = api::v3::dir::download::shared::post_large(
+	let sink = CollectingSink::new(SharerDecrypter {
+		private_key: client.private_key(),
+	});
+	let listed = api::v3::dir::download::shared::post_streamed(
 		client.client(),
 		&api::v3::dir::download::shared::Request {
 			uuid: parent.uuid(),
 			skip_cache: true,
 		},
+		&sink,
 		progress,
 	)
-	.await?;
-
-	let key = client.private_key();
-
-	do_cpu_intensive(|| {
-		let (dirs, files) = blocking_join!(
-			|| {
-				response
-					.dirs
-					.into_maybe_par_iter()
-					.filter_map(|d| match d.parent {
-						Some(parent) => Some(SharedDirectory::from_dir_info(DirInfo {
-							uuid: d.uuid,
-							parent,
-							color: DirColor::Default,
-							timestamp: d.timestamp,
-							metadata: DirectoryMeta::blocking_from_rsa_encrypted(d.meta, key),
-						})),
-						None => None,
-					})
-					.collect::<Vec<_>>()
-			},
-			|| {
-				response
-					.files
-					.into_maybe_par_iter()
-					.map(|f| {
-						let meta =
-							FileMeta::blocking_from_rsa_encrypted(f.metadata, key, f.version)
-								.into_owned_cow();
-
-						RemoteFile::from_meta(
-							f.uuid,
-							// shared-in surfaces never carry a stable id on the wire
-							(),
-							f.parent.into(),
-							f.chunks_size,
-							f.chunks,
-							f.region.into_owned(),
-							f.bucket.into_owned(),
-							f.timestamp,
-							false,
-							meta,
-						)
-					})
-					.collect::<Vec<_>>()
-			}
-		);
-		Ok((dirs, files))
-	})
-	.await
+	.await;
+	sink.into_listing(listed)
 }
 
 #[cfg(test)]

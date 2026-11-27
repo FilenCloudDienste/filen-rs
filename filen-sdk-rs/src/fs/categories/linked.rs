@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use filen_types::api::v3::dir::color::DirColor;
+use filen_types::api::v3::dir::{color::DirColor, download};
 #[cfg(feature = "multi-threaded-crypto")]
 use rayon::iter::ParallelIterator;
 
@@ -12,9 +12,14 @@ use crate::{
 		unauth::UnauthClient,
 	},
 	connect::DirPublicLink,
+	crypto::shared::MetaCrypter,
 	fs::{
 		HasUUID,
-		categories::{Category, DirType, fs::CategoryFS},
+		categories::{
+			Category, DirType,
+			collect::{CollectingSink, ListingDecrypter},
+			fs::CategoryFS,
+		},
 		dir::{LinkedDirectory, RootDirectoryWithMeta},
 		file::{LinkedFile, meta::FileMeta},
 	},
@@ -76,6 +81,60 @@ impl CategoryFS for Linked {
 				files: resp.files,
 				dirs: resp.dirs,
 			})
+	}
+}
+
+/// Decrypts the items of a public dir link with the link's key.
+struct LinkDecrypter<'a, C> {
+	crypter: &'a C,
+}
+
+impl<C: MetaCrypter> ListingDecrypter for LinkDecrypter<'_, C> {
+	type Dir = download::link::Directory<'static>;
+	type File = download::link::File<'static>;
+	type DecryptedDir = LinkedDirectory;
+	type DecryptedFile = AnonymousRemoteFile;
+
+	/// Drops the listed dir itself, the one without a parent.
+	fn decrypt_dirs(&self, dirs: Vec<Self::Dir>) -> Vec<LinkedDirectory> {
+		dirs.into_maybe_par_iter()
+			.filter_map(|response_dir| {
+				Some(LinkedDirectory(RemoteDirectory::blocking_from_encrypted(
+					response_dir.uuid,
+					// the request returns the base dir for the request as one of its dirs, we
+					// filter it out here
+					response_dir.parent?,
+					// link rows carry no color or favorited
+					DirColor::Default,
+					false,
+					response_dir.timestamp,
+					response_dir.meta,
+					self.crypter,
+				)))
+			})
+			.collect()
+	}
+
+	fn decrypt_files(&self, files: Vec<Self::File>) -> Vec<AnonymousRemoteFile> {
+		files
+			.into_maybe_par_iter()
+			.map(|f| {
+				let meta = FileMeta::blocking_from_encrypted(f.metadata, self.crypter, f.version);
+				RemoteFile::from_meta(
+					f.uuid,
+					// link surfaces never carry a stable id on the wire
+					(),
+					f.parent,
+					f.chunks_size,
+					f.chunks,
+					f.region,
+					f.bucket,
+					f.timestamp,
+					false,
+					meta,
+				)
+			})
+			.collect()
 	}
 }
 
@@ -176,7 +235,10 @@ async fn list_dir_recursive_contents(
 	progress: Option<&ProgressCallback<'_>>,
 	context: Cow<'_, DirPublicLink>,
 ) -> Result<(Vec<LinkedDirectory>, Vec<AnonymousRemoteFile>), Error> {
-	let response = api::v3::dir::download::link::post_large(
+	let sink = CollectingSink::new(LinkDecrypter {
+		crypter: context.crypter(),
+	});
+	let listed = api::v3::dir::download::link::post_streamed(
 		client,
 		&api::v3::dir::download::link::Request {
 			uuid: (*context.uuid()),
@@ -184,56 +246,9 @@ async fn list_dir_recursive_contents(
 			parent: parent.uuid(),
 			skip_cache: false,
 		},
+		&sink,
 		progress,
 	)
-	.await?;
-
-	let crypter = context.crypter();
-
-	do_cpu_intensive(|| {
-		let (dirs, files) = blocking_join!(
-			|| response
-				.dirs
-				.into_maybe_par_iter()
-				.filter_map(|response_dir| {
-					Some(LinkedDirectory(RemoteDirectory::blocking_from_encrypted(
-						response_dir.uuid,
-						match response_dir.parent {
-							// the request returns the base dir for the request as one of its dirs, we filter it out here
-							None => return None,
-							Some(parent) => parent,
-						},
-						// link rows carry no color or favorited
-						DirColor::Default,
-						false,
-						response_dir.timestamp,
-						response_dir.meta,
-						crypter,
-					)))
-				})
-				.collect::<Vec<_>>(),
-			|| response
-				.files
-				.into_maybe_par_iter()
-				.map(|f| {
-					let meta = FileMeta::blocking_from_encrypted(f.metadata, crypter, f.version);
-					Ok::<AnonymousRemoteFile, Error>(RemoteFile::from_meta(
-						f.uuid,
-						// link surfaces never carry a stable id on the wire
-						(),
-						f.parent,
-						f.chunks_size,
-						f.chunks,
-						f.region,
-						f.bucket,
-						f.timestamp,
-						false,
-						meta,
-					))
-				})
-				.collect::<Result<Vec<_>, _>>()
-		);
-		Ok((dirs, files?))
-	})
-	.await
+	.await;
+	sink.into_listing(listed)
 }

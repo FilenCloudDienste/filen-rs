@@ -1589,6 +1589,71 @@ impl UnauthClient {
 			.await
 	}
 
+	/// Posts like [`Self::post_large_response`], but decodes the msgpack listing as it arrives
+	/// and hands its `folders` and `files` to `sink` in batches instead of returning them. A sink
+	/// is reset as each attempt starts, so after a retry it holds one copy.
+	pub(crate) async fn post_streamed_large_response<Req, S>(
+		&self,
+		endpoint: Cow<'static, str>,
+		body: &Req,
+		sink: &S,
+		callback: Option<&ProgressCallback<'_>>,
+	) -> Result<(), Error>
+	where
+		Req: Serialize + Debug,
+		S: msgpack_stream::ListingSink,
+	{
+		self.post_streamed_large_response_stack(
+			endpoint,
+			serialize::serialize_body(body),
+			msgpack_stream::StreamDecodeLayer::new(sink, callback),
+		)
+		.await
+	}
+
+	/// The stack of [`Self::post_streamed_large_response`].
+	async fn post_streamed_large_response_stack<S: msgpack_stream::ListingSink>(
+		&self,
+		endpoint: Cow<'static, str>,
+		body: Result<Bytes, Error>,
+		decode: msgpack_stream::StreamDecodeLayer<'_, S>,
+	) -> Result<(), Error> {
+		let url = gateway_url(&endpoint);
+
+		let builder = ServiceBuilder::new()
+			.layer(logging::LogLayer::new(endpoint)) // optional logging
+			.layer(serialize::SerializeLayer) // required to fail on a body that did not serialize
+			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
+			.layer(self.state.limits.layer(RequestClass::Control)) // the class's concurrency limits
+			.layer(self.state.retry.clone()) // required to map RetryError to Error
+			.layer(self.state.rate_limiter.clone()) // optional
+			.layer(decode); // required to decode the body into the sink, and retry one cut short
+
+		let builder = {
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			{
+				builder
+					.layer(UploadBandwidthLimiterLayer::new(&self.state.upload_limiter)) // required to map Request to RequestBuilder
+					.layer(self.state.download_limiter.clone()) // optional
+			}
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			{
+				builder.map_request(|r: Request<Bytes, reqwest::Url>| -> RequestBuilder {
+					r.into_builder_map_body(|b| b)
+				})
+			}
+		};
+
+		builder
+			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.oneshot(Request::new(
+				RequestMethod::Post(body),
+				url,
+				self.reqwest_client.clone(),
+			))
+			.await
+	}
+
 	/// Streams a GET response body to bytes, invoking `callback(bytes_so_far, content_length)` as
 	/// data arrives (throttled to one call per [`CALLBACK_INTERVAL`](crate::consts::CALLBACK_INTERVAL)).
 	/// Lets callers report download progress *while a chunk arrives* rather than only once it is
