@@ -25,9 +25,27 @@ pub(crate) const EVENT_DELETE: &str = include_str!("raw/event_delete.sql");
 pub(crate) const CACHE_META_GET: &str = include_str!("raw/cache_meta_get.sql");
 pub(crate) const CACHE_META_SET: &str = include_str!("raw/cache_meta_set.sql");
 
-// Resync staging table. RESET is a batch (CREATE TEMP TABLE IF NOT EXISTS + DELETE FROM).
-pub(crate) const DIFF_INCOMING_RESET: &str = include_str!("raw/diff_incoming_reset.sql");
-pub(crate) const DIFF_INCOMING_INSERT: &str = include_str!("raw/diff_incoming_insert.sql");
+// Resync staging tables. RESET and DROP are batches (CREATE TABLE IF NOT EXISTS + DELETE FROM,
+// DROP TABLE IF EXISTS).
+pub(crate) const RESYNC_STAGE_RESET: &str = include_str!("raw/resync_stage_reset.sql");
+pub(crate) const RESYNC_STAGE_DROP: &str = include_str!("raw/resync_stage_drop.sql");
+pub(crate) const RESYNC_STAGE_INSERT: &str = include_str!("raw/resync_stage_insert.sql");
+pub(crate) const RESYNC_STAGE_CACHED: &str = include_str!("raw/resync_stage_cached.sql");
+pub(crate) const RESYNC_DEPTH: &str = include_str!("raw/resync_depth.sql");
+pub(crate) const RESYNC_PLAN_CHUNK: &str = include_str!("raw/resync_plan_chunk.sql");
+pub(crate) const RESYNC_PLAN_UNSTAGED: &str = include_str!("raw/resync_plan_unstaged.sql");
+// Single trivial clauses, inlined like the protected-roots ones below.
+pub(crate) const RESYNC_STAGE_CLEAR_ROOT: &str = "DELETE FROM resync_stage WHERE anchor = ?1";
+// Run before RESYNC_STAGE_CLEAR_ROOT, while the stage still names the root's records.
+pub(crate) const RESYNC_RECORD_CLEAR_ROOT: &str =
+	"DELETE FROM resync_record WHERE id IN (SELECT record FROM resync_stage WHERE anchor = ?1)";
+pub(crate) const RESYNC_RECORD_INSERT: &str = "INSERT INTO resync_record (payload) VALUES (?1)";
+pub(crate) const RESYNC_RECORD_DELETE: &str = "DELETE FROM resync_record WHERE id = ?1";
+pub(crate) const RESYNC_STAGE_DELETE: &str =
+	"DELETE FROM resync_stage WHERE anchor = ?1 AND uuid = ?2";
+pub(crate) const RESYNC_STAGE_DIR_COUNT: &str =
+	"SELECT COUNT(*) AS count FROM resync_stage WHERE anchor = ?1 AND type = 1";
+pub(crate) const RESYNC_PLAN_CLEAR_ROOT: &str = "DELETE FROM resync_plan WHERE anchor = ?1";
 
 // Sync-root membership: the upward ancestor chain of one item.
 pub(crate) const ANCESTRY_OF_UUID: &str = include_str!("raw/ancestry_of_uuid.sql");
@@ -42,11 +60,10 @@ pub(crate) const EVICT_PROTECTED_ROOTS_CLEAR: &str = "DELETE FROM evict_protecte
 pub(crate) const EVICT_PROTECTED_ROOTS_INSERT: &str =
 	"INSERT OR IGNORE INTO evict_protected_roots (uuid) VALUES (?1)";
 
-// Resync diff queries: compare the staged listing against cached `items`.
+// Resync diff queries: compare the staged listing against cached `items`, into `resync_plan`.
 pub(crate) const DIFF_SUBTREE_ABSENT: &str = include_str!("raw/diff_subtree_absent.sql");
 pub(crate) const DIFF_ORPHANS_ABSENT: &str = include_str!("raw/diff_orphans_absent.sql");
-pub(crate) const DIFF_CREATES: &str = include_str!("raw/diff_creates.sql");
-pub(crate) const DIFF_MOVES: &str = include_str!("raw/diff_moves.sql");
+pub(crate) const DIFF_CREATES_AND_MOVES: &str = include_str!("raw/diff_creates_and_moves.sql");
 pub(crate) const DIFF_CONTENT_CHANGES: &str = include_str!("raw/diff_content_changes.sql");
 
 // The listed records whose metadata did not decode (see `undecodable_items` in `raw/init.sql`).

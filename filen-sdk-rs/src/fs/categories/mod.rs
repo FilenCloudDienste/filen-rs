@@ -10,7 +10,7 @@ use crate::{
 	},
 };
 
-mod collect;
+pub(crate) mod collect;
 pub mod fs;
 pub(crate) mod linked;
 pub(crate) mod normal;

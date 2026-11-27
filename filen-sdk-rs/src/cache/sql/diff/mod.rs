@@ -1,362 +1,557 @@
-//! Resync diff. The worker lists the remote subtree under a write lock, converts every node to its
-//! [`CacheableDir`]/[`CacheableFile`] form, and loads the `(uuid, parent, type, content_hash)`
-//! projection into the per-connection TEMP table `diff_incoming`. The diff queries (deletes /
-//! creates+moves / content-changes) then compare that snapshot against the cached `items` and emit
-//! synthetic events onto the durable drain — the same rail live socket events flow through, so the
-//! convergence reuses all the apply/ordering machinery instead of mutating `items` directly.
+//! Resync diff. The worker lists each sync root's remote subtree under the drive lock and stages it
+//! a batch at a time into `resync_stage` (`raw/resync_stage_reset.sql`): each item's
+//! `(uuid, parent, type, content_hash)` projection, keyed by its root (the anchor), plus its
+//! [`CacheableDir`]/[`CacheableFile`] record, appended to `resync_record`. No listing is held in memory whole: the stage lives in
+//! the DB file, and memory per resync grows with a listing batch, not with the drive.
 //!
-//! The staged `content_hash` is derived from the same `content_fingerprint()` written to
-//! `items.content_hash`, so the content-change query is a direct hash comparison rather than a
-//! field-by-field one.
+//! Once every root is staged, the diff queries (creates and moves / deletes / content changes) compare
+//! each root's stage against the cached `items` and record what they find in `resync_plan`, without
+//! payloads. Every root's diff runs before any apply, so no root is diffed against a cache another
+//! root's apply already changed, and an item one root no longer lists is deleted only when no root
+//! lists it. The apply then reads each root's plan in apply order a chunk at a time, every root's
+//! creates and moves before any root's deletes ([`PlanPass`]), joined to the staged records, and
+//! emits the synthetic events onto the same apply rail live socket events take, so convergence
+//! reuses the apply and dispatch machinery instead of mutating `items` directly.
+//!
+//! The staged `content_hash` is the same `content_fingerprint()` written to `items.content_hash`, so
+//! the content-change query is a direct hash comparison rather than a field-by-field one.
 
-use std::{borrow::Borrow, collections::HashMap};
-
-use crate::fs::{dir::cache::CacheableDir, file::cache::CacheableFile};
-use rusqlite::{CachedStatement, params};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use crate::fs::{dir::cache::CacheableDir, file::cache::CacheableFile};
+
 use super::{
-	columns::{ITEMS_TYPE, ITEMS_UUID},
+	columns::{
+		COUNT, EVENTS_PAYLOAD, EVENTS_SEQ, ITEMS_CONTENT_HASH, ITEMS_PARENT, ITEMS_TYPE,
+		ITEMS_UUID, RESYNC_PLAN_DEPTH, RESYNC_PLAN_KIND, RESYNC_PLAN_PHASE, RESYNC_STAGE_RECORD,
+	},
 	item::ItemType,
+	statements,
 };
 use crate::cache::{
-	CacheState,
+	CacheError, CacheState,
 	state::{CacheEvent, CacheEventType, DirEvent, FileEvent},
 };
 
-/// One sync root's resync synthetics, split by when they apply: every root's creates and moves
-/// land before any root's deletes and content changes (see
-/// [`compute_resync_synthetics`](CacheState::compute_resync_synthetics)).
-pub(crate) struct ResyncSynthetics {
-	/// Creates and moves, parent-first.
-	pub(crate) creates_and_moves: Vec<CacheEvent<'static>>,
-	/// Deletions, then content changes.
-	pub(crate) deletes_and_changes: Vec<CacheEvent<'static>>,
-}
+/// The depth the plan gives an item on no path from its root (see `diff_creates_and_moves.sql`):
+/// past any real depth, so it applies last.
+const UNREACHABLE_DEPTH: i64 = i64::MAX;
 
 /// Which upsert-shaped synthetic to emit for a listed item that differs from the cache. All three
 /// resolve to the same `items` upsert at apply time (so they converge identically); the distinction is
 /// kept because it is semantically correct and the per-root dispatch reports the right kind of change.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpsertKind {
 	New,
 	Move,
 	Changed,
 }
 
-/// Build a synthetic deletion (`id: None`) for a vanished cached item, dispatched by its stored type.
-/// Type 0 (the root) is never a deletion target and yields `None`.
-fn build_removed_event(uuid: Uuid, item_type: i8) -> Option<CacheEvent<'static>> {
-	let event = if item_type == ItemType::Dir as i8 {
-		CacheEventType::Dir(DirEvent::Removed(uuid))
-	} else if item_type == ItemType::File as i8 {
-		CacheEventType::File(FileEvent::Removed(uuid))
-	} else {
-		// The SQL passes never return type 0 (the root is guarded out), so this is unreachable in
-		// practice; surface it loudly rather than silently dropping a deletion.
-		tracing::error!("resync: unexpected item type {item_type} for {uuid}; skipping deletion");
-		return None;
-	};
-	Some(CacheEvent { id: None, event })
+/// The synthetic event a plan row builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanKind {
+	Upsert(UpsertKind),
+	Removed,
 }
 
-/// Build a synthetic upsert (`id: None`) carrying the full cacheable payload pulled from the listing
-/// maps. Returns `None` if the type is unexpected or the uuid is missing from the map (a bug, since
-/// `diff_incoming` is populated from these very maps — the caller logs it).
-fn build_upsert_event(
-	uuid: Uuid,
-	item_type: i8,
-	kind: UpsertKind,
-	dirs: &HashMap<Uuid, CacheableDir<'static>>,
-	files: &HashMap<Uuid, CacheableFile<'static>>,
-) -> Option<CacheEvent<'static>> {
-	let event = if item_type == ItemType::Dir as i8 {
-		let dir = dirs.get(&uuid)?.clone();
-		CacheEventType::Dir(match kind {
-			UpsertKind::New => DirEvent::New(dir),
-			UpsertKind::Move => DirEvent::Move(dir),
-			UpsertKind::Changed => DirEvent::Changed(dir),
-		})
-	} else if item_type == ItemType::File as i8 {
-		let file = files.get(&uuid)?.clone();
-		CacheEventType::File(match kind {
-			UpsertKind::New => FileEvent::New(file),
-			UpsertKind::Move => FileEvent::Move(file),
-			UpsertKind::Changed => FileEvent::Changed(file),
-		})
-	} else {
-		// Unreachable in practice (the SQL passes guard out type 0); log loudly so this is not
-		// confused with the missing-from-map `?` returns above, which the caller attributes differently.
-		tracing::error!("resync: unexpected item type {item_type} for {uuid}; skipping upsert");
-		return None;
-	};
-	Some(CacheEvent { id: None, event })
-}
+impl PlanKind {
+	const ALL: [Self; 4] = [
+		Self::Upsert(UpsertKind::New),
+		Self::Upsert(UpsertKind::Move),
+		Self::Removed,
+		Self::Upsert(UpsertKind::Changed),
+	];
 
-/// Depth of `uuid` in the listed tree (direct children of the sync root = 0), walking the parent
-/// chain. Used to order creates/moves parent-before-child. The walk is bounded to `parent_of.len() + 1`
-/// steps so a malformed cyclic listing cannot loop forever (it just yields an imprecise depth).
-fn depth_of(uuid: Uuid, parent_of: &HashMap<Uuid, Uuid>, root: Uuid) -> u32 {
-	let mut depth = 0;
-	let mut current = uuid;
-	for _ in 0..=parent_of.len() {
-		match parent_of.get(&current) {
-			Some(&parent) if parent != root => {
-				current = parent;
-				depth += 1;
-			}
-			// Reached the sync root, or a parent not present in the listing (defensive).
-			_ => break,
+	/// What `resync_plan.kind` stores for it. The values order the rows of one phase and depth (a
+	/// create before a move), as the diff ordered them before it was staged.
+	fn stored(self) -> i8 {
+		match self {
+			Self::Upsert(UpsertKind::New) => 0,
+			Self::Upsert(UpsertKind::Move) => 1,
+			Self::Removed => 2,
+			Self::Upsert(UpsertKind::Changed) => 3,
 		}
 	}
-	depth
+
+	fn from_stored(kind: i64) -> Option<Self> {
+		Self::ALL
+			.into_iter()
+			.find(|known| i64::from(known.stored()) == kind)
+	}
 }
 
-fn insert_diff_row(
-	stmt: &mut CachedStatement<'_>,
+/// Where a chunked read of one root's plan stands: the order key of the last row it returned
+/// (`resync_plan`'s `(phase, depth, kind, seq)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlanCursor {
+	phase: i64,
+	depth: i64,
+	kind: i64,
+	seq: i64,
+}
+
+impl PlanCursor {
+	/// Before the first row of any plan.
+	const START: Self = Self {
+		phase: i64::MIN,
+		depth: i64::MIN,
+		kind: i64::MIN,
+		seq: i64::MIN,
+	};
+}
+
+/// The `resync_plan.phase` of the creates and moves (`diff_creates_and_moves.sql`); the deletes and
+/// the content changes come after it.
+const CREATES_AND_MOVES_PHASE: i64 = 0;
+
+/// A part of a root's plan the apply reads on its own. Every root's creates and moves land before
+/// any root's deletes: an item can move from one sync root into another, out of a dir the root it
+/// left deletes in the same resync, and that dir's cascade must find it gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanPass {
+	CreatesAndMoves,
+	DeletesAndChanges,
+}
+
+impl PlanPass {
+	/// The passes, in apply order.
+	pub(crate) const ALL: [Self; 2] = [Self::CreatesAndMoves, Self::DeletesAndChanges];
+
+	/// Before the pass's first row.
+	pub(crate) fn start(self) -> PlanCursor {
+		match self {
+			Self::CreatesAndMoves => PlanCursor::START,
+			Self::DeletesAndChanges => PlanCursor {
+				phase: CREATES_AND_MOVES_PHASE,
+				depth: i64::MAX,
+				kind: i64::MAX,
+				seq: i64::MAX,
+			},
+		}
+	}
+
+	/// The pass's last phase.
+	fn last_phase(self) -> i64 {
+		match self {
+			Self::CreatesAndMoves => CREATES_AND_MOVES_PHASE,
+			Self::DeletesAndChanges => i64::MAX,
+		}
+	}
+}
+
+/// One chunk of a root's plan, as the apply takes it.
+pub(crate) struct PlanChunk {
+	/// The chunk's synthetic events, in apply order.
+	pub(crate) events: Vec<CacheEvent<'static>>,
+	/// The items whose staged records the events carry, to be dropped from the stage once the chunk
+	/// is applied.
+	pub(crate) staged: Vec<StagedRecord>,
+	/// The order key of the chunk's last row; `None` when no row was left to read.
+	pub(crate) last: Option<PlanCursor>,
+}
+
+/// A staged item an applied chunk consumed: its stage key under the chunk's root, and its record's
+/// rowid in `resync_record`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedRecord {
+	pub(crate) uuid: Uuid,
+	pub(crate) record: i64,
+}
+
+/// A listed item ready to stage: its diff projection and its cacheable record.
+pub(crate) struct StagedItem {
 	uuid: Uuid,
-	parent: Option<Uuid>,
+	parent: Uuid,
 	item_type: ItemType,
-	content_hash: &[u8],
+	content_hash: [u8; 32],
+	/// The rkyv archive of its [`CacheableDir`]/[`CacheableFile`].
+	payload: Vec<u8>,
+}
+
+impl StagedItem {
+	pub(crate) fn dir(dir: &CacheableDir<'_>) -> Result<Self, rkyv::rancor::Error> {
+		Ok(Self {
+			uuid: dir.uuid,
+			parent: dir.parent,
+			item_type: ItemType::Dir,
+			content_hash: dir.content_fingerprint(),
+			payload: rkyv::to_bytes::<rkyv::rancor::Error>(dir)?.to_vec(),
+		})
+	}
+
+	pub(crate) fn file(file: &CacheableFile<'_>) -> Result<Self, rkyv::rancor::Error> {
+		Ok(Self {
+			uuid: file.uuid,
+			parent: file.parent,
+			item_type: ItemType::File,
+			content_hash: file.content_fingerprint(),
+			payload: rkyv::to_bytes::<rkyv::rancor::Error>(file)?.to_vec(),
+		})
+	}
+}
+
+/// Stage `items` under `anchor` in one transaction, after dropping what was staged for `anchor`
+/// before when `replace` is set (a listing attempt that starts over, or one that failed).
+///
+/// An item whose `(parent, type, content_hash)` equals its cached row is staged without its record:
+/// the diff selects only items that differ from the cache, so it never needs one. That holds only
+/// while the cache does not change under the item before the diff, and the one write in between
+/// that could make it select one is the materialization of a sync root's own node, so a uuid in
+/// `sync_roots` always keeps its record. Anything else is caught when the diff runs (see
+/// [`CacheState::first_unstaged_upsert`]).
+///
+/// Synchronous on purpose: the worker serves read tasks between the listing's batches, and none
+/// may run inside this transaction.
+pub(crate) fn write_stage(
+	db: &Connection,
+	anchor: Uuid,
+	replace: bool,
+	items: &[StagedItem],
+	sync_roots: &[Uuid],
 ) -> rusqlite::Result<()> {
-	stmt.execute(params![uuid, parent, item_type as i8, content_hash])?;
+	let transaction = db.unchecked_transaction()?;
+	if replace {
+		clear_stage(&transaction, anchor)?;
+	}
+	{
+		let mut cached = transaction.prepare_cached(statements::RESYNC_STAGE_CACHED)?;
+		let mut insert_record = transaction.prepare_cached(statements::RESYNC_RECORD_INSERT)?;
+		let mut insert = transaction.prepare_cached(statements::RESYNC_STAGE_INSERT)?;
+		for item in items {
+			let unchanged = !sync_roots.contains(&item.uuid) && matches_cached(&mut cached, item)?;
+			let record = if unchanged {
+				None
+			} else {
+				Some(insert_record.insert(params![item.payload.as_slice()])?)
+			};
+			insert.execute(params![
+				anchor,
+				item.uuid,
+				item.parent,
+				item.item_type as i8,
+				item.content_hash.as_slice(),
+				record
+			])?;
+		}
+	}
+	transaction.commit()
+}
+
+/// Drop what is staged for `anchor`, its records first, while the stage still names them.
+fn clear_stage(db: &Connection, anchor: Uuid) -> rusqlite::Result<()> {
+	db.execute(statements::RESYNC_RECORD_CLEAR_ROOT, params![anchor])?;
+	db.execute(statements::RESYNC_STAGE_CLEAR_ROOT, params![anchor])?;
 	Ok(())
 }
 
-impl CacheState {
-	/// Ensure the `diff_incoming` TEMP table exists on this connection and is empty, so each resync
-	/// starts from a clean snapshot.
-	pub(crate) fn reset_diff_incoming(&self) -> rusqlite::Result<()> {
-		self.db
-			.execute_batch(super::statements::DIFF_INCOMING_RESET)
-	}
-
-	/// Stage the listed remote directories into `diff_incoming`, chunked into transactions like
-	/// `upsert_dirs`. Call [`reset_diff_incoming`](Self::reset_diff_incoming) first.
-	pub(crate) fn insert_dirs_into_diff_incoming<'a>(
-		&mut self,
-		dirs: impl Iterator<Item = impl Borrow<CacheableDir<'a>>>,
-	) -> rusqlite::Result<()> {
-		self.execute_chunked(dirs, |transaction, chunk| {
-			let mut stmt = transaction.prepare_cached(super::statements::DIFF_INCOMING_INSERT)?;
-			for dir in chunk {
-				let dir = dir.borrow();
-				insert_diff_row(
-					&mut stmt,
-					dir.uuid,
-					Some(dir.parent),
-					ItemType::Dir,
-					&dir.content_fingerprint(),
-				)?;
-			}
-			Ok(())
-		})
-	}
-
-	/// Stage the listed remote files into `diff_incoming`, chunked into transactions like
-	/// `upsert_files`. Call [`reset_diff_incoming`](Self::reset_diff_incoming) first.
-	pub(crate) fn insert_files_into_diff_incoming<'a>(
-		&mut self,
-		files: impl Iterator<Item = impl Borrow<CacheableFile<'a>>>,
-	) -> rusqlite::Result<()> {
-		self.execute_chunked(files, |transaction, chunk| {
-			let mut stmt = transaction.prepare_cached(super::statements::DIFF_INCOMING_INSERT)?;
-			for file in chunk {
-				let file = file.borrow();
-				insert_diff_row(
-					&mut stmt,
-					file.uuid,
-					Some(file.parent),
-					ItemType::File,
-					&file.content_fingerprint(),
-				)?;
-			}
-			Ok(())
-		})
-	}
-
-	/// Deletions: cached items under the sync root that are absent from the listing → synthetic
-	/// `Removed`, plus an orphan sweep for items the subtree walk cannot reach. Emits one `Removed` per
-	/// vanished row; the cascade trigger makes any redundant child-deletes no-ops.
-	///
-	/// An item absent from this root's listing that `listed_by_any_root` reports moved into
-	/// another root: that root's diff moves it (or, unchanged under a moved parent, leaves it be),
-	/// so deleting it here would drop it, and its subtree with it.
-	fn resync_deletes(
-		&self,
-		anchor: Uuid,
-		listed_by_any_root: impl Fn(Uuid) -> bool,
-	) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
-		let mut events = Vec::new();
-
-		let mut subtree_stmt = self
-			.db
-			.prepare_cached(super::statements::DIFF_SUBTREE_ABSENT)?;
-		let rows = subtree_stmt.query_map(params![anchor], |row| {
+/// Whether `item`'s projection equals its cached row.
+fn matches_cached(cached: &mut CachedStatement<'_>, item: &StagedItem) -> rusqlite::Result<bool> {
+	let row = cached
+		.query_row(params![item.uuid], |row| {
 			Ok((
-				row.get::<_, Uuid>(ITEMS_UUID)?,
+				row.get::<_, Option<Uuid>>(ITEMS_PARENT)?,
 				row.get::<_, i8>(ITEMS_TYPE)?,
+				row.get::<_, Option<Vec<u8>>>(ITEMS_CONTENT_HASH)?,
 			))
-		})?;
-		for row in rows {
-			let (uuid, item_type) = row?;
-			if listed_by_any_root(uuid) {
-				continue;
-			}
-			if let Some(event) = build_removed_event(uuid, item_type) {
-				events.push(event);
+		})
+		.optional()?;
+	Ok(row.is_some_and(|(parent, item_type, content_hash)| {
+		parent == Some(item.parent)
+			&& item_type == item.item_type as i8
+			&& content_hash.as_deref() == Some(item.content_hash.as_slice())
+	}))
+}
+
+/// Build the synthetic event for one plan row, from its staged record for an upsert (`payload`,
+/// NULL when the item was staged without one, read from the column `payload_column`). `Ok(None)` for a row of an unexpected type (the diff never
+/// plans type 0, the root), which is logged.
+fn build_event(
+	uuid: Uuid,
+	item_type: i8,
+	kind: PlanKind,
+	payload: Option<Vec<u8>>,
+	payload_column: usize,
+) -> Result<Option<CacheEvent<'static>>, Box<CacheError>> {
+	let is_dir = item_type == ItemType::Dir as i8;
+	if !is_dir && item_type != ItemType::File as i8 {
+		tracing::error!("resync: unexpected item type {item_type} for {uuid}; skipping it");
+		return Ok(None);
+	}
+	let upsert = match kind {
+		PlanKind::Removed if is_dir => CacheEventType::Dir(DirEvent::Removed(uuid)),
+		PlanKind::Removed => CacheEventType::File(FileEvent::Removed(uuid)),
+		PlanKind::Upsert(upsert) => {
+			let payload = payload.ok_or_else(|| Box::new(unstaged_error(uuid, payload_column)))?;
+			let undecodable = |e: rkyv::rancor::Error| {
+				Box::new(CacheError::db(
+					rusqlite::Error::FromSqlConversionFailure(
+						payload_column,
+						rusqlite::types::Type::Blob,
+						Box::new(e),
+					),
+					format!("resync: decoding the staged record of {uuid}"),
+				))
+			};
+			if is_dir {
+				let dir = rkyv::from_bytes::<CacheableDir<'static>, rkyv::rancor::Error>(&payload)
+					.map_err(undecodable)?;
+				CacheEventType::Dir(match upsert {
+					UpsertKind::New => DirEvent::New(dir),
+					UpsertKind::Move => DirEvent::Move(dir),
+					UpsertKind::Changed => DirEvent::Changed(dir),
+				})
+			} else {
+				let file =
+					rkyv::from_bytes::<CacheableFile<'static>, rkyv::rancor::Error>(&payload)
+						.map_err(undecodable)?;
+				CacheEventType::File(match upsert {
+					UpsertKind::New => FileEvent::New(file),
+					UpsertKind::Move => FileEvent::Move(file),
+					UpsertKind::Changed => FileEvent::Changed(file),
+				})
 			}
 		}
-		drop(subtree_stmt);
+	};
+	Ok(Some(CacheEvent {
+		id: None,
+		event: upsert,
+	}))
+}
+
+/// Where `record` sits in `resync_stage` (`raw/resync_stage_reset.sql`).
+const STAGE_RECORD_COLUMN: usize = 5;
+
+/// The error for a planned upsert of `uuid` whose item was staged without its record (see
+/// [`write_stage`]), as [`CacheState::first_unstaged_upsert`] finds it.
+pub(crate) fn unstaged_upsert_error(uuid: Uuid) -> CacheError {
+	unstaged_error(uuid, STAGE_RECORD_COLUMN)
+}
+
+/// The error for a planned upsert whose item was staged without its record (see [`write_stage`]).
+/// `payload_column` is the index of the column that read NULL.
+fn unstaged_error(uuid: Uuid, payload_column: usize) -> CacheError {
+	CacheError::db(
+		rusqlite::Error::InvalidColumnType(
+			payload_column,
+			EVENTS_PAYLOAD.to_string(),
+			rusqlite::types::Type::Null,
+		),
+		format!(
+			"resync: the listing of {uuid} was staged without its record, as it matched the cache, \
+			 but the cache changed under it before the diff"
+		),
+	)
+}
+
+impl CacheState {
+	/// Create the resync's staging tables if they are missing, and empty them, so each resync starts
+	/// from a clean stage.
+	pub(crate) fn reset_resync_stage(&self) -> rusqlite::Result<()> {
+		self.db.execute_batch(statements::RESYNC_STAGE_RESET)
+	}
+
+	/// Drop the resync's staging tables: once a resync committed, and when the DB opens (what a
+	/// resync that never committed left).
+	pub(crate) fn drop_resync_stage(&self) -> rusqlite::Result<()> {
+		self.db.execute_batch(statements::RESYNC_STAGE_DROP)
+	}
+
+	/// Drop what is staged for the root `anchor`: a root that failed or was skipped after it was
+	/// listed, which the diff must not see.
+	pub(crate) fn clear_resync_stage(&self, anchor: Uuid) -> rusqlite::Result<()> {
+		let transaction = self.db.unchecked_transaction()?;
+		clear_stage(&transaction, anchor)?;
+		transaction.commit()
+	}
+
+	/// Diff the root `anchor`'s staged listing against the cache into `resync_plan`, in apply order:
+	/// creates/moves (parent-first), THEN deletions, THEN content changes. Returns how many deletions
+	/// it planned.
+	///
+	/// Creates/moves MUST precede deletions: a descendant that moves OUT of a directory deleted in the
+	/// same resync would otherwise be cascade-deleted (the cascade trigger removes a deleted dir's
+	/// children) before its `Move` re-parents it — losing the subtree and breaking item-id stability.
+	/// Re-parenting first leaves the doomed directory childless, so its delete cascades into nothing.
+	/// Content changes are same-parent upserts on surviving items, so their position relative to deletes
+	/// is irrelevant (the two never touch the same uuid).
+	pub(crate) fn plan_resync(&self, anchor: Uuid) -> rusqlite::Result<usize> {
+		self.plan_creates_and_moves(anchor)?;
+		let removals = self.plan_deletes(anchor)?;
+		self.plan_content_changes(anchor)?;
+		Ok(removals)
+	}
+
+	/// Creates and moves: listed items not cached → `New`; cached under a different parent → `Move`.
+	/// Ordered parent-before-child by listed-tree depth, so a child's create never lands before its
+	/// parent's create/move.
+	fn plan_creates_and_moves(&self, anchor: Uuid) -> rusqlite::Result<()> {
+		// The walk's depth bound.
+		let staged_dirs: i64 = self
+			.db
+			.prepare_cached(statements::RESYNC_STAGE_DIR_COUNT)?
+			.query_row(params![anchor], |row| row.get(COUNT))?;
+		self.db
+			.prepare_cached(statements::RESYNC_DEPTH)?
+			.execute(params![anchor, staged_dirs])?;
+		self.db
+			.prepare_cached(statements::DIFF_CREATES_AND_MOVES)?
+			.execute(params![
+				anchor,
+				UNREACHABLE_DEPTH,
+				PlanKind::Upsert(UpsertKind::New).stored(),
+				PlanKind::Upsert(UpsertKind::Move).stored()
+			])?;
+		Ok(())
+	}
+
+	/// Deletions: cached items under the sync root that are absent from every root's listing →
+	/// `Removed`, plus an orphan sweep for items the subtree walk cannot reach. An item that moved
+	/// under another root is not removed: that root lists it, and its plan places it. Plans one
+	/// `Removed` per vanished row; the cascade trigger makes any redundant child-deletes no-ops.
+	/// Returns how many it planned.
+	fn plan_deletes(&self, anchor: Uuid) -> rusqlite::Result<usize> {
+		let mut removals = self
+			.db
+			.prepare_cached(statements::DIFF_SUBTREE_ABSENT)?
+			.execute(params![anchor, PlanKind::Removed.stored()])?;
 
 		// Orphan sweep ONLY for the account-root resync. A broken-ancestry orphan cannot be attributed
 		// to a sync root (its parent chain is gone), so a per-subdir-root resync cannot tell
 		// whether an orphan belongs to THIS root or another — deleting it could wipe another root's item.
 		// When `anchor` is the account root the whole account is in scope, so an orphan absent from the
 		// listing is unambiguously gone. (A live orphan under a subdir root is instead re-created by
-		// pass 2, since the listing carries it with its correct parent.)
+		// the creates pass, since the listing carries it with its correct parent.)
 		if anchor == self.root_uuid {
-			let mut orphan_stmt = self
+			let orphans = self
 				.db
-				.prepare_cached(super::statements::DIFF_ORPHANS_ABSENT)?;
-			let rows = orphan_stmt.query_map([], |row| {
-				Ok((
-					row.get::<_, Uuid>(ITEMS_UUID)?,
-					row.get::<_, i8>(ITEMS_TYPE)?,
-				))
-			})?;
-			for row in rows {
-				let (uuid, item_type) = row?;
+				.prepare_cached(statements::DIFF_ORPHANS_ABSENT)?
+				.execute(params![anchor, PlanKind::Removed.stored()])?;
+			if orphans > 0 {
 				tracing::warn!(
-					"resync: sweeping orphaned cached item {uuid} (broken ancestry, absent from listing)"
+					"resync: sweeping {orphans} orphaned cached item(s) (broken ancestry, absent from \
+					 listing)"
 				);
-				if let Some(event) = build_removed_event(uuid, item_type) {
-					events.push(event);
-				}
 			}
+			removals += orphans;
 		}
-
-		Ok(events)
-	}
-
-	/// Creates and moves: listed items not cached → `New`; cached under a different parent → `Move`.
-	/// Emitted parent-before-child by sorting on listed-tree depth, so a child's create never lands
-	/// before its parent's create/move in the drain (`seq` = insertion order is the tiebreaker).
-	fn resync_creates_and_moves(
-		&self,
-		anchor: Uuid,
-		dirs: &HashMap<Uuid, CacheableDir<'static>>,
-		files: &HashMap<Uuid, CacheableFile<'static>>,
-	) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
-		// Parent map over the whole listing, for depth ordering.
-		let mut parent_of: HashMap<Uuid, Uuid> = HashMap::with_capacity(dirs.len() + files.len());
-		for dir in dirs.values() {
-			parent_of.insert(dir.uuid, dir.parent);
-		}
-		for file in files.values() {
-			parent_of.insert(file.uuid, file.parent);
-		}
-
-		let mut with_depth: Vec<(u32, CacheEvent<'static>)> = Vec::new();
-
-		let mut push = |uuid: Uuid, item_type: i8, kind: UpsertKind| match build_upsert_event(
-			uuid, item_type, kind, dirs, files,
-		) {
-			// Depth is measured from the sync-root `anchor` (the listing's top level has parent ==
-			// anchor), so creates/moves still emit parent-before-child within this root's subtree.
-			Some(event) => with_depth.push((depth_of(uuid, &parent_of, anchor), event)),
-			// Impossible by construction (diff_incoming is staged from these very maps); an error here
-			// means a created/moved item would be silently dropped → divergence.
-			None => tracing::error!(
-				"resync: listed item {uuid} missing from the conversion map; skipping upsert"
-			),
-		};
-
-		let mut creates_stmt = self.db.prepare_cached(super::statements::DIFF_CREATES)?;
-		let rows = creates_stmt.query_map([], |row| {
-			Ok((
-				row.get::<_, Uuid>(ITEMS_UUID)?,
-				row.get::<_, i8>(ITEMS_TYPE)?,
-			))
-		})?;
-		for row in rows {
-			let (uuid, item_type) = row?;
-			push(uuid, item_type, UpsertKind::New);
-		}
-		drop(creates_stmt);
-
-		let mut moves_stmt = self.db.prepare_cached(super::statements::DIFF_MOVES)?;
-		let rows = moves_stmt.query_map(params![anchor], |row| {
-			Ok((
-				row.get::<_, Uuid>(ITEMS_UUID)?,
-				row.get::<_, i8>(ITEMS_TYPE)?,
-			))
-		})?;
-		for row in rows {
-			let (uuid, item_type) = row?;
-			push(uuid, item_type, UpsertKind::Move);
-		}
-		drop(moves_stmt);
-
-		with_depth.sort_by_key(|(depth, _)| *depth);
-		Ok(with_depth.into_iter().map(|(_, event)| event).collect())
+		Ok(removals)
 	}
 
 	/// Content changes: listed items cached at the SAME parent whose fingerprint differs → `Changed`.
-	/// Mutually exclusive with the move query, so no item is double-emitted.
-	fn resync_content_changes(
-		&self,
-		anchor: Uuid,
-		dirs: &HashMap<Uuid, CacheableDir<'static>>,
-		files: &HashMap<Uuid, CacheableFile<'static>>,
-	) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
-		let mut events = Vec::new();
-		let mut stmt = self
-			.db
-			.prepare_cached(super::statements::DIFF_CONTENT_CHANGES)?;
-		let rows = stmt.query_map(params![anchor], |row| {
-			Ok((
-				row.get::<_, Uuid>(ITEMS_UUID)?,
-				row.get::<_, i8>(ITEMS_TYPE)?,
-			))
-		})?;
-		for row in rows {
-			let (uuid, item_type) = row?;
-			match build_upsert_event(uuid, item_type, UpsertKind::Changed, dirs, files) {
-				Some(event) => events.push(event),
-				None => tracing::error!(
-					"resync: changed item {uuid} missing from the conversion map; skipping upsert"
-				),
-			}
-		}
-		Ok(events)
+	/// Mutually exclusive with the move query, so no item is planned twice.
+	fn plan_content_changes(&self, anchor: Uuid) -> rusqlite::Result<()> {
+		self.db
+			.prepare_cached(statements::DIFF_CONTENT_CHANGES)?
+			.execute(params![
+				anchor,
+				PlanKind::Upsert(UpsertKind::Changed).stored()
+			])?;
+		Ok(())
 	}
 
-	/// Run all three diff queries and return the synthetic events in apply order: creates/moves
-	/// (parent-first), THEN deletions, THEN content changes. `listed_by_any_root` says whether any
-	/// root being resynced listed an item (see [`resync_deletes`](Self::resync_deletes)).
-	///
-	/// Creates/moves MUST precede deletions: a descendant that moves OUT of a directory deleted in the
-	/// same resync would otherwise be cascade-deleted (the cascade trigger removes a deleted dir's
-	/// children) before its `Move` re-parents it — losing the subtree and breaking item-id stability.
-	/// Re-parenting first leaves the doomed directory childless, so its delete cascades into nothing.
-	/// The descendant can move into another root, so the caller applies every root's creates and
-	/// moves before any root's deletes. Content changes are same-parent upserts on surviving items,
-	/// so their position relative to deletes is irrelevant (the two never touch the same uuid).
-	pub(crate) fn compute_resync_synthetics(
+	/// A planned upsert of the root `anchor` whose item was staged without its record (see
+	/// [`write_stage`]), if there is one: the root cannot be applied this resync.
+	pub(crate) fn first_unstaged_upsert(&self, anchor: Uuid) -> rusqlite::Result<Option<Uuid>> {
+		self.db
+			.prepare_cached(statements::RESYNC_PLAN_UNSTAGED)?
+			.query_row(params![anchor], |row| row.get(ITEMS_UUID))
+			.optional()
+	}
+
+	/// Drop the root `anchor`'s plan, which is not to be applied.
+	pub(crate) fn clear_resync_plan(&self, anchor: Uuid) -> rusqlite::Result<()> {
+		self.db
+			.execute(statements::RESYNC_PLAN_CLEAR_ROOT, params![anchor])?;
+		Ok(())
+	}
+
+	/// Read up to `limit` planned events of the root `anchor` in `pass` after `after` (from
+	/// [`PlanPass::start`]), in apply order.
+	pub(crate) fn read_plan_chunk(
 		&self,
 		anchor: Uuid,
-		dirs: &HashMap<Uuid, CacheableDir<'static>>,
-		files: &HashMap<Uuid, CacheableFile<'static>>,
-		listed_by_any_root: impl Fn(Uuid) -> bool,
-	) -> rusqlite::Result<ResyncSynthetics> {
-		let creates_and_moves = self.resync_creates_and_moves(anchor, dirs, files)?;
-		let mut deletes_and_changes = self.resync_deletes(anchor, listed_by_any_root)?;
-		deletes_and_changes.extend(self.resync_content_changes(anchor, dirs, files)?);
-		Ok(ResyncSynthetics {
-			creates_and_moves,
-			deletes_and_changes,
-		})
+		pass: PlanPass,
+		after: PlanCursor,
+		limit: usize,
+	) -> Result<PlanChunk, Box<CacheError>> {
+		let db_err = |e: rusqlite::Error| {
+			Box::new(CacheError::db(
+				e,
+				format!("resync: reading the plan of sync root {anchor}"),
+			))
+		};
+		let mut stmt = self
+			.db
+			.prepare_cached(statements::RESYNC_PLAN_CHUNK)
+			.map_err(db_err)?;
+		let payload_column = stmt.column_index(EVENTS_PAYLOAD).map_err(db_err)?;
+		let kind_column = stmt.column_index(RESYNC_PLAN_KIND).map_err(db_err)?;
+		let mut rows = stmt
+			.query(params![
+				anchor,
+				after.phase,
+				after.depth,
+				after.kind,
+				after.seq,
+				i64::try_from(limit).unwrap_or(i64::MAX),
+				pass.last_phase()
+			])
+			.map_err(db_err)?;
+		let mut chunk = PlanChunk {
+			events: Vec::new(),
+			staged: Vec::new(),
+			last: None,
+		};
+		while let Some(row) = rows.next().map_err(db_err)? {
+			let read = || -> rusqlite::Result<_> {
+				Ok((
+					PlanCursor {
+						phase: row.get(RESYNC_PLAN_PHASE)?,
+						depth: row.get(RESYNC_PLAN_DEPTH)?,
+						kind: row.get(RESYNC_PLAN_KIND)?,
+						seq: row.get(EVENTS_SEQ)?,
+					},
+					row.get::<_, Uuid>(ITEMS_UUID)?,
+					row.get::<_, i8>(ITEMS_TYPE)?,
+					row.get::<_, Option<i64>>(RESYNC_STAGE_RECORD)?,
+					row.get::<_, Option<Vec<u8>>>(EVENTS_PAYLOAD)?,
+				))
+			};
+			let (cursor, uuid, item_type, record, payload) = read().map_err(db_err)?;
+			chunk.last = Some(cursor);
+			let kind = PlanKind::from_stored(cursor.kind).ok_or_else(|| {
+				db_err(rusqlite::Error::IntegralValueOutOfRange(
+					kind_column,
+					cursor.kind,
+				))
+			})?;
+			if let Some(record) = record
+				&& kind != PlanKind::Removed
+			{
+				chunk.staged.push(StagedRecord { uuid, record });
+			}
+			if let Some(event) = build_event(uuid, item_type, kind, payload, payload_column)? {
+				chunk.events.push(event);
+			}
+		}
+		Ok(chunk)
+	}
+
+	/// Drop the staged records of the root `anchor` that an applied chunk consumed, inside the chunk's
+	/// transaction, so the stage gives its pages back to the items the apply writes.
+	pub(crate) fn drop_staged(
+		&self,
+		anchor: Uuid,
+		staged: &[StagedRecord],
+	) -> rusqlite::Result<()> {
+		let mut record = self.db.prepare_cached(statements::RESYNC_RECORD_DELETE)?;
+		let mut stage = self.db.prepare_cached(statements::RESYNC_STAGE_DELETE)?;
+		for staged in staged {
+			record.execute(params![staged.record])?;
+			stage.execute(params![anchor, staged.uuid])?;
+		}
+		Ok(())
 	}
 }
 

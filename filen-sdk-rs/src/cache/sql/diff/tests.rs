@@ -5,7 +5,7 @@ use chrono::Utc;
 use filen_types::{api::v3::dir::color::DirColor, auth::FileEncryptionVersion, fs::StableUuid};
 
 use super::*;
-use crate::cache::sql::columns::{COUNT, ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_PARENT};
+use crate::cache::sql::columns::{COUNT, ITEM_EXISTS};
 
 fn make_dir(uuid: u128, parent: Uuid) -> CacheableDir<'static> {
 	let now = Utc::now();
@@ -42,109 +42,41 @@ fn make_file(uuid: u128, parent: Uuid) -> CacheableFile<'static> {
 	}
 }
 
-fn diff_count(state: &CacheState) -> i64 {
+/// How many rows are staged for `anchor`, and how many of them carry their record.
+fn staged_rows(state: &CacheState, anchor: Uuid) -> (i64, i64) {
+	let count = |sql: &str| -> i64 {
+		state
+			.db
+			.query_row(sql, params![anchor], |r| r.get(COUNT))
+			.unwrap()
+	};
+	(
+		count("SELECT COUNT(*) AS count FROM resync_stage WHERE anchor = ?1"),
+		count(
+			"SELECT COUNT(*) AS count FROM resync_stage WHERE anchor = ?1 AND record IS NOT NULL",
+		),
+	)
+}
+
+/// How many records are staged, across every root.
+fn staged_records(state: &CacheState) -> i64 {
 	state
 		.db
-		.query_row("SELECT COUNT(*) AS count FROM diff_incoming", [], |r| {
+		.query_row("SELECT COUNT(*) AS count FROM resync_record", [], |r| {
 			r.get(COUNT)
 		})
 		.unwrap()
 }
 
-#[test]
-fn reset_creates_empty_table() {
-	let state = CacheState::new_in_memory();
-	state.reset_diff_incoming().unwrap();
-	assert_eq!(diff_count(&state), 0);
-}
-
-#[test]
-fn insert_stages_projection_with_fingerprint() {
-	let mut state = CacheState::new_in_memory();
-	let root = state.root_uuid;
-	state.reset_diff_incoming().unwrap();
-
-	let dir = make_dir(1, root);
-	let file = make_file(2, dir.uuid);
+fn stage_table_exists(state: &CacheState) -> bool {
 	state
-		.insert_dirs_into_diff_incoming(std::iter::once(&dir))
-		.unwrap();
-	state
-		.insert_files_into_diff_incoming(std::iter::once(&file))
-		.unwrap();
-
-	assert_eq!(diff_count(&state), 2);
-
-	let (parent, ty, hash): (Vec<u8>, i8, Vec<u8>) = state
 		.db
 		.query_row(
-			"SELECT parent, type, content_hash FROM diff_incoming WHERE uuid = ?",
-			params![file.uuid],
-			|r| {
-				Ok((
-					r.get(ITEMS_PARENT)?,
-					r.get(ITEMS_TYPE)?,
-					r.get(ITEMS_CONTENT_HASH)?,
-				))
-			},
-		)
-		.unwrap();
-	assert_eq!(parent.as_slice(), dir.uuid.as_bytes());
-	assert_eq!(ty, ItemType::File as i8);
-	assert_eq!(hash.as_slice(), file.content_fingerprint().as_slice());
-
-	let (ty, hash): (i8, Vec<u8>) = state
-		.db
-		.query_row(
-			"SELECT type, content_hash FROM diff_incoming WHERE uuid = ?",
-			params![dir.uuid],
-			|r| Ok((r.get(ITEMS_TYPE)?, r.get(ITEMS_CONTENT_HASH)?)),
-		)
-		.unwrap();
-	assert_eq!(ty, ItemType::Dir as i8);
-	assert_eq!(hash.as_slice(), dir.content_fingerprint().as_slice());
-}
-
-#[test]
-fn reset_clears_previous_snapshot() {
-	let mut state = CacheState::new_in_memory();
-	let root = state.root_uuid;
-	state.reset_diff_incoming().unwrap();
-	state
-		.insert_dirs_into_diff_incoming(std::iter::once(make_dir(1, root)))
-		.unwrap();
-	assert_eq!(diff_count(&state), 1);
-
-	// A second resync resets to an empty snapshot, then loads its own rows.
-	state.reset_diff_incoming().unwrap();
-	assert_eq!(diff_count(&state), 0, "reset empties the prior snapshot");
-	state
-		.insert_dirs_into_diff_incoming(std::iter::once(make_dir(9, root)))
-		.unwrap();
-	let survivor: bool = state
-		.db
-		.query_row(
-			"SELECT EXISTS (SELECT 1 FROM diff_incoming WHERE uuid = ?) AS item_exists",
-			params![Uuid::from_u128(9)],
+			"SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'resync_stage') AS item_exists",
+			[],
 			|r| r.get(ITEM_EXISTS),
 		)
-		.unwrap();
-	assert!(survivor, "only the second snapshot's row remains");
-}
-
-#[test]
-fn table_persists_across_calls_without_reset() {
-	// TEMP table lives for the connection: inserting without an intervening reset accumulates.
-	let mut state = CacheState::new_in_memory();
-	let root = state.root_uuid;
-	state.reset_diff_incoming().unwrap();
-	state
-		.insert_dirs_into_diff_incoming(std::iter::once(make_dir(1, root)))
-		.unwrap();
-	state
-		.insert_dirs_into_diff_incoming(std::iter::once(make_dir(2, root)))
-		.unwrap();
-	assert_eq!(diff_count(&state), 2);
+		.unwrap()
 }
 
 /// Upsert the given dirs+files into the cached `items` (the "before" state).
@@ -157,23 +89,61 @@ fn put_items(
 	state.upsert_files(files.iter()).unwrap();
 }
 
-/// Stage the given dirs+files as the fresh listing snapshot (the "after" state).
+/// Stage the given dirs+files as `anchor`'s fresh listing (the "after" state), with `sync_roots`
+/// registered.
+fn stage_under(
+	state: &CacheState,
+	anchor: Uuid,
+	dirs: &[CacheableDir<'static>],
+	files: &[CacheableFile<'static>],
+	sync_roots: &[Uuid],
+) {
+	let items: Vec<StagedItem> = dirs
+		.iter()
+		.map(|dir| StagedItem::dir(dir).unwrap())
+		.chain(files.iter().map(|file| StagedItem::file(file).unwrap()))
+		.collect();
+	write_stage(&state.db, anchor, true, &items, sync_roots).unwrap();
+}
+
+/// Stage the given dirs+files as the account root's fresh listing, in a fresh stage.
 fn stage_diff(
 	state: &mut CacheState,
 	dirs: &[CacheableDir<'static>],
 	files: &[CacheableFile<'static>],
 ) {
-	state.reset_diff_incoming().unwrap();
-	state.insert_dirs_into_diff_incoming(dirs.iter()).unwrap();
-	state.insert_files_into_diff_incoming(files.iter()).unwrap();
+	state.reset_resync_stage().unwrap();
+	stage_under(state, state.root_uuid, dirs, files, &[]);
 }
 
-fn dir_map(dirs: &[CacheableDir<'static>]) -> HashMap<Uuid, CacheableDir<'static>> {
-	dirs.iter().map(|d| (d.uuid, d.clone())).collect()
+/// What the plan of `anchor` holds, in apply order.
+fn planned(state: &CacheState, anchor: Uuid) -> Vec<CacheEvent<'static>> {
+	PlanPass::ALL
+		.into_iter()
+		.flat_map(|pass| {
+			let chunk = state
+				.read_plan_chunk(anchor, pass, pass.start(), usize::MAX)
+				.unwrap();
+			assert_eq!(
+				chunk.events.len(),
+				chunk.staged.len() + removed(&chunk.events)
+			);
+			chunk.events
+		})
+		.collect()
 }
 
-fn file_map(files: &[CacheableFile<'static>]) -> HashMap<Uuid, CacheableFile<'static>> {
-	files.iter().map(|f| (f.uuid, f.clone())).collect()
+fn removed(events: &[CacheEvent<'static>]) -> usize {
+	events
+		.iter()
+		.filter(|event| {
+			matches!(
+				event.event,
+				CacheEventType::Dir(DirEvent::Removed(_))
+					| CacheEventType::File(FileEvent::Removed(_))
+			)
+		})
+		.count()
 }
 
 /// Classify a synthetic into `(kind, uuid)` and assert it carries `id: None`.
@@ -197,6 +167,109 @@ fn summaries(events: &[CacheEvent<'static>]) -> Vec<(&'static str, Uuid)> {
 }
 
 #[test]
+fn reset_creates_empty_tables() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	assert_eq!(staged_rows(&state, state.root_uuid), (0, 0));
+}
+
+#[test]
+fn staging_records_the_projection_with_its_fingerprint() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let dir = make_dir(1, root);
+	let file = make_file(2, dir.uuid);
+	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
+	assert_eq!(staged_rows(&state, root), (2, 2));
+
+	let (parent, ty, hash): (Uuid, i8, Vec<u8>) = state
+		.db
+		.query_row(
+			"SELECT parent, type, content_hash FROM resync_stage WHERE anchor = ?1 AND uuid = ?2",
+			params![root, file.uuid],
+			|r| {
+				Ok((
+					r.get(ITEMS_PARENT)?,
+					r.get(ITEMS_TYPE)?,
+					r.get(ITEMS_CONTENT_HASH)?,
+				))
+			},
+		)
+		.unwrap();
+	assert_eq!(parent, dir.uuid);
+	assert_eq!(ty, ItemType::File as i8);
+	assert_eq!(hash.as_slice(), file.content_fingerprint().as_slice());
+}
+
+#[test]
+fn a_reset_clears_the_previous_resync_and_a_replace_one_root() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let other = Uuid::from_u128(0x0A);
+	stage_diff(&mut state, &[make_dir(1, root)], &[]);
+	stage_under(&state, other, &[make_dir(2, other)], &[], &[]);
+	assert_eq!(staged_rows(&state, root), (1, 1));
+
+	// Replacing one root's listing leaves the other root's alone.
+	stage_under(&state, root, &[make_dir(9, root)], &[], &[]);
+	assert_eq!(staged_rows(&state, root), (1, 1));
+	assert_eq!(staged_rows(&state, other), (1, 1));
+	assert_eq!(
+		staged_records(&state),
+		2,
+		"and drops the records it replaced"
+	);
+
+	state.reset_resync_stage().unwrap();
+	assert_eq!(staged_rows(&state, root), (0, 0));
+	assert_eq!(staged_rows(&state, other), (0, 0));
+	assert_eq!(staged_records(&state), 0);
+}
+
+#[test]
+fn an_item_that_matches_the_cache_is_staged_without_its_record() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let same = make_dir(1, root);
+	let mut grown = make_file(2, root);
+	put_items(&mut state, &[same.clone()], &[grown.clone()]);
+	grown.size = 4242;
+	grown.chunks_size = 4242;
+	stage_diff(&mut state, &[same.clone()], &[grown.clone()]);
+
+	assert_eq!(
+		staged_rows(&state, root),
+		(2, 1),
+		"only the changed file keeps it"
+	);
+	let record: Option<i64> = state
+		.db
+		.query_row(
+			"SELECT record FROM resync_stage WHERE uuid = ?1",
+			params![same.uuid],
+			|r| r.get(RESYNC_STAGE_RECORD),
+		)
+		.unwrap();
+	assert_eq!(record, None);
+	assert_eq!(
+		staged_records(&state),
+		1,
+		"only the changed file's record is written"
+	);
+}
+
+#[test]
+fn a_registered_sync_root_keeps_its_record_though_it_matches_the_cache() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let nested = make_dir(1, root);
+	put_items(&mut state, &[nested.clone()], &[]);
+	state.reset_resync_stage().unwrap();
+	stage_under(&state, root, &[nested.clone()], &[], &[root, nested.uuid]);
+	assert_eq!(staged_rows(&state, root), (1, 1));
+}
+
+#[test]
 fn pass1_emits_removed_for_subtree_items_absent_from_listing() {
 	let mut state = CacheState::new_in_memory();
 	let root = state.root_uuid;
@@ -207,8 +280,11 @@ fn pass1_emits_removed_for_subtree_items_absent_from_listing() {
 	// Listing still has the dir, but the file vanished.
 	stage_diff(&mut state, &[dir.clone()], &[]);
 
-	let events = state.resync_deletes(state.root_uuid, |_| false).unwrap();
-	assert_eq!(summaries(&events), vec![("file_removed", file.uuid)]);
+	assert_eq!(state.plan_deletes(root).unwrap(), 1);
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![("file_removed", file.uuid)]
+	);
 }
 
 #[test]
@@ -222,7 +298,8 @@ fn pass1_emits_removed_for_every_vanished_node() {
 	// Empty listing: the whole subtree vanished. Every node is emitted (cascade dedups at apply).
 	stage_diff(&mut state, &[], &[]);
 
-	let mut got = summaries(&state.resync_deletes(state.root_uuid, |_| false).unwrap());
+	assert_eq!(state.plan_deletes(root).unwrap(), 2);
+	let mut got = summaries(&planned(&state, root));
 	got.sort();
 	let mut want = vec![("dir_removed", dir.uuid), ("file_removed", file.uuid)];
 	want.sort();
@@ -238,11 +315,9 @@ fn pass1_keeps_present_items() {
 	put_items(&mut state, &[dir.clone()], &[file.clone()]);
 	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
 
-	assert!(
-		state
-			.resync_deletes(state.root_uuid, |_| false)
-			.unwrap()
-			.is_empty(),
+	assert_eq!(
+		state.plan_deletes(root).unwrap(),
+		0,
 		"nothing vanished, so no deletions"
 	);
 }
@@ -252,12 +327,7 @@ fn pass1_never_emits_the_sync_root() {
 	// Even with an empty listing, the root row is never a deletion target.
 	let mut state = CacheState::new_in_memory();
 	stage_diff(&mut state, &[], &[]);
-	assert!(
-		state
-			.resync_deletes(state.root_uuid, |_| false)
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(state.plan_deletes(state.root_uuid).unwrap(), 0);
 }
 
 #[test]
@@ -269,8 +339,57 @@ fn pass1_orphan_sweep_removes_unreachable_absent_items() {
 	put_items(&mut state, &[orphan.clone()], &[]);
 	stage_diff(&mut state, &[], &[]); // absent from the listing
 
-	let events = state.resync_deletes(state.root_uuid, |_| false).unwrap();
-	assert_eq!(summaries(&events), vec![("dir_removed", orphan.uuid)]);
+	assert_eq!(state.plan_deletes(state.root_uuid).unwrap(), 1);
+	assert_eq!(
+		summaries(&planned(&state, state.root_uuid)),
+		vec![("dir_removed", orphan.uuid)]
+	);
+}
+
+/// A root's deletes skip an item its own listing lacks but another root's has: it moved into that
+/// root, whose plan places it.
+#[test]
+fn pass1_keeps_an_item_another_root_listed() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let sub = make_dir(1, root);
+	let file = make_file(2, sub.uuid);
+	put_items(&mut state, &[sub.clone()], &[file.clone()]);
+	state.reset_resync_stage().unwrap();
+	// Another root lists the file; this root's listing does not.
+	stage_under(&state, Uuid::from_u128(0x0B), &[], &[file.clone()], &[]);
+	stage_under(&state, sub.uuid, &[], &[], &[]);
+
+	assert_eq!(state.plan_deletes(sub.uuid).unwrap(), 0);
+}
+
+/// Another root's listing spares only what it lists: the rest of what this root's listing lacks is
+/// still deleted.
+#[test]
+fn pass1_deletes_what_no_root_listed() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let sub = make_dir(1, root);
+	let moved = make_file(2, sub.uuid);
+	let gone = make_file(3, sub.uuid);
+	put_items(&mut state, &[sub.clone()], &[moved.clone(), gone.clone()]);
+	state.reset_resync_stage().unwrap();
+	// Two other roots staged, so the walk over the staged roots takes more than one step.
+	stage_under(&state, Uuid::from_u128(0x0B), &[], &[moved.clone()], &[]);
+	stage_under(
+		&state,
+		Uuid::from_u128(0x0C),
+		&[make_dir(4, Uuid::from_u128(0x0C))],
+		&[],
+		&[],
+	);
+	stage_under(&state, sub.uuid, &[], &[], &[]);
+
+	assert_eq!(state.plan_deletes(sub.uuid).unwrap(), 1);
+	assert_eq!(
+		summaries(&planned(&state, sub.uuid)),
+		vec![("file_removed", gone.uuid)]
+	);
 }
 
 #[test]
@@ -282,71 +401,118 @@ fn pass2_emits_new_for_listed_items_not_cached() {
 	// Nothing cached; listing has both.
 	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
 
-	let dirs = dir_map(&[dir.clone()]);
-	let files = file_map(&[file.clone()]);
-	let mut got = summaries(
-		&state
-			.resync_creates_and_moves(state.root_uuid, &dirs, &files)
-			.unwrap(),
+	state.plan_creates_and_moves(root).unwrap();
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![("dir_new", dir.uuid), ("file_new", file.uuid)]
 	);
-	got.sort();
-	let mut want = vec![("dir_new", dir.uuid), ("file_new", file.uuid)];
-	want.sort();
-	assert_eq!(got, want);
 }
 
+/// The listing hands children over before their parents (here, every child's uuid sorts first), and
+/// the plan still applies each parent before its child.
 #[test]
 fn pass2_orders_creates_parent_before_child() {
 	let mut state = CacheState::new_in_memory();
 	let root = state.root_uuid;
-	// A 3-deep chain plus a leaf file, all new. Must be emitted shallowest-first.
-	let a = make_dir(1, root);
-	let b = make_dir(2, a.uuid);
-	let c = make_dir(3, b.uuid);
-	let f = make_file(4, c.uuid);
-	stage_diff(&mut state, &[c.clone(), a.clone(), b.clone()], &[f.clone()]);
+	let a = make_dir(6, root);
+	let b = make_dir(5, a.uuid);
+	let c = make_dir(4, b.uuid);
+	let f = make_file(3, c.uuid);
+	let g = make_file(2, root);
+	stage_diff(
+		&mut state,
+		&[c.clone(), b.clone(), a.clone()],
+		&[f.clone(), g.clone()],
+	);
 
-	let dirs = dir_map(&[a.clone(), b.clone(), c.clone()]);
-	let files = file_map(&[f.clone()]);
-	let events = state
-		.resync_creates_and_moves(state.root_uuid, &dirs, &files)
-		.unwrap();
-	let order: Vec<Uuid> = events.iter().map(|e| summarize(e).1).collect();
-
-	// a before b before c before f (each parent precedes its child).
-	let pos = |u: Uuid| order.iter().position(|x| *x == u).unwrap();
-	assert!(pos(a.uuid) < pos(b.uuid));
-	assert!(pos(b.uuid) < pos(c.uuid));
-	assert!(pos(c.uuid) < pos(f.uuid));
+	state.plan_creates_and_moves(root).unwrap();
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![
+			("file_new", g.uuid),
+			("dir_new", a.uuid),
+			("dir_new", b.uuid),
+			("dir_new", c.uuid),
+			("file_new", f.uuid),
+		]
+	);
 }
 
-/// A malformed listing that stages the sync root with a non-NULL parent would match `DIFF_MOVES` via
-/// `i.parent (NULL) IS NOT d.parent`. The `d.uuid != ?1` guard keeps the root out of the move set, so
-/// it is never emitted (and never churns every resync).
+/// A dir the listing could not stage (its metadata did not decode) leaves its children without a
+/// parent in the stage: they are still created, parent-first among themselves.
+#[test]
+fn pass2_creates_the_children_of_a_dir_missing_from_the_listing() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let undecodable = make_dir(1, root);
+	let child = make_dir(3, undecodable.uuid);
+	let grandchild = make_dir(2, child.uuid);
+	let file = make_file(4, grandchild.uuid);
+	let loose = make_file(5, undecodable.uuid);
+	stage_diff(
+		&mut state,
+		&[child.clone(), grandchild.clone()],
+		&[file.clone(), loose.clone()],
+	);
+
+	state.plan_creates_and_moves(root).unwrap();
+	let got = summaries(&planned(&state, root));
+	let pos = |u: Uuid| got.iter().position(|(_, x)| *x == u).unwrap();
+	assert_eq!(got.len(), 4, "{got:?}");
+	assert!(pos(child.uuid) < pos(grandchild.uuid), "{got:?}");
+	assert!(pos(grandchild.uuid) < pos(file.uuid), "{got:?}");
+	assert!(got.contains(&("file_new", loose.uuid)), "{got:?}");
+}
+
+/// A malformed listing whose dirs are each other's parents reaches neither from the root: the walk
+/// ends, and both are still planned, after the rest.
+#[test]
+fn pass2_plans_a_parent_cycle_last_and_terminates() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let x = make_dir(1, Uuid::from_u128(2));
+	let y = make_dir(2, Uuid::from_u128(1));
+	let under_x = make_file(3, x.uuid);
+	let top = make_dir(9, root);
+	stage_diff(
+		&mut state,
+		&[x.clone(), y.clone(), top.clone()],
+		&[under_x.clone()],
+	);
+
+	state.plan_creates_and_moves(root).unwrap();
+	let got = summaries(&planned(&state, root));
+	assert_eq!(got.first(), Some(&("dir_new", top.uuid)), "{got:?}");
+	let mut rest: Vec<_> = got.into_iter().skip(1).collect();
+	rest.sort();
+	assert_eq!(
+		rest,
+		vec![
+			("dir_new", x.uuid),
+			("dir_new", y.uuid),
+			("file_new", under_x.uuid)
+		]
+	);
+}
+
+/// A malformed listing that stages the sync root with a non-NULL parent would match the move query
+/// via `i.parent (NULL) IS NOT d.parent`. The `d.uuid != ?1` guard keeps the root out of the move
+/// set, so it is never emitted (and never churns every resync).
 #[test]
 fn pass2_query_excludes_the_sync_root() {
-	let state = CacheState::new_in_memory();
+	let mut state = CacheState::new_in_memory();
 	let root = state.root_uuid;
-	state.reset_diff_incoming().unwrap();
-	state
-		.db
-		.execute(
-			"INSERT INTO diff_incoming (uuid, parent, type, content_hash) VALUES (?1, ?2, 0, ?3)",
-			params![root, Uuid::from_u128(0xBEEF), [9u8; 32].as_slice()],
-		)
-		.unwrap();
+	stage_diff(
+		&mut state,
+		&[make_dir(root.as_u128(), Uuid::from_u128(0xBEEF))],
+		&[],
+	);
 
-	let moved: Vec<Uuid> = state
-		.db
-		.prepare(super::super::statements::DIFF_MOVES)
-		.unwrap()
-		.query_map(params![root], |r| r.get::<_, Uuid>(ITEMS_UUID))
-		.unwrap()
-		.collect::<Result<_, _>>()
-		.unwrap();
+	state.plan_creates_and_moves(root).unwrap();
+	let got = planned(&state, root);
 	assert!(
-		moved.is_empty(),
-		"DIFF_MOVES must exclude the sync root, got {moved:?}"
+		got.is_empty(),
+		"the sync root must not be planned, got {got:?}"
 	);
 }
 
@@ -367,11 +533,8 @@ fn pass2_emits_move_when_parent_changed() {
 		&[],
 	);
 
-	let dirs = dir_map(&[p1.clone(), p2.clone(), moved_new.clone()]);
-	let files = file_map(&[]);
-	let events = state
-		.resync_creates_and_moves(state.root_uuid, &dirs, &files)
-		.unwrap();
+	state.plan_creates_and_moves(root).unwrap();
+	let events = planned(&state, root);
 	assert_eq!(summaries(&events), vec![("dir_move", moved.uuid)]);
 	// The Move carries the NEW parent.
 	match &events[0].event {
@@ -392,11 +555,13 @@ fn pass3_emits_changed_when_fingerprint_differs() {
 	file.chunks_size = 9999;
 	stage_diff(&mut state, &[], &[file.clone()]);
 
-	let files = file_map(&[file.clone()]);
-	let events = state
-		.resync_content_changes(state.root_uuid, &dir_map(&[]), &files)
-		.unwrap();
+	state.plan_content_changes(root).unwrap();
+	let events = planned(&state, root);
 	assert_eq!(summaries(&events), vec![("file_changed", file.uuid)]);
+	match &events[0].event {
+		CacheEventType::File(FileEvent::Changed(f)) => assert_eq!(f.size, 9999),
+		other => panic!("expected file changed, got {other:?}"),
+	}
 }
 
 #[test]
@@ -406,13 +571,11 @@ fn pass3_ignores_unchanged_items() {
 	let file = make_file(1, root);
 	let dir = make_dir(2, root);
 	put_items(&mut state, &[dir.clone()], &[file.clone()]);
-	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
+	stage_diff(&mut state, &[dir], &[file]);
 
+	state.plan_content_changes(root).unwrap();
 	assert!(
-		state
-			.resync_content_changes(state.root_uuid, &dir_map(&[dir]), &file_map(&[file]))
-			.unwrap()
-			.is_empty(),
+		planned(&state, root).is_empty(),
 		"identical fingerprints → no content-change synthetics"
 	);
 }
@@ -432,27 +595,16 @@ fn move_and_content_change_emits_only_one_move() {
 	file.chunks_size = 5555;
 	stage_diff(&mut state, &[p2.clone()], &[file.clone()]);
 
-	let dirs = dir_map(&[p2.clone()]);
-	let files = file_map(&[file.clone()]);
-	let moves = summaries(
-		&state
-			.resync_creates_and_moves(state.root_uuid, &dirs, &files)
-			.unwrap(),
-	);
-	let changes = summaries(
-		&state
-			.resync_content_changes(state.root_uuid, &dirs, &files)
-			.unwrap(),
-	);
-	assert_eq!(moves, vec![("file_move", file.uuid)]);
-	assert!(
-		changes.is_empty(),
+	state.plan_resync(root).unwrap();
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![("file_move", file.uuid)],
 		"a moved item must not also emit Changed"
 	);
 }
 
 #[test]
-fn compute_resync_synthetics_orders_creates_then_deletes_then_changes() {
+fn plan_resync_orders_creates_then_deletes_then_changes() {
 	let mut state = CacheState::new_in_memory();
 	let root = state.root_uuid;
 	let keep = make_dir(1, root); // unchanged
@@ -465,70 +617,157 @@ fn compute_resync_synthetics_orders_creates_then_deletes_then_changes() {
 	);
 
 	let created = make_dir(4, root); // new → create
+	let created_child = make_file(5, created.uuid);
 	changed.size = 7777;
 	changed.chunks_size = 7777;
 	stage_diff(
 		&mut state,
-		&[keep.clone(), created.clone()],
-		&[changed.clone()],
+		&[keep, created.clone()],
+		&[changed.clone(), created_child.clone()],
 	);
 
-	let dirs = dir_map(&[keep, created.clone()]);
-	let files = file_map(&[changed.clone()]);
-	let synthetics = state
-		.compute_resync_synthetics(state.root_uuid, &dirs, &files, |_| false)
-		.unwrap();
+	assert_eq!(state.plan_resync(root).unwrap(), 1);
 	assert_eq!(
-		summaries(&synthetics.creates_and_moves),
-		vec![("dir_new", created.uuid)]
-	);
-	assert_eq!(
-		summaries(&synthetics.deletes_and_changes),
-		vec![("file_removed", gone.uuid), ("file_changed", changed.uuid),]
-	);
-}
-
-/// An item this root's listing lacks is deleted only when no root listed it: one another root
-/// listed moved there.
-#[test]
-fn compute_resync_synthetics_keeps_an_item_another_root_listed() {
-	let mut state = CacheState::new_in_memory();
-	let root = state.root_uuid;
-	let moved = make_file(1, root);
-	let gone = make_file(2, root);
-	put_items(&mut state, &[], &[moved.clone(), gone.clone()]);
-	stage_diff(&mut state, &[], &[]);
-
-	let synthetics = state
-		.compute_resync_synthetics(root, &dir_map(&[]), &file_map(&[]), |uuid| {
-			uuid == moved.uuid
-		})
-		.unwrap();
-	assert_eq!(
-		summaries(&synthetics.deletes_and_changes),
-		vec![("file_removed", gone.uuid)]
+		summaries(&planned(&state, root)),
+		vec![
+			("dir_new", created.uuid),
+			("file_new", created_child.uuid),
+			("file_removed", gone.uuid),
+			("file_changed", changed.uuid),
+		]
 	);
 }
 
 #[test]
-fn compute_resync_synthetics_is_empty_when_converged() {
+fn plan_resync_is_empty_when_converged() {
 	let mut state = CacheState::new_in_memory();
 	let root = state.root_uuid;
 	let dir = make_dir(1, root);
 	let file = make_file(2, dir.uuid);
 	put_items(&mut state, &[dir.clone()], &[file.clone()]);
-	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
+	stage_diff(&mut state, &[dir], &[file]);
 
-	let synthetics = state
-		.compute_resync_synthetics(
-			state.root_uuid,
-			&dir_map(&[dir]),
-			&file_map(&[file]),
-			|_| false,
-		)
-		.unwrap();
+	assert_eq!(state.plan_resync(root).unwrap(), 0);
 	assert!(
-		synthetics.creates_and_moves.is_empty() && synthetics.deletes_and_changes.is_empty(),
+		planned(&state, root).is_empty(),
 		"a listing identical to the cache must emit zero synthetics"
 	);
+}
+
+/// Two roots whose listings overlap (the account root and a dir under it) each plan the items
+/// they share, against the same cache.
+#[test]
+fn overlapping_roots_each_plan_what_they_share() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let sub = make_dir(1, root);
+	let file = make_file(2, sub.uuid);
+	put_items(&mut state, &[sub.clone()], &[]);
+	state.reset_resync_stage().unwrap();
+	stage_under(
+		&state,
+		root,
+		&[sub.clone()],
+		&[file.clone()],
+		&[root, sub.uuid],
+	);
+	stage_under(&state, sub.uuid, &[], &[file.clone()], &[root, sub.uuid]);
+
+	state.plan_resync(root).unwrap();
+	state.plan_resync(sub.uuid).unwrap();
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![("file_new", file.uuid)]
+	);
+	assert_eq!(
+		summaries(&planned(&state, sub.uuid)),
+		vec![("file_new", file.uuid)]
+	);
+}
+
+/// The plan reads back in chunks from where the last one ended, and the staged records a chunk
+/// consumed can be dropped without touching another root's.
+#[test]
+fn the_plan_reads_back_in_chunks_and_a_chunk_drops_its_records() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let files: Vec<_> = (1..=5).map(|n| make_file(n, root)).collect();
+	stage_diff(&mut state, &[], &files);
+	stage_under(&state, Uuid::from_u128(0x0C), &[], &files, &[]);
+	state.plan_resync(root).unwrap();
+
+	let pass = PlanPass::CreatesAndMoves;
+	let mut after = pass.start();
+	let mut seen = Vec::new();
+	loop {
+		let chunk = state.read_plan_chunk(root, pass, after, 2).unwrap();
+		let Some(last) = chunk.last else { break };
+		assert!(chunk.events.len() <= 2);
+		state.drop_staged(root, &chunk.staged).unwrap();
+		seen.extend(summaries(&chunk.events));
+		after = last;
+	}
+	assert_eq!(
+		seen,
+		files
+			.iter()
+			.map(|f| ("file_new", f.uuid))
+			.collect::<Vec<_>>()
+	);
+	assert_eq!(staged_rows(&state, root), (0, 0));
+	assert_eq!(staged_rows(&state, Uuid::from_u128(0x0C)), (5, 5));
+	assert_eq!(staged_records(&state), 5, "the records went with the rows");
+}
+
+/// An upsert whose record was left out of the stage (the cache changed under the item after it was
+/// staged) is found before any apply, and reading it is an error rather than a skip.
+#[test]
+fn a_planned_upsert_without_its_record_is_found_and_fails_to_read() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let dir = make_dir(1, root);
+	put_items(&mut state, &[dir.clone()], &[]);
+	stage_diff(&mut state, &[dir.clone()], &[]);
+	assert_eq!(staged_rows(&state, root), (1, 0));
+	// The cache loses the row between staging and the diff.
+	state.delete_items(std::iter::once(dir.uuid)).unwrap();
+
+	state.plan_resync(root).unwrap();
+	assert_eq!(state.first_unstaged_upsert(root).unwrap(), Some(dir.uuid));
+	assert!(matches!(
+		*state
+			.read_plan_chunk(
+				root,
+				PlanPass::CreatesAndMoves,
+				PlanPass::CreatesAndMoves.start(),
+				10
+			)
+			.err()
+			.unwrap(),
+		CacheError::DB(_)
+	));
+	state.clear_resync_plan(root).unwrap();
+	assert!(planned(&state, root).is_empty());
+}
+
+#[test]
+fn dropping_the_stage_removes_its_tables_and_a_reset_brings_them_back() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	stage_diff(&mut state, &[make_dir(1, root)], &[]);
+	state.drop_resync_stage().unwrap();
+	assert!(!stage_table_exists(&state));
+	state.reset_resync_stage().unwrap();
+	assert!(stage_table_exists(&state));
+	assert_eq!(staged_rows(&state, root), (0, 0));
+}
+
+/// A resync that never committed (a crash, a stop) leaves its stage, which the next open drops.
+#[test]
+fn opening_the_db_drops_a_leftover_stage() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	stage_diff(&mut state, &[make_dir(1, root)], &[]);
+	state.init_db().unwrap();
+	assert!(!stage_table_exists(&state));
 }

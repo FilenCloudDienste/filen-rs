@@ -25,9 +25,8 @@ pub(in crate::cache) const ITEMS_ID: &str = "id";
 pub(in crate::cache) const ITEMS_UUID: &str = "uuid";
 pub(in crate::cache) const ITEMS_PARENT: &str = "parent";
 pub(in crate::cache) const ITEMS_TYPE: &str = "type";
-/// Written on every upsert and compared inside `diff_content_changes.sql`, but only ever SELECTed
-/// back by the round-trip tests.
-#[cfg(test)]
+/// Written on every upsert and compared inside `diff_content_changes.sql`; read back as a listing is
+/// staged (`resync_stage_cached.sql`) and by the round-trip tests.
 pub(in crate::cache) const ITEMS_CONTENT_HASH: &str = "content_hash";
 
 // -- `files` -----------------------------------------------------------------------------------
@@ -73,6 +72,14 @@ pub(in crate::cache) const EVENTS_DRIVE_MESSAGE_ID: &str = "drive_message_id";
 #[cfg(test)]
 pub(in crate::cache) const EVENTS_SYNTHETIC: &str = "synthetic";
 pub(in crate::cache) const EVENTS_PAYLOAD: &str = "payload";
+
+// -- `resync_plan` (its `seq` and the staged `payload` reuse the `events` names) -------------
+
+pub(in crate::cache) const RESYNC_PLAN_PHASE: &str = "phase";
+pub(in crate::cache) const RESYNC_PLAN_DEPTH: &str = "depth";
+pub(in crate::cache) const RESYNC_PLAN_KIND: &str = "kind";
+/// The rowid of a staged item's record in `resync_record`, NULL when it was staged without one.
+pub(in crate::cache) const RESYNC_STAGE_RECORD: &str = "record";
 
 // -- `cache_meta` ------------------------------------------------------------------------------
 

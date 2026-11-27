@@ -66,6 +66,12 @@ pub enum CacheError {
 		uuid: uuid::Uuid,
 		error: FilenSdkError,
 	},
+	/// A resync could not stage its listing because the storage the cache database lives in is
+	/// full (SQLite answered `SQLITE_FULL`), so nothing it listed is applied and the resync does not
+	/// converge. The worker does not retry it on a timer, since staging the same listing needs the
+	/// same room: like [`Self::SyncRootListingRefused`], the next resync trigger tries it again,
+	/// and surfaces this error again if the storage is still full.
+	ResyncStorageFull(DB),
 }
 
 impl CacheError {
@@ -79,6 +85,16 @@ impl CacheError {
 
 	pub(crate) fn db(error: rusqlite::Error, context: String) -> Self {
 		Self::DB(DB { error, context })
+	}
+
+	/// A failed write to the resync stage: [`Self::ResyncStorageFull`] when the database's storage
+	/// is full, [`Self::DB`] otherwise.
+	pub(crate) fn stage_write(error: rusqlite::Error, context: String) -> Self {
+		if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+			Self::ResyncStorageFull(DB { error, context })
+		} else {
+			Self::db(error, context)
+		}
 	}
 
 	pub(crate) fn serialization(error: impl ToString) -> Self {
@@ -112,6 +128,7 @@ impl CacheError {
 			Self::FileCacheableConversion(_)
 			| Self::DirCacheableConversion(_)
 			| Self::DB(_)
+			| Self::ResyncStorageFull(_)
 			| Self::Serialization(_)
 			| Self::SyncRootCallbackPanic(_)
 			| Self::InvalidSyncRoot { .. } => ErrorKind::InvalidState,
@@ -137,6 +154,11 @@ impl std::fmt::Display for CacheError {
 				)
 			}
 			Self::DB(db) => write!(f, "cache database error ({}): {}", db.context, db.error),
+			Self::ResyncStorageFull(db) => write!(
+				f,
+				"the resync listing could not be staged, the cache database's storage is full ({}): {}",
+				db.context, db.error
+			),
 			Self::Serialization(msg) => write!(f, "event serialization error: {msg}"),
 			Self::SyncRootCallbackPanic(msg) => write!(f, "sync-root callback panicked: {msg}"),
 			Self::InvalidSyncRoot { uuid, message } => {
@@ -155,7 +177,7 @@ impl std::fmt::Display for CacheError {
 impl std::error::Error for CacheError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
-			Self::DB(db) => Some(&db.error),
+			Self::DB(db) | Self::ResyncStorageFull(db) => Some(&db.error),
 			Self::FileCacheableConversion(e) => Some(&e.error),
 			Self::DirCacheableConversion(e) => Some(&e.error),
 			Self::SyncRootUnavailable { error, .. }
@@ -245,5 +267,35 @@ mod tests {
 			.and_then(|source| source.downcast_ref::<FilenSdkError>())
 			.expect("the refusal is the source");
 		assert_eq!(source.kind(), ErrorKind::InsufficientMemory);
+	}
+
+	/// A stage write that found the storage full is told apart from any other failed write, and
+	/// keeps the SQLite error as its source.
+	#[test]
+	fn a_stage_write_into_full_storage_is_told_apart_from_other_failures() {
+		let full = CacheError::stage_write(
+			rusqlite::Error::SqliteFailure(
+				rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+				None,
+			),
+			"staging".to_owned(),
+		);
+		assert_eq!(
+			full.to_string(),
+			"the resync listing could not be staged, the cache database's storage is full \
+			 (staging): Error code 13: database or disk is full"
+		);
+		assert_eq!(full.registration_kind(), ErrorKind::InvalidState);
+		let source = std::error::Error::source(&full)
+			.and_then(|source| source.downcast_ref::<rusqlite::Error>())
+			.expect("the SQLite error is the source");
+		assert_eq!(
+			source.sqlite_error_code(),
+			Some(rusqlite::ErrorCode::DiskFull)
+		);
+
+		let other =
+			CacheError::stage_write(rusqlite::Error::QueryReturnedNoRows, "staging".to_owned());
+		assert!(matches!(other, CacheError::DB(_)), "{other:?}");
 	}
 }

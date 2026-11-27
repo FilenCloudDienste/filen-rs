@@ -59,10 +59,10 @@ pub(crate) const CHUNK_SIZE: usize = 50_000;
 /// listing through it, is over.
 const PAGE_CACHE_KIB: i64 = 4 * 1024;
 
-/// Where SQLite keeps TEMP tables (the resync's `diff_incoming` staging), transient indexes (the
+/// Where SQLite keeps TEMP tables (an eviction's protected roots), transient indexes (the
 /// recursive walks' de-duplication) and the spill of a large sort. In a file, so that they page
-/// through a bounded cache (SQLite's stock ~2 MB each) instead of holding a whole resync's listing
-/// in RAM, where it stayed at its high-water mark after the next `DELETE`. The read connections
+/// through a bounded cache (SQLite's stock ~2 MB each) instead of growing in RAM, where they stay at
+/// their high-water mark after the next `DELETE`. The read connections
 /// already had this, SQLite's native default; the worker's kept them in memory. The price is
 /// their file I/O: with TEMP in memory, a warm whole-subtree read of a million items took
 /// 4.0-5.2 s instead of 7.5-7.8 s, holding its de-duplication index in RAM. That read no longer
@@ -413,6 +413,8 @@ impl CacheState {
 		// A worker starting on this DB converged nothing yet: the drive may have moved on while no
 		// worker listened, and each root converges again once it is registered.
 		event::reset_converged_roots_on(&self.db)?;
+		// A resync that never committed left its stage behind: nothing reads it again.
+		self.drop_resync_stage()?;
 		Ok(())
 	}
 }

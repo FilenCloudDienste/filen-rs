@@ -668,7 +668,7 @@ impl CacheState {
 	/// retry stays scheduled for the one(s) that did not.
 	/// The resync's FINAL commit: jump the watermark to the locked snapshot id and clear (or,
 	/// for a partial resync, keep) the `needs_resync` flag — atomically, and strictly AFTER the
-	/// synthetics were applied (see `apply_synthetics_direct`). A crash before this leaves the
+	/// synthetics were applied (see `apply_planned`). A crash before this leaves the
 	/// old watermark and the durable flag/startup gap-check to force a fresh listing.
 	///
 	/// `listed` — the dir roots this resync listed and stored whole — replaces the listed-roots

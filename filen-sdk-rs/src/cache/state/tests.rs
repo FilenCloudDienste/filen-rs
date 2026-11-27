@@ -1,10 +1,13 @@
 use super::*;
+use crate::auth::http::msgpack_stream::{ListingBatch, ListingSink};
 use crate::auth::unauth::test_support::offline_client;
 use crate::cache::sql::columns::{
-	COUNT, FILES_SIZE, ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_ID, PRAGMA_CACHE_SIZE,
+	COUNT, FILES_SIZE, ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_ID, ITEMS_UUID, PRAGMA_CACHE_SIZE,
 	PRAGMA_MMAP_SIZE, PRAGMA_SYNCHRONOUS, PRAGMA_TEMP_STORE,
 };
+use crate::cache::sql::diff::StagedItem;
 use crate::cache::test_support::rewrite_behind_sqlite;
+use crate::fs::categories::collect::ListingDecrypter;
 use crate::fs::{
 	dir::meta::{DecryptedDirectoryMeta, DirectoryMeta},
 	file::meta::{DecryptedFileMeta, FileMeta},
@@ -13,6 +16,7 @@ use crate::socket::{DecryptedDriveEvent, FolderRestore, FolderSubCreated};
 use chrono::DateTime;
 use filen_types::{api::v3::dir::color::DirColor, crypto::EncryptedString, fs::ParentUuid};
 use rusqlite::functions::FunctionFlags;
+use stage::{ListingFailed, StageSink, StageWrite};
 use std::borrow::Cow;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -854,6 +858,127 @@ fn cache_file(uuid: u128, parent: Uuid, size: u64) -> CacheableFile<'static> {
 	}
 }
 
+/// One root's raw listing as the island receives it: `(root, the node to materialize, dirs, files)`.
+type RawListing = (
+	Uuid,
+	Option<RemoteDirectory>,
+	Vec<RemoteDirectory>,
+	Vec<RemoteFile>,
+);
+
+/// Stage every raw listing in a fresh stage the way the island's sinks do, converting each record
+/// as they do, and return what finalizing them takes.
+fn staged(state: &CacheState, listings: Vec<RawListing>) -> Vec<ListedRoot> {
+	state.reset_resync_stage().unwrap();
+	let sync_roots: Vec<Uuid> = state.sync_roots.keys().copied().collect();
+	listings
+		.into_iter()
+		.map(|(root, node, dirs, files)| {
+			let dirs = stage::prepare_dirs(dirs);
+			let files = stage::prepare_files(files);
+			let mut items = dirs.items;
+			items.extend(files.items);
+			write_stage(&state.db, root, true, &items, &sync_roots).unwrap();
+			let mut errors = dirs.errors;
+			errors.extend(files.errors);
+			let mut undecodable = dirs.undecodable;
+			undecodable.extend(files.undecodable);
+			ListedRoot {
+				root,
+				node,
+				listed_any: !items.is_empty(),
+				errors,
+				undecodable,
+			}
+		})
+		.collect()
+}
+
+/// Stage one root's listing of cacheables, replacing what was staged for it.
+fn stage_cacheables(
+	state: &CacheState,
+	root: Uuid,
+	dirs: &[CacheableDir<'static>],
+	files: &[CacheableFile<'static>],
+) {
+	let sync_roots: Vec<Uuid> = state.sync_roots.keys().copied().collect();
+	let items: Vec<StagedItem> = dirs
+		.iter()
+		.map(|dir| StagedItem::dir(dir).unwrap())
+		.chain(files.iter().map(|file| StagedItem::file(file).unwrap()))
+		.collect();
+	write_stage(&state.db, root, true, &items, &sync_roots).unwrap();
+}
+
+/// What the plan of `root` holds, in apply order.
+fn planned_events(state: &CacheState, root: Uuid) -> Vec<CacheEvent<'static>> {
+	PlanPass::ALL
+		.into_iter()
+		.flat_map(|pass| {
+			state
+				.read_plan_chunk(root, pass, pass.start(), usize::MAX)
+				.unwrap()
+				.events
+		})
+		.collect()
+}
+
+impl CacheState {
+	/// Apply `synthetics` as one chunk of a root's plan, outside any plan: the chunk apply alone.
+	fn apply_synthetics_direct(
+		&mut self,
+		anchor: Uuid,
+		synthetics: Vec<CacheEvent<'static>>,
+		all_roots_listed: bool,
+	) -> Result<(), Box<CacheError>> {
+		let mut anchor_owners = Vec::new();
+		self.extend_owning_roots(anchor, &mut anchor_owners);
+		self.db.execute_batch("BEGIN").unwrap();
+		let mut events = synthetics.into_iter().peekable();
+		match self.apply_synthetic_chunk(&mut events, &anchor_owners, all_roots_listed) {
+			Ok(dispatch) => {
+				self.db.execute_batch("COMMIT").unwrap();
+				self.dispatch_batch(dispatch);
+				Ok(())
+			}
+			Err(mut errors) => {
+				self.db.execute_batch("ROLLBACK").unwrap();
+				Err(Box::new(errors.swap_remove(0)))
+			}
+		}
+	}
+
+	/// Stage each root's listing in a fresh stage, then apply them.
+	fn apply_listed(
+		&mut self,
+		per_root: Vec<(
+			Uuid,
+			Vec<CacheableDir<'static>>,
+			Vec<CacheableFile<'static>>,
+		)>,
+		partial: &[Uuid],
+		file_root_heads: Vec<RemoteFile>,
+		remote_under_lock: u64,
+		mark_resync: bool,
+	) -> Result<ResyncApplied, Box<CacheError>> {
+		self.reset_resync_stage().unwrap();
+		let roots: Vec<(Uuid, bool)> = per_root
+			.iter()
+			.map(|(root, dirs, files)| {
+				stage_cacheables(self, *root, dirs, files);
+				(*root, !dirs.is_empty() || !files.is_empty())
+			})
+			.collect();
+		self.apply_resync(
+			&roots,
+			partial,
+			file_root_heads,
+			remote_under_lock,
+			mark_resync,
+		)
+	}
+}
+
 fn item_exists(state: &CacheState, uuid: Uuid) -> bool {
 	state
 		.db
@@ -911,7 +1036,7 @@ fn resync_self_heals_cache_to_listing_and_is_idempotent() {
 	let files = vec![f1_new.clone(), f_new.clone()];
 
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root, dirs.clone(), files.clone())],
 			&[],
 			Vec::new(),
@@ -942,26 +1067,14 @@ fn resync_self_heals_cache_to_listing_and_is_idempotent() {
 		"synthetics were drained"
 	);
 
-	// Idempotent convergence: a second resync over the SAME listing emits zero synthetics.
-	state.reset_diff_incoming().unwrap();
-	state.insert_dirs_into_diff_incoming(dirs.iter()).unwrap();
-	state.insert_files_into_diff_incoming(files.iter()).unwrap();
-	let dir_map: HashMap<Uuid, CacheableDir<'static>> =
-		dirs.iter().map(|d| (d.uuid, d.clone())).collect();
-	let file_map: HashMap<Uuid, CacheableFile<'static>> =
-		files.iter().map(|f| (f.uuid, f.clone())).collect();
-	let synthetics = state
-		.compute_resync_synthetics(root, &dir_map, &file_map, |_| false)
-		.unwrap();
+	// Idempotent convergence: a second resync over the SAME listing plans nothing.
+	state.reset_resync_stage().unwrap();
+	stage_cacheables(&state, root, &dirs, &files);
+	assert_eq!(state.plan_resync(root).unwrap(), 0);
+	let planned = planned_events(&state, root);
 	assert!(
-		synthetics.creates_and_moves.is_empty(),
-		"a converged listing must yield zero synthetics, got {:?}",
-		synthetics.creates_and_moves
-	);
-	assert!(
-		synthetics.deletes_and_changes.is_empty(),
-		"a converged listing must yield zero synthetics, got {:?}",
-		synthetics.deletes_and_changes
+		planned.is_empty(),
+		"a converged listing must yield zero synthetics, got {planned:?}"
 	);
 }
 
@@ -984,7 +1097,7 @@ fn resync_move_out_of_deleted_parent_preserves_subtree() {
 	// Listing: M moved to root (D_old gone); F still under M, unchanged (so F itself emits nothing).
 	let m_moved = cache_dir(2, root);
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root, vec![m_moved], vec![f.clone()])],
 			&[],
 			Vec::new(),
@@ -1237,7 +1350,7 @@ fn apply_resync_converges_each_sync_root_independently() {
 		(b.uuid, vec![], vec![fb1.clone(), fb2.clone()]),
 	];
 	state
-		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.apply_listed(per_root, &[], Vec::new(), 500, false)
 		.unwrap();
 
 	// A converged.
@@ -1340,7 +1453,7 @@ fn a_dir_moved_into_another_root_keeps_its_subtree_when_the_root_it_left_applies
 	let per_root = vec![(moved.a.uuid, vec![], vec![]), (moved.b.uuid, dirs, files)];
 	moved
 		.state
-		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.apply_listed(per_root, &[], Vec::new(), 500, false)
 		.unwrap();
 
 	moved.assert_x_whole_under(moved.b.uuid);
@@ -1354,7 +1467,7 @@ fn a_dir_moved_into_another_root_stays_cached_when_the_root_it_entered_applies_f
 	let per_root = vec![(moved.b.uuid, dirs, files), (moved.a.uuid, vec![], vec![])];
 	moved
 		.state
-		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.apply_listed(per_root, &[], Vec::new(), 500, false)
 		.unwrap();
 
 	moved.assert_x_whole_under(moved.b.uuid);
@@ -1374,7 +1487,7 @@ fn a_dir_moved_into_another_root_out_of_a_deleted_dir_keeps_its_subtree() {
 	];
 	moved
 		.state
-		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.apply_listed(per_root, &[], Vec::new(), 500, false)
 		.unwrap();
 
 	assert!(!item_exists(&moved.state, moved.x.uuid), "X is deleted");
@@ -1415,11 +1528,9 @@ fn an_empty_listing_counts_only_the_items_it_removes() {
 	state.upsert_files([&elsewhere].into_iter()).unwrap();
 
 	fn empty(state: &mut CacheState, root: Uuid) -> usize {
-		state.reset_diff_incoming().unwrap();
-		let synthetics = state
-			.compute_resync_synthetics(root, &HashMap::new(), &HashMap::new(), |_| false)
-			.unwrap();
-		removals(&[(root, synthetics)])
+		state.reset_resync_stage().unwrap();
+		stage_cacheables(state, root, &[], &[]);
+		state.plan_resync(root).unwrap()
 	}
 	assert_eq!(empty(&mut state, root.uuid), 0);
 
@@ -1444,7 +1555,7 @@ fn apply_resync_with_no_listings_advances_and_clears_without_deleting() {
 
 	// Every configured root was skipped (e.g. all unreachable) → nothing listed.
 	state
-		.apply_resync(vec![], &[], Vec::new(), 777, false)
+		.apply_listed(vec![], &[], Vec::new(), 777, false)
 		.unwrap();
 
 	assert!(
@@ -1776,12 +1887,15 @@ fn finalize_resync_drops_a_root_listed_inside_a_dropped_root() {
 
 	state
 		.finalize_resync(ResyncListing {
-			per_root_raw: vec![(
-				nested.uuid,
-				Some(listed_dir(2, trashed.uuid)),
-				vec![listed_dir(3, nested.uuid)],
-				Vec::new(),
-			)],
+			per_root_raw: staged(
+				&state,
+				vec![(
+					nested.uuid,
+					Some(listed_dir(2, trashed.uuid)),
+					vec![listed_dir(3, nested.uuid)],
+					Vec::new(),
+				)],
+			),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
 			file_transient: Vec::new(),
@@ -1822,12 +1936,15 @@ fn finalize_resync_keeps_a_root_listed_outside_the_dropped_root_it_was_cached_in
 
 	state
 		.finalize_resync(ResyncListing {
-			per_root_raw: vec![(
-				moved.uuid,
-				Some(listed_dir(2, state.root_uuid)),
-				vec![listed_dir(3, moved.uuid)],
-				Vec::new(),
-			)],
+			per_root_raw: staged(
+				&state,
+				vec![(
+					moved.uuid,
+					Some(listed_dir(2, state.root_uuid)),
+					vec![listed_dir(3, moved.uuid)],
+					Vec::new(),
+				)],
+			),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
 			file_transient: Vec::new(),
@@ -1879,12 +1996,15 @@ fn finalize_resync_retries_a_root_listed_under_a_dir_cached_inside_the_dropped_r
 
 	state
 		.finalize_resync(ResyncListing {
-			per_root_raw: vec![(
-				nested.uuid,
-				Some(listed_dir(3, mid.uuid)),
-				vec![listed_dir(4, nested.uuid)],
-				Vec::new(),
-			)],
+			per_root_raw: staged(
+				&state,
+				vec![(
+					nested.uuid,
+					Some(listed_dir(3, mid.uuid)),
+					vec![listed_dir(4, nested.uuid)],
+					Vec::new(),
+				)],
+			),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
 			file_transient: Vec::new(),
@@ -1982,7 +2102,7 @@ fn finished_reports(msg_rx: &mut tokio::sync::mpsc::Receiver<Vec<CacheMessage>>)
 }
 
 /// A's listing, with one child dir (uuid 3).
-fn root_a_listing(state: &CacheState, a: Uuid) -> RootListing {
+fn root_a_listing(state: &CacheState, a: Uuid) -> RawListing {
 	(
 		a,
 		Some(listed_dir(1, state.root_uuid)),
@@ -2007,7 +2127,7 @@ fn a_root_refused_for_memory_arms_no_retry_while_the_other_root_applies() {
 	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
 	state.msg_sender = msg_tx;
 	let listing = ResyncListing {
-		per_root_raw: vec![root_a_listing(&state, a)],
+		per_root_raw: staged(&state, vec![root_a_listing(&state, a)]),
 		file_root_heads: Vec::new(),
 		deleted_file_roots: Vec::new(),
 		file_transient: Vec::new(),
@@ -2057,12 +2177,15 @@ fn a_root_refused_for_memory_arms_no_retry_while_the_other_root_applies() {
 fn a_root_that_fails_to_materialize_beside_a_refused_root_keeps_the_retry_timer() {
 	let (mut state, a, b) = two_roots_one_listed();
 	let listing = ResyncListing {
-		per_root_raw: vec![(
-			a,
-			Some(undecodable_dir(1, state.root_uuid)),
-			vec![listed_dir(3, a)],
-			Vec::new(),
-		)],
+		per_root_raw: staged(
+			&state,
+			vec![(
+				a,
+				Some(undecodable_dir(1, state.root_uuid)),
+				vec![listed_dir(3, a)],
+				Vec::new(),
+			)],
+		),
 		file_root_heads: Vec::new(),
 		deleted_file_roots: Vec::new(),
 		file_transient: Vec::new(),
@@ -2134,7 +2257,7 @@ fn a_transient_listing_failure_still_arms_the_retry_timer() {
 		memory_refused,
 	} = skips;
 	let listing = ResyncListing {
-		per_root_raw: vec![root_a_listing(&state, a)],
+		per_root_raw: staged(&state, vec![root_a_listing(&state, a)]),
 		file_root_heads: Vec::new(),
 		deleted_file_roots: Vec::new(),
 		file_transient: Vec::new(),
@@ -2295,7 +2418,7 @@ fn apply_resync_dispatches_synthetics_through_both_owner_paths() {
 	state.upsert_files(once(&stale)).unwrap();
 	let new_dir = cache_dir(2, root);
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root, vec![new_dir.clone()], vec![])],
 			&[],
 			Vec::new(),
@@ -3351,6 +3474,25 @@ async fn a_root_whose_check_cannot_reach_the_server_is_unavailable_with_the_tran
 		.and_then(|source| source.downcast_ref::<crate::Error>())
 		.expect("the transport's error is the source");
 	assert_eq!(source.kind(), ErrorKind::Reqwest);
+}
+
+/// A resync that ends before its commit drops the stage it set up, rather than leaving it to the
+/// next resync's reset, which would only empty it.
+#[tokio::test(start_paused = true)]
+async fn a_resync_that_ends_before_its_commit_drops_its_stage() {
+	let (mut state, _producer) = CacheState::new_in_memory_with_producer();
+	state.set_test_resync_client(Arc::new(offline_client()));
+
+	state.run_resync().await.unwrap();
+
+	assert!(
+		state.needs_resync().unwrap(),
+		"the attempt did not converge"
+	);
+	assert!(
+		state.db.prepare("SELECT 1 FROM resync_stage").is_err(),
+		"the stage is dropped"
+	);
 }
 
 /// A resync whose drive lock gets no answer records the lock's own transport failure, which every
@@ -4730,7 +4872,7 @@ fn list_root(
 ) {
 	state.upsert_dirs(once(root)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, Vec::new(), files)],
 			&[],
 			Vec::new(),
@@ -4825,7 +4967,7 @@ fn a_root_whose_listing_held_an_undecodable_record_converges_all_the_same() {
 	state.upsert_dirs(once(&root)).unwrap();
 
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, Vec::new(), vec![cache_file(2, root.uuid, 100)])],
 			&[root.uuid],
 			Vec::new(),
@@ -4881,7 +5023,7 @@ fn a_root_registered_under_a_converged_root_converges_with_it() {
 	state.set_test_sync_roots(only_root(outer.uuid));
 	state.upsert_dirs(once(&outer)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(outer.uuid, vec![inner.clone()], Vec::new())],
 			&[],
 			Vec::new(),
@@ -4911,7 +5053,7 @@ fn removing_a_roots_last_registration_takes_it_out_of_the_converged_roots() {
 	state.set_test_sync_roots(roots);
 	state.upsert_dirs([&kept, &removed].into_iter()).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![
 				(kept.uuid, Vec::new(), Vec::new()),
 				(removed.uuid, Vec::new(), Vec::new()),
@@ -4998,7 +5140,7 @@ fn a_dir_moved_within_a_converged_root_keeps_it_converged() {
 	state.set_test_sync_roots(only_root(root.uuid));
 	state.upsert_dirs(once(&root)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, vec![from, to.clone(), moved.clone()], Vec::new())],
 			&[],
 			Vec::new(),
@@ -5135,7 +5277,7 @@ fn a_resync_before_the_relist_is_due_leaves_a_short_root_unconverged() {
 		]
 	};
 	state
-		.apply_resync(listing(), &[], Vec::new(), 100, false)
+		.apply_listed(listing(), &[], Vec::new(), 100, false)
 		.unwrap();
 	drain_socket_event(
 		&mut state,
@@ -5144,7 +5286,7 @@ fn a_resync_before_the_relist_is_due_leaves_a_short_root_unconverged() {
 	);
 
 	state
-		.apply_resync(listing(), &[], Vec::new(), 101, false)
+		.apply_listed(listing(), &[], Vec::new(), 101, false)
 		.unwrap();
 
 	assert_eq!(state.converged_generation(root.uuid), None);
@@ -5211,7 +5353,7 @@ fn adding_a_root_the_cache_never_listed_relists_it() {
 	let child = cache_file(2, root.uuid, 100);
 	state.set_test_sync_roots(only_root(account));
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(account, vec![root.clone()], vec![child])],
 			&[],
 			Vec::new(),
@@ -5355,7 +5497,7 @@ fn a_dir_restored_under_a_listed_root_makes_its_next_add_relist() {
 	state.set_test_sync_roots(only_root(root.uuid));
 	state.upsert_dirs(once(&root)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, vec![sub.clone()], vec![child.clone()])],
 			&[],
 			Vec::new(),
@@ -5392,7 +5534,7 @@ fn a_dir_created_under_a_listed_root_keeps_its_listing() {
 	state.set_test_sync_roots(only_root(root.uuid));
 	state.upsert_dirs(once(&root)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, vec![sub.clone()], Vec::new())],
 			&[],
 			Vec::new(),
@@ -5620,7 +5762,7 @@ fn a_dir_moved_within_a_listed_root_keeps_its_listing() {
 	state.set_test_sync_roots(only_root(root.uuid));
 	state.upsert_dirs(once(&root)).unwrap();
 	state
-		.apply_resync(
+		.apply_listed(
 			vec![(root.uuid, vec![from, to.clone(), moved.clone()], Vec::new())],
 			&[],
 			Vec::new(),
@@ -5838,7 +5980,7 @@ fn finalize_listings(
 	state.set_test_sync_roots(registered);
 	state
 		.finalize_resync(ResyncListing {
-			per_root_raw,
+			per_root_raw: staged(state, per_root_raw),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
 			file_transient: Vec::new(),
@@ -6051,19 +6193,22 @@ fn a_dir_moved_from_a_partly_stored_whole_drive_root_into_a_nested_root_makes_it
 	state.set_test_sync_roots(registered);
 	state
 		.finalize_resync(ResyncListing {
-			per_root_raw: vec![
-				(
-					account,
-					None,
-					vec![
-						listed_dir(1, account),
-						listed_dir(2, account),
-						undecodable_dir(3, moved.uuid),
-					],
-					Vec::new(),
-				),
-				(sub.uuid, None, Vec::new(), Vec::new()),
-			],
+			per_root_raw: staged(
+				&state,
+				vec![
+					(
+						account,
+						None,
+						vec![
+							listed_dir(1, account),
+							listed_dir(2, account),
+							undecodable_dir(3, moved.uuid),
+						],
+						Vec::new(),
+					),
+					(sub.uuid, None, Vec::new(), Vec::new()),
+				],
+			),
 			file_root_heads: Vec::new(),
 			deleted_file_roots: Vec::new(),
 			file_transient: Vec::new(),
@@ -6309,4 +6454,612 @@ fn a_ping_root_deleted_server_side_closes_its_receiver() {
 		.unwrap();
 
 	assert_eq!(pings.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// The stage's row count for `root`.
+fn staged_count(state: &CacheState, root: Uuid) -> i64 {
+	state
+		.db
+		.query_row(
+			"SELECT COUNT(*) AS count FROM resync_stage WHERE anchor = ?1",
+			[root],
+			|row| row.get(COUNT),
+		)
+		.unwrap()
+}
+
+/// The uuids staged for `root`, in uuid order.
+fn staged_uuids(state: &CacheState, root: Uuid) -> Vec<Uuid> {
+	let mut stmt = state
+		.db
+		.prepare("SELECT uuid FROM resync_stage WHERE anchor = ?1 ORDER BY uuid")
+		.unwrap();
+	stmt.query_map([root], |row| row.get(ITEMS_UUID))
+		.unwrap()
+		.collect::<Result<_, _>>()
+		.unwrap()
+}
+
+/// A resync's error messages, as the status channel carries them.
+fn surfaced(msg_rx: &mut tokio::sync::mpsc::Receiver<Vec<CacheMessage>>) -> Vec<CacheError> {
+	let mut errors = Vec::new();
+	while let Ok(messages) = msg_rx.try_recv() {
+		for message in messages {
+			if let CacheMessage::Error(batch) = message {
+				errors.extend(batch);
+			}
+		}
+	}
+	errors
+}
+
+/// Two roots whose listings overlap converge together: the account root's deletes, planned before
+/// either applies, do not remove what the nested root's apply or its own creates put in, and the
+/// stage is gone once the resync committed.
+#[test]
+fn overlapping_roots_apply_their_creates_before_any_delete_removes_them() {
+	let mut state = CacheState::new_in_memory();
+	let account = state.root_uuid;
+	let sub = cache_dir(1, account);
+	let gone = cache_file(2, account, 100);
+	let created = cache_file(3, sub.uuid, 100);
+	state.upsert_dirs(once(&sub)).unwrap();
+	state.upsert_files(once(&gone)).unwrap();
+	let mut registered: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+	registered.insert(account, Box::new(|_| {}));
+	registered.insert(sub.uuid, Box::new(|_| {}));
+	state.set_test_sync_roots(registered);
+
+	let applied = state
+		.apply_listed(
+			vec![
+				(account, vec![sub.clone()], vec![created.clone()]),
+				(sub.uuid, Vec::new(), vec![created.clone()]),
+			],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+
+	assert_eq!(applied, ResyncApplied::Whole);
+	assert!(item_exists(&state, created.uuid), "the created file stays");
+	assert!(item_exists(&state, sub.uuid));
+	assert!(
+		!item_exists(&state, gone.uuid),
+		"the vanished file is removed"
+	);
+	assert!(!state.needs_resync().unwrap());
+	assert!(
+		state.db.prepare("SELECT 1 FROM resync_stage").is_err(),
+		"the stage is dropped once the resync committed"
+	);
+}
+
+/// A root whose plan needs a record its listing was staged without (the cache changed under the
+/// item between staging and the diff) is not applied: its error is surfaced, `needs_resync` stays
+/// set, and the other root still converges.
+#[test]
+fn a_root_whose_cache_changed_under_its_staged_listing_is_left_to_the_next_resync() {
+	let mut state = CacheState::new_in_memory();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	let account = state.root_uuid;
+	let a = cache_dir(1, account);
+	let b = cache_dir(2, account);
+	let under_a = cache_file(3, a.uuid, 100);
+	let new_under_b = cache_file(4, b.uuid, 100);
+	state.upsert_dirs([&a, &b].into_iter()).unwrap();
+	state.upsert_files(once(&under_a)).unwrap();
+	let mut registered: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+	registered.insert(a.uuid, Box::new(|_| {}));
+	registered.insert(b.uuid, Box::new(|_| {}));
+	state.set_test_sync_roots(registered);
+	state.reset_resync_stage().unwrap();
+	stage_cacheables(&state, a.uuid, &[], std::slice::from_ref(&under_a));
+	stage_cacheables(&state, b.uuid, &[], std::slice::from_ref(&new_under_b));
+	// Staged without its record, as it matched the cache; then the cache loses it.
+	state.delete_items(once(under_a.uuid)).unwrap();
+
+	let applied = state
+		.apply_resync(
+			&[(a.uuid, true), (b.uuid, true)],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+
+	assert_eq!(applied, ResyncApplied::SkippedRoots);
+	assert!(!item_exists(&state, under_a.uuid), "A is not applied");
+	assert!(item_exists(&state, new_under_b.uuid), "B converges");
+	assert_eq!(state.watermark().unwrap(), Some(100));
+	assert!(
+		state.needs_resync().unwrap(),
+		"A is left to the next resync"
+	);
+	let errors = surfaced(&mut msg_rx);
+	assert!(
+		matches!(&errors[..], [CacheError::DB(_)]),
+		"the skip is surfaced, got {errors:?}"
+	);
+}
+
+/// A nested root the server reported gone is deleted with its subtree between staging and the diff.
+/// The account root listed what was under it unchanged, so it staged those items without their
+/// records: its diff now plans them as creates, so it is left to the next resync with the retry
+/// timer, instead of creating them without records or skipping them silently. The gone root's own
+/// node kept its record, as every sync root does.
+#[test]
+fn finalize_resync_leaves_a_root_whose_listing_lost_records_to_a_dropped_root() {
+	let mut state = CacheState::new_in_memory();
+	let account = state.root_uuid;
+	let gone_root = cache_dir(1, account);
+	let inner = cache_dir(2, gone_root.uuid);
+	state.upsert_dirs([&gone_root, &inner].into_iter()).unwrap();
+	let mut registered: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+	registered.insert(account, Box::new(|_| {}));
+	registered.insert(gone_root.uuid, Box::new(|_| {}));
+	state.set_test_sync_roots(registered);
+
+	let finalized = state.finalize_resync(ResyncListing {
+		per_root_raw: staged(
+			&state,
+			vec![(
+				account,
+				None,
+				vec![listed_dir(1, account), listed_dir(2, gone_root.uuid)],
+				Vec::new(),
+			)],
+		),
+		file_root_heads: Vec::new(),
+		deleted_file_roots: Vec::new(),
+		file_transient: Vec::new(),
+		deleted_roots: vec![gone_root.uuid],
+		any_transient: false,
+		memory_refused: Vec::new(),
+		remote_under_lock: 100,
+	});
+
+	assert_eq!(finalized.as_ref().ok(), Some(&ResyncRetry::Timer));
+	assert!(state.needs_resync().unwrap());
+	assert!(
+		!item_exists(&state, inner.uuid),
+		"nothing is created without its record"
+	);
+}
+
+/// What a fixture listing's decrypter turns a dir number into: a dir under `parent` that decodes,
+/// unless its number is at least [`UNDECODABLE`].
+struct FixtureDecrypter {
+	parent: Uuid,
+}
+
+const UNDECODABLE: u128 = 1000;
+
+impl ListingDecrypter for FixtureDecrypter {
+	type Dir = u128;
+	type File = u128;
+	type DecryptedDir = RemoteDirectory;
+	type DecryptedFile = RemoteFile;
+
+	fn decrypt_dirs(&self, dirs: Vec<u128>) -> Vec<RemoteDirectory> {
+		dirs.into_iter()
+			.map(|n| {
+				if n >= UNDECODABLE {
+					undecodable_dir(n, self.parent)
+				} else {
+					listed_dir(n, self.parent)
+				}
+			})
+			.collect()
+	}
+
+	fn decrypt_files(&self, files: Vec<u128>) -> Vec<RemoteFile> {
+		files
+			.into_iter()
+			.map(|n| undecodable_file(n, self.parent))
+			.collect()
+	}
+}
+
+/// Run `fut` while serving its sink's stage writes on `state`'s connection, as the resync's select
+/// loop does.
+async fn serving_stage<F: Future>(
+	state: &CacheState,
+	requests: &mut tokio::sync::mpsc::Receiver<StageWrite>,
+	fut: F,
+) -> F::Output {
+	let mut fut = std::pin::pin!(fut);
+	loop {
+		tokio::select! {
+			biased;
+			out = &mut fut => return out,
+			Some(write) = requests.recv() => serve_stage_write(write, &state.db, &[]),
+		}
+	}
+}
+
+fn fixture_sink(
+	root: Uuid,
+	writes: &tokio::sync::mpsc::Sender<StageWrite>,
+) -> StageSink<'_, FixtureDecrypter> {
+	StageSink::new(root, FixtureDecrypter { parent: root }, writes)
+}
+
+/// A listing reset and retried stages what one clean pass does, and a retry that lists nothing on
+/// its last attempt leaves nothing staged.
+#[tokio::test]
+async fn a_retried_listing_stages_what_one_clean_pass_does() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let retried = Uuid::from_u128(0xA);
+	let clean = Uuid::from_u128(0xB);
+	let emptied = Uuid::from_u128(0xC);
+	serving_stage(&state, &mut requests, async {
+		let sink = fixture_sink(retried, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![1, 2])).await.unwrap();
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![2])).await.unwrap();
+		sink.on_batch(ListingBatch::Dirs(vec![3])).await.unwrap();
+		sink.finish(Ok(())).await.ok().unwrap();
+
+		let sink = fixture_sink(clean, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![2, 3])).await.unwrap();
+		sink.finish(Ok(())).await.ok().unwrap();
+
+		let sink = fixture_sink(emptied, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![4])).await.unwrap();
+		sink.reset();
+		let staged = sink.finish(Ok(())).await.ok().unwrap();
+		assert!(!staged.listed_any);
+	})
+	.await;
+
+	assert_eq!(
+		staged_uuids(&state, retried),
+		[Uuid::from_u128(2), Uuid::from_u128(3)]
+	);
+	assert_eq!(staged_uuids(&state, retried), staged_uuids(&state, clean));
+	assert_eq!(staged_count(&state, emptied), 0);
+}
+
+/// A record that does not decode in the third batch is recorded with the listing, and the rest of
+/// the listing is staged.
+#[tokio::test]
+async fn an_undecodable_item_in_the_third_batch_is_recorded() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let root = Uuid::from_u128(0xA);
+	let staged = serving_stage(&state, &mut requests, async {
+		let sink = fixture_sink(root, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![1])).await.unwrap();
+		sink.on_batch(ListingBatch::Dirs(vec![2])).await.unwrap();
+		sink.on_batch(ListingBatch::Dirs(vec![UNDECODABLE + 3]))
+			.await
+			.unwrap();
+		sink.finish(Ok(())).await.ok().unwrap()
+	})
+	.await;
+
+	assert!(staged.listed_any);
+	assert!(
+		matches!(&staged.errors[..], [CacheError::DirCacheableConversion(_)]),
+		"{:?}",
+		staged.errors
+	);
+	assert_eq!(
+		staged.undecodable,
+		[UndecodableItem {
+			uuid: Uuid::from_u128(UNDECODABLE + 3),
+			parent: root,
+			stable_uuid: None,
+		}]
+	);
+	assert_eq!(staged_count(&state, root), 2);
+}
+
+/// A root whose listing fails partway leaves no rows behind, and another root stages its own.
+#[tokio::test]
+async fn a_root_that_fails_mid_listing_leaves_no_rows_beside_one_that_lists() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let failed = Uuid::from_u128(0xA);
+	let listed = Uuid::from_u128(0xB);
+	serving_stage(&state, &mut requests, async {
+		let sink = fixture_sink(failed, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![1, 2])).await.unwrap();
+		let failure = sink
+			.finish(Err(crate::Error::custom(ErrorKind::Response, "cut")))
+			.await;
+		assert!(
+			matches!(failure, Err(ListingFailed::Request(e)) if e.kind() == ErrorKind::Response)
+		);
+
+		let sink = fixture_sink(listed, &writes);
+		sink.reset();
+		sink.on_batch(ListingBatch::Dirs(vec![3])).await.unwrap();
+		sink.finish(Ok(())).await.ok().unwrap();
+	})
+	.await;
+
+	assert_eq!(staged_count(&state, failed), 0);
+	assert_eq!(staged_uuids(&state, listed), [Uuid::from_u128(3)]);
+}
+
+/// Between two batches the worker's connection holds no open transaction: a read task served there
+/// sees what the cache held before the resync, and the first batch already committed.
+#[tokio::test]
+async fn a_read_between_batches_sees_the_cache_outside_any_transaction() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	let items_before = item_count(&state);
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let root = Uuid::from_u128(0xA);
+	let sink = fixture_sink(root, &writes);
+	sink.reset();
+	serving_stage(&state, &mut requests, async {
+		sink.on_batch(ListingBatch::Dirs(vec![1, 2])).await.unwrap();
+	})
+	.await;
+	assert!(state.db.is_autocommit(), "no transaction is open");
+	assert_eq!(item_count(&state), items_before);
+	assert_eq!(staged_count(&state, root), 2);
+	serving_stage(&state, &mut requests, async {
+		sink.on_batch(ListingBatch::Dirs(vec![3])).await.unwrap();
+		sink.finish(Ok(())).await.ok().unwrap();
+	})
+	.await;
+	assert_eq!(staged_count(&state, root), 3);
+}
+
+/// A batch the worker fails to stage stops the listing (a request the sink stops is not retried),
+/// and the listing fails with the stage's error, not the request's.
+#[tokio::test]
+async fn a_failed_stage_write_stops_the_listing_with_its_error() {
+	let state = CacheState::new_in_memory();
+	// No stage to write to.
+	state.drop_resync_stage().unwrap();
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let root = Uuid::from_u128(0xA);
+	let failure = serving_stage(&state, &mut requests, async {
+		let sink = fixture_sink(root, &writes);
+		sink.reset();
+		assert!(sink.on_batch(ListingBatch::Dirs(vec![1])).await.is_err());
+		sink.finish(Err(crate::Error::custom(
+			ErrorKind::Internal,
+			"the listing's sink stopped it",
+		)))
+		.await
+	})
+	.await;
+	assert!(matches!(failure, Err(ListingFailed::Stage(e)) if matches!(*e, CacheError::DB(_))));
+}
+
+/// Cap `state`'s database at the pages it holds now, so that a write needing one more page fails
+/// the way a full disk fails it: with `SQLITE_FULL`.
+fn fill_storage(state: &CacheState) {
+	state
+		.db
+		.execute_batch("PRAGMA max_page_count = 1;")
+		.unwrap();
+}
+
+/// Stage a listing of `root` large enough to need new pages, and return how it failed.
+async fn stage_a_listing_that_needs_room(state: &CacheState, root: Uuid) -> Box<CacheError> {
+	let (writes, mut requests) = tokio::sync::mpsc::channel(1);
+	let failure = serving_stage(state, &mut requests, async {
+		let sink = fixture_sink(root, &writes);
+		sink.reset();
+		assert!(
+			sink.on_batch(ListingBatch::Dirs((1..=200).collect()))
+				.await
+				.is_err()
+		);
+		sink.finish(Err(crate::Error::custom(
+			ErrorKind::Internal,
+			"the listing's sink stopped it",
+		)))
+		.await
+	})
+	.await;
+	match failure {
+		Err(ListingFailed::Stage(e)) => e,
+		Err(ListingFailed::Request(e)) => panic!("expected a stage failure, got {e}"),
+		Ok(_) => panic!("expected a stage failure, the listing was staged"),
+	}
+}
+
+/// A batch the worker cannot stage because the database's storage is full fails the listing with
+/// the storage-full error, and leaves none of its rows behind.
+#[tokio::test]
+async fn a_stage_write_into_full_storage_fails_with_the_storage_full_error() {
+	let state = CacheState::new_in_memory();
+	state.reset_resync_stage().unwrap();
+	fill_storage(&state);
+	let root = Uuid::from_u128(0xA);
+
+	let failure = stage_a_listing_that_needs_room(&state, root).await;
+
+	let CacheError::ResyncStorageFull(db) = *failure else {
+		panic!("expected ResyncStorageFull, got {failure:?}");
+	};
+	assert_eq!(
+		db.error.sqlite_error_code(),
+		Some(rusqlite::ErrorCode::DiskFull)
+	);
+	assert_eq!(
+		db.context,
+		format!("staging the listing of sync root {root}")
+	);
+	assert_eq!(staged_count(&state, root), 0);
+}
+
+/// A resync whose stage write found the storage full reports the storage-full error, arms no retry
+/// timer and drops one that was armed, and leaves `needs_resync` set, which the next resync
+/// trigger (an event drain among them) acts on. Its stage is dropped, so the next attempt starts
+/// from a clean one.
+#[tokio::test]
+async fn a_resync_that_finds_the_storage_full_arms_no_retry_and_waits_for_the_next_trigger() {
+	let (mut state, a, _) = two_roots_one_listed();
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	state.arm_resync_retry();
+	state.reset_resync_stage().unwrap();
+	fill_storage(&state);
+	let failure = stage_a_listing_that_needs_room(&state, a).await;
+
+	let reported = state.abort_resync_stage_failed(failure);
+
+	let Err(reported) = reported else {
+		panic!("expected the stage failure to be reported");
+	};
+	assert!(
+		matches!(*reported, CacheError::ResyncStorageFull(_)),
+		"{reported:?}"
+	);
+	assert_eq!(state.resync_retry, None, "no retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
+	assert_eq!(
+		finished_reports(&mut msg_rx),
+		[false],
+		"the resync reports itself unconverged"
+	);
+	let stage_exists: bool = state
+		.db
+		.query_row(
+			"SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'resync_stage') AS item_exists",
+			[],
+			|row| row.get(ITEM_EXISTS),
+		)
+		.unwrap();
+	assert!(!stage_exists, "the stage is dropped");
+}
+
+/// A stage write that fails any other way than for room keeps the retry timer.
+#[tokio::test]
+async fn a_resync_whose_stage_write_fails_otherwise_arms_the_retry_timer() {
+	let (mut state, a, _) = two_roots_one_listed();
+	// No stage to write to.
+	state.drop_resync_stage().unwrap();
+	let failure = stage_a_listing_that_needs_room(&state, a).await;
+	assert!(matches!(*failure, CacheError::DB(_)), "{failure:?}");
+
+	let reported = state.abort_resync_stage_failed(failure);
+
+	assert!(
+		matches!(reported, Err(e) if matches!(*e, CacheError::DB(_))),
+		"the stage failure is reported"
+	);
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
+}
+
+/// A resync that finds the storage full while it stages, and that therefore could not flag
+/// `needs_resync` either, keeps the retry timer: with the flag clear, as when the gap-check started
+/// the resync, the next trigger would not run it again.
+#[tokio::test]
+async fn a_resync_that_finds_the_storage_full_and_cannot_flag_itself_arms_the_retry_timer() {
+	let (mut state, a, _) = two_roots_one_listed();
+	state.reset_resync_stage().unwrap();
+	state
+		.db
+		.execute_batch(
+			"CREATE TRIGGER no_meta_insert BEFORE INSERT ON cache_meta BEGIN SELECT RAISE(FAIL, 'full'); END;
+			 CREATE TRIGGER no_meta_update BEFORE UPDATE ON cache_meta BEGIN SELECT RAISE(FAIL, 'full'); END;",
+		)
+		.unwrap();
+	fill_storage(&state);
+	let failure = stage_a_listing_that_needs_room(&state, a).await;
+	assert!(
+		matches!(*failure, CacheError::ResyncStorageFull(_)),
+		"{failure:?}"
+	);
+
+	let reported = state.abort_resync_stage_failed(failure);
+
+	assert!(
+		matches!(reported, Err(e) if matches!(*e, CacheError::ResyncStorageFull(_))),
+		"the stage failure is reported"
+	);
+	assert!(!state.needs_resync().unwrap(), "the flag could not be set");
+	assert!(state.resync_retry.is_some(), "the retry timer is armed");
+}
+
+/// How many resync attempts started, by the `Started` reports sent so far.
+fn started_reports(msg_rx: &mut tokio::sync::mpsc::Receiver<Vec<CacheMessage>>) -> usize {
+	let mut started = 0;
+	while let Ok(messages) = msg_rx.try_recv() {
+		started += messages
+			.iter()
+			.filter(|message| {
+				matches!(
+					message,
+					CacheMessage::ResyncProgress(ResyncProgress::Started { .. })
+				)
+			})
+			.count();
+	}
+	started
+}
+
+/// A resync stopped by full storage is run again by the next trigger, and only then: the resync
+/// arms no timer, and the next drain's check of `needs_resync` starts the next attempt, which,
+/// once there is room, gets past the stage to the drive lock.
+#[tokio::test(start_paused = true)]
+async fn a_resync_stopped_by_full_storage_runs_again_at_the_next_trigger() {
+	let (mut state, _producer) = CacheState::new_in_memory_with_producer();
+	state.set_test_resync_client(Arc::new(offline_client()));
+	let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(8);
+	state.msg_sender = msg_tx;
+	assert!(
+		!state.sync_roots.is_empty(),
+		"a dir root stages its listing"
+	);
+	fill_storage(&state);
+
+	let failure = state.run_resync().await;
+
+	assert!(
+		matches!(&failure, Err(e) if matches!(**e, CacheError::ResyncStorageFull(_))),
+		"{failure:?}"
+	);
+	assert_eq!(state.resync_retry, None, "no retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync is set");
+	assert_eq!(started_reports(&mut msg_rx), 1);
+
+	state.maybe_run_resync().await;
+
+	assert_eq!(started_reports(&mut msg_rx), 1, "the next trigger retried");
+	assert_eq!(state.resync_retry, None, "still full: no retry timer");
+
+	state
+		.db
+		.execute_batch("PRAGMA max_page_count = 1073741823;")
+		.unwrap();
+	state.maybe_run_resync().await;
+
+	assert_eq!(started_reports(&mut msg_rx), 1, "the next trigger retried");
+	let failure = state
+		.reach
+		.unreachable()
+		.expect("the attempt went on to the drive lock");
+	assert!(
+		crate::auth::unauth::test_support::is_lock_request_failure(&failure),
+		"the lock's own failure: {failure}"
+	);
+	assert!(
+		state.resync_retry.is_some(),
+		"the lock failure arms the timer"
+	);
 }

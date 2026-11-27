@@ -106,9 +106,7 @@ pub(crate) async fn list_recursive_parent_uuid(
 	parent_uuid: Uuid,
 	progress: Option<&ProgressCallback<'_>>,
 ) -> Result<(Vec<RemoteDirectory>, Vec<RemoteFile>), Error> {
-	let sink = CollectingSink::new(NormalDecrypter {
-		crypter: client.crypter(),
-	});
+	let sink = CollectingSink::new(decrypter(client));
 	let listed = list_recursive_into(client, parent_uuid, &sink, progress).await;
 	sink.into_listing(listed)
 }
@@ -134,6 +132,21 @@ where
 		progress,
 	)
 	.await
+}
+
+/// The decrypter for the batches [`list_recursive_into`] hands its sink: the owner surface's, with
+/// the account's keys.
+pub(crate) fn decrypter(
+	client: &Client,
+) -> impl ListingDecrypter<
+	Dir = download::Directory<'static>,
+	File = download::File<'static>,
+	DecryptedDir = RemoteDirectory,
+	DecryptedFile = RemoteFile,
+> {
+	NormalDecrypter {
+		crypter: client.crypter(),
+	}
 }
 
 /// Decrypts the owner surface's listed items with the account's keys.

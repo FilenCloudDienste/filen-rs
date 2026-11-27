@@ -13,9 +13,7 @@ use crate::{
 	ErrorKind,
 	auth::Client,
 	fs::{
-		cache::CacheableConversionError,
-		categories::{DirType, Normal},
-		dir::cache::CacheableDir,
+		HasUUID, cache::CacheableConversionError, categories::normal, dir::cache::CacheableDir,
 		file::cache::CacheableFile,
 	},
 	io::{RemoteDirectory, RemoteFile},
@@ -48,9 +46,10 @@ use crate::cache::{
 	sql::{
 		PersistedEvent, UndecodableItem,
 		columns::{FILES_STABLE_UUID, ITEMS_PARENT},
-		diff::ResyncSynthetics,
+		diff::{PlanPass, unstaged_upsert_error, write_stage},
 	},
 };
+use stage::{ListingFailed, StageSink, StageWrite};
 // Only the in-memory test constructors open an in-memory database.
 #[cfg(test)]
 use crate::cache::open_sqlite_in_memory;
@@ -162,14 +161,19 @@ pub(crate) struct ResyncDeps {
 	pub(crate) client: Arc<Client>,
 }
 
-/// One sync root's lock-held listing: `(root uuid, the node to materialize as the diff anchor —
-/// `None` for the account root, listed dirs, listed files)`.
-type RootListing = (
-	Uuid,
-	Option<RemoteDirectory>,
-	Vec<RemoteDirectory>,
-	Vec<RemoteFile>,
-);
+/// One sync root's lock-held listing, staged in `resync_stage` under the root's uuid (see
+/// `sql/diff`): what the listing left beside the staged rows.
+struct ListedRoot {
+	root: Uuid,
+	/// The node to materialize as the diff anchor; `None` for the account root.
+	node: Option<RemoteDirectory>,
+	/// Whether the listing staged any item.
+	listed_any: bool,
+	/// The listed records that could not be made cacheable, in listing order.
+	errors: Vec<CacheError>,
+	/// Those of them whose metadata did not decode, kept on record (see [`UndecodableItem`]).
+	undecodable: Vec<UndecodableItem>,
+}
 
 /// The whole lock-held resync listing handed from [`run_resync`](CacheState::run_resync)'s network
 /// "island" to [`finalize_resync`](CacheState::finalize_resync). Named rather than a 4-tuple so the
@@ -177,7 +181,7 @@ type RootListing = (
 /// `#[allow(clippy::type_complexity)]`s the tuple needed are gone).
 struct ResyncListing {
 	/// Per-root listings to apply.
-	per_root_raw: Vec<RootListing>,
+	per_root_raw: Vec<ListedRoot>,
 	/// The freshly-fetched head of each tracked FILE root (one `get_file_by_stable_uuid` each).
 	/// A lineage that failed to fetch is simply absent — see the fetch loop for why that never
 	/// blocks convergence.
@@ -239,6 +243,15 @@ enum ResyncRetry {
 	/// retry to the next resync trigger, the next event drain included (see
 	/// [`RootSkips::memory_refused`]).
 	NextTrigger,
+}
+
+/// Whether a resync's apply took every root it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResyncApplied {
+	Whole,
+	/// At least one root was left to the next resync: the cache changed under its staged listing
+	/// before the diff (see [`CacheState::apply_resync`]). It needs the retry timer.
+	SkippedRoots,
 }
 
 /// The outcome of one pass of per-lineage head fetches: the heads that resolved, and the lineages
@@ -599,21 +612,6 @@ fn touches_items(event: &CacheEvent<'_>) -> bool {
 /// when its last registration is removed.
 pub(crate) type RootRegistrations = Vec<(u64, RootListener)>;
 
-/// The cached items a resync's diff removes, across every listed root.
-fn removals(per_root: &[(Uuid, ResyncSynthetics)]) -> usize {
-	per_root
-		.iter()
-		.flat_map(|(_, synthetics)| &synthetics.deletes_and_changes)
-		.filter(|event| {
-			matches!(
-				event.event,
-				CacheEventType::File(FileEvent::Removed(_))
-					| CacheEventType::Dir(DirEvent::Removed(_))
-			)
-		})
-		.count()
-}
-
 /// Default whole-account sync: the root uuid gates all membership and its no-op callback lets tests
 /// exercise the drain/apply/resync machinery without subscribing to notifications. Also compiled
 /// under `bench-internals` (used by `new_on_path`).
@@ -802,6 +800,23 @@ fn handle_read_task(
 		// polling a closed receiver in select would spin hot.
 		None => *read_tasks = None,
 	}
+}
+
+/// Stage one batch of a resync listing on the worker's connection and answer its sink (see
+/// [`stage`]). A FREE fn over the connection, like [`handle_read_task`], so the select arm that
+/// serves it borrows only the connection while the listing island holds its own borrows.
+fn serve_stage_write(write: StageWrite, db: &rusqlite::Connection, sync_roots: &[Uuid]) {
+	let StageWrite {
+		anchor,
+		replace,
+		items,
+		ack,
+	} = write;
+	let staged = write_stage(db, anchor, replace, &items, sync_roots).map_err(|e| {
+		CacheError::stage_write(e, format!("staging the listing of sync root {anchor}"))
+	});
+	// The sink stopped waiting only if the listing was dropped, which no longer needs the answer.
+	let _ = ack.send(staged);
 }
 
 /// The socket listener a worker hands back to its spawner to register: it routes every socket
@@ -1278,7 +1293,7 @@ impl CacheState {
 			let event_for_dispatch = Arc::new(pe.event.clone());
 			let apply_result = match pe.id {
 				// id = None: a synthetic diff event. Resyncs now apply synthetics directly
-				// (apply_synthetics_direct) — this arm only consumes LEGACY rows persisted by a
+				// (apply_planned) — this arm only consumes LEGACY rows persisted by a
 				// pre-direct-apply session. Idempotent (upsert / delete-of-missing), no
 				// watermark interaction.
 				None => self.apply_event(pe.event.event, EventTrust::Checked),
@@ -1366,15 +1381,15 @@ impl CacheState {
 		Ok(Some(cursor))
 	}
 
-	/// Resync core, independent of the async island so it is unit-testable. Given EACH sync
-	/// root's freshly-listed subtree (as owned cacheables, paired with that root's anchor uuid) and the
-	/// snapshot's drive message id, converge the cache: per root, stage its listing into `diff_incoming`
-	/// and compute its diff synthetics (anchored at that root); then atomically persist ALL roots'
-	/// synthetics with the advanced watermark + cleared `needs_resync`, and drain so they apply.
+	/// Resync core, independent of the async island so it is unit-testable. Given EACH sync root
+	/// whose listing is staged (paired with whether it listed anything) and the snapshot's drive
+	/// message id, converge the cache: diff every root's staged listing into its plan (anchored at
+	/// that root) before any of them applies; then apply ALL roots' plans and commit the advanced
+	/// watermark + cleared `needs_resync`, and drain.
 	///
 	/// The whole thing is crash-safe by re-listing: synthetics are idempotent upserts /
-	/// delete-of-missing applied directly from RAM (see [`apply_synthetics_direct`]), and the
-	/// watermark + flag commit LAST — so a crash mid-apply leaves the old watermark and the
+	/// delete-of-missing applied directly from the plan (see [`apply_planned`](Self::apply_planned)),
+	/// and the watermark + flag commit LAST — so a crash mid-apply leaves the old watermark and the
 	/// durable flag (or the startup gap-check) to force a fresh listing. All roots' synthetics
 	/// apply before the ONE watermark commit, so a crash cannot clear `needs_resync` for a
 	/// half-converged root set. If the post-commit drain observes a *fresh* gap (a real
@@ -1388,72 +1403,56 @@ impl CacheState {
 	/// `partial` names the roots whose listing held a record the cache could not store (see
 	/// [`finalize_resync`](Self::finalize_resync)): they converge like the rest, but the commit
 	/// does not record them as held whole, so their next add relists.
+	///
+	/// A root whose plan needs a record its listing was staged without (see
+	/// [`write_stage`](crate::cache::sql::diff::write_stage)) is not applied: its error is surfaced,
+	/// the commit keeps `needs_resync` set, and the answer is [`ResyncApplied::SkippedRoots`].
 	fn apply_resync(
 		&mut self,
-		per_root: Vec<(
-			Uuid,
-			Vec<CacheableDir<'static>>,
-			Vec<CacheableFile<'static>>,
-		)>,
+		per_root: &[(Uuid, bool)],
 		partial: &[Uuid],
 		file_root_heads: Vec<RemoteFile>,
 		remote_under_lock: u64,
 		mark_resync: bool,
-	) -> Result<(), Box<CacheError>> {
+	) -> Result<ResyncApplied, Box<CacheError>> {
 		let db_err =
 			|e: rusqlite::Error, context: &str| Box::new(CacheError::db(e, context.to_string()));
 
-		// Diff each sync root's listing against its cached subtree (anchored at that root) and ACCUMULATE
-		// all roots' synthetics. They are committed together (below) so a crash mid-loop cannot clear
-		// `needs_resync` after one root while leaving another un-converged.
+		// Diff each sync root's listing against its cached subtree (anchored at that root) into the
+		// plan, EVERY root before any apply: an apply changes the cache another root's diff reads.
+		// They are committed together (below) so a crash mid-loop cannot clear `needs_resync` after
+		// one root while leaving another un-converged.
 		//
 		// `per_root` contains only roots that listed successfully (deleted/transient roots were handled
 		// before reaching here). An empty `per_root` means an empty config or an all-roots-deleted
 		// resync — nothing to diff, so the empty-listing guard below must not fire for it.
 		let had_listings = !per_root.is_empty();
-		let any_listed = per_root
-			.iter()
-			.any(|(_, dirs, files)| !dirs.is_empty() || !files.is_empty());
-		// uuid → cacheable maps: the payload source for each root's create/move/change synthetics,
-		// and, across every root, what was listed at all.
-		let listings = per_root
-			.into_iter()
-			.map(|(anchor, dirs, files)| {
-				(
-					anchor,
-					dirs.into_iter()
-						.map(|dir| (dir.uuid, dir))
-						.collect::<HashMap<_, _>>(),
-					files
-						.into_iter()
-						.map(|file| (file.uuid, file))
-						.collect::<HashMap<_, _>>(),
-				)
-			})
-			.collect::<Vec<_>>();
-		// An item absent from one root's listing but in another's moved between them: no root
-		// deletes it.
-		let listed_by_any_root = |uuid: Uuid| {
-			listings
-				.iter()
-				.any(|(_, dirs, files)| dirs.contains_key(&uuid) || files.contains_key(&uuid))
-		};
-		let mut per_root_synthetics: Vec<(Uuid, ResyncSynthetics)> =
-			Vec::with_capacity(listings.len());
-		for (anchor, dir_map, file_map) in &listings {
-			self.reset_diff_incoming()
-				.map_err(|e| db_err(e, "resetting diff_incoming for resync"))?;
-			self.insert_dirs_into_diff_incoming(dir_map.values())
-				.map_err(|e| db_err(e, "staging listed dirs for resync"))?;
-			self.insert_files_into_diff_incoming(file_map.values())
-				.map_err(|e| db_err(e, "staging listed files for resync"))?;
-
-			let synthetics = self
-				.compute_resync_synthetics(*anchor, dir_map, file_map, listed_by_any_root)
+		let mut planned: Vec<Uuid> = Vec::with_capacity(per_root.len());
+		let mut any_listed = false;
+		let mut removed = 0;
+		let mut applied = ResyncApplied::Whole;
+		for &(anchor, listed_any) in per_root {
+			any_listed |= listed_any;
+			removed += self
+				.plan_resync(anchor)
 				.map_err(|e| db_err(e, "computing resync diff"))?;
-			per_root_synthetics.push((*anchor, synthetics));
+			if let Some(uuid) = self
+				.first_unstaged_upsert(anchor)
+				.map_err(|e| db_err(e, "checking the resync plan"))?
+			{
+				tracing::warn!(
+					"resync: sync root {anchor} changed in the cache after it was listed; leaving it \
+					 to the next resync"
+				);
+				self.surface_one(Box::new(unstaged_upsert_error(uuid)));
+				self.clear_resync_plan(anchor)
+					.map_err(|e| db_err(e, "dropping a resync plan"))?;
+				applied = ResyncApplied::SkippedRoots;
+				continue;
+			}
+			planned.push(anchor);
 		}
-		drop(listings);
+		let mark_resync = mark_resync || applied == ResyncApplied::SkippedRoots;
 
 		// A successful-but-empty listing converges to a full subtree deletion. A transient
 		// failure surfaces as a SKIP in `run_resync` (so that root is absent from `per_root`, never
@@ -1464,15 +1463,12 @@ impl CacheState {
 		// stays quiet.) The count is the removals the diff produced, so it names only cached items under
 		// the listed roots: a root's own row, and items under roots that did not list, never count, and an
 		// empty root with nothing cached under it (a new pair's empty remote) stays quiet.
-		if had_listings && !any_listed {
-			let removed = removals(&per_root_synthetics);
-			if removed > 0 {
-				tracing::warn!(
-					"resync: every sync root listed EMPTY but the cache holds {removed} item(s) under \
-					 them; converging will delete them. Proceeding — expected only if the drive was \
-					 genuinely emptied."
-				);
-			}
+		if had_listings && !any_listed && removed > 0 {
+			tracing::warn!(
+				"resync: every sync root listed EMPTY but the cache holds {removed} item(s) under \
+				 them; converging will delete them. Proceeding — expected only if the drive was \
+				 genuinely emptied."
+			);
 		}
 
 		// The per-anchor fast owner path is only sound when EVERY active root listed this
@@ -1480,10 +1476,7 @@ impl CacheState {
 		// notifications an ancestor's converging diff carries for its subtree (the retry diff
 		// sees already-converged rows and emits nothing). With partial coverage, fall back to
 		// exact per-event owner resolution across the board.
-		let all_roots_listed = self
-			.sync_roots
-			.keys()
-			.all(|root| per_root_synthetics.iter().any(|(anchor, _)| anchor == root));
+		let all_roots_listed = self.sync_roots.keys().all(|root| planned.contains(root));
 		// A root a socket write left short since its last relist was due is not whole in this listing
 		// either, if the server had not yet caught up with the write when it listed: it waits for
 		// the relist the write scheduled.
@@ -1492,33 +1485,31 @@ impl CacheState {
 				.as_ref()
 				.is_some_and(|short| short.roots.contains(anchor))
 		};
-		let listed: Vec<Uuid> = per_root_synthetics
+		let listed: Vec<Uuid> = planned
 			.iter()
-			.map(|(anchor, _)| *anchor)
+			.copied()
 			.filter(|anchor| !partial.contains(anchor) && !short(anchor))
 			.collect();
 		// Every root listed here converges with the commit, the partial ones included: their
 		// undecodable records are stored beside the rows, and a snapshot carries them.
-		let converged: Vec<Uuid> = per_root_synthetics
+		let converged: Vec<Uuid> = planned
 			.iter()
-			.map(|(anchor, _)| *anchor)
+			.copied()
 			.filter(|anchor| !short(anchor))
 			.collect();
-		// Every root's creates and moves before any root's deletes: a dir that moved into another
-		// root out of a dir deleted in the same resync re-lands before the delete cascades.
-		let mut deletes_and_changes = Vec::with_capacity(per_root_synthetics.len());
-		for (anchor, synthetics) in per_root_synthetics {
-			self.apply_synthetics_direct(anchor, synthetics.creates_and_moves, all_roots_listed)?;
-			deletes_and_changes.push((anchor, synthetics.deletes_and_changes));
-		}
-		for (anchor, synthetics) in deletes_and_changes {
-			self.apply_synthetics_direct(anchor, synthetics, all_roots_listed)?;
+		for pass in PlanPass::ALL {
+			for &anchor in &planned {
+				self.apply_planned(anchor, pass, all_roots_listed)?;
+			}
 		}
 		self.apply_file_root_heads(file_root_heads)?;
 		// The watermark jump + flag write commit LAST — strictly after every synthetic landed —
 		// so a crash anywhere above leaves the old watermark and a detectable gap (the durable
 		// flag for triggered resyncs; the startup gap-check otherwise), forcing a fresh listing.
 		self.commit_resync_watermark(remote_under_lock, mark_resync, &listed, &converged)?;
+		// The stage has served its listing: give its pages back before the drain and the
+		// checkpoint below. `run_resync` drops it on every other way out.
+		self.discard_resync_stage();
 
 		// Drain any REAL events persisted before or during the resync. If the drain observes a
 		// FRESH hole (a buffered event above the snapshot id broke the frontier),
@@ -1537,28 +1528,29 @@ impl CacheState {
 		{
 			tracing::debug!("post-resync wal_checkpoint failed (non-fatal): {e}");
 		}
-		Ok(())
+		Ok(applied)
 	}
 
-	/// Apply resync synthetics DIRECTLY from RAM — no durable events-store round-trip. The old
-	/// path rkyv-serialized every synthetic into `events`, read them back in batches, applied,
-	/// and deleted them again: pure overhead at populate scale, buying only crash-resume from
-	/// the store — which the listing makes redundant, since synthetics are idempotent and the
-	/// durable flag/startup gap-check re-derive them from a FRESH listing after a crash
-	/// (recovery costs a re-download instead of a local replay; an accepted trade).
+	/// Apply the root `anchor`'s planned synthetics of `pass` DIRECTLY — no durable events-store
+	/// round-trip. The old path rkyv-serialized every synthetic into `events`, read them back in batches,
+	/// applied, and deleted them again: pure overhead at populate scale, buying only crash-resume
+	/// from the store — which the listing makes redundant, since synthetics are idempotent and the
+	/// durable flag/startup gap-check re-derive them from a FRESH listing after a crash (recovery
+	/// costs a re-download instead of a local replay; an accepted trade).
 	///
-	/// Applies run in [`crate::cache::sql::CHUNK_SIZE`]-sized transactions IN EMISSION ORDER —
-	/// the diff's creates/moves → deletes → changes ordering is load-bearing (a descendant
+	/// The plan is read and applied in [`crate::cache::sql::CHUNK_SIZE`]-sized transactions IN PLAN
+	/// ORDER — the diff's creates/moves → deletes → changes ordering is load-bearing (a descendant
 	/// moving out of a same-resync-deleted dir must re-land before the cascade delete), and the
-	/// caller applies every root's creates and moves before any root's deletes, since the
-	/// descendant can move into another root. Each chunk dispatches to the sync-root callbacks post-commit, like the drain. The caller
-	/// commits the watermark AFTER all of it. The per-chunk work is delegated to
-	/// [`apply_synthetic_chunk`](Self::apply_synthetic_chunk), which multi-row-batches the
-	/// dominant simple-upsert case.
-	fn apply_synthetics_direct(
+	/// caller applies every root's creates and moves before any root's deletes, since the descendant
+	/// can move into another root ([`PlanPass`]). Each chunk drops the staged records it consumed in
+	/// its own transaction, and dispatches to the sync-root callbacks post-commit, like the drain.
+	/// The caller commits the watermark AFTER all of it. The per-chunk work is delegated to
+	/// [`apply_synthetic_chunk`](Self::apply_synthetic_chunk), which multi-row-batches the dominant
+	/// simple-upsert case.
+	fn apply_planned(
 		&mut self,
 		anchor: Uuid,
-		synthetics: Vec<CacheEvent<'static>>,
+		pass: PlanPass,
 		all_roots_listed: bool,
 	) -> Result<(), Box<CacheError>> {
 		let db_err = |e: rusqlite::Error, what: &str| Box::new(CacheError::db(e, what.to_string()));
@@ -1570,18 +1562,37 @@ impl CacheState {
 		// not derivable from the anchor — and those shapes are rare outside steady state.
 		let mut anchor_owners = Vec::new();
 		self.extend_owning_roots(anchor, &mut anchor_owners);
-		let mut events = synthetics.into_iter().peekable();
-		while events.peek().is_some() {
+		let mut after = pass.start();
+		loop {
 			self.db
 				.execute_batch("BEGIN")
 				.map_err(|e| db_err(e, "begin synthetic apply chunk"))?;
-			match self.apply_synthetic_chunk(&mut events, &anchor_owners, all_roots_listed) {
-				Ok(dispatch_buffer) => {
+			let applied = self
+				.read_plan_chunk(anchor, pass, after, crate::cache::sql::CHUNK_SIZE)
+				.map_err(|e| vec![*e])
+				.and_then(|chunk| {
+					let mut events = chunk.events.into_iter().peekable();
+					let dispatch =
+						self.apply_synthetic_chunk(&mut events, &anchor_owners, all_roots_listed)?;
+					self.drop_staged(anchor, &chunk.staged).map_err(|e| {
+						vec![CacheError::db(
+							e,
+							"dropping applied records from the resync stage".to_string(),
+						)]
+					})?;
+					Ok((chunk.last, dispatch))
+				});
+			match applied {
+				Ok((last, dispatch_buffer)) => {
 					self.db.execute_batch("COMMIT").map_err(|e| {
 						let _ = self.db.execute_batch("ROLLBACK");
 						db_err(e, "commit synthetic apply chunk")
 					})?;
 					self.dispatch_batch(dispatch_buffer);
+					match last {
+						Some(last) => after = last,
+						None => return Ok(()),
+					}
 				}
 				Err(mut errors) => {
 					// Synthetics are our own diff output — a failure is corruption/disk-full
@@ -1603,7 +1614,6 @@ impl CacheState {
 				}
 			}
 		}
-		Ok(())
 	}
 
 	/// Apply up to [`CHUNK_SIZE`](crate::cache::sql::CHUNK_SIZE) synthetics from `events` inside the
@@ -2001,12 +2011,14 @@ impl CacheState {
 		}
 	}
 
-	/// Abandon the in-flight (non-converged) resync attempt cleanly: durably flag `needs_resync`,
-	/// tell progress consumers the attempt finished without converging, and — only when `arm_retry`
+	/// Abandon the in-flight (non-converged) resync attempt cleanly: drop its stage, durably flag
+	/// `needs_resync`, tell progress consumers the attempt finished without converging, and — only when `arm_retry`
 	/// — schedule a self-retry so a quiet account re-attempts. No lock is held and nothing is
-	/// committed at any caller, so this drops no work. `arm_retry` is `false` only where the worker
-	/// is shutting down, so a timer would never fire; it leaves `resync_retry` untouched in that case.
+	/// committed at any caller, so this drops no work. `arm_retry` is `false` where the worker is
+	/// shutting down, so a timer would never fire, and where the caller decides the retry itself
+	/// (see [`Self::abort_resync_stage_failed`]); it leaves `resync_retry` untouched then.
 	fn abort_resync_unconverged(&mut self, arm_retry: bool) {
+		self.discard_resync_stage();
 		self.mark_needs_resync_surfacing_errors();
 		Self::send_resync_progress(
 			&self.msg_sender,
@@ -2014,6 +2026,45 @@ impl CacheState {
 		);
 		if arm_retry {
 			self.arm_resync_retry();
+		}
+	}
+
+	/// Abandon a resync whose stage write failed with `error`, which the caller surfaces. The DB
+	/// failed, not the listing, so nothing is committed and the next attempt lists again: after
+	/// [`RESYNC_RETRY_INTERVAL`], unless the database's storage is full
+	/// ([`CacheError::ResyncStorageFull`]). Staging the same listing then needs the same room, so
+	/// no timer is armed and one already armed is cleared: the retry is left to the next resync
+	/// trigger, as for a root refused for memory (see [`ResyncRetry::NextTrigger`]). Either way the
+	/// stage is dropped here (each batch's write is one transaction, so a failed one left none of
+	/// its rows), and the next attempt resets it before it lists.
+	///
+	/// The next trigger finds the attempt only through the durable `needs_resync` flag, which a
+	/// resync the gap-check started never had set. Marking it is a write into the same full
+	/// storage, so when the flag cannot be read back as set the timer is armed anyway: it is then
+	/// the only retry left.
+	fn abort_resync_stage_failed(&mut self, error: Box<CacheError>) -> Result<(), Box<CacheError>> {
+		let storage_full = matches!(*error, CacheError::ResyncStorageFull(_));
+		self.abort_resync_unconverged(false);
+		if storage_full && matches!(self.needs_resync(), Ok(true)) {
+			tracing::warn!(
+				"resync: staging the listing failed ({error}); waiting for the next trigger"
+			);
+			self.resync_retry = None;
+		} else {
+			tracing::warn!(
+				"resync: staging the listing failed ({error}); retrying in {RESYNC_RETRY_INTERVAL:?}"
+			);
+			self.arm_resync_retry();
+		}
+		Err(error)
+	}
+
+	/// Drop the resync's stage once the resync it served is over, however it ended: a whole drive's
+	/// listing in DB pages, which the next resync's reset would only empty, leaving its pages on the
+	/// freelist. Not fatal: the next open drops it too.
+	fn discard_resync_stage(&self) {
+		if let Err(e) = self.drop_resync_stage() {
+			tracing::warn!("resync: could not drop the staged listing (non-fatal): {e}");
 		}
 	}
 
@@ -2617,9 +2668,9 @@ impl CacheState {
 	/// called BEFORE the delete erases that cached ancestry.
 	fn take_roots_listed_inside(
 		&self,
-		per_root_raw: Vec<RootListing>,
+		per_root_raw: Vec<ListedRoot>,
 		deleted_roots: &mut Vec<Uuid>,
-	) -> Result<(Vec<RootListing>, bool), Box<CacheError>> {
+	) -> Result<(Vec<ListedRoot>, bool), Box<CacheError>> {
 		if deleted_roots.is_empty() {
 			return Ok((per_root_raw, false));
 		}
@@ -2627,37 +2678,42 @@ impl CacheState {
 		let mut deferred = false;
 		for listing in per_root_raw {
 			// The account root has no node and lies inside nothing.
-			let Some(ParentUuid::Uuid(parent)) = listing.1.as_ref().map(|node| node.parent) else {
+			let Some(ParentUuid::Uuid(parent)) = listing.node.as_ref().map(|node| node.parent)
+			else {
 				kept.push(listing);
 				continue;
 			};
+			let root = listing.root;
 			if deleted_roots.contains(&parent) {
 				tracing::warn!(
-					"resync: sync root {} lists inside sync root {parent}, which the server reported \
-					 gone; dropping it",
-					listing.0
+					"resync: sync root {root} lists inside sync root {parent}, which the server \
+					 reported gone; dropping it"
 				);
-				deleted_roots.push(listing.0);
+				deleted_roots.push(root);
 			} else if self
 				.ancestors_of(parent)
 				.map_err(|e| {
-					CacheError::db(
-						e,
-						format!("reading the ancestry of sync root {}", listing.0),
-					)
+					CacheError::db(e, format!("reading the ancestry of sync root {root}"))
 				})?
 				.iter()
 				.any(|ancestor| deleted_roots.contains(ancestor))
 			{
 				tracing::debug!(
-					"resync: sync root {} lists under {parent}, cached inside a sync root the server \
-					 reported gone; retrying it",
-					listing.0
+					"resync: sync root {root} lists under {parent}, cached inside a sync root the \
+					 server reported gone; retrying it"
 				);
 				deferred = true;
 			} else {
 				kept.push(listing);
+				continue;
 			}
+			// Neither dropped nor deferred roots are diffed: their staged listing goes.
+			self.clear_resync_stage(root).map_err(|e| {
+				CacheError::db(
+					e,
+					format!("dropping the staged listing of sync root {root}"),
+				)
+			})?;
 		}
 		Ok((kept, deferred))
 	}
@@ -3055,12 +3111,14 @@ impl CacheState {
 	/// lock; events are NOT drained then (that would advance the watermark past the snapshot id
 	/// being committed).
 	///
-	/// CONTRACT: `list_dir_recursive` is a single `dir/download` of the whole subtree, so
+	/// CONTRACT: each root's listing is a single `dir/download` of the whole subtree, so
 	/// the returned tree is ANCESTOR-CLOSED — every returned item's parent chain up to the sync root is
 	/// also returned. The diff passes (orphan sweep, cascade-on-delete) rely on this: an item absent
-	/// from the listing cannot have a listed descendant. MEMORY: the whole subtree plus
-	/// its synthetic events are held in RAM, like `list_dir_recursive` itself (which documents a >1GiB
-	/// footprint for very large trees); bounding this is deferred.
+	/// from the listing cannot have a listed descendant. MEMORY: no listing is held whole. Each one is
+	/// decoded, decrypted and staged in the DB a batch at a time (see `stage` and `sql/diff`), and
+	/// the apply reads its plan back a chunk at a time, so what a resync holds in memory grows with
+	/// those batches and chunks, not with the drive. What it cannot bound are the records that fail
+	/// to convert, each of which its error holds whole until it is surfaced.
 	async fn run_resync(&mut self) -> Result<(), Box<CacheError>> {
 		let Some(deps) = self.resync.clone() else {
 			tracing::warn!(
@@ -3168,6 +3226,13 @@ impl CacheState {
 		// Draining happens only BEFORE we hold the lock; the
 		// snapshot id we read once we hold it is >= any drained watermark (remote ids are
 		// monotonic), so committing it never regresses the watermark.
+		// The listing goes into an empty stage, set up before the lock is held.
+		if let Err(e) = self.reset_resync_stage() {
+			return self.abort_resync_stage_failed(Box::new(CacheError::stage_write(
+				e,
+				"resetting the resync stage".to_string(),
+			)));
+		}
 		tracing::debug!(
 			"resync: listing {} dir root(s) under the drive lock",
 			sync_roots.len()
@@ -3244,13 +3309,16 @@ impl CacheState {
 			}
 		};
 
-		// Now hold the lock and list each root. Serve read queries during the network listing, but
-		// do NOT drain events here — that would advance the watermark past `remote_under_lock`,
-		// the snapshot id we commit below.
+		// Now hold the lock and list each root into the stage. Serve read queries during the network
+		// listing, but do NOT drain events here — that would advance the watermark past
+		// `remote_under_lock`, the snapshot id we commit below.
 		let msg_sender = &self.msg_sender;
+		// The island's listing sinks hand each batch over here for the worker to stage (see
+		// `stage`). One write in flight: a sink awaits its write before the listing reads on.
+		let (stage_writes, mut stage_requests) = tokio::sync::mpsc::channel::<StageWrite>(1);
 		let island = async {
 			let remote_under_lock = deps.client.get_last_event_ids().await?.drive;
-			let mut per_root_raw: Vec<RootListing> = Vec::with_capacity(sync_roots.len());
+			let mut per_root_raw: Vec<ListedRoot> = Vec::with_capacity(sync_roots.len());
 			// Roots the server reported GONE (a definitive not-found, or a dir in the trash or under a
 			// trashed dir): `finalize_resync` deletes their cached subtrees, drops them from the active
 			// set, and notifies the app. Kept distinct from a transient skip so a deleted root is
@@ -3302,9 +3370,9 @@ impl CacheState {
 						}
 					}
 				};
-				let dir_type: DirType<'_, Normal> = match &root_node {
-					Some(node) => node.into(),
-					None => deps.client.root().into(),
+				let listed_uuid = match &root_node {
+					Some(node) => node.uuid(),
+					None => deps.client.root().uuid(),
 				};
 				// Forward the listing's byte ticks (cumulative; the HTTP layer throttles them to
 				// ~200 ms) straight onto the status channel.
@@ -3320,16 +3388,22 @@ impl CacheState {
 						},
 					);
 				};
-				let listed = deps
-					.client
-					.list_dir_recursive::<Normal, _>(&dir_type, Some(&progress), ())
-					.await;
-				drop(dir_type);
-				match listed {
-					Ok((dirs, files)) => per_root_raw.push((*root, root_node, dirs, files)),
+				let sink = StageSink::new(*root, normal::decrypter(&deps.client), &stage_writes);
+				let listed =
+					normal::list_recursive_into(&deps.client, listed_uuid, &sink, Some(&progress))
+						.await;
+				match sink.finish(listed).await {
+					Ok(staged) => per_root_raw.push(ListedRoot {
+						root: *root,
+						node: root_node,
+						listed_any: staged.listed_any,
+						errors: staged.errors,
+						undecodable: staged.undecodable,
+					}),
+					Err(ListingFailed::Stage(e)) => return Err(ListingFailed::Stage(e)),
 					// A folder deleted between `get_dir` and the listing reads as not-found here too —
 					// treat it the same (drop), but never the account root (it cannot be deleted).
-					Err(e)
+					Err(ListingFailed::Request(e))
 						if *root != account_root
 							&& matches!(
 								e.kind(),
@@ -3344,7 +3418,7 @@ impl CacheState {
 					// Right after a dir is trashed, `get_dir` can still answer for a dir under it as
 					// live while its listing already answers that it is inside the trash: drop it
 					// like the trashed answer above instead of retrying it.
-					Err(e)
+					Err(ListingFailed::Request(e))
 						if *root != account_root
 							&& e.server_code().as_deref() == Some("folder_inside_trash") =>
 					{
@@ -3353,7 +3427,7 @@ impl CacheState {
 						);
 						deleted_roots.push(*root);
 					}
-					Err(e) => {
+					Err(ListingFailed::Request(e)) => {
 						tracing::debug!("resync: skipping sync root {root} (listing failed: {e})");
 						skips.note(*root, e);
 					}
@@ -3379,13 +3453,15 @@ impl CacheState {
 				file_transient: file_heads.transient,
 				remote_under_lock,
 			};
-			Ok((listing, transport))
+			Ok::<_, ListingFailed>((listing, transport))
 		};
 		// Serve search read queries WHILE the listing runs (minutes on a large account): the wasm
 		// read path has no other server, so without this every search query would queue for the
-		// listing's duration. The tasks are pure SELECTs against `self.db`, which the island never
-		// touches (its DB work is in `finalize_resync`, after it returns). (Events are served the
-		// same way during the lock wait above, but NOT here — see the snapshot-consistency note.)
+		// listing's duration. The tasks are pure SELECTs against `self.db`. The island itself never
+		// touches `self.db`: its sinks hand each batch to the stage arm below, which writes it in
+		// one synchronous transaction, so a read task runs only between two batches' transactions,
+		// never inside one, and no reader queries the stage. (Events are served the same way during
+		// the lock wait above, but NOT here — see the snapshot-consistency note.)
 		//
 		// A stop ends the listing where it stands (its requests are dropped mid-flight), so the
 		// drive lock goes now and its release, counted in the client's pending releases, is sent
@@ -3393,13 +3469,16 @@ impl CacheState {
 		// end, a worker whose app is quitting would hold the lease until the process exits, and the
 		// server for its whole TTL after. A registration change does not end it: other roots this
 		// worker serves still want the listing, and the change is applied once it lands.
-		let listing: Option<Result<_, crate::Error>> = {
+		let listing: Option<Result<_, ListingFailed>> = {
 			let mut island = std::pin::pin!(island);
 			loop {
 				tokio::select! {
 					biased;
 					listing = &mut island => break Some(listing),
 					() = stopped(&mut self.stop) => break None,
+					Some(write) = stage_requests.recv() => {
+						serve_stage_write(write, &self.db, &sync_roots);
+					},
 					read_task = recv_read_task(&mut self.read_tasks), if self.read_tasks.is_some() => {
 						handle_read_task(read_task, &mut self.read_tasks, &self.db);
 					},
@@ -3421,7 +3500,8 @@ impl CacheState {
 
 		let (listing, transport) = match listing {
 			Ok(listing) => listing,
-			Err(e) => {
+			Err(ListingFailed::Stage(e)) => return self.abort_resync_stage_failed(e),
+			Err(ListingFailed::Request(e)) => {
 				// A snapshot-id read or per-root listing failed (the lock was already held) —
 				// nothing is committed. Durably mark the flag rather than relying on the trigger
 				// having set it (the startup gap-check resyncs on a watermark lag WITHOUT
@@ -3437,6 +3517,8 @@ impl CacheState {
 
 		Self::send_resync_progress(&self.msg_sender, ResyncProgress::Applying);
 		let finalized = self.apply_resync_listing(listing);
+		// A finalize that returned before its commit, or failed, left the stage in place.
+		self.discard_resync_stage();
 		self.settle_resync(finalized, transport, since)
 	}
 
@@ -3599,21 +3681,23 @@ impl CacheState {
 			return Ok(retry(needs_timer));
 		}
 
-		// Convert each root's listing to owned cacheables (a non-cacheable record is surfaced, not
-		// fatal), and materialize each subdir root's node so the diff's subtree CTE and the
-		// membership ancestry walk have an anchor row.
+		// Surface each root's non-cacheable records (not fatal), and materialize each subdir root's
+		// node so the diff's subtree CTE and the membership ancestry walk have an anchor row.
 		let mut errors = Vec::new();
-		let mut per_root: Vec<(
-			Uuid,
-			Vec<CacheableDir<'static>>,
-			Vec<CacheableFile<'static>>,
-		)> = Vec::with_capacity(per_root_raw.len());
+		let mut per_root: Vec<(Uuid, bool)> = Vec::with_capacity(per_root_raw.len());
 		// Roots whose listing held a record the cache could not store. The cache has no row for it,
 		// so events under it are gated out, a move into it deletes what moved, and a rename that makes
 		// it readable patches nothing: only a relist brings it in, so these are not held whole.
 		let mut partial = Vec::new();
-		for (root, root_node, dirs, files) in per_root_raw {
-			if let Some(node) = root_node {
+		for listing in per_root_raw {
+			let ListedRoot {
+				root,
+				node,
+				listed_any,
+				errors: listing_errors,
+				undecodable,
+			} = listing;
+			if let Some(node) = node {
 				// Materialize the subdir root's own node so the diff CTE + the membership ancestry walk
 				// have an anchor row. If that fails, SKIP this root: diffing without an anchor row could
 				// emit spurious synthetics (no subtree to scope deletes, no parent context for creates).
@@ -3627,12 +3711,17 @@ impl CacheState {
 				if let Err(err) = materialized {
 					errors.push(err);
 					needs_timer = true;
+					if let Err(e) = self.clear_resync_stage(root) {
+						errors.push(CacheError::db(
+							e,
+							format!("dropping the staged listing of sync root {root}"),
+						));
+					}
 					continue;
 				}
 			}
-			let errors_before = errors.len();
-			let mut undecodable = Vec::new();
-			let (cdirs, cfiles) = convert_listing(dirs, files, &mut errors, &mut undecodable);
+			let mut root_partial = !listing_errors.is_empty();
+			errors.extend(listing_errors);
 			// Before the diff deletes the rows these records used to be: a reader never sees such an
 			// item gone without its record in place.
 			if let Err(e) = self.replace_undecodable(root, &undecodable) {
@@ -3640,11 +3729,12 @@ impl CacheState {
 					e,
 					format!("recording the undecodable items of sync root {root}"),
 				));
+				root_partial = true;
 			}
-			if errors.len() > errors_before {
+			if root_partial {
 				partial.push(root);
 			}
-			per_root.push((root, cdirs, cfiles));
+			per_root.push((root, listed_any));
 		}
 		if !errors.is_empty() {
 			self.surface_errors(errors);
@@ -3654,14 +3744,14 @@ impl CacheState {
 		// progress but keeps `needs_resync` SET in the same transaction, so the skipped roots are
 		// durably retried by a later drain instead of stranded stale (or, for a freshly added
 		// root, stranded empty) until the next unrelated gap.
-		self.apply_resync(
-			per_root,
+		let applied = self.apply_resync(
+			&per_root,
 			&partial,
 			file_root_heads,
 			remote_under_lock,
 			any_transient,
 		)?;
-		Ok(retry(needs_timer))
+		Ok(retry(needs_timer || applied == ResyncApplied::SkippedRoots))
 	}
 
 	/// Membership gate: is the upsert target's `parent` inside any configured sync root? An
@@ -4092,58 +4182,75 @@ impl CacheState {
 	}
 }
 
-/// Convert a freshly-listed remote subtree into owned cacheables for the resync diff. A
-/// record that cannot be made cacheable (e.g. a non-uuid parent) is pushed to `errors` (non-fatal) and
-/// skipped, so one bad record never aborts the whole resync. One skipped because its metadata did
-/// not decode is ALSO pushed to `undecodable`: it still exists, and a caller listing a sync root
-/// keeps that on record (see [`UndecodableItem`]).
+/// Convert a freshly-listed remote subtree into owned cacheables. A record that cannot be made
+/// cacheable is skipped and surfaced (see [`convert_dir`]).
 fn convert_listing(
 	dirs: Vec<RemoteDirectory>,
 	files: Vec<RemoteFile>,
 	errors: &mut Vec<CacheError>,
 	undecodable: &mut Vec<UndecodableItem>,
 ) -> (Vec<CacheableDir<'static>>, Vec<CacheableFile<'static>>) {
-	let mut cacheable_dirs = Vec::with_capacity(dirs.len());
-	for dir in dirs {
-		match CacheableDir::try_from(dir) {
-			Ok(cacheable) => cacheable_dirs.push(cacheable),
-			Err((dir, e)) => {
-				if let (
-					CacheableConversionError::MetadataNotDecrypted(_),
-					ParentUuid::Uuid(parent),
-				) = (&e, &dir.parent)
-				{
-					undecodable.push(UndecodableItem {
-						uuid: dir.uuid,
-						parent: *parent,
-						stable_uuid: None,
-					});
-				}
-				errors.push(CacheError::dir_cacheable_conversion(dir, e.into()))
-			}
-		}
-	}
-	let mut cacheable_files = Vec::with_capacity(files.len());
-	for file in files {
-		match CacheableFile::try_from(file) {
-			Ok(cacheable) => cacheable_files.push(cacheable),
-			Err((file, e)) => {
-				if let (
-					CacheableConversionError::MetadataNotDecrypted(_),
-					ParentUuid::Uuid(parent),
-				) = (&e, &file.parent)
-				{
-					undecodable.push(UndecodableItem {
-						uuid: file.uuid,
-						parent: *parent,
-						stable_uuid: Some(file.stable_uuid),
-					});
-				}
-				errors.push(CacheError::file_cacheable_conversion(file, e.into()))
-			}
-		}
-	}
+	let cacheable_dirs = dirs
+		.into_iter()
+		.filter_map(|dir| convert_dir(dir, errors, undecodable))
+		.collect();
+	let cacheable_files = files
+		.into_iter()
+		.filter_map(|file| convert_file(file, errors, undecodable))
+		.collect();
 	(cacheable_dirs, cacheable_files)
+}
+
+/// Convert a listed remote dir into its owned cacheable form. A record that cannot be made cacheable
+/// (e.g. a non-uuid parent) is pushed to `errors` (non-fatal) and skipped, so one bad record never
+/// aborts the whole resync. One skipped because its metadata did not decode is ALSO pushed to
+/// `undecodable`: it still exists, and a caller listing a sync root keeps that on record (see
+/// [`UndecodableItem`]).
+fn convert_dir(
+	dir: RemoteDirectory,
+	errors: &mut Vec<CacheError>,
+	undecodable: &mut Vec<UndecodableItem>,
+) -> Option<CacheableDir<'static>> {
+	match CacheableDir::try_from(dir) {
+		Ok(cacheable) => Some(cacheable),
+		Err((dir, e)) => {
+			if let (CacheableConversionError::MetadataNotDecrypted(_), ParentUuid::Uuid(parent)) =
+				(&e, &dir.parent)
+			{
+				undecodable.push(UndecodableItem {
+					uuid: dir.uuid,
+					parent: *parent,
+					stable_uuid: None,
+				});
+			}
+			errors.push(CacheError::dir_cacheable_conversion(dir, e.into()));
+			None
+		}
+	}
+}
+
+/// [`convert_dir`] for a listed remote file.
+fn convert_file(
+	file: RemoteFile,
+	errors: &mut Vec<CacheError>,
+	undecodable: &mut Vec<UndecodableItem>,
+) -> Option<CacheableFile<'static>> {
+	match CacheableFile::try_from(file) {
+		Ok(cacheable) => Some(cacheable),
+		Err((file, e)) => {
+			if let (CacheableConversionError::MetadataNotDecrypted(_), ParentUuid::Uuid(parent)) =
+				(&e, &file.parent)
+			{
+				undecodable.push(UndecodableItem {
+					uuid: file.uuid,
+					parent: *parent,
+					stable_uuid: Some(file.stable_uuid),
+				});
+			}
+			errors.push(CacheError::file_cacheable_conversion(file, e.into()));
+			None
+		}
+	}
 }
 
 fn db_err_vec(error: rusqlite::Error, context: String) -> Vec<CacheError> {
@@ -4168,6 +4275,7 @@ fn dispatch_presnapshot_target(event: &CacheEventType<'_>) -> Option<Uuid> {
 
 mod event;
 mod reach;
+mod stage;
 pub(crate) use reach::ResyncReach;
 // The applied-event types are part of the public API (the `SyncRootCallback` receives `&CacheEvent`).
 pub use event::{CacheEvent, CacheEventType, DirEvent, FileEvent, GlobalEvent};
