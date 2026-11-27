@@ -5,7 +5,7 @@ use filen_types::{crypto::Blake3Hash, fs::StableUuid};
 use uuid::Uuid;
 
 use crate::cache::{
-	CacheState,
+	CacheState, open_sqlite, open_sqlite_in_memory,
 	sql::columns::{PRAGMA_CACHE_SIZE, PRAGMA_MMAP_SIZE, PRAGMA_TEMP_STORE},
 };
 
@@ -379,6 +379,34 @@ fn a_full_window_wider_than_the_cap_reports_at_least_its_rows() {
 	assert_eq!((page.len(), total), (10_015, at_least(10_020)));
 }
 
+/// A refresh whose full windows all end past the cap takes its total from the widest of them, and
+/// a window past the end of the matches adds nothing to it.
+#[test]
+fn a_refresh_with_a_full_window_wider_than_the_cap_reports_at_least_its_rows() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let cap = u64::try_from(SEARCH_TOTAL_CAP).unwrap();
+	let request = ReadRequest::Refresh {
+		scope: Scope::Account(fixture.root),
+		filter: filter(&SearchConfig::new().with_name("f")),
+		windows: vec![(1, 0..10), (2, 0..cap + 20), (3, 0..cap + 10)],
+	};
+	let ReadReply::Refresh {
+		total,
+		total_is_lower_bound,
+		windows,
+	} = request.execute(&conn).unwrap()
+	else {
+		panic!("a refresh request answers with a refresh");
+	};
+	let rows: Vec<(u64, usize)> = windows
+		.into_iter()
+		.map(|(id, hits)| (id, hits.unwrap().len()))
+		.collect();
+	assert_eq!(rows, vec![(1, 10), (2, 10_020), (3, 10_010)]);
+	assert_eq!((total, total_is_lower_bound), (10_020, true));
+}
+
 /// A window past the end of the matches proves nothing beyond them, so it leaves a total past the
 /// cap at the capped count.
 #[test]
@@ -458,6 +486,36 @@ fn a_short_page_one_past_the_cap_reports_an_exact_total() {
 	)
 	.unwrap();
 	assert_eq!((page.len(), total), (1, exact(10_001)));
+}
+
+/// A refresh whose windows are all full counts, and its count past the cap is a lower bound; one
+/// whose window ends the result set past the cap is exact.
+#[test]
+fn a_refresh_flags_a_counted_total_past_the_cap_as_a_lower_bound() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let cap = u64::try_from(SEARCH_TOTAL_CAP).unwrap();
+	let refresh = |windows| {
+		let request = ReadRequest::Refresh {
+			scope: Scope::Account(fixture.root),
+			filter: filter(&SearchConfig::new().with_name("f")),
+			windows,
+		};
+		let ReadReply::Refresh {
+			total,
+			total_is_lower_bound,
+			..
+		} = request.execute(&conn).unwrap()
+		else {
+			panic!("a refresh request answers with a refresh");
+		};
+		(total, total_is_lower_bound)
+	};
+	assert_eq!(refresh(vec![(1, 0..10)]), (10_001, true));
+	assert_eq!(
+		refresh(vec![(1, 0..10), (2, cap + 40..cap + 60)]),
+		(10_050, false)
+	);
 }
 
 /// A cache holding `files` files named `f00000`, `f00001`, ... directly under the account root,
@@ -712,4 +770,162 @@ fn parent_path_joins_multi_level_ancestry() {
 
 	let from_b = window_results(&conn, Scope::Subtree(b.uuid), &filter, &(0..10)).unwrap();
 	assert_eq!(from_b[0].parent_path(), "C", "relative to the anchor B");
+}
+
+#[test]
+fn a_count_request_answers_the_capped_count() {
+	let fixture = fixture();
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let request = ReadRequest::Count {
+		scope: Scope::Subtree(fixture.sub.uuid),
+		filter: filter(&SearchConfig::new()),
+	};
+	assert_eq!(request.execute(&conn).unwrap(), ReadReply::Count(2));
+}
+
+#[test]
+fn a_window_request_answers_its_page_and_the_total() {
+	let fixture = fixture();
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let request = ReadRequest::Window {
+		scope: Scope::Account(fixture.root),
+		filter: filter(&SearchConfig::new()),
+		range: 1..3,
+	};
+	let ReadReply::Window {
+		hits,
+		total,
+		total_is_lower_bound,
+	} = request.execute(&conn).unwrap()
+	else {
+		panic!("a window request answers with a window");
+	};
+	assert_eq!(result_names(&hits), vec!["alpha.txt", "Beta.txt"]);
+	assert_eq!(
+		(total, total_is_lower_bound),
+		(4, false),
+		"a full page counts"
+	);
+}
+
+#[test]
+fn a_refresh_request_answers_every_window_under_its_id_and_one_total() {
+	let fixture = fixture();
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let request = ReadRequest::Refresh {
+		scope: Scope::Account(fixture.root),
+		filter: filter(&SearchConfig::new()),
+		windows: vec![(7, 0..1), (3, 2..10)],
+	};
+	let ReadReply::Refresh {
+		total,
+		total_is_lower_bound,
+		windows,
+	} = request.execute(&conn).unwrap()
+	else {
+		panic!("a refresh request answers with a refresh");
+	};
+	assert_eq!(
+		(total, total_is_lower_bound),
+		(4, false),
+		"the short second page proves the total"
+	);
+	let windows: Vec<(u64, Vec<String>)> = windows
+		.into_iter()
+		.map(|(id, hits)| (id, result_names(&hits.unwrap())))
+		.collect();
+	assert_eq!(
+		windows,
+		vec![
+			(7, vec!["sub".to_string()]),
+			(3, vec!["Beta.txt".to_string(), "Übung.txt".to_string()]),
+		]
+	);
+}
+
+/// A row that fails to hydrate fails only the window that holds it: the other window keeps its
+/// rows and the count still answers the total.
+#[test]
+fn a_refresh_window_that_fails_carries_its_error_and_leaves_the_others() {
+	let fixture = fixture();
+	let writer = open_sqlite(&fixture.path).unwrap();
+	writer
+		.execute(
+			"UPDATE files SET file_key = 'not a key' \
+			 WHERE id = (SELECT id FROM items WHERE uuid = ?1)",
+			[fixture.uebung.uuid],
+		)
+		.unwrap();
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let request = ReadRequest::Refresh {
+		scope: Scope::Account(fixture.root),
+		filter: filter(&SearchConfig::new()),
+		windows: vec![(1, 0..2), (2, 2..4)],
+	};
+	let ReadReply::Refresh { total, windows, .. } = request.execute(&conn).unwrap() else {
+		panic!("a refresh request answers with a refresh");
+	};
+	assert_eq!(total, 4, "the count does not hydrate rows");
+	let [(1, Ok(first)), (2, Err(_))] = windows.as_slice() else {
+		panic!("the first window answers and the second fails: {windows:?}");
+	};
+	assert_eq!(result_names(first), vec!["sub", "alpha.txt"]);
+}
+
+#[test]
+fn a_request_on_a_database_without_the_cache_schema_fails() {
+	let conn = open_sqlite_in_memory().unwrap();
+	register_name_matches(&conn).unwrap();
+	let request = ReadRequest::Count {
+		scope: Scope::Account(Uuid::from_u128(1)),
+		filter: filter(&SearchConfig::new()),
+	};
+	assert!(request.execute(&conn).is_err());
+}
+
+/// Requests and replies are plain data: each survives an rkyv round trip unchanged.
+#[test]
+fn read_requests_and_replies_round_trip_through_rkyv() {
+	let fixture = fixture();
+	let request = ReadRequest::Refresh {
+		scope: Scope::Children(Uuid::from_u128(5)),
+		filter: filter(
+			&SearchConfig::new()
+				.with_name(" Übung ")
+				.with_item_type(SearchItemType::File)
+				.with_case_sensitive(true),
+		),
+		windows: vec![(0, 0..10), (u64::MAX, u64::MAX - 1..u64::MAX)],
+	};
+	let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&request).unwrap();
+	assert_eq!(
+		rkyv::from_bytes::<ReadRequest, rkyv::rancor::Error>(&bytes).unwrap(),
+		request
+	);
+
+	let reply = ReadReply::Refresh {
+		total: 10_001,
+		total_is_lower_bound: true,
+		windows: vec![
+			(
+				0,
+				Ok(vec![
+					SearchHit {
+						result: SearchResult::Dir(fixture.sub.clone()),
+						parent_path: "".into(),
+					},
+					SearchHit {
+						result: SearchResult::File(fixture.alpha.clone()),
+						parent_path: "sub".into(),
+					},
+				]),
+			),
+			(1, Err("no such table: items".to_string())),
+		],
+	};
+	let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&reply).unwrap();
+	assert_eq!(
+		rkyv::from_bytes::<ReadReply, rkyv::rancor::Error>(&bytes).unwrap(),
+		reply
+	);
 }

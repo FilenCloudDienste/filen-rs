@@ -66,7 +66,7 @@ const SEARCH_COUNT_CHILDREN: &str = include_str!("../raw/search_count_children.s
 /// What part of the cache a search queries: the account root needs no scoping at all (everything
 /// cached lives under it), a subdir scope walks the recursive CTE, and non-recursive mode is a
 /// parent lookup.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(super) enum Scope {
 	/// Carries the account-root uuid — bound as the climb stop-anchor so each result's parent
 	/// path is computed relative to the account root.
@@ -75,50 +75,312 @@ pub(super) enum Scope {
 	Children(Uuid),
 }
 
-/// A read query shipped to the cache worker, run against ITS connection between drains (the
-/// wasm read path — see [`ReadConn`]).
-pub(crate) type ReadTask = Box<dyn FnOnce(&Connection) + Send + 'static>;
+/// One search read, as plain data: the three shapes the engine issues. Native runs it on the
+/// engine's own connection; wasm ships it to the cache worker's connection as a [`ReadTask`].
+/// It owns its filter, as data that crosses to the worker must, so the engine clones its filter
+/// into each request. Ranges and totals are `u64` so the request reads the same on every target;
+/// they convert back with [`from_wire`].
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) enum ReadRequest {
+	/// The match count alone (the engine's initial total).
+	Count {
+		scope: Scope,
+		filter: CompiledFilter,
+	},
+	/// One window plus the match total, in one read transaction (a new window's snapshot).
+	Window {
+		scope: Scope,
+		filter: CompiledFilter,
+		range: Range<u64>,
+	},
+	/// Every live window plus one total, in one read transaction (a refresh), each window keyed
+	/// by the engine's window id.
+	Refresh {
+		scope: Scope,
+		filter: CompiledFilter,
+		windows: Vec<(u64, Range<u64>)>,
+	},
+}
+
+/// The answer to a [`ReadRequest`], one variant per request shape.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) enum ReadReply {
+	Count(u64),
+	Window {
+		hits: Vec<SearchHit>,
+		total: u64,
+		/// See [`MatchTotal::lower_bound`].
+		total_is_lower_bound: bool,
+	},
+	/// A window whose query failed carries its error and leaves the others standing; a failed
+	/// count fails the whole request instead.
+	Refresh {
+		total: u64,
+		/// See [`MatchTotal::lower_bound`].
+		total_is_lower_bound: bool,
+		windows: Vec<(u64, Result<Vec<SearchHit>, String>)>,
+	},
+}
+
+/// A search's match total: exact, or, past [`SEARCH_TOTAL_CAP`], possibly only a lower bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MatchTotal {
+	pub(super) matches: usize,
+	/// Whether more than [`matches`](Self::matches) may match: the count stopped one match past
+	/// [`SEARCH_TOTAL_CAP`], whether or not a window's rows then raised the total past that.
+	pub(super) lower_bound: bool,
+}
+
+impl MatchTotal {
+	/// A total that a page ending the result set proves (see [`total_from_page`]).
+	fn exact(matches: usize) -> Self {
+		Self {
+			matches,
+			lower_bound: false,
+		}
+	}
+
+	/// The total a [`count_results`] count gives, raised to `rows_end`, the furthest row a window
+	/// holds (see [`rows_end`]). The count is a lower bound once it reached past the cap.
+	fn counted(count: usize, rows_end: usize) -> Self {
+		Self {
+			matches: count.max(rows_end),
+			lower_bound: count > SEARCH_TOTAL_CAP,
+		}
+	}
+}
+
+impl ReadRequest {
+	/// Run the request on `conn`. Native and the worker's wasm path both come through here, so
+	/// both run the same SQL. `Window` and `Refresh` read inside one transaction, so a reply never
+	/// pairs a total from one DB state with rows from another.
+	pub(super) fn execute(self, conn: &Connection) -> rusqlite::Result<ReadReply> {
+		match self {
+			Self::Count { scope, filter } => Ok(ReadReply::Count(to_wire(count_results(
+				conn, scope, &filter,
+			)?))),
+			Self::Window {
+				scope,
+				filter,
+				range,
+			} => {
+				let tx = conn.unchecked_transaction()?;
+				let (hits, total) =
+					window_and_count(&tx, scope, &filter, &range_from_wire(&range))?;
+				Ok(ReadReply::Window {
+					hits,
+					total: to_wire(total.matches),
+					total_is_lower_bound: total.lower_bound,
+				})
+			}
+			Self::Refresh {
+				scope,
+				filter,
+				windows,
+			} => {
+				let tx = conn.unchecked_transaction()?;
+				let windows = windows
+					.into_iter()
+					.map(|(id, range)| {
+						let range = range_from_wire(&range);
+						let results = window_results(&tx, scope, &filter, &range);
+						(id, range, results)
+					})
+					.collect::<Vec<_>>();
+				// A page that ends the result set gives the total for free; otherwise one count,
+				// which is capped (it stops scanning past `SEARCH_TOTAL_CAP` matches) and
+				// buffers nothing, as each window's sort keeps only its own rows. The count is
+				// raised to the furthest row a window holds, so a full window wider than the cap
+				// never carries a total below its own rows.
+				let from_page = windows.iter().find_map(|(_, range, results)| {
+					results
+						.as_ref()
+						.ok()
+						.and_then(|results| total_from_page(range, results))
+				});
+				let total = match from_page {
+					Some(total) => MatchTotal::exact(total),
+					None => MatchTotal::counted(
+						count_results(&tx, scope, &filter)?,
+						windows
+							.iter()
+							.filter_map(|(_, range, results)| {
+								results
+									.as_ref()
+									.ok()
+									.map(|results| rows_end(range, results))
+							})
+							.max()
+							.unwrap_or(0),
+					),
+				};
+				Ok(ReadReply::Refresh {
+					total: to_wire(total.matches),
+					total_is_lower_bound: total.lower_bound,
+					windows: windows
+						.into_iter()
+						.map(|(id, _, results)| (id, results.map_err(|e| e.to_string())))
+						.collect(),
+				})
+			}
+		}
+	}
+}
+
+/// A count or offset as it crosses in a [`ReadRequest`] or [`ReadReply`]. `usize` is at most 64
+/// bits on every target, so this never saturates in practice.
+fn to_wire(n: usize) -> u64 {
+	u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The engine-side `usize` for a wire count or offset, saturating on a 32-bit target. The values
+/// started out as `usize` on the same target, and the SQL saturates its bindings anyway.
+fn from_wire(n: u64) -> usize {
+	usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+fn range_from_wire(range: &Range<u64>) -> Range<usize> {
+	from_wire(range.start)..from_wire(range.end)
+}
+
+/// A [`ReadRequest`] shipped to the cache worker with the channel its reply goes back on, run
+/// against the worker's connection between drains (the wasm read path, see [`ReadConn`]). An
+/// error crosses as its message.
+pub(crate) struct ReadTask {
+	request: ReadRequest,
+	reply: tokio::sync::oneshot::Sender<Result<ReadReply, String>>,
+}
+
+impl ReadTask {
+	/// Run the request on `conn` and send the reply. A receiver that gave up (the engine timed
+	/// out or exited) is not an error here.
+	pub(crate) fn serve(self, conn: &Connection) {
+		let reply = self.request.execute(conn).map_err(|e| e.to_string());
+		let _ = self.reply.send(reply);
+	}
+}
 
 // Where the engine's queries run — a separate newtype per target (the choice is fixed at compile
 // time), not an enum. Native holds a dedicated READ-ONLY connection reading concurrently with the
 // worker's writer via WAL. The wasm VFS supports neither WAL nor a second connection to the same
-// DB, so wasm holds a sender that boxes each query up and runs it on the cache worker's single
-// connection between drains — which serializes snapshots behind in-flight worker work (a bounded
-// resync attempt at worst), instead of reading in parallel.
+// DB, so wasm holds a sender that ships each request to the cache worker's single connection,
+// which runs it between drains — which serializes snapshots behind in-flight worker work (a
+// bounded resync attempt at worst), instead of reading in parallel.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(super) struct ReadConn(pub(super) Connection);
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(super) struct ReadConn(pub(super) tokio::sync::mpsc::UnboundedSender<ReadTask>);
 
 impl ReadConn {
-	/// Run `query` against the cache DB: synchronously on the native connection, or round-tripped
-	/// through the worker on wasm. A worker that shut down surfaces as an error (the search is
-	/// terminal by then anyway).
-	pub(super) async fn run<T, F>(&self, query: F) -> rusqlite::Result<T>
-	where
-		T: Send + 'static,
-		F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
-	{
+	/// The match count (see [`ReadRequest::Count`]).
+	pub(super) async fn count(
+		&self,
+		scope: Scope,
+		filter: CompiledFilter,
+	) -> rusqlite::Result<usize> {
+		match self.run(ReadRequest::Count { scope, filter }).await? {
+			ReadReply::Count(total) => Ok(from_wire(total)),
+			ReadReply::Window { .. } | ReadReply::Refresh { .. } => Err(mismatched_reply()),
+		}
+	}
+
+	/// One window and the match total (see [`ReadRequest::Window`]).
+	pub(super) async fn window(
+		&self,
+		scope: Scope,
+		filter: CompiledFilter,
+		range: &Range<usize>,
+	) -> rusqlite::Result<(Vec<SearchHit>, MatchTotal)> {
+		let request = ReadRequest::Window {
+			scope,
+			filter,
+			range: to_wire(range.start)..to_wire(range.end),
+		};
+		match self.run(request).await? {
+			ReadReply::Window {
+				hits,
+				total,
+				total_is_lower_bound,
+			} => Ok((
+				hits,
+				MatchTotal {
+					matches: from_wire(total),
+					lower_bound: total_is_lower_bound,
+				},
+			)),
+			ReadReply::Count(_) | ReadReply::Refresh { .. } => Err(mismatched_reply()),
+		}
+	}
+
+	/// Every window and one total (see [`ReadRequest::Refresh`]).
+	pub(super) async fn refresh(
+		&self,
+		scope: Scope,
+		filter: CompiledFilter,
+		windows: impl Iterator<Item = (u64, Range<usize>)>,
+	) -> rusqlite::Result<RefreshedWindows> {
+		let request = ReadRequest::Refresh {
+			scope,
+			filter,
+			windows: windows
+				.map(|(id, range)| (id, to_wire(range.start)..to_wire(range.end)))
+				.collect(),
+		};
+		match self.run(request).await? {
+			ReadReply::Refresh {
+				total,
+				total_is_lower_bound,
+				windows,
+			} => Ok(RefreshedWindows {
+				total: MatchTotal {
+					matches: from_wire(total),
+					lower_bound: total_is_lower_bound,
+				},
+				windows,
+			}),
+			ReadReply::Count(_) | ReadReply::Window { .. } => Err(mismatched_reply()),
+		}
+	}
+
+	/// Run `request` against the cache DB: synchronously on the native connection, or
+	/// round-tripped through the worker on wasm. A worker that shut down surfaces as an error (the
+	/// search is terminal by then anyway).
+	async fn run(&self, request: ReadRequest) -> rusqlite::Result<ReadReply> {
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		{
-			query(&self.0)
+			request.execute(&self.0)
 		}
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
-			let (reply_sender, reply_receiver) = tokio::sync::oneshot::channel();
+			let (reply, reply_receiver) = tokio::sync::oneshot::channel();
 			self.0
-				.send(Box::new(move |conn| {
-					let _ = reply_sender.send(query(conn));
-				}))
+				.send(ReadTask { request, reply })
 				.map_err(|_| worker_gone())?;
 			match reply_timeout(READ_REPLY_TIMEOUT, reply_receiver).await {
-				Ok(reply) => reply.map_err(|_| worker_gone())?,
+				Ok(reply) => reply
+					.map_err(|_| worker_gone())?
+					.map_err(|e| rusqlite::Error::UserFunctionError(e.into())),
 				// A worker alive-but-wedged is indistinguishable from dead from here; erroring
 				// beats hanging the search forever (the caller keeps its last snapshot).
 				Err(_) => Err(read_timed_out())?,
 			}
 		}
 	}
+}
+
+/// What a refresh read: one total for every window, and each window's rows or error.
+pub(super) struct RefreshedWindows {
+	pub(super) total: MatchTotal,
+	/// Keyed by the engine's window id.
+	pub(super) windows: Vec<(u64, Result<Vec<SearchHit>, String>)>,
+}
+
+/// A reply of another shape than its request's. Only a misrouted reply can cause it: each request
+/// is answered on its own channel.
+fn mismatched_reply() -> rusqlite::Error {
+	rusqlite::Error::UserFunctionError(
+		"a search query was answered with another query's reply (should be impossible)".into(),
+	)
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -291,34 +553,6 @@ pub(super) fn window_results(
 	}
 }
 
-/// A search's match total: exact, or, past [`SEARCH_TOTAL_CAP`], possibly only a lower bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MatchTotal {
-	pub(super) matches: usize,
-	/// Whether more than [`matches`](Self::matches) may match: the count stopped one match past
-	/// [`SEARCH_TOTAL_CAP`], whether or not a window's rows then raised the total past that.
-	pub(super) lower_bound: bool,
-}
-
-impl MatchTotal {
-	/// A total that a page ending the result set proves (see [`total_from_page`]).
-	pub(super) fn exact(matches: usize) -> Self {
-		Self {
-			matches,
-			lower_bound: false,
-		}
-	}
-
-	/// The total a [`count_results`] count gives, raised to `rows_end`, the furthest row a window
-	/// holds (see [`rows_end`]). The count is a lower bound once it reached past the cap.
-	pub(super) fn counted(count: usize, rows_end: usize) -> Self {
-		Self {
-			matches: count.max(rows_end),
-			lower_bound: count > SEARCH_TOTAL_CAP,
-		}
-	}
-}
-
 /// The match total a window's page already proves, without a count: a page shorter than its
 /// range that holds rows, or that starts at the top, ends the result set, so the total is its
 /// offset plus its rows. That total is exact, past [`SEARCH_TOTAL_CAP`] too, so it is never less
@@ -333,7 +567,7 @@ pub(super) fn total_from_page(range: &Range<usize>, results: &[SearchHit]) -> Op
 /// The number of matches a page proves exist: its offset plus its rows, or 0 for an empty
 /// page, which proves nothing. A capped count below it (a full window wider than
 /// [`SEARCH_TOTAL_CAP`]) is raised to it, so a total is never less than the rows it comes with.
-pub(super) fn rows_end(range: &Range<usize>, results: &[SearchHit]) -> usize {
+fn rows_end(range: &Range<usize>, results: &[SearchHit]) -> usize {
 	if results.is_empty() {
 		0
 	} else {

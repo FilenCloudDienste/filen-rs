@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::{
 	config::{CompiledFilter, SearchConfig},
-	hydrate::{self, MatchTotal, ReadConn, Scope},
+	hydrate::{self, ReadConn, RefreshedWindows, Scope},
 	result::SearchSnapshot,
 };
 
@@ -73,8 +73,8 @@ fn next_debounce(last_refresh: Duration) -> Duration {
 }
 
 /// Per-search cap on live windows. Every refresh re-queries ALL windows in one synchronous
-/// closure on the read connection (one ReadTask on wasm — see [`Engine::refresh`]), so this
-/// bounds that closure's worst-case stall (~hundreds of ms per window on a 100k-item scope).
+/// read on the connection (one ReadTask on wasm — see [`Engine::refresh`]), so this
+/// bounds that read's worst-case stall (~hundreds of ms per window on a 100k-item scope).
 const MAX_WINDOWS: usize = 16;
 
 /// Per-window callback; receives a FRESH snapshot whenever the window's contents (or the total)
@@ -134,8 +134,8 @@ impl Drop for LiveGuard {
 
 // How the engine reads the cache DB, resolved by `create_search` per platform. A separate newtype
 // per target rather than an enum, since the read path is fixed at compile time: native opens its
-// own dedicated READ-ONLY connection on the `PathBuf` (WAL concurrent reads); wasm ships query
-// closures to the cache worker's single connection via the `ReadTask` sender (the wasm VFS
+// own dedicated READ-ONLY connection on the `PathBuf` (WAL concurrent reads); wasm ships read
+// requests to the cache worker's single connection via the `ReadTask` sender (the wasm VFS
 // supports neither WAL nor a second connection — see `ReadConn`).
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(super) struct ReadSource(pub(super) PathBuf);
@@ -350,12 +350,7 @@ impl Engine {
 		};
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		let conn = ReadConn(read_source.0);
-		let scope = self.scope();
-		let filter = self.filter.clone();
-		match conn
-			.run(move |conn| hydrate::count_results(conn, scope, &filter))
-			.await
-		{
+		match conn.count(self.scope(), self.filter.clone()).await {
 			Ok(total) => {
 				self.shared.total.store(total, Ordering::Release);
 			}
@@ -391,16 +386,10 @@ impl Engine {
 				live: self.live,
 			});
 		};
-		let scope = self.scope();
-		let filter = self.filter.clone();
-		let range = range.clone();
+		// One read transaction, so the count reads the same DB state as the window scan (see
+		// `refresh` for the torn-snapshot rationale).
 		let (results, total) = conn
-			.run(move |conn| {
-				// One read transaction so the count reads the same DB state as the window scan
-				// (see `refresh` for the torn-snapshot rationale).
-				let tx = conn.unchecked_transaction()?;
-				hydrate::window_and_count(&tx, scope, &filter, &range)
-			})
+			.window(self.scope(), self.filter.clone(), range)
 			.await?;
 		Ok(SearchSnapshot {
 			results,
@@ -421,7 +410,7 @@ impl Engine {
 				.clone()
 				.unwrap_or_else(|| "search connection unavailable".to_string()));
 		}
-		// Bounds the refresh batch: all windows re-query inside ONE synchronous closure on the
+		// Bounds the refresh batch: all windows re-query inside ONE synchronous read on the
 		// cache worker (wasm), so an unbounded window count would stall the worker — long
 		// enough to starve the drive-lock keep-alive during a resync. A UI needs a handful.
 		if self.windows.len() >= MAX_WINDOWS {
@@ -454,63 +443,22 @@ impl Engine {
 			return;
 		};
 		let refresh_started = TimerInstant::now();
-		let scope = self.scope();
-		let filter = self.filter.clone();
-		let window_ranges: Vec<(u64, Range<usize>)> = self
+		let window_ranges = self
 			.windows
 			.iter()
-			.map(|(id, window)| (*id, window.requested_range.clone()))
-			.collect();
+			.map(|(id, window)| (*id, window.requested_range.clone()));
 		// ONE round-trip for the count plus every window, inside one read transaction: on the
 		// wasm worker path the connection commits event batches BETWEEN tasks, so split queries
 		// could pair a `total` from one DB state with `results` from another (and the equality
 		// suppression below would then sit on torn data); the transaction gives the same
 		// guarantee against the concurrent WAL writer on the native direct path.
 		let batch = conn
-			.run(move |conn| {
-				let tx = conn.unchecked_transaction()?;
-				let windows = window_ranges
-					.into_iter()
-					.map(|(id, range)| {
-						let results = hydrate::window_results(&tx, scope, &filter, &range);
-						(id, range, results)
-					})
-					.collect::<Vec<_>>();
-				// A page that ends the result set gives the total for free; otherwise one count,
-				// which is capped (it stops scanning past `SEARCH_TOTAL_CAP` matches) and
-				// buffers nothing, as each window's sort keeps only its own rows. The count is
-				// raised to the furthest row a window holds, so a full window wider than the cap
-				// never carries a total below its own rows.
-				let from_page = windows.iter().find_map(|(_, range, results)| {
-					results
-						.as_ref()
-						.ok()
-						.and_then(|results| hydrate::total_from_page(range, results))
-				});
-				let total = match from_page {
-					Some(total) => MatchTotal::exact(total),
-					None => MatchTotal::counted(
-						hydrate::count_results(&tx, scope, &filter)?,
-						windows
-							.iter()
-							.filter_map(|(_, range, results)| {
-								results
-									.as_ref()
-									.ok()
-									.map(|results| hydrate::rows_end(range, results))
-							})
-							.max()
-							.unwrap_or(0),
-					),
-				};
-				let windows = windows
-					.into_iter()
-					.map(|(id, _, results)| (id, results))
-					.collect::<Vec<_>>();
-				Ok((total, windows))
-			})
+			.refresh(self.scope(), self.filter.clone(), window_ranges)
 			.await;
-		let (total, window_results) = match batch {
+		let RefreshedWindows {
+			total,
+			windows: window_results,
+		} = match batch {
 			Ok(batch) => batch,
 			Err(e) => {
 				tracing::warn!("search refresh failed: {e}");

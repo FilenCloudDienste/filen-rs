@@ -722,7 +722,7 @@ impl Drop for ApplyingFlag {
 /// must not kill the worker (native unwinds; on wasm panics abort regardless). The panicked
 /// task's reply sender drops, surfacing as an error on the engine side.
 fn serve_read_task(task: ReadTask, db: &rusqlite::Connection) {
-	if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(db))).is_err() {
+	if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.serve(db))).is_err() {
 		tracing::error!("a search read task panicked; the query errors on the engine side");
 	}
 }

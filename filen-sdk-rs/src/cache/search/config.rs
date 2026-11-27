@@ -60,7 +60,9 @@ impl SearchConfig {
 }
 
 /// Which item kinds a search returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum SearchItemType {
 	#[default]
 	All,
@@ -72,7 +74,7 @@ pub enum SearchItemType {
 /// (trim + NFC — NEVER pre-case-folded: the SQL matcher's `(?i)` regex does the folding, and
 /// pre-folding would corrupt needles like "İstanbul", whose lowercase inserts a combining dot),
 /// an empty/absent needle collapsed to `None`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(super) struct CompiledFilter {
 	pub(super) needle: Option<String>,
 	pub(super) item_type: SearchItemType,

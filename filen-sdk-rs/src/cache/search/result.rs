@@ -15,7 +15,7 @@ pub const SEARCH_TOTAL_CAP: usize = 10_000;
 /// dispatch exposes — so a result is directly actionable (a [`CacheableFile`] includes its
 /// `FileKey`) without a second lookup. Paired with its parent path relative to the search root
 /// in a [`SearchHit`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum SearchResult {
 	Dir(CacheableDir<'static>),
 	File(CacheableFile<'static>),
@@ -58,7 +58,7 @@ impl SearchResult {
 /// The joined form assumes item names do not themselves contain `/`: cache names are not
 /// validated on ingest, but a slash in a name is out of contract and would make the joined parent
 /// path ambiguous.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SearchHit {
 	/// The matched item.
 	pub result: SearchResult,

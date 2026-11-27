@@ -196,7 +196,7 @@ fn shutdown_resolves_even_with_other_command_senders_alive() {
 		.unwrap_or(());
 }
 
-/// The per-search window cap bounds the batched refresh closure (one synchronous ReadTask
+/// The per-search window cap bounds the batched refresh read (one synchronous ReadTask
 /// re-queries every window on wasm): the cap'th add errors, and dropping a window frees a
 /// slot.
 #[test]
