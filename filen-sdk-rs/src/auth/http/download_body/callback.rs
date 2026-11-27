@@ -1,6 +1,9 @@
-use std::task::{Context, Poll};
+use std::{
+	collections::TryReserveError,
+	task::{Context, Poll},
+};
 
-use crate::Error;
+use crate::{Error, ErrorKind};
 
 use super::super::retry::RetryError;
 
@@ -95,12 +98,50 @@ where
 	}
 }
 
+/// The error a failed allocation for a response body is: not retried, since a second attempt
+/// needs the same memory.
+fn body_alloc_error(e: TryReserveError) -> RetryError<Error> {
+	RetryError::NoRetry(Error::custom_with_source(
+		ErrorKind::InsufficientMemory,
+		e,
+		Some("failed to allocate memory for response body"),
+	))
+}
+
+/// Makes room in `collected` for `additional` more bytes, failing cleanly instead of aborting the
+/// process when the allocator refuses. The initial capacity comes from `X-Cl`, which may be
+/// missing or understate the body, so every chunk past it grows the buffer through here.
+fn reserve_for_chunk(collected: &mut Vec<u8>, additional: usize) -> Result<(), RetryError<Error>> {
+	collected.try_reserve(additional).map_err(body_alloc_error)
+}
+
+/// Appends `chunk` to `collected`, refusing a body that would grow past `max_body_len` before
+/// any memory is reserved for it.
+fn append_chunk(
+	collected: &mut Vec<u8>,
+	chunk: &[u8],
+	max_body_len: Option<usize>,
+) -> Result<(), RetryError<Error>> {
+	if let Some(max_body_len) = max_body_len
+		&& collected.len().saturating_add(chunk.len()) > max_body_len
+	{
+		return Err(RetryError::NoRetry(Error::custom(
+			ErrorKind::Response,
+			"download body exceeded the maximum expected chunk size",
+		)));
+	}
+	reserve_for_chunk(collected, chunk.len())?;
+	collected.extend_from_slice(chunk);
+	Ok(())
+}
+
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod boxed {
 	use futures::future::LocalBoxFuture;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	use wasmtimer::std::Instant;
 
+	use super::{append_chunk, body_alloc_error};
 	use crate::{
 		Error, ErrorKind,
 		auth::http::{fetch_timeout::next_body_chunk, retry::RetryError},
@@ -142,13 +183,8 @@ mod boxed {
 						))
 					})?;
 
-				let mut collected = Vec::try_with_capacity(content_length).map_err(|e| {
-					RetryError::NoRetry(Error::custom_with_source(
-						ErrorKind::InsufficientMemory,
-						e,
-						Some("failed to allocate memory for response body"),
-					))
-				})?;
+				let mut collected =
+					Vec::try_with_capacity(content_length).map_err(body_alloc_error)?;
 				let mut stream = resp.bytes_stream();
 				let mut last_update_time = Instant::now();
 				// fails fast once the body stops arriving, as a read timeout does on the other
@@ -170,15 +206,7 @@ mod boxed {
 							return Err(RetryError::NoRetry(e.into()));
 						}
 					};
-					collected.extend_from_slice(&chunk);
-					if let Some(max_body_len) = max_body_len
-						&& collected.len() > max_body_len
-					{
-						return Err(RetryError::NoRetry(Error::custom(
-							ErrorKind::Response,
-							"download body exceeded the maximum expected chunk size",
-						)));
-					}
+					append_chunk(&mut collected, &chunk, max_body_len)?;
 					if last_update_time.elapsed() >= CALLBACK_INTERVAL
 						&& let Some(callback) = &callback
 					{
@@ -222,6 +250,7 @@ mod native {
 
 	use http_body::Body;
 
+	use super::{append_chunk, body_alloc_error};
 	use crate::{Error, ErrorKind, auth::http::retry::RetryError, consts::CALLBACK_INTERVAL};
 
 	#[pin_project::pin_project(project = DownloadWithCallbackFutureStateProj)]
@@ -294,13 +323,7 @@ mod native {
 							let url = response.url().clone();
 							let (_, body) = http::Response::from(response).into_parts();
 							let collected =
-								Vec::try_with_capacity(content_length).map_err(|e| {
-									RetryError::NoRetry(Error::custom_with_source(
-										ErrorKind::InsufficientMemory,
-										e,
-										Some("failed to allocate memory for response body"),
-									))
-								})?;
+								Vec::try_with_capacity(content_length).map_err(body_alloc_error)?;
 							let expected = body.size_hint().exact();
 							this.state
 								.set(DownloadWithCallbackFutureState::ReadingBody {
@@ -325,18 +348,11 @@ mod native {
 					} => loop {
 						match body.as_mut().poll_frame(cx) {
 							Poll::Ready(Some(Ok(frame))) => {
-								if let Some(chunk) = frame.data_ref() {
-									collected.extend_from_slice(chunk);
-									if let Some(max_body_len) = *this.max_body_len
-										&& collected.len() > max_body_len
-									{
-										return Poll::Ready(Err(RetryError::NoRetry(
-											Error::custom(
-												ErrorKind::Response,
-												"download body exceeded the maximum expected chunk size",
-											),
-										)));
-									}
+								if let Some(chunk) = frame.data_ref()
+									&& let Err(e) =
+										append_chunk(collected, chunk, *this.max_body_len)
+								{
+									return Poll::Ready(Err(e));
 								}
 								if last_update_time.elapsed() >= CALLBACK_INTERVAL
 									&& let Some(callback) = &this.callback
@@ -396,10 +412,12 @@ use tower::{Layer, Service};
 
 #[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
 mod tests {
+	use std::collections::TryReserveError;
+
 	use futures::executor::block_on;
 
-	use super::DownloadWithCallbackFuture;
-	use crate::{Error, auth::http::retry::RetryError};
+	use super::{DownloadWithCallbackFuture, append_chunk, reserve_for_chunk};
+	use crate::{Error, ErrorKind, auth::http::retry::RetryError};
 
 	// A concrete callback type so `None` can be typed without a live callback.
 	type NoCallback = fn(u64, Option<u64>);
@@ -443,6 +461,82 @@ mod tests {
 		let response = response_with_body(vec![7u8; 200], "200");
 		let body = run(response, Some(cap)).expect("a body within the cap must succeed");
 		assert_eq!(body.len(), 200);
+	}
+
+	/// Without `X-Cl` the buffer starts empty and grows chunk by chunk; every chunk of a streamed
+	/// body must still be collected, in order.
+	#[test]
+	fn body_without_x_cl_grows_to_the_full_body() {
+		let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+			(0u8..4).map(|i| Ok(vec![i; 3000])).collect();
+		let http_resp = http::Response::builder()
+			.body(reqwest::Body::wrap_stream(futures::stream::iter(chunks)))
+			.expect("valid response");
+		let body = run(reqwest::Response::from(http_resp), None)
+			.expect("a body without X-Cl must be collected");
+		let expected: Vec<u8> = (0u8..4).flat_map(|i| [i; 3000]).collect();
+		assert_eq!(body, expected);
+	}
+
+	/// A chunk the allocator cannot make room for fails the request with InsufficientMemory,
+	/// not retried, instead of aborting the process.
+	#[test]
+	fn growth_the_allocator_refuses_is_insufficient_memory_and_not_retried() {
+		let mut collected = vec![0u8; 16];
+		match reserve_for_chunk(&mut collected, usize::MAX) {
+			Err(RetryError::NoRetry(e)) => {
+				assert_eq!(e.kind(), ErrorKind::InsufficientMemory);
+				assert!(
+					e.to_string().starts_with(
+						"Error of kind InsufficientMemory: context: failed to allocate memory for \
+						 response body, error: "
+					),
+					"unexpected message: {e}"
+				);
+				assert!(
+					e.downcast_ref::<TryReserveError>().is_some(),
+					"the allocator's error is kept as the source"
+				);
+			}
+			Err(RetryError::Retry(e) | RetryError::RetryAfterBackoff(e)) => {
+				panic!("a refused allocation must not be retried: {e}")
+			}
+			Ok(()) => panic!("reserving usize::MAX bytes must fail"),
+		}
+		assert_eq!(
+			collected,
+			vec![0u8; 16],
+			"a failed reserve leaves the buffer as it was"
+		);
+	}
+
+	/// A chunk that would take the body past the cap is refused before any memory is reserved for
+	/// it, leaving the buffer as it was.
+	#[test]
+	fn chunk_past_the_cap_is_refused_before_reserving() {
+		let mut collected = Vec::with_capacity(8);
+		collected.extend_from_slice(&[1u8; 8]);
+		match append_chunk(&mut collected, &[2u8; 4096], Some(100)) {
+			Err(RetryError::NoRetry(e)) => assert_eq!(e.kind(), ErrorKind::Response),
+			Err(RetryError::Retry(e) | RetryError::RetryAfterBackoff(e)) => {
+				panic!("a body over the cap must not be retried: {e}")
+			}
+			Ok(()) => panic!("a chunk past the cap must be refused"),
+		}
+		assert_eq!(collected, [1u8; 8]);
+		assert_eq!(
+			collected.capacity(),
+			8,
+			"nothing is reserved for a refused chunk"
+		);
+	}
+
+	/// A chunk that brings the body exactly to the cap is still accepted.
+	#[test]
+	fn chunk_reaching_the_cap_exactly_is_accepted() {
+		let mut collected = vec![1u8; 60];
+		append_chunk(&mut collected, &[2u8; 40], Some(100)).expect("a body at the cap is allowed");
+		assert_eq!(collected.len(), 100);
 	}
 
 	/// With no cap the full body is collected, preserving the behavior of the non-chunk callers.
