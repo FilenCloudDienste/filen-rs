@@ -1,10 +1,17 @@
-//! What a web cache worker runs: the election, then the owner or the follower, and a follower's
-//! promotion when it is granted the owner lock.
+//! What a web cache worker runs: the election, then the owner or the follower, a follower's
+//! promotion when it is granted the owner lock, and an owner's demotion when it hands the cache
+//! over.
 
-use std::{cell::RefCell, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+	cell::RefCell,
+	mem,
+	path::{Path, PathBuf},
+	sync::Arc,
+	time::Duration,
+};
 
 use num_traits::ToPrimitive;
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
 use uuid::Uuid;
 use web_sys::js_sys::Date;
 
@@ -12,8 +19,9 @@ use super::{
 	PeerId, Scope, WorkerNotice,
 	bus::{BroadcastBus, Bus},
 	follower::{Carry, FollowerExit, FollowerIo, run_follower},
+	lifecycle::PageState,
 	lock::{Locks, WebLocks},
-	owner::{OwnerIo, OwnerSplice, run_owner},
+	owner::{OwnerExit, OwnerIo, OwnerSplice, run_owner},
 	wire::StatusWire,
 };
 use crate::{
@@ -21,7 +29,7 @@ use crate::{
 	auth::Client,
 	cache::{
 		CacheState,
-		opfs::{self, CachePool},
+		opfs::{self, CachePool, PausedPool},
 		sql::statements::SQL_USER_VERSION,
 		state::{SocketCallback, WorkerChannels},
 	},
@@ -42,11 +50,16 @@ pub(in crate::cache) struct TabWorker {
 	/// with `None` as a follower.
 	pub(in crate::cache) ack: oneshot::Sender<Result<Option<SocketCallback>, Error>>,
 	pub(in crate::cache) notices: UnboundedSender<WorkerNotice>,
+	/// The tab's page lifecycle (see `lifecycle`).
+	pub(in crate::cache) page: watch::Receiver<PageState>,
 }
 
 /// Run a web cache worker until its tab is done with the cache and no other tab needs it.
 /// Dropping `exit` tells the tab's slot this worker is done for it: when it exits, or earlier, when
 /// it keeps owning the cache for other tabs after its own tab's handles are gone.
+///
+/// The worker owns or follows, and changes role as the owner lock and the page say: a follower
+/// granted the lock owns from then on, and an owner that hands the cache over follows.
 pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 	let TabWorker {
 		account,
@@ -55,6 +68,7 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 		mut channels,
 		ack,
 		notices,
+		page,
 	} = worker;
 	let scope = Scope::new(account);
 	let peer = PeerId::random();
@@ -67,76 +81,123 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 		Ok(locks) => locks,
 		Err(e) => return drop(ack.send(Err(e))),
 	};
-	let held = match locks.try_acquire(scope.lock_name()).await {
+	let mut held = match locks.try_acquire(scope.lock_name()).await {
 		Ok(held) => held,
 		Err(e) => return drop(ack.send(Err(e))),
 	};
-	let (guard, ack, carry) = match held {
-		Some(guard) => (guard, Some(ack), None),
-		None => {
-			// Held before the first frame, so an owner never mistakes this follower for a gone one.
-			let peer_lock = match locks.try_acquire(&scope.peer_lock(peer)).await {
-				Ok(peer_lock) => peer_lock,
-				Err(e) => return drop(ack.send(Err(e))),
-			};
-			if peer_lock.is_none() {
-				tracing::warn!("another cache worker holds this one's peer lock");
-			}
-			let ports = bus
-				.open(&scope.hello_channel(), true)
-				.and_then(|hello| Ok((hello, bus.open(&scope.peer_inbox(peer), true)?)));
-			let (hello, inbox) = match ports {
-				Ok(ports) => ports,
-				Err(e) => return drop(ack.send(Err(e))),
-			};
-			if ack.send(Ok(None)).is_err() {
-				return;
-			}
-			let io = FollowerIo {
-				scope: &scope,
-				peer,
-				user_version: SQL_USER_VERSION,
-				bus: &bus,
-				locks: &locks,
-				hello,
-				inbox,
-				notices: &notices,
-			};
-			match run_follower(io, &mut channels).await {
-				FollowerExit::Left => return,
-				FollowerExit::Promoted { guard, carry } => (guard, None, Some(carry)),
-			}
-		}
-	};
+	let mut ack = Some(ack);
 	let exit = RefCell::new(Some(exit));
-	let owner = Owner {
-		account,
-		path,
-		client,
-		channels,
-		scope: &scope,
-		peer,
-		bus: &bus,
-		locks: &locks,
-	};
-	match owner
-		.serve(ack, carry, &notices, || drop(exit.take()))
-		.await
-	{
-		// The pool is released by now; the next owner can install it at once.
-		Ok(()) => {}
-		Err((e, Some(ack))) => drop(ack.send(Err(e))),
-		Err((e, None)) => {
-			// A promoted follower that cannot open the DB: its tab's waiting registrations and
-			// reads fail as the worker exits, and the next queued tab tries.
-			tracing::error!("this tab cannot take over the cache: {e}");
+	// Kept across the worker's turns as owner: it is installed once, and paused in between.
+	let mut pool = None;
+	// Taken before this worker's first frame as a follower, so an owner never mistakes it for a
+	// gone one, and held while it lives.
+	let mut peer_lock = None;
+	let mut carry = Carry::default();
+	let mut left_epoch = None;
+	loop {
+		let guard = match held.take() {
+			Some(guard) => guard,
+			None => {
+				if peer_lock.is_none() {
+					match locks.try_acquire(&scope.peer_lock(peer)).await {
+						Ok(Some(guard)) => peer_lock = Some(guard),
+						Ok(None) => {
+							tracing::warn!("another cache worker holds this one's peer lock");
+						}
+						Err(e) => return fail(ack, &notices, e),
+					}
+				}
+				let ports = bus
+					.open(&scope.hello_channel(), true)
+					.and_then(|hello| Ok((hello, bus.open(&scope.peer_inbox(peer), true)?)));
+				let (hello, inbox) = match ports {
+					Ok(ports) => ports,
+					Err(e) => return fail(ack, &notices, e),
+				};
+				if let Some(ack) = ack.take()
+					&& ack.send(Ok(None)).is_err()
+				{
+					return;
+				}
+				let io = FollowerIo {
+					scope: &scope,
+					peer,
+					user_version: SQL_USER_VERSION,
+					bus: &bus,
+					locks: &locks,
+					hello,
+					inbox,
+					notices: &notices,
+					page: page.clone(),
+					left_epoch,
+				};
+				match run_follower(io, &mut channels, mem::take(&mut carry)).await {
+					FollowerExit::Left => return,
+					FollowerExit::Promoted {
+						guard,
+						carry: carried,
+					} => {
+						carry = carried;
+						guard
+					}
+				}
+			}
+		};
+		let owner = Owner {
+			account,
+			path: &path,
+			client: Arc::clone(&client),
+			channels,
+			scope: &scope,
+			peer,
+			bus: &bus,
+			locks: &locks,
+			page: page.clone(),
+		};
+		let served = owner
+			.serve(
+				pool.take(),
+				ack.take(),
+				mem::take(&mut carry),
+				&notices,
+				|| drop(exit.borrow_mut().take()),
+			)
+			.await;
+		match served {
+			// The pool is released by now; the next owner can install it at once.
+			Ok(Served::Done) => break,
+			Ok(Served::Yielded {
+				pool: paused,
+				channels: handed,
+				carry: carried,
+				epoch,
+			}) => {
+				// Released after the pool, so the next owner finds it free.
+				drop(guard);
+				pool = Some(paused);
+				channels = handed;
+				carry = carried;
+				left_epoch = Some(epoch);
+			}
+			Err((e, ack)) => return fail(ack, &notices, e),
+		}
+	}
+	drop(exit);
+}
+
+/// Fail what waits on this worker: the spawner's ack while it waits, or else (a worker that
+/// changed role) the tab's registrations and reads, which fail as the worker exits; the status
+/// says why.
+fn fail(ack: Option<Ack>, notices: &UnboundedSender<WorkerNotice>, e: Error) {
+	match ack {
+		Some(ack) => drop(ack.send(Err(e))),
+		None => {
+			tracing::error!("this tab's cache worker cannot go on: {e}");
 			let _ = notices.send(WorkerNotice::Mirror(vec![StatusWire::Errors(vec![
 				e.to_string(),
 			])]));
 		}
 	}
-	drop(guard);
-	drop(exit);
 }
 
 type Ack = oneshot::Sender<Result<Option<SocketCallback>, Error>>;
@@ -144,25 +205,44 @@ type Ack = oneshot::Sender<Result<Option<SocketCallback>, Error>>;
 /// What an owner serves with.
 struct Owner<'a> {
 	account: Uuid,
-	path: PathBuf,
+	path: &'a Path,
 	client: Arc<Client>,
 	channels: WorkerChannels,
 	scope: &'a Scope,
 	peer: PeerId,
 	bus: &'a BroadcastBus,
 	locks: &'a WebLocks,
+	page: watch::Receiver<PageState>,
+}
+
+/// How an owner's turn ended.
+enum Served {
+	/// The worker is done: the pool is released.
+	Done,
+	/// It handed the cache over under `epoch`, with its `pool` paused, and its tab follows on
+	/// `channels` with what it carried.
+	Yielded {
+		pool: PausedPool,
+		channels: WorkerChannels,
+		carry: Carry,
+		epoch: u64,
+	},
 }
 
 impl Owner<'_> {
-	/// Open the DB, answer `ack` (or, promoted, have the bridge register the socket listener),
-	/// and serve until the cache state ends. Fails, handing `ack` back, if the DB does not open.
+	/// Open the DB in the account's pool (installing it on the worker's first turn as owner,
+	/// resuming `paused` on a later one), answer `ack` (or, promoted, have the bridge register the
+	/// socket listener), take on what the tab carried, and serve until the cache state ends or
+	/// hands over. Fails, handing `ack` back, if the DB does not open; the pool is released then,
+	/// as when the worker is done.
 	async fn serve(
 		self,
+		paused: Option<PausedPool>,
 		ack: Option<Ack>,
-		carry: Option<Carry>,
+		carry: Carry,
 		notices: &UnboundedSender<WorkerNotice>,
 		on_local_done: impl FnOnce(),
-	) -> Result<(), (Error, Option<Ack>)> {
+	) -> Result<Served, (Error, Option<Ack>)> {
 		let Self {
 			account,
 			path,
@@ -172,14 +252,19 @@ impl Owner<'_> {
 			peer,
 			bus,
 			locks,
+			page,
 		} = self;
-		// Declared before the state so it drops after it: dropping the pool releases its files,
-		// which needs the connection closed.
-		let pool = match CachePool::install(account, POOL_BUDGET).await {
+		// Declared before the state so it drops after it: releasing the pool's files needs the
+		// connection closed.
+		let opened = match paused {
+			Some(paused) => paused.resume(POOL_BUDGET).await,
+			None => CachePool::install(account, POOL_BUDGET).await,
+		};
+		let pool = match opened {
 			Ok(pool) => pool,
 			Err(e) => return Err((e, ack)),
 		};
-		let db = match pool.open(&path) {
+		let db = match pool.open(path) {
 			Ok(db) => db,
 			Err(e) => {
 				let e = Error::custom_with_source(
@@ -190,10 +275,9 @@ impl Owner<'_> {
 				return Err((e, ack));
 			}
 		};
+		let socket_events = channels.socket_events();
 		let splice = OwnerSplice::splice(&mut channels);
-		if let Some(carry) = carry {
-			splice.carry_in(carry);
-		}
+		splice.carry_in(carry);
 		let (state, callback) = match CacheState::new(db, account, Arc::clone(&client), channels) {
 			Ok(initialized) => initialized,
 			Err(e) => return Err((e, ack)),
@@ -222,7 +306,7 @@ impl Owner<'_> {
 					tracing::debug!(
 						"cache init result receiver dropped before init completed; worker exiting"
 					);
-					return Ok(());
+					return Ok(Served::Done);
 				}
 			}
 			None => {
@@ -230,9 +314,10 @@ impl Owner<'_> {
 			}
 		}
 		let cache_run = async move {
-			state.run().await;
+			let exit = state.run().await;
 			// A resync's drive lock is let go on this runtime, whose end would cancel its release.
 			client.settle_lock_releases(LOCK_RELEASE_SETTLE_BOUND).await;
+			exit
 		};
 		let io = OwnerIo {
 			scope,
@@ -243,9 +328,38 @@ impl Owner<'_> {
 			locks,
 			hello,
 			inbox,
+			page,
 		};
-		run_owner(io, splice, cache_run, on_local_done).await;
-		drop(pool);
-		Ok(())
+		let exit = run_owner(io, splice, cache_run, on_local_done).await;
+		// The state is gone, and its connection closed, by now.
+		let handed = match exit {
+			OwnerExit::Done => None,
+			// Its callback still holds the event channel open: it is registered until `Demoted`.
+			OwnerExit::Yielded { channels, carry } => socket_events
+				.upgrade()
+				.map(|socket_events| (channels.with_socket_events(socket_events), carry)),
+		};
+		let Some((channels, carry)) = handed else {
+			return Ok(Served::Done);
+		};
+		let pool = match pool.pause() {
+			Ok(paused) => paused,
+			// A pool that keeps its sync access handles would fail the next owner's install, and
+			// this worker's own resume, should the cache come back to it. The worker exits instead,
+			// failing its tab's cache with the cause, and closes: the browser releases the handles
+			// with it, and the next owner's install retries until then. The owner lock goes as the
+			// worker exits, as when it fails while it owns.
+			Err((pool, e)) => {
+				drop(pool);
+				return Err((e, None));
+			}
+		};
+		let _ = notices.send(WorkerNotice::Demoted);
+		Ok(Served::Yielded {
+			pool,
+			channels,
+			carry,
+			epoch,
+		})
 	}
 }

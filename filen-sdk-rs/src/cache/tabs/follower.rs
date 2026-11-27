@@ -9,25 +9,35 @@
 //! every owner change, and on a gap in the owner's frames, the follower re-sends what it still
 //! waits on and pings every registration once, which makes its searches re-read.
 //!
+//! A follower queues for the owner lock for as long as it runs, but while its page is in the
+//! back/forward cache: a frozen page could not serve the cache it were granted. Once the page is
+//! shown again it queues again, and asks who owns, as it may have missed the owner's frames.
+//!
+//! While its page is visible, it also holds a lock of its own (`Scope::visible_lock`), which tells
+//! a hidden owner that a visible tab waits for the cache: a hidden owner hands the cache over only
+//! then, as a hidden tab would be just as throttled. The browser grants the owner lock in request
+//! order, so a hidden follower that queued first may still be the one that gets it.
+//!
 //! An owner that resyncs blocks its worker for each chunk of the apply, so a question about its
 //! liveness may go unanswered for that long. While it reports that it applies, or holds its busy
 //! lock (`Scope::busy_lock`), the follower waits for it instead of calling it unresponsive or
 //! absent, but only until [`BUSY_CEILING`] passes with no sign of progress from it: each report it
 //! relays between chunks, and each answer, is one.
 
-use std::{collections::HashMap, pin::pin};
+use std::collections::HashMap;
 
 use futures::{
 	FutureExt,
 	future::{LocalBoxFuture, OptionFuture},
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
 
 use super::{
 	ADD_REMOTE_TIMEOUT, BUSY_CEILING, Instant, LIVENESS_AFTER, LIVENESS_WAIT, NO_OWNER_LIMIT,
 	PeerId, Scope, WorkerNotice,
 	bus::{Bus, Port},
-	lock::Locks,
+	lifecycle::PageState,
+	lock::{Locks, Wanted},
 	sleep_until_some,
 	wire::{DecodeError, Frame, Msg, ProgressWire, Sender, StatusWire, decode, post, refused},
 };
@@ -36,7 +46,9 @@ use crate::{
 	cache::{
 		CacheControlMessage, CacheError, RootKey,
 		search::{ReadReply, ReadRequest, ReadTask},
-		state::{AddSyncRootAck, RemoveRegistrationAck, RootListener, WorkerChannels},
+		state::{
+			AddSyncRootAck, CacheThreadEvent, RemoveRegistrationAck, RootListener, WorkerChannels,
+		},
 	},
 };
 
@@ -60,6 +72,12 @@ pub(super) struct FollowerIo<'a, B: Bus, L: Locks> {
 	/// This follower's inbox.
 	pub(super) inbox: B::Port,
 	pub(super) notices: &'a UnboundedSender<WorkerNotice>,
+	/// The page's lifecycle, which decides whether the follower queues for the owner lock, and
+	/// whether it holds its visible lock.
+	pub(super) page: watch::Receiver<PageState>,
+	/// The epoch this worker owned the cache under, when it handed it over: frames of that epoch
+	/// or an older one are not a new owner's.
+	pub(super) left_epoch: Option<u64>,
 }
 
 pub(super) enum FollowerExit<G> {
@@ -70,7 +88,9 @@ pub(super) enum FollowerExit<G> {
 	Promoted { guard: G, carry: Carry },
 }
 
-/// What a promoted follower hands its owner: everything its tab still has registered or waits on.
+/// What a promoted follower hands its owner, and an owner that handed over its follower:
+/// everything its tab still has registered or waits on.
+#[derive(Default)]
 pub(super) struct Carry {
 	pub(super) regs: Vec<CarriedReg>,
 	pub(super) reads: Vec<ReadTask>,
@@ -205,6 +225,15 @@ impl<P: Port> Follower<'_, P> {
 			Some(NO_OWNER)
 		} else {
 			None
+		}
+	}
+
+	/// The follower queues for the owner lock again, its page out of the back/forward cache. With
+	/// no owner it may well be the next, so the time without one counts from now: until then, a
+	/// wait that began while it did not queue is no sign that no tab can open the cache.
+	fn queued_again(&mut self, now: Instant) {
+		if self.owner.is_none() {
+			self.no_owner = (now, false);
 		}
 	}
 
@@ -411,6 +440,8 @@ impl<P: Port> Follower<'_, P> {
 			}
 			// Handled by the caller: the follower leaves.
 			CacheControlMessage::Shutdown => {}
+			// Sent only by an owner to its own state.
+			CacheControlMessage::Yield => {}
 		}
 	}
 
@@ -711,6 +742,51 @@ impl<P: Port> Follower<'_, P> {
 		false
 	}
 
+	/// Take on what an owner that handed over carried: its tab's registrations, acknowledged, and
+	/// the reads they wait on, all sent to the next owner.
+	fn carry_in(&mut self, carry: Carry, now: Instant) {
+		let Carry {
+			regs,
+			reads,
+			evicts,
+		} = carry;
+		for CarriedReg { id, key, ping, ack } in regs {
+			self.regs.insert(
+				id,
+				Reg {
+					key,
+					ping,
+					ack: ack.map(|ack| (ack, now)),
+				},
+			);
+		}
+		for task in reads {
+			let (request, reply) = task.into_parts();
+			let req = self.next_req;
+			self.next_req += 1;
+			self.reads.insert(
+				req,
+				PendingRead {
+					request,
+					reply,
+					since: now,
+				},
+			);
+		}
+		// An owner that hands over carries none today: one would go to the next owner like this
+		// tab's own.
+		for CarriedEvict { id, key, ack } in evicts {
+			self.evicts.insert(
+				id,
+				PendingEvict {
+					key,
+					ack,
+					since: now,
+				},
+			);
+		}
+	}
+
 	fn into_carry(self) -> Carry {
 		Carry {
 			regs: self
@@ -751,11 +827,13 @@ fn forwarded_error(message: String) -> CacheError {
 }
 
 /// Serve this tab's handles through the owner tab until the tab is done with the cache, or this
-/// follower is granted the owner lock. The caller holds the peer lock from before this posts
-/// anything, and while it runs.
-pub(super) async fn run_follower<B: Bus, L: Locks>(
-	io: FollowerIo<'_, B, L>,
+/// follower is granted the owner lock, starting with what `carry` holds (an owner that handed
+/// over carries its tab's). The caller holds the peer lock from before this posts anything, and
+/// while it runs.
+pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
+	io: FollowerIo<'a, B, L>,
 	channels: &mut WorkerChannels,
+	carry: Carry,
 ) -> FollowerExit<L::Guard> {
 	let FollowerIo {
 		scope,
@@ -766,6 +844,8 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 		mut hello,
 		mut inbox,
 		notices,
+		mut page,
+		left_epoch,
 	} = io;
 	let now = Instant::now();
 	let mut follower = Follower::<B::Port> {
@@ -773,7 +853,7 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 		user_version,
 		notices,
 		owner: None,
-		last_epoch: None,
+		last_epoch: left_epoch,
 		no_owner: (now, false),
 		alive_at: now,
 		probe: None,
@@ -788,8 +868,9 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 		next_req: 0,
 		hello_seq: 0,
 	};
-	let mut promotion = pin!(
-		async {
+	follower.carry_in(carry, now);
+	let queue = move || -> LocalBoxFuture<'a, L::Guard> {
+		async move {
 			match locks.acquire(scope.lock_name()).await {
 				Ok(guard) => guard,
 				Err(e) => {
@@ -798,13 +879,30 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 				}
 			}
 		}
-		.fuse()
-	);
-	let (mut reads_open, mut events_open, mut inbox_open, mut hello_open) =
-		(true, true, true, true);
+		.boxed_local()
+	};
+	let visible_lock = scope.visible_lock(peer);
+	let show = || {
+		async {
+			locks
+				.acquire(&visible_lock)
+				.await
+				.inspect_err(|e| tracing::warn!("this tab cannot tell it is visible: {e}"))
+				.ok()
+		}
+		.boxed_local()
+	};
 	let busy_lock = scope.busy_lock();
 	// Whether the owner's busy lock is held, while the follower asks.
 	let mut busy: Option<LocalBoxFuture<'_, Result<bool, Error>>> = None;
+	let shown = *page.borrow_and_update();
+	// Dropping it withdraws the request.
+	let mut promotion = (shown != PageState::Cached).then(queue);
+	// Its visible lock: held while the page is visible.
+	let mut visible = Wanted::Not;
+	visible.set(shown == PageState::Visible, show);
+	let (mut reads_open, mut events_open, mut inbox_open, mut hello_open, mut page_open) =
+		(true, true, true, true, true);
 	follower.send_to_hello(&hello, Msg::WhoOwns);
 	loop {
 		let wakeup = follower.next_wakeup();
@@ -820,7 +918,8 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 					break;
 				}
 			},
-			guard = &mut promotion => {
+			Some(guard) = OptionFuture::from(promotion.as_mut()), if promotion.is_some() => {
+				// Its visible lock goes with `visible`, before the worker serves as the owner.
 				return FollowerExit::Promoted {
 					guard,
 					carry: follower.into_carry(),
@@ -831,11 +930,13 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 				None => reads_open = false,
 			},
 			// A listing injected by hand (`update_list_dir_recursive`) is applied only where the DB
-			// is.
+			// is. A socket event reaches a follower only from the listener of a turn this worker
+			// owned, until the bridge drops it: the owner's own listener hears it.
 			event = channels.events.recv(), if events_open => match event {
-				Some(_) => tracing::warn!(
+				Some(CacheThreadEvent::Manual(_)) => tracing::warn!(
 					"dropping a manual cache event in a tab that does not hold the cache database"
 				),
+				Some(CacheThreadEvent::Socket(_)) => {}
 				None => events_open = false,
 			},
 			bytes = inbox.inbox().recv(), if inbox_open => match bytes {
@@ -858,6 +959,26 @@ pub(super) async fn run_follower<B: Bus, L: Locks>(
 					false
 				});
 				follower.busy_answered(held, Instant::now());
+			},
+			Some(guard) = OptionFuture::from(visible.taking()), if visible.is_taking() => {
+				visible.granted(guard);
+			},
+			changed = page.changed(), if page_open => match changed {
+				Ok(()) => {
+					let shown = *page.borrow_and_update();
+					match shown {
+						PageState::Cached => promotion = None,
+						PageState::Visible | PageState::Hidden => {
+							if promotion.is_none() {
+								promotion = Some(queue());
+								follower.queued_again(Instant::now());
+								follower.send_to_hello(&hello, Msg::WhoOwns);
+							}
+						}
+					}
+					visible.set(shown == PageState::Visible, show);
+				}
+				Err(_) => page_open = false,
 			},
 		}
 	}

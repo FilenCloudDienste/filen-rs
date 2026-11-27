@@ -35,7 +35,7 @@ use crate::cache::{
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::cache::{
 	js_impl::CacheStatusMessage,
-	tabs::{StatusWire, TabWorker, WorkerNotice, run_tab_worker},
+	tabs::{StatusWire, TabWorker, WorkerNotice, page_state, run_tab_worker},
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::{
@@ -777,6 +777,7 @@ async fn spawn_cache_worker(
 				channels,
 				ack: res_sender,
 				notices,
+				page: page_state(),
 			};
 			run_tab_worker(worker, exit_signal).await;
 		}
@@ -854,6 +855,10 @@ async fn spawn_cache_worker(
 								)])]);
 							}
 						}
+					}
+					// The owner handed the cache over: another tab's listener hears the changes.
+					WorkerNotice::Demoted => {
+						drop(bridge_listener.lock().unwrap_or_else(|e| e.into_inner()).take());
 					}
 				},
 			}

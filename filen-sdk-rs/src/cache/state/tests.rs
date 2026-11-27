@@ -3747,7 +3747,7 @@ fn control_burst_processes_queued_messages_and_shutdown_wins() {
 		})
 		.unwrap();
 	let (a_ack, mut a_ack_rx) = tokio::sync::oneshot::channel();
-	let shutdown = drive(
+	let end = drive(
 		state.process_control_burst(CacheControlMessage::AddSyncRoot {
 			key: RootKey::Dir(a.uuid),
 			registration_id: 0,
@@ -3756,7 +3756,7 @@ fn control_burst_processes_queued_messages_and_shutdown_wins() {
 		}),
 	);
 
-	assert!(!shutdown);
+	assert!(matches!(end, BurstEnd::Continue));
 	assert!(matches!(a_ack_rx.try_recv(), Ok(Ok(()))));
 	assert!(matches!(b_ack_rx.try_recv(), Ok(Ok(()))));
 	assert!(state.sync_roots.contains_key(&a.uuid) && state.sync_roots.contains_key(&b.uuid));
@@ -3767,8 +3767,9 @@ fn control_burst_processes_queued_messages_and_shutdown_wins() {
 	);
 
 	// A Shutdown anywhere in the burst stops processing immediately.
-	assert!(drive(
-		state.process_control_burst(CacheControlMessage::Shutdown)
+	assert!(matches!(
+		drive(state.process_control_burst(CacheControlMessage::Shutdown)),
+		BurstEnd::Shutdown
 	));
 }
 
@@ -4898,7 +4899,7 @@ fn add_root_relists(state: &mut CacheState, root: Uuid) -> bool {
 		"the flag is what shows a relist, so it must start clear"
 	);
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
-	let shutdown = drive(
+	let end = drive(
 		state.process_control_burst(CacheControlMessage::AddSyncRoot {
 			key: RootKey::Dir(root),
 			registration_id: 0,
@@ -4906,7 +4907,7 @@ fn add_root_relists(state: &mut CacheState, root: Uuid) -> bool {
 			ack,
 		}),
 	);
-	assert!(!shutdown);
+	assert!(matches!(end, BurstEnd::Continue));
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))), "the add is acked");
 	assert!(
 		state.sync_roots.contains_key(&root),
@@ -7114,6 +7115,45 @@ async fn a_resync_stopped_by_full_storage_runs_again_at_the_next_trigger() {
 		state.resync_retry.is_some(),
 		"the lock failure arms the timer"
 	);
+}
+
+/// A `Yield` ends the run loop like a shutdown, but hands every registration back with its
+/// listener still live, so a search the worker served keeps its ping channel through the handover.
+#[tokio::test]
+async fn a_yield_hands_back_every_registration_with_its_listener_live() {
+	let (mut state, producer) = CacheState::new_in_memory_with_producer();
+	let account_root = state.root_uuid;
+	let root = Uuid::from_u128(0x51);
+	let (ping, mut pinged) = tokio::sync::mpsc::unbounded_channel();
+	state
+		.sync_roots
+		.insert(root, vec![(7, RootListener::Ping(ping))]);
+	let worker = tokio::spawn(state.run());
+	producer.control.send(CacheControlMessage::Yield).unwrap();
+
+	let RunExit::Yielded(yielded) = worker.await.unwrap() else {
+		panic!("a yield ended the run as a shutdown");
+	};
+	let mut handed: Vec<(RootKey, u64)> = yielded
+		.registrations
+		.iter()
+		.map(|reg| (reg.key, reg.registration_id))
+		.collect();
+	handed.sort();
+	let mut expected = vec![(RootKey::Dir(account_root), 0), (RootKey::Dir(root), 7)];
+	expected.sort();
+	assert_eq!(handed, expected);
+	let RootListener::Ping(ping) = yielded
+		.registrations
+		.into_iter()
+		.find(|reg| reg.registration_id == 7)
+		.unwrap()
+		.listener
+	else {
+		panic!("the ping listener came back as another kind");
+	};
+	ping.send(()).unwrap();
+	assert_eq!(pinged.try_recv(), Ok(()));
 }
 
 /// Apply a resync of two roots, one new file staged under each, with `beat`, and return the

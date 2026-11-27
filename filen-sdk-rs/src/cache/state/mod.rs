@@ -661,6 +661,91 @@ pub(crate) enum CacheControlMessage {
 		ack: Option<RemoveRegistrationAck>,
 	},
 	Shutdown,
+	/// Hand the cache over to another tab, on the web (see `cache::tabs`): exit like a
+	/// [`Shutdown`](Self::Shutdown), but give back the registrations and the channel ends instead
+	/// of dropping them, so this worker serves its tab as a follower with the same ones. Its
+	/// sender stops the state first, which ends a resync listing and lets its drive lock go.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	Yield,
+}
+
+/// How [`CacheState::run`] ended.
+pub(crate) enum RunExit {
+	/// Shut down: every registration is dropped, which ends them.
+	Done,
+	/// Handed over on a [`CacheControlMessage::Yield`].
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	Yielded(Yielded),
+}
+
+/// What a state that yielded hands back: its registrations, every listener still live, and its
+/// channel ends.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) struct Yielded {
+	pub(crate) channels: YieldedChannels,
+	pub(crate) registrations: Vec<YieldedRegistration>,
+}
+
+/// One registration a yielded state held.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) struct YieldedRegistration {
+	pub(crate) key: RootKey,
+	pub(crate) registration_id: u64,
+	pub(crate) listener: RootListener,
+}
+
+/// A worker's channel ends but the socket callback's sender, which the state gave its callback:
+/// [`WorkerChannels`] again once given a sender on the event channel.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) struct YieldedChannels {
+	pub(in crate::cache) control: UnboundedReceiver<CacheControlMessage>,
+	events: tokio::sync::mpsc::Receiver<CacheThreadEvent>,
+	pub(in crate::cache) read_tasks: UnboundedReceiver<ReadTask>,
+	catch_ups: UnboundedReceiver<CatchUpRequest>,
+	pub(in crate::cache) stop: tokio::sync::watch::Receiver<bool>,
+	pub(in crate::cache) status: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+	resync_applying: tokio::sync::watch::Sender<bool>,
+	reach: Arc<ResyncReach>,
+}
+
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+impl YieldedChannels {
+	/// The worker's channels, with `socket_events` for the next state's socket callback.
+	pub(crate) fn with_socket_events(
+		self,
+		socket_events: tokio::sync::mpsc::Sender<CacheThreadEvent>,
+	) -> WorkerChannels {
+		let Self {
+			control,
+			events,
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		} = self;
+		WorkerChannels {
+			control,
+			events,
+			socket_events,
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		}
+	}
+}
+
+/// How a burst of control messages ended.
+enum BurstEnd {
+	/// Keep running.
+	Continue,
+	Shutdown,
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	Yield,
 }
 
 fn make_socket_event_callback(
@@ -948,6 +1033,40 @@ impl WorkerChannels {
 		};
 		(channels, senders)
 	}
+
+	/// A sender on the event channel that does not keep it open: what a yielded state's channels
+	/// are joined again with (see [`YieldedChannels::with_socket_events`]), while its socket
+	/// callback, which holds the strong one, is still registered.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub(crate) fn socket_events(&self) -> tokio::sync::mpsc::WeakSender<CacheThreadEvent> {
+		self.socket_events.downgrade()
+	}
+
+	/// These channels as a yielded state hands them back, for a fake state's.
+	#[cfg(test)]
+	pub(crate) fn into_yielded(self) -> YieldedChannels {
+		let Self {
+			control,
+			events,
+			socket_events: _,
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		} = self;
+		YieldedChannels {
+			control,
+			events,
+			read_tasks,
+			catch_ups,
+			stop,
+			status,
+			resync_applying,
+			reach,
+		}
+	}
 }
 
 impl CacheState {
@@ -1024,7 +1143,7 @@ impl CacheState {
 		Ok((cache_state, Box::new(callback)))
 	}
 
-	pub(crate) async fn run(mut self) {
+	pub(crate) async fn run(mut self) -> RunExit {
 		// Startup / app-resume recovery, in order:
 		// 1. Apply anything a prior session persisted to `events` but did not drain (e.g. an abrupt
 		//    close) so the watermark reflects it BEFORE the gap-check — this lets a clean local catch-up
@@ -1073,14 +1192,25 @@ impl CacheState {
 					// closed channel observed via the peek) — is the NORMAL clean-shutdown path.
 					// Either way, drain everything currently buffered into the durable store before
 					// exiting so it is not lost.
-					let shutdown = match control_event {
+					let end = match control_event {
 						Some(first) => self.process_control_burst(first).await,
-						None => true,
+						None => BurstEnd::Shutdown,
 					};
-					if shutdown {
-						tracing::debug!("Cache shutting down; draining buffered events first...");
-						self.drain_pending(None);
-						return;
+					match end {
+						BurstEnd::Continue => {}
+						BurstEnd::Shutdown => {
+							tracing::debug!("Cache shutting down; draining buffered events first...");
+							self.drain_pending(None);
+							return RunExit::Done;
+						}
+						// Buffered events are applied as on a shutdown: the next owner goes on from
+						// the watermark they reach.
+						#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+						BurstEnd::Yield => {
+							tracing::debug!("Cache handing over; draining buffered events first...");
+							self.drain_pending(None);
+							return RunExit::Yielded(self.into_yielded());
+						}
 					}
 				},
 				read_task = recv_read_task(&mut self.read_tasks), if self.read_tasks.is_some() => {
@@ -1090,7 +1220,7 @@ impl CacheState {
 					let Some(event) = event else {
 						tracing::debug!("Event channel closed, draining and shutting down cache...");
 						self.drain_pending(None); // don't drop buffered events on disconnect
-						return;
+						return RunExit::Done;
 					};
 					self.drain_pending(Some(event));
 					// A drain that observed a hole/corrupt row/failed apply set needs_resync; heal it
@@ -2165,15 +2295,18 @@ impl CacheState {
 	/// quick succession) converges with a single listing pass instead of N, and with none at all when
 	/// this cache already holds every new root whole and the drive has not moved (see
 	/// [`converge_listed_roots`](Self::converge_listed_roots)).
-	/// Returns `true` if a `Shutdown` was encountered (the caller drains and exits; messages queued
-	/// behind the Shutdown are intentionally not processed).
-	async fn process_control_burst(&mut self, first: CacheControlMessage) -> bool {
+	/// Returns how the burst ended: on a `Shutdown` (or a `Yield`) the caller drains and exits, and
+	/// messages queued behind it are intentionally not processed, nor are the new roots converged.
+	async fn process_control_burst(&mut self, first: CacheControlMessage) -> BurstEnd {
 		let mut new_dir_roots: Vec<Uuid> = Vec::new();
 		let mut new_file_roots: Vec<StableUuid> = Vec::new();
 		let mut message = Some(first);
 		while let Some(msg) = message {
 			match msg {
-				CacheControlMessage::Shutdown => return true,
+				CacheControlMessage::Shutdown => return BurstEnd::Shutdown,
+				// The next owner validates and converges a root this burst added, as it is new there.
+				#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+				CacheControlMessage::Yield => return BurstEnd::Yield,
 				CacheControlMessage::AddSyncRoot {
 					key,
 					registration_id,
@@ -2227,7 +2360,58 @@ impl CacheState {
 		} else if !new_file_roots.is_empty() {
 			self.populate_new_file_roots(new_file_roots).await;
 		}
-		false
+		BurstEnd::Continue
+	}
+
+	/// Close the DB and give back what a [`CacheControlMessage::Yield`] hands over: every
+	/// registration with its listener, and the channel ends. A receiver the state closed already
+	/// comes back as a closed stand-in, which reads the same.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	fn into_yielded(self) -> Yielded {
+		let Self {
+			event_receiver,
+			control_receiver,
+			msg_sender,
+			sync_roots,
+			file_roots,
+			read_tasks,
+			catch_ups,
+			stop,
+			resync_applying,
+			reach,
+			..
+		} = self;
+		let registrations = sync_roots
+			.into_iter()
+			.map(|(uuid, regs)| (RootKey::Dir(uuid), regs))
+			.chain(
+				file_roots
+					.into_iter()
+					.map(|(stable, regs)| (RootKey::File(stable), regs)),
+			)
+			.flat_map(|(key, regs)| {
+				regs.into_iter()
+					.map(move |(registration_id, listener)| YieldedRegistration {
+						key,
+						registration_id,
+						listener,
+					})
+			})
+			.collect();
+		let channels = YieldedChannels {
+			control: control_receiver.into_inner(),
+			events: event_receiver,
+			read_tasks: read_tasks.unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1),
+			catch_ups: catch_ups.unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1),
+			stop: stop.unwrap_or_else(|| tokio::sync::watch::channel(true).1),
+			status: msg_sender,
+			resync_applying,
+			reach,
+		};
+		Yielded {
+			channels,
+			registrations,
+		}
 	}
 
 	/// Converge a burst's new dir `roots` without listing them, when [`listings_current`] says this

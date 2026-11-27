@@ -292,6 +292,13 @@ impl<T> PeekableReceiver<T> {
 			None => self.inner.try_recv().ok(),
 		}
 	}
+
+	/// The receiver, for a caller that peeks no more. A message still parked by a [`peek`](Self::peek)
+	/// is dropped with the buffer.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	pub fn into_inner(self) -> tokio::sync::mpsc::UnboundedReceiver<T> {
+		self.inner
+	}
 }
 
 /// A [`BuildHasher`] keyed with fresh randomness per map, for maps keyed by names an archive or

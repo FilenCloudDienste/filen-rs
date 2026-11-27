@@ -19,6 +19,9 @@ use filen_types::fs::Uuid;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen::JsValue;
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::cache::tabs::{PageState, report_page_state};
+
 #[cfg(feature = "uniffi")]
 use crate::js::spawn_ordered_dispatch;
 #[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
@@ -146,17 +149,60 @@ impl JsClient {
 	}
 }
 
+/// What the page is doing, for [`JsClient::set_cache_page_state`]: one value per page lifecycle
+/// event the page forwards.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[js_type(import, wasm_all)]
+pub enum CachePageState {
+	/// `visibilitychange` to `visible`.
+	Visible,
+	/// `visibilitychange` to `hidden`.
+	Hidden,
+	/// `pagehide` with `persisted` false: the page is being unloaded.
+	Pagehide,
+	/// `pagehide` with `persisted` true: the page goes into the back/forward cache.
+	PagehidePersisted,
+	/// `pageshow`, a page from the back/forward cache among them.
+	Pageshow,
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+impl From<CachePageState> for PageState {
+	fn from(state: CachePageState) -> Self {
+		match state {
+			CachePageState::Visible | CachePageState::Pageshow => Self::Visible,
+			CachePageState::Hidden | CachePageState::Pagehide => Self::Hidden,
+			CachePageState::PagehidePersisted => Self::Cached,
+		}
+	}
+}
+
 #[filen_macros::js_exports]
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_class = "Client")]
 impl JsClient {
+	/// Tell the cache what the page is doing. The cache runs in a worker, which hears none of the
+	/// page's lifecycle events, so the page forwards each `visibilitychange`, `pagehide` and
+	/// `pageshow` here. The tab that holds the account's cache database hands it over to another
+	/// of the account's tabs when its page goes into the back/forward cache, or stays hidden for
+	/// 5 s while another tab uses the cache, though never in the first 30 s after it took the
+	/// cache; its own searches keep working through the tab that takes over. A tab whose page is
+	/// in the back/forward cache does not take the cache over until it is shown again. The state
+	/// is the page's, shared by every client in it; a page that never calls this counts as
+	/// visible, and keeps the cache while it is open.
+	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "setCachePageState")]
+	pub fn set_cache_page_state(&self, state: CachePageState) {
+		report_page_state(state.into());
+	}
+
 	/// Pre-warm the cache: store the DB name and the global status listener on the client.
 	/// PURE STORAGE — the worker starts with the first sync root. Its SQLite DB, `cache_path`,
 	/// lives in OPFS, in a pool of the account's own, so it survives a reload and the startup
 	/// resync reconciles it with the drive. The account's tabs share it: one tab's worker holds it
 	/// and serves the others, which forward their searches to it and get its status messages
-	/// too, and another takes over when that tab goes. Where the browser context has no usable
-	/// OPFS (some private windows), the first sync root fails with `CacheStorageUnavailable`.
+	/// too, and another takes over when that tab goes, or hands it over as its page is hidden (see
+	/// `setCachePageState`). Where the browser context has no usable OPFS (some private
+	/// windows), the first sync root fails with `CacheStorageUnavailable`.
 	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "configureCache")]
 	pub async fn configure_cache(
 		&self,

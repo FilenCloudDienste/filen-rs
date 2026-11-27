@@ -14,6 +14,18 @@
 //! [`Client::flush_cache`](crate::auth::Client::flush_cache) ends it at once; the followers then
 //! promote through the lock it releases.
 //!
+//! An owner whose page goes into the back/forward cache, or stays hidden while a follower needs
+//! the cache and a visible tab waits for it, hands it over (see [`Handover::due`]): a hidden or
+//! frozen tab's worker is throttled or suspended, which would stall every other tab. A hidden
+//! owner keeps the cache while every other tab is hidden too, as the next owner would be just as
+//! throttled, and while its state resyncs: a hand-over ends the resync, which the next owner
+//! starts again from its listing, and the browser grants the lock in request order, so the next
+//! owner may well be a hidden tab. Only the back/forward cache hands over mid-resync, as a frozen
+//! owner resyncs nothing. It stops the state, which gives back its registrations and channel ends
+//! (`CacheControlMessage::Yield`), and its tab goes on as a follower with its own searches'
+//! registrations and the reads they still wait on. Its followers' registrations are dropped
+//! quietly: they register them again with the next owner.
+//!
 //! While the state resyncs, the owner holds the busy lock (`Scope::busy_lock`): each chunk of the
 //! resync's apply blocks its worker, which then answers no follower, and a follower that hears
 //! nothing reads the lock before it calls the owner unresponsive or absent. Between chunks the
@@ -38,9 +50,11 @@ use tokio::sync::{
 };
 
 use super::{
-	Instant, PING_COALESCE, PeerId, REMOTE_REGISTRATION_BASE, Scope,
+	HIDDEN_YIELD_AFTER, Instant, OWNER_HOLD, PING_COALESCE, PeerId, REMOTE_REGISTRATION_BASE,
+	Scope,
 	bus::{Bus, Port},
-	follower::{CarriedEvict, Carry},
+	follower::{CarriedEvict, CarriedReg, Carry},
+	lifecycle::PageState,
 	lock::{Locks, Wanted},
 	sleep_until_some,
 	wire::{AddErrorWire, Frame, Msg, ProgressWire, StatusWire, decode, post},
@@ -51,7 +65,10 @@ use crate::{
 		CacheControlMessage, CacheError, RootKey,
 		handle::CacheMessage,
 		search::{ReadReply, ReadTask},
-		state::{RemoveRegistrationAck, RootListener, WorkerChannels},
+		state::{
+			RemoveRegistrationAck, RootListener, RunExit, WorkerChannels, Yielded, YieldedChannels,
+			YieldedRegistration,
+		},
 	},
 };
 
@@ -72,6 +89,19 @@ pub(super) struct OwnerIo<'a, B: Bus, L: Locks> {
 	pub(super) hello: B::Port,
 	/// This owner's inbox.
 	pub(super) inbox: B::Port,
+	/// The page's lifecycle, which decides when the owner hands over.
+	pub(super) page: watch::Receiver<PageState>,
+}
+
+/// How an owner ended.
+pub(super) enum OwnerExit {
+	/// The cache state shut down, or the owner handed over with its tab done with the cache.
+	Done,
+	/// It handed over: its tab goes on as a follower on `channels`, with what it carried.
+	Yielded {
+		channels: YieldedChannels,
+		carry: Carry,
+	},
 }
 
 /// The owner's ends between the handle side and the cache state (see the module docs).
@@ -226,6 +256,16 @@ struct Served<P> {
 }
 
 impl<P: Port> Served<P> {
+	/// Tell the state to stop its listing and yield.
+	fn start_yield(&self) {
+		if let Some(stop) = &self.stop {
+			stop.send_replace(true);
+		}
+		if let Some(control) = &self.control {
+			let _ = control.send(CacheControlMessage::Yield);
+		}
+	}
+
 	fn frame(&self, seq: u64, body: Msg) -> Frame {
 		Frame {
 			from: self.peer.0,
@@ -607,6 +647,154 @@ fn watch_peer<L: Locks>(locks: &L, name: String, from: PeerId) -> LocalBoxFuture
 	.boxed_local()
 }
 
+/// When the owner hands the cache over (see the module docs).
+struct Handover {
+	page: PageState,
+	/// Since when the page is in its current state.
+	since: Instant,
+	/// Since when this worker owns the cache: it holds on to it for [`OWNER_HOLD`] at least, so
+	/// tabs that take turns in the foreground do not pass it back and forth, restarting a resync
+	/// each time.
+	owned_since: Instant,
+	/// This tab's registrations with a callback, which another tab cannot serve: while there is
+	/// one, the owner never hands over. One the state ended on its own (a root deleted
+	/// server-side) is still counted, which only keeps the cache here.
+	callbacks: HashSet<u64>,
+	/// Not before then from a hidden page: no visible tab waited for the cache when it was last
+	/// due. Handed to a hidden tab, the cache would be just as throttled there, and handed to
+	/// nobody (a follower whose page is in the back/forward cache withdraws its request), the lock
+	/// would come straight back to this worker as a new owner.
+	deferred: Option<Instant>,
+}
+
+impl Handover {
+	fn new(page: PageState, now: Instant) -> Self {
+		Self {
+			page,
+			since: now,
+			owned_since: now,
+			callbacks: HashSet::new(),
+			deferred: None,
+		}
+	}
+
+	fn page(&mut self, page: PageState, now: Instant) {
+		if page != self.page {
+			self.page = page;
+			self.since = now;
+			self.deferred = None;
+		}
+	}
+
+	/// Whether the hand-over that is due waits on a visible tab waiting for the cache (a follower
+	/// holding its [visible lock](Scope::visible_lock)): from a hidden page it does, from the
+	/// back/forward cache it does not, as a frozen owner would stall a tab that queues later.
+	fn needs_a_taker(&self) -> bool {
+		self.page == PageState::Hidden
+	}
+
+	/// No visible tab waited for the cache when the hand-over was due: look again in
+	/// [`HIDDEN_YIELD_AFTER`].
+	fn defer(&mut self, now: Instant) {
+		self.deferred = Some(now + HIDDEN_YIELD_AFTER);
+	}
+
+	/// Note a message of this tab's on its way to the state.
+	fn local(&mut self, message: &CacheControlMessage) {
+		match message {
+			CacheControlMessage::AddSyncRoot {
+				registration_id,
+				listener: RootListener::Events(_),
+				..
+			} => {
+				self.callbacks.insert(*registration_id);
+			}
+			CacheControlMessage::RemoveRegistration {
+				registration_id, ..
+			} => {
+				self.callbacks.remove(registration_id);
+			}
+			CacheControlMessage::AddSyncRoot {
+				listener: RootListener::Ping(_),
+				..
+			}
+			| CacheControlMessage::Shutdown
+			| CacheControlMessage::Yield => {}
+		}
+	}
+
+	/// When to hand over, if nothing changes: at once from the back/forward cache, where the page
+	/// is frozen; and from a hidden page once it has been hidden for [`HIDDEN_YIELD_AFTER`], and
+	/// the cache owned for [`OWNER_HOLD`], while a follower uses the cache and the state is not
+	/// `resyncing`, if a visible tab waits for it then (see [`Self::needs_a_taker`]). A visible
+	/// page keeps it.
+	fn due(&self, followers: bool, resyncing: bool) -> Option<Instant> {
+		if !self.callbacks.is_empty() {
+			return None;
+		}
+		match self.page {
+			PageState::Cached => Some(self.since),
+			PageState::Hidden if followers && !resyncing => {
+				let due = (self.since + HIDDEN_YIELD_AFTER).max(self.owned_since + OWNER_HOLD);
+				Some(self.deferred.map_or(due, |deferred| due.max(deferred)))
+			}
+			PageState::Hidden | PageState::Visible => None,
+		}
+	}
+}
+
+/// What a state that yielded hands this tab as a follower: the handle side's ends back in its
+/// channels, and its own registrations and unanswered reads to carry. A follower's registrations
+/// are dropped (their peers register them with the next owner), and so are the reads whose asker
+/// is gone, a follower's among them, as the owner that would relay their replies has stopped.
+fn hand_back(
+	yielded: Yielded,
+	local_control: UnboundedReceiver<CacheControlMessage>,
+	local_reads: UnboundedReceiver<ReadTask>,
+	local_stop: watch::Receiver<bool>,
+	status_out: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
+) -> OwnerExit {
+	let Yielded {
+		mut channels,
+		registrations,
+	} = yielded;
+	channels.control = local_control;
+	channels.stop = local_stop;
+	channels.status = status_out;
+	let mut unserved = mem::replace(&mut channels.read_tasks, local_reads);
+	let mut carry = Carry::default();
+	for YieldedRegistration {
+		key,
+		registration_id,
+		listener,
+	} in registrations
+	{
+		if registration_id >= REMOTE_REGISTRATION_BASE {
+			continue;
+		}
+		match listener {
+			RootListener::Ping(ping) => carry.regs.push(CarriedReg {
+				id: registration_id,
+				key,
+				ping,
+				// Acknowledged: the state answers each add before it reads the next message.
+				ack: None,
+			}),
+			// Never handed over with one (see `Handover::callbacks`).
+			RootListener::Events(_) => tracing::warn!(
+				"dropping sync root callback {registration_id} as the cache moves to another tab"
+			),
+		}
+	}
+	while let Ok(task) = unserved.try_recv() {
+		let (request, reply) = task.into_parts();
+		if !reply.is_closed() {
+			carry.reads.push(ReadTask::new(request, reply));
+		}
+	}
+	OwnerExit::Yielded { channels, carry }
+}
+
 fn ping_stream(
 	local: u64,
 	mut pinged: UnboundedReceiver<()>,
@@ -620,12 +808,14 @@ fn ping_stream(
 /// Serve this tab and the followers until the cache state behind `splice` ends (`cache_run`,
 /// which runs it), then announce the owner is leaving. `on_local_done` runs once this tab's
 /// handles are all gone while followers still hold registrations, when the state outlives them.
+/// The owner hands over as its page says (see the module docs), and returns what its tab then
+/// follows with.
 pub(super) async fn run_owner<B: Bus, L: Locks>(
 	io: OwnerIo<'_, B, L>,
 	splice: OwnerSplice,
-	cache_run: impl Future<Output = ()>,
+	cache_run: impl Future<Output = RunExit>,
 	on_local_done: impl FnOnce(),
-) {
+) -> OwnerExit {
 	let OwnerIo {
 		scope,
 		peer,
@@ -635,6 +825,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 		locks,
 		mut hello,
 		mut inbox,
+		mut page,
 	} = io;
 	let OwnerSplice {
 		mut local_control,
@@ -672,9 +863,19 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 	let (mut local_open, mut reads_open, mut stop_open, mut status_open) = (true, true, true, true);
 	// A listening port's inbox stays open while the port lives; these only guard against a spin.
 	let (mut inbox_open, mut hello_open) = (true, true);
+	let mut page_open = true;
+	let mut handover = Handover::new(*page.borrow_and_update(), Instant::now());
+	// Whether a visible tab waits for the cache, asked once a hand-over from a hidden page is due.
+	let mut taker: Option<LocalBoxFuture<'_, Result<bool, Error>>> = None;
+	// Set once the state is told to yield: from then on this tab's messages wait for the follower
+	// it becomes, and the followers' for the next owner.
+	let mut yielding = false;
 	// The busy lock, held from a resync's start to its end, for a follower to read while the apply
 	// blocks this worker. Taken during the listing, which leaves the worker time to be granted it.
 	let busy_lock = scope.busy_lock();
+	// Whether the state resyncs, by its latest progress report: the busy lock is wanted then, and
+	// a hidden page keeps the cache.
+	let mut resyncing = false;
 	let take_busy = || {
 		async {
 			locks
@@ -689,20 +890,24 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 	let mut cache_run = pin!(cache_run);
 
 	served.ready(&hello);
-	loop {
+	let exit = loop {
 		let next_due = served.due.values().min().copied();
+		let yield_due = (!yielding && taker.is_none() && served.control.is_some())
+			.then(|| handover.due(!served.peers.is_empty(), resyncing))
+			.flatten();
 		tokio::select! {
 			biased;
-			() = &mut cache_run => break,
-			message = local_control.recv(), if local_open => match message {
+			exit = &mut cache_run => break exit,
+			message = local_control.recv(), if local_open && !yielding => match message {
 				Some(message) => {
+					handover.local(&message);
 					if let Some(control) = &served.control {
 						let _ = control.send(message);
 					}
 				}
 				None => local_open = false,
 			},
-			task = local_reads.recv(), if reads_open => match task {
+			task = local_reads.recv(), if reads_open && !yielding => match task {
 				Some(task) => {
 					if let Some(reads) = &served.reads {
 						let _ = reads.send(task);
@@ -710,7 +915,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 				}
 				None => reads_open = false,
 			},
-			changed = local_stop.changed(), if stop_open => match changed {
+			changed = local_stop.changed(), if stop_open && !yielding => match changed {
 				// An explicit stop (a flush) ends the state's listing now, followers or not.
 				Ok(()) => {
 					if *local_stop.borrow_and_update()
@@ -732,7 +937,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 					{
 						served.last_progress = Some(progress.clone());
 						if let StatusWire::Progress(progress) = progress {
-							let resyncing = match progress {
+							resyncing = match progress {
 								ProgressWire::Started { .. }
 								| ProgressWire::Listing { .. }
 								| ProgressWire::Applying => true,
@@ -749,7 +954,8 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 				}
 				None => status_open = false,
 			},
-			bytes = inbox.inbox().recv(), if inbox_open => {
+			// Left unread while yielding: a follower sends it all again to the next owner.
+			bytes = inbox.inbox().recv(), if inbox_open && !yielding => {
 				let Some(bytes) = bytes else {
 					inbox_open = false;
 					continue;
@@ -778,7 +984,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 					checks.push(async move { (from, locks.try_acquire(&name).await) }.boxed_local());
 				}
 			},
-			bytes = hello.inbox().recv(), if hello_open => match bytes.map(|bytes| decode(&bytes)) {
+			bytes = hello.inbox().recv(), if hello_open && !yielding => match bytes.map(|bytes| decode(&bytes)) {
 				Some(Ok(Frame { body: Msg::WhoOwns, .. })) => served.ready(&hello),
 				Some(_) => {}
 				None => hello_open = false,
@@ -792,7 +998,8 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 			},
 			Some(relay) = relays.next(), if !relays.is_empty() => served.relay(relay),
 			Some(gone) = watches.next(), if !watches.is_empty() => served.drop_peer(gone),
-			Some((from, checked)) = checks.next(), if !checks.is_empty() => {
+			// Like the inbox, left alone while yielding.
+			Some((from, checked)) = checks.next(), if !checks.is_empty() && !yielding => {
 				let queued = admitting.remove(&from).unwrap_or_default();
 				let live = match checked {
 					Ok(Some(_released)) => false,
@@ -816,8 +1023,40 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 			},
 			() = sleep_until_some(next_due) => served.flush_due(Instant::now()),
 			Some(guard) = OptionFuture::from(busy.taking()), if busy.is_taking() => busy.granted(guard),
+			changed = page.changed(), if page_open => match changed {
+				Ok(()) => {
+					handover.page(*page.borrow_and_update(), Instant::now());
+					// Asked for the page it was in.
+					taker = None;
+				}
+				Err(_) => page_open = false,
+			},
+			() = sleep_until_some(yield_due) => {
+				if handover.needs_a_taker() {
+					let visible = scope.visible_prefix();
+					taker = Some(async move { locks.is_held_under(&visible).await }.boxed_local());
+				} else {
+					yielding = true;
+					served.start_yield();
+				}
+			},
+			Some(visible) = OptionFuture::from(taker.as_mut()), if taker.is_some() => {
+				taker = None;
+				let visible = visible.unwrap_or_else(|e| {
+					tracing::warn!("cannot tell whether a visible tab waits for the cache: {e}");
+					true
+				});
+				// A resync that started while the locks were asked keeps the cache here: the
+				// hand-over is due again once it is done.
+				if !visible {
+					handover.defer(Instant::now());
+				} else if !yielding && served.control.is_some() && !resyncing {
+					yielding = true;
+					served.start_yield();
+				}
+			},
 		}
-		if !local_open && served.control.is_some() {
+		if !local_open && !yielding && served.control.is_some() {
 			if served.remotes.is_empty() {
 				// Nobody needs the state any more: let it shut down.
 				served.control = None;
@@ -827,6 +1066,16 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 				done();
 			}
 		}
-	}
+	};
 	served.announce(&hello, Msg::OwnerLeaving);
+	// Before the yielded reads are sorted: a follower's read is one whose asker went with these.
+	drop(relays);
+	match exit {
+		RunExit::Done => OwnerExit::Done,
+		// This tab's handles went while the owner served its followers: nobody is left to follow.
+		RunExit::Yielded(_) if !local_open => OwnerExit::Done,
+		RunExit::Yielded(yielded) => {
+			hand_back(yielded, local_control, local_reads, local_stop, status_out)
+		}
+	}
 }

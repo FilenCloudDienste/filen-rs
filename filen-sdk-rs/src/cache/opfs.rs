@@ -39,10 +39,13 @@ use crate::{Error, ErrorKind, cache::sqlite::open_sqlite_with_flags_and_vfs};
 
 /// A cache worker's OPFS pool, installed and registered with SQLite under a name of its own.
 ///
-/// Dropping it pauses the pool: the VFS is unregistered and every sync access handle, the `.lock`
-/// lease included, is closed, so the next worker (in this tab or another) can install it at once.
-/// Every connection on the pool has to be closed by then, which is why the worker declares the
-/// pool before the cache state that owns the connection.
+/// Pausing it, or dropping it, unregisters the VFS and closes every sync access handle, the `.lock`
+/// lease included, so the next worker (in this tab or another) can install it at once. Every
+/// connection on the pool has to be closed by then, which is why the worker declares the pool
+/// before the cache state that owns the connection. A worker that hands the cache over pauses its
+/// pool and keeps it ([`PausedPool`]), and resumes it should the cache come back to it: sahpool
+/// lets a worker install one pool per directory, so a second install of the account's would be
+/// refused.
 pub(super) struct CachePool {
 	util: OpfsSAHPoolUtil,
 	vfs_name: String,
@@ -66,31 +69,41 @@ impl CachePool {
 			.vfs_name(&vfs_name)
 			.directory(&format!(".filen-sdk-cache-{account}"))
 			.build();
-		let give_up = Instant::now() + budget;
-		let mut backoff = Duration::from_millis(50);
-		loop {
-			// Not the default VFS: the cache opens its file through this name, and nothing else in
-			// the module should land in the pool.
-			match install::<WasmOsCallback>(&config, false).await {
-				Ok(util) => {
-					return Ok(Self {
-						util,
-						vfs_name,
-						opened: Cell::new(false),
-					});
-				}
-				Err(error) if is_busy(&error) && Instant::now() + backoff < give_up => {
-					sleep(backoff).await;
-					backoff = (backoff * 2).min(Duration::from_secs(1));
-				}
-				Err(error) => return Err(install_error(error)),
+		// Not the default VFS: the cache opens its file through this name, and nothing else in the
+		// module should land in the pool.
+		let util = while_busy(budget, || install::<WasmOsCallback>(&config, false)).await?;
+		Ok(Self {
+			util,
+			vfs_name,
+			opened: Cell::new(false),
+		})
+	}
+
+	/// Release the pool's files, for the next owner to install; its connection has to be closed.
+	/// [`open`](Self::open) may run again once the pool is [resumed](PausedPool::resume).
+	///
+	/// Fails, handing the pool back still holding its files, when sahpool refuses: a file still
+	/// open, or the VFS not unregistered.
+	pub(super) fn pause(self) -> Result<PausedPool, (Self, Error)> {
+		match self.util.pause() {
+			Ok(()) => Ok(PausedPool(self)),
+			Err(error) => {
+				let error = Error::custom(
+					ErrorKind::Internal,
+					format!(
+						"failed to release the OPFS cache pool {}: {error}",
+						self.vfs_name
+					),
+				);
+				Err((self, error))
 			}
 		}
 	}
 
 	/// Open (creating it if needed) the database `path` in the pool, once per pool: sahpool keeps
 	/// SQLite's file locks per connection, so a second connection would write the same file without
-	/// coordinating with the first. A second open fails with `SQLITE_MISUSE`.
+	/// coordinating with the first. A second open before the pool is [paused](Self::pause) fails
+	/// with `SQLITE_MISUSE`.
 	pub(super) fn open(&self, path: &Path) -> rusqlite::Result<Connection> {
 		if self.opened.replace(true) {
 			return Err(rusqlite::Error::SqliteFailure(
@@ -114,6 +127,20 @@ impl Drop for CachePool {
 				self.vfs_name
 			);
 		}
+	}
+}
+
+/// A [`CachePool`] whose files are released, for another worker to install.
+pub(super) struct PausedPool(CachePool);
+
+impl PausedPool {
+	/// Take the pool back, retried for up to `budget` as [`CachePool::install`] is. Its DB may be
+	/// [opened](CachePool::open) again.
+	pub(super) async fn resume(self, budget: Duration) -> Result<CachePool, Error> {
+		while_busy(budget, || self.0.util.resume()).await?;
+		let pool = self.0;
+		pool.opened.set(false);
+		Ok(pool)
 	}
 }
 
@@ -186,6 +213,26 @@ fn js_error_text(value: &JsValue) -> String {
 /// [`ErrorKind::CacheStorageUnavailable`]. filen-web tells it apart to show that search is
 /// unavailable.
 const OPFS_UNAVAILABLE: &str = "persistent cache storage is unavailable in this browser context";
+
+/// Run `attempt` until it succeeds, or fails on anything but a sync access handle held elsewhere,
+/// backing off from 50 ms to 1 s for up to `budget`.
+async fn while_busy<T, F>(budget: Duration, mut attempt: impl FnMut() -> F) -> Result<T, Error>
+where
+	F: Future<Output = Result<T, OpfsSAHError>>,
+{
+	let give_up = Instant::now() + budget;
+	let mut backoff = Duration::from_millis(50);
+	loop {
+		match attempt().await {
+			Ok(value) => return Ok(value),
+			Err(error) if is_busy(&error) && Instant::now() + backoff < give_up => {
+				sleep(backoff).await;
+				backoff = (backoff * 2).min(Duration::from_secs(1));
+			}
+			Err(error) => return Err(install_error(error)),
+		}
+	}
+}
 
 /// Whether an install failed on a sync access handle held elsewhere, the `.lock` lease first.
 ///

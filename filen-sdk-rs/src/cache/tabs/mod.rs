@@ -7,7 +7,9 @@
 //! other tab's worker is a **follower** (`follower`): it forwards its tab's registrations and
 //! search reads to the owner over BroadcastChannel (`bus`, framed by `wire`), relays the owner's
 //! pings, and mirrors its status messages. When the owner goes, the browser releases its lock and
-//! the next queued follower promotes in its own worker, on the persisted DB (`role`).
+//! the next queued follower promotes in its own worker, on the persisted DB (`role`). An owner
+//! whose page is hidden, or frozen in the back/forward cache, hands the cache over the same way
+//! and follows from then on (`owner`, as `lifecycle` reports the page).
 //!
 //! Only data crosses between tabs: registrations, search reads and their replies, pings and
 //! status mirrors. No cache event payload does. Each tab keeps its own search engines; an owner
@@ -19,6 +21,7 @@
 
 mod bus;
 mod follower;
+mod lifecycle;
 mod lock;
 mod owner;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -35,6 +38,10 @@ use uuid::Uuid;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::cache::state::SocketCallback;
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(in crate::cache) use lifecycle::{
+	PageState, report as report_page_state, subscribe as page_state,
+};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(in crate::cache) use role::{TabWorker, run_tab_worker};
 pub(in crate::cache) use wire::StatusWire;
@@ -68,6 +75,14 @@ const NO_OWNER_LIMIT: Duration = Duration::from_secs(15);
 /// about 6 minutes of it the listing, which keeps the owner answering), so 10 minutes covers that
 /// apply even if it reported nothing at all.
 const BUSY_CEILING: Duration = Duration::from_secs(10 * 60);
+
+/// How long an owner's page stays hidden, while a follower uses the cache and a visible tab waits
+/// for it, before the owner hands it over. A tab switched away from and back at once keeps it.
+const HIDDEN_YIELD_AFTER: Duration = Duration::from_secs(5);
+/// How long a worker that became the owner keeps the cache whatever its page does, but for the
+/// back/forward cache: tabs taking turns in the foreground would otherwise pass it back and forth,
+/// and each handover ends a resync in progress, which the next owner starts again.
+const OWNER_HOLD: Duration = Duration::from_secs(30);
 
 /// The first registration id an owner gives the registrations it holds for other tabs. A tab's
 /// own handles count up from 0 on the same worker, so the two ranges never meet.
@@ -124,6 +139,17 @@ impl Scope {
 	fn busy_lock(&self) -> String {
 		format!("{}:busy", self.lock)
 	}
+
+	/// The lock a follower holds while its page is visible, which tells a hidden owner that a
+	/// visible tab waits for the cache (see [`Self::visible_prefix`]).
+	fn visible_lock(&self, peer: PeerId) -> String {
+		format!("{}{}", self.visible_prefix(), peer.0)
+	}
+
+	/// What every follower's [visible lock](Self::visible_lock) starts with.
+	fn visible_prefix(&self) -> String {
+		format!("{}:visible:", self.lock)
+	}
 }
 
 /// One cache worker on the bus, random per worker.
@@ -144,6 +170,9 @@ pub(in crate::cache) enum WorkerNotice {
 	/// A follower became the owner: register its socket listener on the commander.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	BecameOwner(SocketCallback),
+	/// The owner handed the cache over: drop its socket listener, as its state is gone.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	Demoted,
 }
 
 /// Sleep until `deadline`, or forever without one.

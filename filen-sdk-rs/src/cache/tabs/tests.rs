@@ -12,14 +12,15 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-	PeerId, Scope, StatusWire, WorkerNotice,
+	PeerId, REMOTE_REGISTRATION_BASE, Scope, StatusWire, WorkerNotice,
 	bus::{Bus, Port, fake::FakeBus},
 	follower::{Carry, FollowerExit, FollowerIo, run_follower},
+	lifecycle::PageState,
 	lock::{
 		Locks,
 		fake::{FakeGuard, FakeLocks},
 	},
-	owner::{OwnerIo, OwnerSplice, run_owner},
+	owner::{OwnerExit, OwnerIo, OwnerSplice, run_owner},
 	wire::{
 		AddErrorWire, DecodeError, Frame, KindWire, Msg, ProgressWire, Sender, decode, encode, post,
 	},
@@ -32,7 +33,10 @@ use crate::{
 		search::{
 			CompiledFilter, ReadReply, ReadRequest, ReadTask, Scope as SearchScope, SearchConfig,
 		},
-		state::{RootListener, WorkerChannels, WorkerSenders},
+		state::{
+			RootListener, RunExit, WorkerChannels, WorkerSenders, Yielded, YieldedChannels,
+			YieldedRegistration,
+		},
 	},
 };
 
@@ -50,9 +54,9 @@ const USER_VERSION: i64 = 7;
 type Registered = Rc<RefCell<HashMap<u64, (RootKey, UnboundedSender<()>)>>>;
 
 /// A cache state that registers every ping listener but [`MISSING`]'s and [`ENDED`]'s, reporting a
-/// listing's progress for each, and answers every read with a count of 42, until it is shut down
-/// or its control channel closes.
-async fn fake_state(mut channels: WorkerChannels, registered: Registered) {
+/// resync that converged for each, and answers every read with a count of 42, until it is shut down or its control channel closes, or it yields, handing back
+/// what it registered.
+async fn fake_state(mut channels: WorkerChannels, registered: Registered) -> RunExit {
 	// The acknowledgements of [`SLOW`]'s registrations, held unanswered.
 	let mut held = Vec::new();
 	loop {
@@ -73,7 +77,7 @@ async fn fake_state(mut channels: WorkerChannels, registered: Registered) {
 						held.push(ack);
 					} else if let RootListener::Ping(ping) = listener {
 						registered.borrow_mut().insert(registration_id, (key, ping));
-						let _ = channels.status.try_send(vec![progress()]);
+						let _ = channels.status.try_send(vec![finished()]);
 						let _ = ack.send(Ok(()));
 					}
 				}
@@ -83,11 +87,26 @@ async fn fake_state(mut channels: WorkerChannels, registered: Registered) {
 						let _ = ack.send(Ok(had));
 					}
 				}
-				Some(CacheControlMessage::Shutdown) => return,
+				Some(CacheControlMessage::Shutdown) => return RunExit::Done,
 				// The real state applies what it buffered first.
 				None => {
 					tokio::time::sleep(Duration::from_millis(5)).await;
-					return;
+					return RunExit::Done;
+				}
+				Some(CacheControlMessage::Yield) => {
+					let registrations = registered
+						.borrow_mut()
+						.drain()
+						.map(|(registration_id, (key, ping))| YieldedRegistration {
+							key,
+							registration_id,
+							listener: RootListener::Ping(ping),
+						})
+						.collect();
+					return RunExit::Yielded(Yielded {
+						channels: channels.into_yielded(),
+						registrations,
+					});
 				}
 			},
 			Some(task) = channels.read_tasks.recv() => {
@@ -106,6 +125,10 @@ fn progress() -> CacheMessage {
 		bytes_downloaded: 0,
 		total_bytes: None,
 	})
+}
+
+fn finished() -> CacheMessage {
+	CacheMessage::ResyncProgress(ResyncProgress::Finished { converged: true })
 }
 
 /// One tab: its handle side's senders and its worker's channels.
@@ -146,20 +169,33 @@ fn scope() -> Scope {
 struct OwnerRun {
 	registered: Registered,
 	local_done: Rc<Cell<bool>>,
-	task: JoinHandle<()>,
+	/// The fake state's status channel, to report a resync's progress on.
+	status: mpsc::Sender<Vec<CacheMessage>>,
+	task: JoinHandle<OwnerExit>,
 }
 
-fn start_owner(
+/// A page that stays visible.
+fn visible() -> watch::Receiver<PageState> {
+	watch::channel(PageState::Visible).1
+}
+
+fn start_owner(net: &Net, channels: WorkerChannels, epoch: u64, carry: Option<Carry>) -> OwnerRun {
+	start_owner_on(net, channels, epoch, carry, visible())
+}
+
+fn start_owner_on(
 	net: &Net,
 	mut channels: WorkerChannels,
 	epoch: u64,
 	carry: Option<Carry>,
+	page: watch::Receiver<PageState>,
 ) -> OwnerRun {
 	let splice = OwnerSplice::splice(&mut channels);
 	if let Some(carry) = carry {
 		splice.carry_in(carry);
 	}
 	let registered = Registered::default();
+	let status = channels.status.clone();
 	let cache_run = fake_state(channels, Rc::clone(&registered));
 	let local_done = Rc::new(Cell::new(false));
 	let done = Rc::clone(&local_done);
@@ -175,12 +211,14 @@ fn start_owner(
 			user_version: USER_VERSION,
 			bus: &bus,
 			locks: &locks,
+			page,
 		};
-		run_owner(io, splice, cache_run, move || done.set(true)).await;
+		run_owner(io, splice, cache_run, move || done.set(true)).await
 	});
 	OwnerRun {
 		registered,
 		local_done,
+		status,
 		task,
 	}
 }
@@ -189,9 +227,29 @@ type FollowerRun = JoinHandle<(FollowerExit<FakeGuard>, WorkerChannels)>;
 
 fn start_follower(
 	net: &Net,
+	channels: WorkerChannels,
+	peer: u64,
+	user_version: i64,
+) -> (FollowerRun, UnboundedReceiver<WorkerNotice>) {
+	start_follower_with(
+		net,
+		channels,
+		peer,
+		user_version,
+		visible(),
+		Carry::default(),
+		None,
+	)
+}
+
+fn start_follower_with(
+	net: &Net,
 	mut channels: WorkerChannels,
 	peer: u64,
 	user_version: i64,
+	page: watch::Receiver<PageState>,
+	carry: Carry,
+	left_epoch: Option<u64>,
 ) -> (FollowerRun, UnboundedReceiver<WorkerNotice>) {
 	let (notices, notice_receiver) = unbounded_channel();
 	let Net { bus, locks } = net.clone();
@@ -208,8 +266,10 @@ fn start_follower(
 			bus: &bus,
 			locks: &locks,
 			notices: &notices,
+			page,
+			left_epoch,
 		};
-		let exit = run_follower(io, &mut channels).await;
+		let exit = run_follower(io, &mut channels, carry).await;
 		(exit, channels)
 	});
 	(task, notice_receiver)
@@ -1026,6 +1086,44 @@ async fn a_follower_ignores_a_follower_of_another_version_but_not_its_owner() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_follower_out_of_the_back_forward_cache_waits_for_its_own_promotion() {
+	in_local(async {
+		let net = Net::default();
+		// A tab that holds the lock without announcing itself, until the follower is shown.
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let (page, page_watch) = watch::channel(PageState::Cached);
+		let follower = tab();
+		let (run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			page_watch,
+			Carry::default(),
+			None,
+		);
+		tokio::time::sleep(Duration::from_secs(20)).await;
+
+		page.send_replace(PageState::Visible);
+		settle().await;
+		let mut read = count_later(&follower.senders);
+		settle().await;
+		assert!(
+			read.try_recv().is_err(),
+			"the time spent in the back/forward cache does not count as time without an owner"
+		);
+
+		drop(lock);
+		let (exit, _channels) = run.await.unwrap();
+		let FollowerExit::Promoted { carry, .. } = exit else {
+			panic!("the follower is promoted once the lock is free");
+		};
+		assert_eq!(carry.reads.len(), 1, "the read goes to its own state");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_follower_fails_what_waits_on_an_unresponsive_or_absent_owner() {
 	in_local(async {
 		let net = Net::default();
@@ -1121,6 +1219,283 @@ async fn a_promoted_follower_carries_its_registrations_to_its_own_state() {
 	.await;
 }
 
+/// What an owner's run ended with, once it ended.
+async fn handed_over(owner: OwnerRun) -> (YieldedChannels, Carry, Vec<u64>) {
+	let OwnerExit::Yielded { channels, carry } = owner.task.await.unwrap() else {
+		panic!("the owner ended without handing over");
+	};
+	let ids = carry.regs.iter().map(|reg| reg.id).collect();
+	(channels, carry, ids)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_owner_hands_over_to_a_follower_and_its_search_goes_on_through_it() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let (page, page_watch) = watch::channel(PageState::Visible);
+		let local = tab();
+		let owner = start_owner_on(&net, local.channels, 1, None, page_watch);
+		let (own, mut own_pings) = add(&local.senders, 3, ROOT).await;
+		own.unwrap();
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		page.send_replace(PageState::Hidden);
+		tokio::time::sleep(Duration::from_secs(29)).await;
+		assert!(
+			!owner.task.is_finished(),
+			"kept for 30 s after it took the cache"
+		);
+		tokio::time::sleep(Duration::from_secs(2)).await;
+		assert!(owner.task.is_finished(), "hidden past 5 s, with a follower");
+		let (channels, carry, ids) = handed_over(owner).await;
+		assert_eq!(ids, vec![3], "its own search's, not the follower's");
+
+		// What `role` does next: the lock goes, the follower promotes, the tab follows it.
+		drop(lock);
+		let (exit, promoted_channels) = run.await.unwrap();
+		let FollowerExit::Promoted {
+			guard: _guard,
+			carry: promoted_carry,
+		} = exit
+		else {
+			panic!("the follower was granted the lock");
+		};
+		let promoted = start_owner(&net, promoted_channels, 2, Some(promoted_carry));
+		let channels = channels.with_socket_events(local.senders.manual_events.clone());
+		let (_demoted, _notices) = start_follower_with(
+			&net,
+			channels,
+			7,
+			USER_VERSION,
+			watch::channel(PageState::Hidden).1,
+			carry,
+			Some(1),
+		);
+		settle().await;
+		let remote = promoted
+			.registered
+			.borrow()
+			.iter()
+			.find(|(id, _)| **id >= REMOTE_REGISTRATION_BASE)
+			.map(|(_, (key, ping))| (*key, ping.clone()));
+		let (key, ping) = remote.expect("the demoted tab's search, registered again");
+		assert_eq!(key, RootKey::Dir(ROOT));
+		pings(&mut own_pings);
+		ping.send(()).unwrap();
+		settle().await;
+		assert_eq!(
+			pings(&mut own_pings),
+			1,
+			"with the search's own ping sender"
+		);
+		assert_eq!(count(&local.senders).await, Ok(ReadReply::Count(42)));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_owner_keeps_the_cache_while_no_follower_queues_for_it() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner_on(
+			&net,
+			local.channels,
+			1,
+			None,
+			watch::channel(PageState::Hidden).1,
+		);
+		let (follower_page, follower_watch) = watch::channel(PageState::Cached);
+		let follower = tab();
+		let (_run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			follower_watch,
+			Carry::default(),
+			None,
+		);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		tokio::time::sleep(Duration::from_secs(120)).await;
+		assert!(
+			!owner.task.is_finished(),
+			"its follower is in the back/forward cache, with no request for the lock"
+		);
+
+		follower_page.send_replace(PageState::Visible);
+		tokio::time::sleep(Duration::from_secs(6)).await;
+		assert!(owner.task.is_finished(), "the follower queues again");
+		handed_over(owner).await;
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_owner_keeps_the_cache_from_a_hidden_follower_until_it_is_shown() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner_on(
+			&net,
+			local.channels,
+			1,
+			None,
+			watch::channel(PageState::Hidden).1,
+		);
+		let (follower_page, follower_watch) = watch::channel(PageState::Hidden);
+		let follower = tab();
+		let (_run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			follower_watch,
+			Carry::default(),
+			None,
+		);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		tokio::time::sleep(Duration::from_secs(120)).await;
+		assert!(
+			!owner.task.is_finished(),
+			"the follower queues for the lock, but its page is hidden too"
+		);
+
+		follower_page.send_replace(PageState::Visible);
+		tokio::time::sleep(Duration::from_secs(6)).await;
+		assert!(
+			owner.task.is_finished(),
+			"a visible tab waits for the cache"
+		);
+		handed_over(owner).await;
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_holds_its_visible_lock_only_while_its_page_is_visible() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let (page, page_watch) = watch::channel(PageState::Visible);
+		let follower = tab();
+		let (_run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			page_watch,
+			Carry::default(),
+			None,
+		);
+		let visible = scope().visible_lock(PeerId(1));
+		settle().await;
+		assert!(net.locks.is_held(&visible));
+
+		page.send_replace(PageState::Hidden);
+		settle().await;
+		assert!(!net.locks.is_held(&visible));
+
+		page.send_replace(PageState::Visible);
+		settle().await;
+		assert!(net.locks.is_held(&visible));
+
+		page.send_replace(PageState::Cached);
+		settle().await;
+		assert!(!net.locks.is_held(&visible));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_keeps_the_cache_while_hidden_alone_but_not_in_the_back_forward_cache() {
+	in_local(async {
+		let net = Net::default();
+		let (page, page_watch) = watch::channel(PageState::Hidden);
+		let local = tab();
+		let owner = start_owner_on(&net, local.channels, 1, None, page_watch);
+		tokio::time::sleep(Duration::from_secs(120)).await;
+		assert!(!owner.task.is_finished(), "no follower needs it");
+
+		page.send_replace(PageState::Cached);
+		settle().await;
+		assert!(owner.task.is_finished(), "frozen, it hands over at once");
+		let (_channels, carry, _) = handed_over(owner).await;
+		assert!(carry.regs.is_empty());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_with_a_callback_registration_keeps_the_cache_until_it_is_removed() {
+	in_local(async {
+		let net = Net::default();
+		let (page, page_watch) = watch::channel(PageState::Visible);
+		let local = tab();
+		let owner = start_owner_on(&net, local.channels, 1, None, page_watch);
+		local
+			.senders
+			.control
+			.send(CacheControlMessage::AddSyncRoot {
+				key: RootKey::Dir(ROOT),
+				registration_id: 2,
+				listener: RootListener::Events(Box::new(|_| {})),
+				ack: oneshot::channel().0,
+			})
+			.unwrap();
+		settle().await;
+
+		page.send_replace(PageState::Cached);
+		settle().await;
+		assert!(
+			!owner.task.is_finished(),
+			"a callback cannot be served from another tab"
+		);
+		remove(&local.senders, 2);
+		settle().await;
+		assert!(owner.task.is_finished());
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_in_the_back_forward_cache_does_not_queue_for_the_cache() {
+	in_local(async {
+		let net = Net::default();
+		let (page, page_watch) = watch::channel(PageState::Cached);
+		let follower = tab();
+		let (run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			page_watch,
+			Carry::default(),
+			None,
+		);
+		settle().await;
+		assert!(
+			!run.is_finished(),
+			"the free lock is not taken while frozen"
+		);
+
+		page.send_replace(PageState::Visible);
+		let (exit, _channels) = run.await.unwrap();
+		assert!(matches!(exit, FollowerExit::Promoted { .. }));
+	})
+	.await;
+}
+
 /// A frame of the hand-driven owner of `epoch`.
 fn owner_frame(epoch: u64, seq: u64, body: Msg) -> Frame {
 	Frame {
@@ -1173,6 +1548,7 @@ async fn an_owner_relays_that_it_applies_before_the_apply_blocks_its_worker() {
 				std::iter::from_fn(|| listener.inbox().try_recv().ok())
 					.map(|bytes| decode(&bytes).unwrap().body),
 			);
+			RunExit::Done
 		};
 		let Net { bus, locks } = net.clone();
 		let io = OwnerIo {
@@ -1184,8 +1560,10 @@ async fn an_owner_relays_that_it_applies_before_the_apply_blocks_its_worker() {
 			user_version: USER_VERSION,
 			bus: &bus,
 			locks: &locks,
+			page: visible(),
 		};
-		run_owner(io, splice, cache_run, || {}).await;
+		let exit = run_owner(io, splice, cache_run, || {}).await;
+		assert!(matches!(exit, OwnerExit::Done));
 		assert_eq!(
 			*relayed.borrow(),
 			vec![
@@ -1383,6 +1761,7 @@ async fn an_owner_holds_its_busy_lock_from_a_resync_s_start_to_its_end() {
 				.unwrap();
 			settle().await;
 			assert!(!locks.is_held(&busy), "let go once it finished");
+			RunExit::Done
 		};
 		let Net { bus, locks } = net.clone();
 		let io = OwnerIo {
@@ -1394,8 +1773,10 @@ async fn an_owner_holds_its_busy_lock_from_a_resync_s_start_to_its_end() {
 			user_version: USER_VERSION,
 			bus: &bus,
 			locks: &locks,
+			page: visible(),
 		};
-		run_owner(io, splice, cache_run, || {}).await;
+		let exit = run_owner(io, splice, cache_run, || {}).await;
+		assert!(matches!(exit, OwnerExit::Done));
 	})
 	.await;
 }
@@ -1542,6 +1923,65 @@ async fn a_follower_asked_after_the_no_owner_limit_waits_for_an_owner_that_resyn
 			)),
 			"no error is reported"
 		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_owner_keeps_the_cache_while_its_state_resyncs_and_hands_it_over_once_done() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner_on(
+			&net,
+			local.channels,
+			1,
+			None,
+			watch::channel(PageState::Hidden).1,
+		);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		owner.status.try_send(vec![progress()]).unwrap();
+
+		tokio::time::sleep(Duration::from_secs(120)).await;
+		assert!(
+			!owner.task.is_finished(),
+			"hidden, with a visible tab waiting, it keeps the cache for the resync"
+		);
+
+		owner.status.try_send(vec![finished()]).unwrap();
+		settle().await;
+		assert!(
+			owner.task.is_finished(),
+			"and hands it over once it is done"
+		);
+		handed_over(owner).await;
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_hands_the_cache_over_from_the_back_forward_cache_even_while_its_state_resyncs() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let (page, page_watch) = watch::channel(PageState::Visible);
+		let local = tab();
+		let owner = start_owner_on(&net, local.channels, 1, None, page_watch);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+		owner.status.try_send(vec![progress()]).unwrap();
+		settle().await;
+
+		page.send_replace(PageState::Cached);
+		settle().await;
+		assert!(owner.task.is_finished(), "frozen, it resyncs nothing");
+		handed_over(owner).await;
 	})
 	.await;
 }
