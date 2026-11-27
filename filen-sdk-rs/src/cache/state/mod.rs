@@ -517,7 +517,7 @@ impl CacheState {
 	pub(crate) fn set_test_sync_roots(&mut self, map: HashMap<Uuid, SyncRootCallback>) {
 		self.sync_roots = map
 			.into_iter()
-			.map(|(uuid, callback)| (uuid, vec![(0, callback)]))
+			.map(|(uuid, callback)| (uuid, vec![(0, RootListener::Events(callback))]))
 			.collect();
 	}
 
@@ -533,7 +533,7 @@ impl CacheState {
 	pub(crate) fn set_test_file_roots(&mut self, map: HashMap<StableUuid, SyncRootCallback>) {
 		self.file_roots = map
 			.into_iter()
-			.map(|(stable, callback)| (stable, vec![(0, callback)]))
+			.map(|(stable, callback)| (stable, vec![(0, RootListener::Events(callback))]))
 			.collect();
 	}
 }
@@ -567,11 +567,37 @@ pub(crate) enum CacheThreadEvent {
 /// `Vec`, never the rusqlite transaction.
 pub type SyncRootCallback = Box<dyn Fn(&mut dyn Iterator<Item = &CacheEvent<'_>>) + Send + 'static>;
 
-/// The live registrations for one sync root: `(registration_id, callback)` pairs. Multiple
+/// What a registration is told after a batch touching its root commits.
+///
+/// Dropping a listener is the registration's terminal signal: the worker drops it when it
+/// removes the registration (a `RemoveRegistration`, the root deleted server-side, or a failed
+/// validation), which for a [`Ping`](Self::Ping) closes the receiver.
+pub(crate) enum RootListener {
+	/// The public callback, given every event applied to the root's subtree.
+	Events(SyncRootCallback),
+	/// One `()` per batch in which an event [`touches_items`]. For listeners that re-read the DB
+	/// and need no event payload (search), and so can be served without one crossing a thread or
+	/// tab.
+	Ping(UnboundedSender<()>),
+}
+
+/// Whether `event` can change the item rows a reader of a root's subtree sees. The globals that
+/// never touch them, and `NoOp`, are skipped so a [`RootListener::Ping`] does not trigger a
+/// spurious re-query.
+fn touches_items(event: &CacheEvent<'_>) -> bool {
+	!matches!(
+		event.event,
+		CacheEventType::NoOp
+			| CacheEventType::Global(GlobalEvent::TrashEmpty)
+			| CacheEventType::Global(GlobalEvent::DeleteVersioned)
+	)
+}
+
+/// The live registrations for one sync root: `(registration_id, listener)` pairs. Multiple
 /// [`SyncRootHandle`](crate::cache::SyncRootHandle)s may target the same uuid; each holds its own
-/// registration, every callback is notified on dispatch, and the uuid stops being a sync root only
+/// registration, every listener is notified on dispatch, and the uuid stops being a sync root only
 /// when its last registration is removed.
-pub(crate) type RootRegistrations = Vec<(u64, SyncRootCallback)>;
+pub(crate) type RootRegistrations = Vec<(u64, RootListener)>;
 
 /// The cached items a resync's diff removes, across every listed root.
 fn removals(per_root: &[(Uuid, ResyncSynthetics)]) -> usize {
@@ -594,7 +620,10 @@ fn removals(per_root: &[(Uuid, ResyncSynthetics)]) -> usize {
 #[cfg(any(test, feature = "bench-internals"))]
 fn whole_account_sync_roots(account_root: Uuid) -> HashMap<Uuid, RootRegistrations> {
 	let mut sync_roots: HashMap<Uuid, RootRegistrations> = HashMap::new();
-	sync_roots.insert(account_root, vec![(0, Box::new(|_| {}))]);
+	sync_roots.insert(
+		account_root,
+		vec![(0, RootListener::Events(Box::new(|_| {})))],
+	);
 	sync_roots
 }
 
@@ -609,13 +638,13 @@ pub(crate) type RemoveRegistrationAck = tokio::sync::oneshot::Sender<Result<bool
 /// reconfiguration that must be serialized against the drain. Distinct from the data-plane
 /// [`CacheThreadEvent`] channel, which carries the events to apply.
 pub(crate) enum CacheControlMessage {
-	/// Register a `(registration_id, callback)` pair for `key`. A NEW dir root is validated
+	/// Register a `(registration_id, listener)` pair for `key`. A NEW dir root is validated
 	/// (`get_dir`) and converged; an additional registration on an already-active key skips both.
 	/// The ack fires after validation + insert, BEFORE the convergence resync.
 	AddSyncRoot {
 		key: RootKey,
 		registration_id: u64,
-		callback: SyncRootCallback,
+		listener: RootListener,
 		ack: AddSyncRootAck,
 	},
 	/// Remove one registration. When it was the last one for `key`, the key stops being a sync
@@ -1973,19 +2002,19 @@ impl CacheState {
 				CacheControlMessage::AddSyncRoot {
 					key,
 					registration_id,
-					callback,
+					listener,
 					ack,
 				} => match key {
 					RootKey::Dir(uuid) => {
 						if self
-							.handle_add_sync_root(uuid, registration_id, callback, ack)
+							.handle_add_sync_root(uuid, registration_id, listener, ack)
 							.await
 						{
 							new_dir_roots.push(uuid);
 						}
 					}
 					RootKey::File(stable) => {
-						if self.handle_add_file_sync_root(stable, registration_id, callback, ack) {
+						if self.handle_add_file_sync_root(stable, registration_id, listener, ack) {
 							new_file_roots.push(stable);
 						}
 					}
@@ -2186,7 +2215,7 @@ impl CacheState {
 		}
 	}
 
-	/// Handle `AddSyncRoot`: register `(registration_id, callback)` for `uuid`, validating the
+	/// Handle `AddSyncRoot`: register `(registration_id, listener)` for `uuid`, validating the
 	/// uuid first when it is not already an active sync root. Returns whether `uuid` is NEWLY active
 	/// (the caller converges the burst's new roots once).
 	///
@@ -2202,19 +2231,19 @@ impl CacheState {
 	/// needs no check — it always exists and resyncs via `client.root()`, not `get_dir`. (The
 	/// validating `get_dir` is then repeated by `run_resync`'s listing; the extra round-trip is
 	/// accepted since `AddSyncRoot` is rare.) An ALREADY-ACTIVE uuid skips validation and the resync —
-	/// its existence is established and its subtree is already converged; the new callback simply
+	/// its existence is established and its subtree is already converged; the new listener simply
 	/// joins the root's registrations. A COVERED uuid (cached, with its ancestry reaching an active
 	/// root) likewise skips both — see the fast path comment in the body.
 	async fn handle_add_sync_root(
 		&mut self,
 		uuid: Uuid,
 		registration_id: u64,
-		callback: SyncRootCallback,
+		listener: RootListener,
 		ack: AddSyncRootAck,
 	) -> bool {
 		if let Some(registrations) = self.sync_roots.get_mut(&uuid) {
 			tracing::debug!("AddSyncRoot {uuid}: already active; joining its registrations");
-			registrations.push((registration_id, callback));
+			registrations.push((registration_id, listener));
 			let _ = ack.send(Ok(()));
 			return false;
 		}
@@ -2233,7 +2262,7 @@ impl CacheState {
 				"AddSyncRoot {uuid}: covered by an active sync root; registering directly"
 			);
 			self.sync_roots
-				.insert(uuid, vec![(registration_id, callback)]);
+				.insert(uuid, vec![(registration_id, listener)]);
 			// No convergence runs for it, so it is as converged as the root covering it, and
 			// recorded so before the ack lets a sync pass ask.
 			if let Err(e) = self
@@ -2308,12 +2337,12 @@ impl CacheState {
 		// stall post-mortems.
 		tracing::debug!("AddSyncRoot {uuid}: validated; registering as a new sync root");
 		self.sync_roots
-			.insert(uuid, vec![(registration_id, callback)]);
+			.insert(uuid, vec![(registration_id, listener)]);
 		let _ = ack.send(Ok(()));
 		true
 	}
 
-	/// Handle `AddSyncRoot` for a FILE root: register `(registration_id, callback)` for the
+	/// Handle `AddSyncRoot` for a FILE root: register `(registration_id, listener)` for the
 	/// lineage's whole-life id. Returns whether the lineage is NEWLY tracked (the caller runs the
 	/// convergence resync once per control burst).
 	///
@@ -2325,17 +2354,17 @@ impl CacheState {
 		&mut self,
 		stable_uuid: StableUuid,
 		registration_id: u64,
-		callback: SyncRootCallback,
+		listener: RootListener,
 		ack: AddSyncRootAck,
 	) -> bool {
 		let newly_tracked = match self.file_roots.get_mut(&stable_uuid) {
 			Some(registrations) => {
-				registrations.push((registration_id, callback));
+				registrations.push((registration_id, listener));
 				false
 			}
 			None => {
 				self.file_roots
-					.insert(stable_uuid, vec![(registration_id, callback)]);
+					.insert(stable_uuid, vec![(registration_id, listener)]);
 				// A fresh registration is fresh interest: lift any quarantine so the populate
 				// gets its full retry budget.
 				self.head_fetch_failures.remove(&stable_uuid);
@@ -2747,10 +2776,10 @@ impl CacheState {
 		owners
 	}
 
-	/// Deliver the batch's applied events to each owning sync root's callback, POST-COMMIT
+	/// Deliver the batch's applied events to each owning sync root's listeners, POST-COMMIT
 	/// on the worker thread over an owned `Vec`. Each callback is wrapped in `catch_unwind` so a panic
 	/// in one root's external code is surfaced as a status error and never stalls other roots or the
-	/// drain. (No-op when there is nothing to dispatch.)
+	/// drain; a ping runs no external code. (No-op when there is nothing to dispatch.)
 	fn dispatch_batch(&self, dispatch: Vec<DispatchEntry>) {
 		if dispatch.is_empty() {
 			return;
@@ -2765,7 +2794,7 @@ impl CacheState {
 		for (root, events) in per_root {
 			// A root deleted during this same drain has already been removed from `sync_roots` by
 			// `handle_deleted_sync_roots` (which notified the app via `SyncRootsDeleted`). Skipping its
-			// now-absent callbacks here is correct — those events belonged to a root the app knows is gone.
+			// now-absent listeners here is correct — those events belonged to a root the app knows is gone.
 			let registrations = match root {
 				RootKey::Dir(uuid) => self.sync_roots.get(&uuid),
 				RootKey::File(stable) => self.file_roots.get(&stable),
@@ -2773,9 +2802,20 @@ impl CacheState {
 			let Some(registrations) = registrations else {
 				continue;
 			};
-			// Every registration on the root gets the full batch, each under its own `catch_unwind`,
-			// so one handle's panicking callback never starves a sibling registration.
-			for (registration_id, callback) in registrations {
+			// Every registration on the root gets the full batch, each callback under its own
+			// `catch_unwind`, so one handle's panicking callback never starves a sibling registration.
+			for (registration_id, listener) in registrations {
+				let callback = match listener {
+					RootListener::Events(callback) => callback,
+					RootListener::Ping(ping) => {
+						if events.iter().any(|event| touches_items(event)) {
+							// A closed channel is the normal state after the listener's owner
+							// went away, until the worker processes its registration removal.
+							let _ = ping.send(());
+						}
+						continue;
+					}
+				};
 				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 					callback(&mut events.iter().map(|event| &**event));
 				}));

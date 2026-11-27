@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::cache::{
 	CacheControlMessage, CacheError, CacheState, RootKey, SyncRootCallback,
 	search::ReadTask,
-	state::{CacheThreadEvent, CatchUp, CatchUpRequest, ManualEvent, ResyncReach},
+	state::{CacheThreadEvent, CatchUp, CatchUpRequest, ManualEvent, ResyncReach, RootListener},
 };
 
 /// How long [`spawn_cache_worker`] waits for the new worker's init ack before presuming it dead.
@@ -393,7 +393,8 @@ impl Client {
 		uuid: Uuid,
 		callback: SyncRootCallback,
 	) -> Result<SyncRootHandle, Error> {
-		self.add_root(RootKey::Dir(uuid), callback).await
+		self.add_root(RootKey::Dir(uuid), RootListener::Events(callback))
+			.await
 	}
 
 	/// Register a FILE as a sync root, keyed by its whole-life [`StableUuid`] — the file analog of
@@ -412,18 +413,22 @@ impl Client {
 		stable_uuid: StableUuid,
 		callback: SyncRootCallback,
 	) -> Result<SyncRootHandle, Error> {
-		self.add_root(RootKey::File(stable_uuid), callback).await
+		self.add_root(RootKey::File(stable_uuid), RootListener::Events(callback))
+			.await
 	}
 
-	async fn add_root(
+	/// Register `listener` for `key`: the body of [`add_sync_root`](Client::add_sync_root) and
+	/// [`add_file_sync_root`](Client::add_file_sync_root), with the same handle semantics for any
+	/// listener.
+	pub(in crate::cache) async fn add_root(
 		self: Arc<Self>,
 		key: RootKey,
-		callback: SyncRootCallback,
+		listener: RootListener,
 	) -> Result<SyncRootHandle, Error> {
-		let mut callback = callback;
+		let mut listener = listener;
 		// One respawn retry: the worker can exit between the slot's weak upgrade and the send
 		// (e.g. a concurrent `flush_cache`, or it panicked while other handles kept it upgradable).
-		// A failed SEND returns the message, so the callback is recovered for the retry.
+		// A failed SEND returns the message, so the listener is recovered for the retry.
 		for _ in 0..2 {
 			let shared = Client::get_or_spawn_worker(&self).await?;
 			let registration_id = shared.next_registration_id.fetch_add(1, Ordering::Relaxed);
@@ -442,16 +447,16 @@ impl Client {
 				.send(CacheControlMessage::AddSyncRoot {
 					key,
 					registration_id,
-					callback,
+					listener,
 					ack: ack_sender,
 				}) {
 				Ok(()) => {}
 				Err(tokio::sync::mpsc::error::SendError(CacheControlMessage::AddSyncRoot {
-					callback: recovered,
+					listener: recovered,
 					..
 				})) => {
 					handle.disarmed = true;
-					callback = recovered;
+					listener = recovered;
 					self.mark_worker_stale(&shared).await;
 					continue;
 				}
@@ -472,8 +477,8 @@ impl Client {
 				Err(_) => {
 					// The worker shut down before processing the queued registration (e.g. a
 					// concurrent `flush_cache` raced the send), dropping the message — and the
-					// callback with it, so a transparent retry is impossible. The caller retries
-					// with a fresh callback; the stale-marked slot respawns the worker then.
+					// listener with it, so a transparent retry is impossible. The caller retries
+					// with a fresh listener; the stale-marked slot respawns the worker then.
 					handle.disarmed = true;
 					self.mark_worker_stale(&shared).await;
 					Err(Error::custom(

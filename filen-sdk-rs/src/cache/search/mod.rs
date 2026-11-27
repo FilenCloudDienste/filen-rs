@@ -83,7 +83,7 @@ use crate::{
 	auth::Client,
 	cache::{
 		SyncRootHandle,
-		state::{CacheEventType, GlobalEvent, SyncRootCallback},
+		state::{RootKey, RootListener},
 	},
 	fs::HasUUID,
 };
@@ -153,28 +153,15 @@ impl Client {
 		// every committed batch touching the subtree pings the engine — whose queries read the
 		// committed DB directly, so batches committed before the engine starts are covered by
 		// the queries themselves.
+		// The engine re-queries the full DB on refresh, so the event payloads are irrelevant —
+		// only "something in the subtree changed" matters, which is what a ping listener gets.
+		// The worker dropping the sender (the registration removed) closes `ping_receiver`, the
+		// engine's terminal signal.
 		let (ping_sender, ping_receiver) = tokio::sync::mpsc::unbounded_channel();
-		let callback: SyncRootCallback = Box::new(move |events| {
-			// The engine re-queries the full DB on refresh, so the event payloads are
-			// irrelevant — only "something in the subtree changed" matters. Globals that
-			// never touch item rows are skipped to avoid spurious re-queries.
-			for event in events {
-				if matches!(
-					event.event,
-					CacheEventType::NoOp
-						| CacheEventType::Global(GlobalEvent::TrashEmpty)
-						| CacheEventType::Global(GlobalEvent::DeleteVersioned)
-				) {
-					continue;
-				}
-				// A closed channel is the NORMAL state after `Search::close()` (or an engine
-				// failure) until the worker processes the registration removal — never panic
-				// here.
-				let _ = ping_sender.send(());
-				return;
-			}
-		});
-		let sync_root_handle = self.clone().add_sync_root(uuid, callback).await?;
+		let sync_root_handle = self
+			.clone()
+			.add_root(RootKey::Dir(uuid), RootListener::Ping(ping_sender))
+			.await?;
 
 		// Native: the engine opens its own READ-ONLY connection on the configured path (a live
 		// registration implies `configure_cache` ran, and the path is stable for the search's

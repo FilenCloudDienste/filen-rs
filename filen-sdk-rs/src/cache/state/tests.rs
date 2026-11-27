@@ -14,6 +14,7 @@ use chrono::DateTime;
 use filen_types::{api::v3::dir::color::DirColor, crypto::EncryptedString, fs::ParentUuid};
 use rusqlite::functions::FunctionFlags;
 use std::borrow::Cow;
+use tokio::sync::mpsc::error::TryRecvError;
 
 /// Unit constructors have no resync deps, so these futures never touch the network — a minimal
 /// current-thread runtime suffices.
@@ -3279,7 +3280,8 @@ fn add_registration_to_active_root_appends_without_resync() {
 	state.set_test_sync_roots(sync_roots);
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
-	let needs_resync = drive(state.handle_add_sync_root(a.uuid, 1, Box::new(|_| {}), ack));
+	let needs_resync =
+		drive(state.handle_add_sync_root(a.uuid, 1, RootListener::Events(Box::new(|_| {})), ack));
 
 	assert!(!needs_resync, "an already-active root needs no resync");
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))), "acked Ok");
@@ -3302,7 +3304,8 @@ fn add_registration_for_new_root_acks_and_requests_resync() {
 	state.set_test_sync_roots(HashMap::new());
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
-	let needs_resync = drive(state.handle_add_sync_root(b.uuid, 7, Box::new(|_| {}), ack));
+	let needs_resync =
+		drive(state.handle_add_sync_root(b.uuid, 7, RootListener::Events(Box::new(|_| {})), ack));
 
 	assert!(needs_resync, "a newly-active root must be converged");
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))), "acked Ok");
@@ -3322,7 +3325,7 @@ async fn a_root_whose_check_cannot_reach_the_server_is_unavailable_with_the_tran
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
 	let needs_resync = state
-		.handle_add_sync_root(uuid, 1, Box::new(|_| {}), ack)
+		.handle_add_sync_root(uuid, 1, RootListener::Events(Box::new(|_| {})), ack)
 		.await;
 
 	assert!(!needs_resync, "a rejected root needs no resync");
@@ -3452,7 +3455,7 @@ fn remove_registration_with_survivors_skips_eviction() {
 	sync_roots.insert(a.uuid, Box::new(|_| {}));
 	state.set_test_sync_roots(sync_roots);
 	let (add_ack, _add_ack_rx) = tokio::sync::oneshot::channel();
-	drive(state.handle_add_sync_root(a.uuid, 1, Box::new(|_| {}), add_ack));
+	drive(state.handle_add_sync_root(a.uuid, 1, RootListener::Events(Box::new(|_| {})), add_ack));
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
 	drive(state.handle_remove_registration(RootKey::Dir(a.uuid), 0, true, Some(ack)));
@@ -3545,11 +3548,13 @@ fn dispatch_fires_every_registration_on_a_root() {
 	drive(state.handle_add_sync_root(
 		a.uuid,
 		1,
-		Box::new(move |events: &mut dyn Iterator<Item = &CacheEvent<'_>>| {
-			if events.next().is_some() {
-				*second_cb.lock().unwrap() = true;
-			}
-		}),
+		RootListener::Events(Box::new(
+			move |events: &mut dyn Iterator<Item = &CacheEvent<'_>>| {
+				if events.next().is_some() {
+					*second_cb.lock().unwrap() = true;
+				}
+			},
+		)),
 		add_ack,
 	));
 
@@ -3584,7 +3589,7 @@ fn control_burst_processes_queued_messages_and_shutdown_wins() {
 		.send(CacheControlMessage::AddSyncRoot {
 			key: RootKey::Dir(b.uuid),
 			registration_id: 1,
-			callback: Box::new(|_| {}),
+			listener: RootListener::Events(Box::new(|_| {})),
 			ack: b_ack,
 		})
 		.unwrap();
@@ -3593,7 +3598,7 @@ fn control_burst_processes_queued_messages_and_shutdown_wins() {
 		state.process_control_burst(CacheControlMessage::AddSyncRoot {
 			key: RootKey::Dir(a.uuid),
 			registration_id: 0,
-			callback: Box::new(|_| {}),
+			listener: RootListener::Events(Box::new(|_| {})),
 			ack: a_ack,
 		}),
 	);
@@ -3665,7 +3670,12 @@ fn covered_add_registers_without_resync() {
 	state.set_test_sync_roots(sync_roots);
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
-	let needs_resync = drive(state.handle_add_sync_root(nested.uuid, 1, Box::new(|_| {}), ack));
+	let needs_resync = drive(state.handle_add_sync_root(
+		nested.uuid,
+		1,
+		RootListener::Events(Box::new(|_| {})),
+		ack,
+	));
 
 	assert!(!needs_resync, "covered add must not request a resync");
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))), "acked Ok");
@@ -3688,7 +3698,8 @@ fn uncovered_add_still_requests_resync() {
 	state.set_test_sync_roots(HashMap::new());
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
-	let needs_resync = drive(state.handle_add_sync_root(a.uuid, 1, Box::new(|_| {}), ack));
+	let needs_resync =
+		drive(state.handle_add_sync_root(a.uuid, 1, RootListener::Events(Box::new(|_| {})), ack));
 
 	assert!(needs_resync, "uncovered add must be converged");
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))));
@@ -3709,7 +3720,8 @@ fn covered_add_keeps_pending_resync_flag() {
 	state.mark_needs_resync().unwrap();
 
 	let (ack, _ack_rx) = tokio::sync::oneshot::channel();
-	let needs_resync = drive(state.handle_add_sync_root(a.uuid, 1, Box::new(|_| {}), ack));
+	let needs_resync =
+		drive(state.handle_add_sync_root(a.uuid, 1, RootListener::Events(Box::new(|_| {})), ack));
 
 	assert!(!needs_resync, "fast path requests no immediate resync");
 	assert!(
@@ -3963,14 +3975,24 @@ fn file_root_registrations_stack_and_only_the_last_removal_evicts() {
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
 	assert!(
-		state.handle_add_file_sync_root(file.stable_uuid, 1, Box::new(|_| {}), ack),
+		state.handle_add_file_sync_root(
+			file.stable_uuid,
+			1,
+			RootListener::Events(Box::new(|_| {})),
+			ack
+		),
 		"a newly tracked lineage must request the convergence resync"
 	);
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))), "acked Ok");
 
 	let (ack, mut ack_rx) = tokio::sync::oneshot::channel();
 	assert!(
-		!state.handle_add_file_sync_root(file.stable_uuid, 2, Box::new(|_| {}), ack),
+		!state.handle_add_file_sync_root(
+			file.stable_uuid,
+			2,
+			RootListener::Events(Box::new(|_| {})),
+			ack
+		),
 		"a second registration on an already-tracked lineage needs no resync"
 	);
 	assert!(matches!(ack_rx.try_recv(), Ok(Ok(()))));
@@ -4015,7 +4037,12 @@ fn file_root_eviction_skips_a_file_a_dir_root_still_covers() {
 	sync_roots.insert(a.uuid, Box::new(|_| {}));
 	state.set_test_sync_roots(sync_roots);
 	let (ack, _ack_rx) = tokio::sync::oneshot::channel();
-	state.handle_add_file_sync_root(file.stable_uuid, 1, Box::new(|_| {}), ack);
+	state.handle_add_file_sync_root(
+		file.stable_uuid,
+		1,
+		RootListener::Events(Box::new(|_| {})),
+		ack,
+	);
 
 	assert!(
 		!state
@@ -4680,7 +4707,7 @@ fn add_root_relists(state: &mut CacheState, root: Uuid) -> bool {
 		state.process_control_burst(CacheControlMessage::AddSyncRoot {
 			key: RootKey::Dir(root),
 			registration_id: 0,
-			callback: Box::new(|_| {}),
+			listener: RootListener::Events(Box::new(|_| {})),
 			ack,
 		}),
 	);
@@ -5712,7 +5739,12 @@ fn evicting_a_file_root_under_a_listed_unregistered_root_makes_its_next_add_reli
 	state.set_test_sync_roots(HashMap::new());
 
 	let (ack, _ack_rx) = tokio::sync::oneshot::channel();
-	assert!(state.handle_add_file_sync_root(file.stable_uuid, 7, Box::new(|_| {}), ack));
+	assert!(state.handle_add_file_sync_root(
+		file.stable_uuid,
+		7,
+		RootListener::Events(Box::new(|_| {})),
+		ack
+	));
 	drive(state.handle_remove_registration(RootKey::File(file.stable_uuid), 7, true, None));
 	assert!(!item_exists(&state, file.uuid), "the file row was evicted");
 
@@ -6179,4 +6211,102 @@ fn a_resync_applies_its_listing_with_the_applying_flag_raised() {
 		"a write saw the flag clear: {seen:?}"
 	);
 	assert!(!*state.resync_applying.subscribe().borrow());
+}
+
+/// A ping registration on `uuid`, as `create_search` registers one.
+fn add_ping_root(
+	state: &mut CacheState,
+	uuid: Uuid,
+	registration_id: u64,
+) -> UnboundedReceiver<()> {
+	let (ping_sender, ping_receiver) = tokio::sync::mpsc::unbounded_channel();
+	state
+		.sync_roots
+		.entry(uuid)
+		.or_default()
+		.push((registration_id, RootListener::Ping(ping_sender)));
+	ping_receiver
+}
+
+fn dispatched(event: CacheEventType<'static>, owners: Vec<RootKey>) -> DispatchEntry {
+	(Arc::new(CacheEvent { id: None, event }), owners)
+}
+
+/// A ping listener gets one ping per batch however many of the batch's events touch its root,
+/// and none for a batch whose events belong to another root only.
+#[test]
+fn ping_listener_gets_one_ping_per_batch_for_its_own_root_only() {
+	let mut state = CacheState::new_in_memory();
+	let a = Uuid::from_u128(1);
+	let b = Uuid::from_u128(2);
+	let mut a_pings = add_ping_root(&mut state, a, 1);
+	let mut b_pings = add_ping_root(&mut state, b, 2);
+
+	state.dispatch_batch(vec![
+		dispatched(
+			CacheEventType::Dir(DirEvent::Removed(Uuid::from_u128(10))),
+			vec![RootKey::Dir(a)],
+		),
+		dispatched(
+			CacheEventType::File(FileEvent::Removed(Uuid::from_u128(11))),
+			vec![RootKey::Dir(a)],
+		),
+	]);
+
+	assert_eq!(a_pings.try_recv(), Ok(()));
+	assert_eq!(a_pings.try_recv(), Err(TryRecvError::Empty));
+	assert_eq!(b_pings.try_recv(), Err(TryRecvError::Empty));
+}
+
+/// A batch of only `NoOp` and the globals that never touch item rows pings nobody.
+#[test]
+fn ping_listener_skips_a_batch_that_touches_no_items() {
+	let mut state = CacheState::new_in_memory();
+	let a = Uuid::from_u128(1);
+	let mut pings = add_ping_root(&mut state, a, 1);
+
+	state.dispatch_batch(vec![
+		dispatched(CacheEventType::NoOp, vec![RootKey::Dir(a)]),
+		dispatched(
+			CacheEventType::Global(GlobalEvent::TrashEmpty),
+			vec![RootKey::Dir(a)],
+		),
+		dispatched(
+			CacheEventType::Global(GlobalEvent::DeleteVersioned),
+			vec![RootKey::Dir(a)],
+		),
+	]);
+
+	assert_eq!(pings.try_recv(), Err(TryRecvError::Empty));
+}
+
+/// Removing a ping registration drops its sender, which closes the listener's receiver.
+#[test]
+fn removing_a_ping_registration_closes_its_receiver() {
+	let mut state = CacheState::new_in_memory();
+	let a = cache_dir(1, state.root_uuid);
+	state.upsert_dirs(once(&a)).unwrap();
+	let mut pings = add_ping_root(&mut state, a.uuid, 7);
+
+	drive(state.handle_remove_registration(RootKey::Dir(a.uuid), 7, false, None));
+
+	assert_eq!(pings.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A ping root deleted server-side drops its registration, which closes the listener's receiver.
+#[test]
+fn a_ping_root_deleted_server_side_closes_its_receiver() {
+	let mut state = CacheState::new_in_memory();
+	let a = cache_dir(1, state.root_uuid);
+	state.upsert_dirs(once(&a)).unwrap();
+	let mut pings = add_ping_root(&mut state, a.uuid, 7);
+
+	state
+		.apply_event(
+			CacheEventType::Dir(DirEvent::Removed(a.uuid)),
+			EventTrust::Checked,
+		)
+		.unwrap();
+
+	assert_eq!(pings.try_recv(), Err(TryRecvError::Disconnected));
 }
