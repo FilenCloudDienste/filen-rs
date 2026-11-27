@@ -1,7 +1,6 @@
 use std::{
 	collections::HashMap,
 	iter::once,
-	path::Path,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -41,7 +40,6 @@ use wasmtimer::{std::Instant as TimerInstant, tokio::sleep_until};
 use crate::cache::{
 	CacheError,
 	handle::{CacheMessage, ResyncProgress},
-	open_sqlite,
 	search::ReadTask,
 	sql::{
 		PersistedEvent, UndecodableItem,
@@ -53,6 +51,11 @@ use stage::{ListingFailed, StageSink, StageWrite};
 // Only the in-memory test constructors open an in-memory database.
 #[cfg(test)]
 use crate::cache::open_sqlite_in_memory;
+// Only `new_on_path` opens a database by its path; the worker's comes from its spawner.
+#[cfg(any(test, feature = "bench-internals"))]
+use crate::cache::open_sqlite;
+#[cfg(any(test, feature = "bench-internals"))]
+use std::path::Path;
 const BATCH_SIZE: usize = 256;
 
 /// Whether the membership gate must vet an event's parent before an upsert. SOCKET events are
@@ -884,10 +887,10 @@ impl WorkerChannels {
 }
 
 impl CacheState {
-	/// Open the cache DB at `cache_path` and set up a worker's state on `channels`, returning it
-	/// with the socket callback the spawner registers.
+	/// Set up a worker's state on the cache DB `connection` and `channels`, returning it with the
+	/// socket callback the spawner registers.
 	pub(crate) fn new(
-		cache_path: &Path,
+		connection: rusqlite::Connection,
 		root_uuid: Uuid,
 		client: Arc<Client>,
 		channels: WorkerChannels,
@@ -903,14 +906,6 @@ impl CacheState {
 			resync_applying,
 			reach,
 		} = channels;
-		let connection = open_sqlite(cache_path).map_err(|e| {
-			crate::Error::custom_with_source(
-				ErrorKind::Internal,
-				e,
-				Some("Failed to open SQLite database"),
-			)
-		})?;
-
 		let shed = Arc::new(AtomicBool::new(false));
 
 		let mut cache_state = CacheState {

@@ -1,9 +1,8 @@
--- WAL persists in the DB file header, so setting it once at schema
--- creation is enough. The per-connection pragmas (foreign_keys,
--- recursive_triggers, temp_store) are applied in `init_db` on every open
--- instead — they revert to their defaults on a fresh connection and would
--- otherwise be skipped on a version-matching reopen.
-PRAGMA journal_mode = WAL;
+-- The pragmas (foreign_keys, recursive_triggers, temp_store, journal_mode)
+-- are applied in `init_db` on every open instead: most revert to their
+-- defaults on a fresh connection and would otherwise be skipped on a
+-- version-matching reopen, and journal_mode depends on the target (WAL on
+-- native, the rollback journal on the web).
 
 CREATE TABLE items (
 	id INTEGER PRIMARY KEY NOT NULL,

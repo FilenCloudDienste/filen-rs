@@ -47,8 +47,10 @@ cache = [
 	"dep:rusqlite",
 	"dep:itertools",
 	"filen-types/rusqlite",
-	# wasm only (a target dependency): the SQLite build's host hooks
+	# wasm only (target dependencies): the SQLite build's host hooks, and the OPFS VFS the
+	# wasm cache DB lives on
 	"dep:sqlite-wasm-rs",
+	"dep:sqlite-wasm-vfs",
 ]
 # The folder<->folder sync engine (local <-> remote). Native-only (the module is cfg'd off on
 # wasm); builds on the cache's remote mirror plus the io/ transfer + fs-tree primitives, and the
@@ -525,6 +527,11 @@ futures-timer = { version = "3.0.3", features = ["wasm-bindgen"] }
 # rusqlite's.
 sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = [
 	"wasm-bindgen",
+], optional = true }
+# The wasm cache DB's VFS: sahpool keeps it in OPFS through sync access handles (`cache/opfs.rs`).
+# It registers into the SQLite above (through rsqlite-vfs 0.2), so its version moves with it.
+sqlite-wasm-vfs = { version = "0.3.0", default-features = false, features = [
+	"sahpool",
 ], optional = true }
 
 [build-dependencies]

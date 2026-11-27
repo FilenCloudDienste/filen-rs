@@ -238,6 +238,11 @@ pub enum ErrorKind {
 	/// as an archive. Only a read of the whole file is checked, and only for a file whose metadata
 	/// declares a hash.
 	ContentHashMismatch,
+	/// The browser context has no usable persistent storage for the cache: no Origin Private
+	/// File System with sync access handles, as in some private windows, or the browser refuses
+	/// the context storage access. The web cache cannot open there, so a search, the first sync
+	/// root and `purgeCache` fail with it.
+	CacheStorageUnavailable,
 }
 
 impl ErrorKind {

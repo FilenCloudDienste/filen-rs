@@ -25,6 +25,10 @@ use filen_types::fs::StableUuid;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use crate::cache::open_sqlite;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::cache::opfs::CachePool;
 use crate::cache::{
 	CacheControlMessage, CacheError, CacheState, RootKey, SyncRootCallback,
 	search::ReadTask,
@@ -686,7 +690,35 @@ async fn spawn_cache_worker(
 			);
 			return;
 		}
-		let state = match CacheState::new(&cache_path, root_uuid, worker_client, channels) {
+		// On the web the DB lives in OPFS, in the account's pool, which this worker installs first.
+		// Declared before `state` so it drops after it: dropping the pool releases its files,
+		// which needs the connection closed.
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		let pool = match CachePool::install(root_uuid).await {
+			Ok(pool) => pool,
+			Err(e) => {
+				if res_sender.send(Err(e)).is_err() {
+					tracing::debug!(
+						"cache init result receiver dropped before the OPFS pool failed to install; worker exiting"
+					);
+				}
+				return;
+			}
+		};
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		let opened = pool.open(&cache_path);
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		let opened = open_sqlite(&cache_path);
+		let initialized = opened
+			.map_err(|e| {
+				Error::custom_with_source(
+					ErrorKind::Internal,
+					e,
+					Some("Failed to open SQLite database"),
+				)
+			})
+			.and_then(|db| CacheState::new(db, root_uuid, worker_client, channels));
+		let state = match initialized {
 			Ok((state, callback)) => {
 				if res_sender.send(Ok(callback)).is_err() {
 					// The spawning future was dropped (e.g. cancelled) before it received the

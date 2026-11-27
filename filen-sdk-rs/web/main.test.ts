@@ -2668,6 +2668,20 @@ test("cache search", { timeout: cap(300_000) }, async () => {
 		caseSensitive: false
 	})
 
+	// The worker keeps the DB in OPFS, in the account's own sahpool pool: its directory, the
+	// `.lock` file the worker holds for as long as it owns the pool, and the slot files under
+	// `.opaque`. OPFS is per origin, so this thread sees the directory the worker created.
+	const opfsRoot = await navigator.storage.getDirectory()
+	const poolDir = await opfsRoot.getDirectoryHandle(`.filen-sdk-cache-${state.root().uuid}`)
+	await poolDir.getFileHandle(".lock")
+	const slots = await poolDir.getDirectoryHandle(".opaque")
+	let slotCount = 0
+	for await (const _entry of slots as unknown as AsyncIterable<[string, unknown]>) {
+		void _entry
+		slotCount++
+	}
+	expect(slotCount).toBeGreaterThan(0)
+
 	const poll = async (predicate: () => boolean | Promise<boolean>, timeoutMs: number) => {
 		const deadline = Date.now() + timeoutMs
 		while (Date.now() < deadline) {

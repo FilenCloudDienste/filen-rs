@@ -31,6 +31,19 @@ pub fn open_sqlite_with_flags(
 	Connection::open_with_flags(path, flags)
 }
 
+/// Open the SQLite database at `path` with `flags` through the registered VFS `vfs`, as
+/// [`Connection::open_with_flags_and_vfs`] does, initializing SQLite first as [`open_sqlite`] does.
+/// The wasm cache opens its DB in OPFS this way (`cache/opfs.rs`).
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(super) fn open_sqlite_with_flags_and_vfs(
+	path: &Path,
+	flags: OpenFlags,
+	vfs: &str,
+) -> rusqlite::Result<Connection> {
+	initialize_sqlite_once();
+	Connection::open_with_flags_and_vfs(path, flags, vfs)
+}
+
 /// Open a new in-memory SQLite database, as [`Connection::open_in_memory`] does, initializing
 /// SQLite first as [`open_sqlite`] does.
 pub fn open_sqlite_in_memory() -> rusqlite::Result<Connection> {

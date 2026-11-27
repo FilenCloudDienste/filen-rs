@@ -151,8 +151,11 @@ impl JsClient {
 #[wasm_bindgen::prelude::wasm_bindgen(js_class = "Client")]
 impl JsClient {
 	/// Pre-warm the cache: store the DB name and the global status listener on the client.
-	/// PURE STORAGE — the worker (and its in-memory SQLite store: the wasm cache is per-session
-	/// and repopulated by the startup resync) starts with the first sync root.
+	/// PURE STORAGE — the worker starts with the first sync root. Its SQLite DB, `cache_path`,
+	/// lives in OPFS, in a pool of the account's own, so it survives a reload and the startup
+	/// resync reconciles it with the drive. Where the browser context has no usable OPFS (some
+	/// private windows), the first sync root fails with `CacheStorageUnavailable`, and where
+	/// another tab holds the account's pool, with `InvalidState`.
 	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "configureCache")]
 	pub async fn configure_cache(
 		&self,

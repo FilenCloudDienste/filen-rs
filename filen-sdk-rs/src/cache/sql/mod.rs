@@ -73,9 +73,9 @@ const PAGE_CACHE_KIB: i64 = 4 * 1024;
 /// this says: it has no temp directory it can find.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 const TEMP_STORE: &str = "FILE";
-/// On the web the DB file itself lives in memory (the wasm build's default VFS, `memvfs`, keeps
-/// every file in the heap), so a TEMP file there is the same bytes in RAM plus a second copy of
-/// its pages in that file's page cache.
+/// On the web TEMP stays in memory. The DB and its journal live in OPFS (`cache/opfs.rs`), in a
+/// pool with a fixed number of file slots, and TEMP files would be opened in that pool too, so
+/// moving them there means raising its capacity first.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 const TEMP_STORE: &str = "MEMORY";
 
@@ -359,14 +359,16 @@ impl CacheState {
 		// trigger recurse through a whole subtree (and the `files`/`dirs` FK cascades fire); skipping them
 		// on a reopen would silently leave the cascade non-recursive after a restart. `busy_timeout`
 		// retries a transient `SQLITE_BUSY` instead of surfacing it as a mis-quarantined poison event
-		// in the drain. (`journal_mode=WAL` DOES persist in the file header, so it stays in `INIT`.)
+		// in the drain. The journal mode is set after the version check, on every open too.
 		//
 		// `synchronous=NORMAL` is the canonical WAL pairing (fsync per checkpoint, not per
 		// commit — the bundled SQLite defaults to FULL, which dominated bulk-apply cost). Safe
 		// here: WAL guarantees the DB stays CONSISTENT across power loss either way, and since
 		// the watermark/needs_resync commit only after the rows they describe, rolling back to
 		// an earlier consistent state just re-applies or re-lists — the cache is
-		// server-reconstructible by design. The memory bounds are `bound_memory`'s.
+		// server-reconstructible by design. With the web's rollback journal it skips the sync of
+		// the journal's header, so a power loss mid-commit can lose more than that commit, which
+		// the same argument covers. The memory bounds are `bound_memory`'s.
 		self.db
 			.busy_timeout(std::time::Duration::from_millis(5000))?;
 		self.db.execute_batch(
@@ -402,6 +404,12 @@ impl CacheState {
 			// ctors).
 			root::insert_root(self.root_uuid, &mut self.db)?;
 		}
+		// WAL on native. It persists in the file header, so setting it again on a reopen does
+		// nothing; setting it on every open, after the reset above, rather than in `INIT` is what
+		// lets it depend on the target. The web's OPFS pool has no shared memory, so WAL cannot
+		// work there and the DB keeps SQLite's default rollback journal, a second file in the pool.
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		self.db.execute_batch("PRAGMA journal_mode = WAL;")?;
 
 		// Cache the lone account-root rowid (fixed for the DB's lifetime — set once at bootstrap and
 		// never reassigned) so the bulk upsert binds it directly rather than re-deriving it via a

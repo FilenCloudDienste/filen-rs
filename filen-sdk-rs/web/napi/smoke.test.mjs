@@ -313,7 +313,8 @@ describe("exports", () => {
 				ArchiveSolidSkipExceeded: 36,
 				LockLost: 37,
 				TlsVerification: 38,
-				ContentHashMismatch: 39
+				ContentHashMismatch: 39,
+				CacheStorageUnavailable: 40
 			}
 		)
 	})

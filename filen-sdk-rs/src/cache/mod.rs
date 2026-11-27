@@ -25,6 +25,9 @@ mod handle;
 	all(target_family = "wasm", target_os = "unknown")
 ))]
 pub mod js_impl;
+// The wasm cache DB's OPFS pool; native opens a file directly.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod opfs;
 pub mod search;
 mod sql;
 mod sqlite;

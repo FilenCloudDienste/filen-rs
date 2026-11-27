@@ -2394,6 +2394,7 @@ dependencies = [
  "sha2 0.11.1",
  "siphasher 1.0.1",
  "sqlite-wasm-rs",
+ "sqlite-wasm-vfs",
  "stable_deref_trait",
  "string-interner",
  "sysinfo",
@@ -6733,6 +6734,20 @@ dependencies = [
  "js-sys",
  "rsqlite-vfs",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sqlite-wasm-vfs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11859fbd5ce417c37e9e8c1993b55b9dc21ea7dd6452ba9097115f06e54a7e4a"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "rsqlite-vfs",
+ "thiserror 2.0.20",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

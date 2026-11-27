@@ -53,9 +53,9 @@ pub mod auth;
 #[cfg(feature = "archive")]
 pub(crate) mod blocking;
 // Compiles on native AND wasm32-unknown-unknown (rusqlite ≥0.38 bundles a wasm SQLite). On wasm
-// the cache additionally requires `wasm-full` (worker/socket hosting) and the DB is the wasm
-// VFS's named in-memory store — per-session, repopulated by the startup resync; OPFS persistence
-// is a future step.
+// the cache additionally requires `wasm-full` (worker/socket hosting) and the DB lives in OPFS,
+// in the account's `sqlite-wasm-vfs` sahpool pool (`cache::opfs`): it survives a reload and the
+// startup resync reconciles it with the drive. A browser context without OPFS has no cache.
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod chats;

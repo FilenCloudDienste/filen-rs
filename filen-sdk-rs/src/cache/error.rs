@@ -70,7 +70,9 @@ pub enum CacheError {
 	/// full (SQLite answered `SQLITE_FULL`), so nothing it listed is applied and the resync does not
 	/// converge. The worker does not retry it on a timer, since staging the same listing needs the
 	/// same room: like [`Self::SyncRootListingRefused`], the next resync trigger tries it again,
-	/// and surfaces this error again if the storage is still full.
+	/// and surfaces this error again if the storage is still full. On the web the database lives in
+	/// OPFS, whose VFS answers a write the origin's storage quota refuses (`QuotaExceededError`)
+	/// with `SQLITE_FULL`, so an exhausted quota is reported the same way.
 	ResyncStorageFull(DB),
 }
 
