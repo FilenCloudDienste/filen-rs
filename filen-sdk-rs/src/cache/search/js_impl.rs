@@ -19,8 +19,8 @@ use uuid::Uuid;
 use wasm_bindgen::JsValue;
 
 use super::{
-	Search, SearchConfig, SearchHit, SearchItemType, SearchResult, SearchSnapshot,
-	SearchWindowHandle,
+	SEARCH_TOTAL_CAP, Search, SearchConfig, SearchHit, SearchItemType, SearchResult,
+	SearchSnapshot, SearchWindowHandle,
 };
 use crate::{
 	Error, ErrorKind,
@@ -147,8 +147,14 @@ pub struct CacheSearchSnapshot {
 	/// The window's current contents (name-ascending, directories first), each paired with its
 	/// `parent_path` relative to the search root.
 	pub results: Vec<CacheSearchHit>,
-	/// Total matches across the WHOLE result set, not just this window.
+	/// Total matches across the WHOLE result set, not just this window, exact up to 10000
+	/// ([`search_total_cap`]): above it, a lower bound when `total_is_lower_bound` says so (10001
+	/// then means "more than 10000"), and never less than the window's results.
 	pub total: u64,
+	/// Whether more than `total` may match: `true` exactly when the count stopped one match past
+	/// [`search_total_cap`], including when the window's rows past the cap raised `total` above
+	/// that. `false` for an exact total, past the cap too when a window reached the last match.
+	pub total_is_lower_bound: bool,
 	/// `false` is TERMINAL: the searched directory was deleted server-side or the cache worker
 	/// stopped. Fired at most once per window, carrying the window's last-delivered results.
 	pub live: bool,
@@ -159,11 +165,13 @@ impl From<SearchSnapshot> for CacheSearchSnapshot {
 		let SearchSnapshot {
 			results,
 			total,
+			total_is_lower_bound,
 			live,
 		} = snapshot;
 		Self {
 			results: results.into_iter().map(Into::into).collect(),
 			total: total as u64,
+			total_is_lower_bound,
 			live,
 		}
 	}
@@ -269,8 +277,8 @@ impl CacheSearch {
 		self.root
 	}
 
-	/// Total matches currently in the result set. Advisory — each snapshot carries its own
-	/// coherent total. `0` after [`close`](Self::close).
+	/// Total matches currently in the result set, capped like a snapshot's `total`. Advisory —
+	/// each snapshot carries its own coherent total. `0` after [`close`](Self::close).
 	pub async fn total(&self) -> u64 {
 		self.total_inner().await
 	}
@@ -339,8 +347,8 @@ impl CacheSearch {
 		UuidStr::from(&self.root)
 	}
 
-	/// Total matches currently in the result set. Advisory — each snapshot carries its own
-	/// coherent total. `0` after `close`.
+	/// Total matches currently in the result set, capped like a snapshot's `total`. Advisory —
+	/// each snapshot carries its own coherent total. `0` after `close`.
 	pub async fn total(&self) -> u64 {
 		self.total_inner().await
 	}
@@ -441,6 +449,17 @@ impl CacheSearchWindow {
 	}
 }
 
+/// How many matches a search counts exactly ([`SEARCH_TOTAL_CAP`]): a snapshot's `total` past it
+/// is a lower bound when its `totalIsLowerBound` is set.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+#[cfg_attr(
+	all(target_family = "wasm", target_os = "unknown"),
+	wasm_bindgen::prelude::wasm_bindgen(js_name = "searchTotalCap")
+)]
+pub fn search_total_cap() -> u64 {
+	u64::try_from(SEARCH_TOTAL_CAP).expect("the cap fits in a u64")
+}
+
 fn search_closed() -> Error {
 	Error::custom(ErrorKind::InvalidState, "the search has been closed")
 }
@@ -539,6 +558,11 @@ mod tests {
 	}
 
 	#[test]
+	fn the_exported_search_total_cap_is_the_count_cap() {
+		assert_eq!(search_total_cap(), 10_000);
+	}
+
+	#[test]
 	fn snapshot_mirror_carries_results_total_and_live() {
 		let dir = CacheableDir {
 			uuid: Uuid::new_v4(),
@@ -581,10 +605,12 @@ mod tests {
 					parent_path: "docs".into(),
 				},
 			],
-			total: 9,
+			total: 10_001,
+			total_is_lower_bound: true,
 			live: true,
 		});
-		assert_eq!(snapshot.total, 9);
+		assert_eq!(snapshot.total, 10_001);
+		assert!(snapshot.total_is_lower_bound);
 		assert!(snapshot.live);
 		assert_eq!(snapshot.results.len(), 2);
 		assert_eq!(snapshot.results[0].parent_path, "");

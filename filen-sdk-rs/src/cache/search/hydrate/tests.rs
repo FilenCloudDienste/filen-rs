@@ -287,37 +287,288 @@ fn needle_and_type_filters_apply_in_sql() {
 	assert_eq!(result_names(&results), vec!["sub"]);
 }
 
-/// `window_and_count` serves the window AND the pre-LIMIT total from one scan — and the
-/// total must survive the pages that return no rows (offset beyond the end; an empty
-/// requested range), where it falls back to the dedicated count.
+/// `window_and_count` takes the total from a page that ends the result set, and counts for the
+/// pages that cannot tell (a full page, an empty page past the end, an empty range).
 #[test]
-fn window_and_count_reports_the_total_even_for_empty_pages() {
+fn window_and_count_reports_the_total_for_every_page_shape() {
 	let fixture = fixture();
 	let conn = open_read_connection(&fixture.path).unwrap();
 	let all = filter(&SearchConfig::new());
-	let expected_total = count_results(&conn, Scope::Account(fixture.root), &all).unwrap();
-	assert!(expected_total >= 4, "fixture sanity");
+	let scope = Scope::Account(fixture.root);
+	assert_eq!(
+		count_results(&conn, scope, &all).unwrap(),
+		4,
+		"fixture sanity"
+	);
 
+	let (page, total) = window_and_count(&conn, scope, &all, &(0..2)).unwrap();
+	assert_eq!((page.len(), total), (2, exact(4)), "a full page counts");
+	let (page, total) = window_and_count(&conn, scope, &all, &(0..10)).unwrap();
+	assert_eq!(
+		(page.len(), total),
+		(4, exact(4)),
+		"a short page from the top"
+	);
+	let (page, total) = window_and_count(&conn, scope, &all, &(3..10)).unwrap();
+	assert_eq!(
+		(page.len(), total),
+		(1, exact(4)),
+		"a short page further down"
+	);
+	let (page, total) = window_and_count(&conn, scope, &all, &(50..60)).unwrap();
+	assert_eq!(
+		(page.len(), total),
+		(0, exact(4)),
+		"an empty page past the end counts"
+	);
+	let (page, total) = window_and_count(&conn, scope, &all, &(3..3)).unwrap();
+	assert_eq!((page.len(), total), (0, exact(4)), "an empty range counts");
+
+	let none = filter(&SearchConfig::new().with_name("no-such-name"));
+	let (page, total) = window_and_count(&conn, scope, &none, &(0..10)).unwrap();
+	assert_eq!((page.len(), total), (0, exact(0)), "no matches");
+}
+
+/// A short page past the cap proves the whole set, so it reports the exact total, not the
+/// count's "more than the cap".
+#[test]
+fn a_short_page_past_the_cap_reports_the_exact_total() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let (page, total) = window_and_count(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(SEARCH_TOTAL_CAP + 48..SEARCH_TOTAL_CAP + 60),
+	)
+	.unwrap();
+	assert_eq!((page.len(), total), (2, exact(10_050)));
+}
+
+/// A window wider than the cap that holds every match reports a total no smaller than its rows.
+#[test]
+fn a_window_wider_than_the_cap_reports_at_least_its_rows() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let (page, total) = window_and_count(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(0..SEARCH_TOTAL_CAP + 100),
+	)
+	.unwrap();
+	assert_eq!((page.len(), total), (10_050, exact(10_050)));
+}
+
+/// A full window wider than the cap proves more matches than the capped count reports, so the
+/// total rises to the window's end instead of `SEARCH_TOTAL_CAP + 1`.
+#[test]
+fn a_full_window_wider_than_the_cap_reports_at_least_its_rows() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let (page, total) = window_and_count(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(5..SEARCH_TOTAL_CAP + 20),
+	)
+	.unwrap();
+	assert_eq!((page.len(), total), (10_015, at_least(10_020)));
+}
+
+/// A window past the end of the matches proves nothing beyond them, so it leaves a total past the
+/// cap at the capped count.
+#[test]
+fn an_empty_window_past_the_cap_keeps_the_capped_total() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let (page, total) = window_and_count(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(SEARCH_TOTAL_CAP + 500..SEARCH_TOTAL_CAP + 510),
+	)
+	.unwrap();
+	assert_eq!((page.len(), total), (0, at_least(10_001)));
+}
+
+/// A total that a page proves.
+fn exact(matches: usize) -> MatchTotal {
+	MatchTotal {
+		matches,
+		lower_bound: false,
+	}
+}
+
+/// A total from a count that stopped past the cap.
+fn at_least(matches: usize) -> MatchTotal {
+	MatchTotal {
+		matches,
+		lower_bound: true,
+	}
+}
+
+/// A full first window over `files` matches, so the total comes from the count.
+fn counted_total(files: usize) -> MatchTotal {
+	let fixture = cap_fixture(files);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
 	let (page, total) =
-		window_and_count(&conn, Scope::Account(fixture.root), &all, &(0..2)).unwrap();
-	assert_eq!(page.len(), 2, "a clamped page");
-	assert_eq!(total, expected_total, "piggybacked total");
+		window_and_count(&conn, Scope::Account(fixture.root), &needle, &(0..10)).unwrap();
+	assert_eq!(page.len(), 10, "a full window");
+	total
+}
 
-	let (beyond, total) =
-		window_and_count(&conn, Scope::Account(fixture.root), &all, &(50..60)).unwrap();
-	assert!(beyond.is_empty());
-	assert_eq!(
-		total, expected_total,
-		"fallback total on an out-of-range page"
-	);
+#[test]
+fn a_counted_total_below_the_cap_is_exact() {
+	assert_eq!(counted_total(SEARCH_TOTAL_CAP - 1), exact(9_999));
+}
 
-	let (empty, total) =
-		window_and_count(&conn, Scope::Account(fixture.root), &all, &(3..3)).unwrap();
-	assert!(empty.is_empty());
+#[test]
+fn a_counted_total_at_the_cap_is_exact() {
+	assert_eq!(counted_total(SEARCH_TOTAL_CAP), exact(10_000));
+}
+
+#[test]
+fn a_counted_total_one_past_the_cap_is_a_lower_bound() {
+	assert_eq!(counted_total(SEARCH_TOTAL_CAP + 1), at_least(10_001));
+}
+
+#[test]
+fn a_counted_total_far_past_the_cap_is_a_lower_bound() {
+	assert_eq!(counted_total(SEARCH_TOTAL_CAP + 50), at_least(10_001));
+}
+
+/// A page that ends the result set one match past the cap proves the total, which the count
+/// alone would report as "more than the cap".
+#[test]
+fn a_short_page_one_past_the_cap_reports_an_exact_total() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 1);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let (page, total) = window_and_count(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(SEARCH_TOTAL_CAP..SEARCH_TOTAL_CAP + 10),
+	)
+	.unwrap();
+	assert_eq!((page.len(), total), (1, exact(10_001)));
+}
+
+/// A cache holding `files` files named `f00000`, `f00001`, ... directly under the account root,
+/// plus one file the needle `f` does not match.
+struct CapFixture {
+	path: std::path::PathBuf,
+	root: Uuid,
+	_state: CacheState,
+}
+
+fn cap_fixture(files: usize) -> CapFixture {
+	let path = temp_db_path();
+	let root = Uuid::new_v4();
+	let mut state = CacheState::new_on_path(&path, root);
+	let mut items: Vec<CacheableFile<'static>> = (0..files)
+		.map(|i| {
+			let uuid = Uuid::from_u128(u128::try_from(i).unwrap() + 1);
+			test_file(uuid, root, &format!("f{i:05}"))
+		})
+		.collect();
+	items.push(test_file(Uuid::from_u128(u128::MAX), root, "other"));
+	state.upsert_files(items.iter()).unwrap();
+	CapFixture {
+		path,
+		root,
+		_state: state,
+	}
+}
+
+/// The capped count over the account root and, for the same rows, the root's direct children.
+fn capped_counts(fixture: &CapFixture) -> (usize, usize) {
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	(
+		count_results(&conn, Scope::Account(fixture.root), &needle).unwrap(),
+		count_results(&conn, Scope::Children(fixture.root), &needle).unwrap(),
+	)
+}
+
+#[test]
+fn a_count_below_the_cap_is_exact() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP - 1);
+	assert_eq!(capped_counts(&fixture), (9_999, 9_999));
+}
+
+#[test]
+fn a_count_at_the_cap_is_exact() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP);
+	assert_eq!(capped_counts(&fixture), (10_000, 10_000));
+}
+
+#[test]
+fn a_count_one_past_the_cap_reports_more_than_the_cap() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 1);
+	assert_eq!(capped_counts(&fixture), (10_001, 10_001));
+}
+
+#[test]
+fn a_count_far_past_the_cap_stops_one_past_it() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	assert_eq!(capped_counts(&fixture), (10_001, 10_001));
+}
+
+#[test]
+fn a_subtree_count_stops_one_past_the_cap() {
+	let path = temp_db_path();
+	let root = Uuid::new_v4();
+	let mut state = CacheState::new_on_path(&path, root);
+	let sub = test_dir(Uuid::from_u128(u128::MAX - 1), root, "sub");
+	state.upsert_dirs(std::iter::once(&sub)).unwrap();
+	let files: Vec<CacheableFile<'static>> = (0..SEARCH_TOTAL_CAP + 50)
+		.map(|i| {
+			let uuid = Uuid::from_u128(u128::try_from(i).unwrap() + 1);
+			test_file(uuid, sub.uuid, &format!("f{i:05}"))
+		})
+		.collect();
+	state.upsert_files(files.iter()).unwrap();
+	let conn = open_read_connection(&path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
 	assert_eq!(
-		total, expected_total,
-		"fallback total on a zero-length range"
+		count_results(&conn, Scope::Subtree(sub.uuid), &needle).unwrap(),
+		10_001
 	);
+}
+
+/// The count's cap leaves the windows alone: a window past the cap still returns its rows, in
+/// the same order as below it.
+#[test]
+fn windows_past_the_cap_keep_their_rows_and_order() {
+	let fixture = cap_fixture(SEARCH_TOTAL_CAP + 50);
+	let conn = open_read_connection(&fixture.path).unwrap();
+	let needle = filter(&SearchConfig::new().with_name("f"));
+	let page = window_results(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(SEARCH_TOTAL_CAP - 2..SEARCH_TOTAL_CAP + 2),
+	)
+	.unwrap();
+	assert_eq!(
+		result_names(&page),
+		vec!["f09998", "f09999", "f10000", "f10001"]
+	);
+	let last = window_results(
+		&conn,
+		Scope::Account(fixture.root),
+		&needle,
+		&(SEARCH_TOTAL_CAP + 48..SEARCH_TOTAL_CAP + 60),
+	)
+	.unwrap();
+	assert_eq!(result_names(&last), vec!["f10048", "f10049"]);
 }
 
 #[test]

@@ -6,8 +6,11 @@
 -- (type 1 < 2), then name (NOCASE), then uuid as the deterministic pagination
 -- tiebreaker.
 --
--- The window is materialized ONCE as `page` (count(*) OVER () still rides
--- every row), then `climb` walks each page row's parent chain UP to the
+-- No window function rides the rows: `count(*) OVER ()` would make SQLite
+-- buffer EVERY match before the LIMIT, while a plain ORDER BY ... LIMIT
+-- keeps only the best ?5 + ?6 rows in its sorter. The total is a separate,
+-- capped count (search_count_account.sql). The window is materialized ONCE
+-- as `page`, then `climb` walks each page row's parent chain UP to the
 -- account root, prepending each ancestor dir's name, so the path costs W·D
 -- index point-lookups — independent of drive size. Intermediate path
 -- components are always dirs, so the climb reads dirs.name only; the account
@@ -43,8 +46,7 @@ page AS (
 		d.color,
 		d.timestamp AS dir_timestamp,
 		d.name AS dir_name,
-		d.created AS dir_created,
-		count(*) OVER () AS total
+		d.created AS dir_created
 	FROM items AS i
 	LEFT JOIN files AS f ON i.id = f.id
 	LEFT JOIN dirs AS d ON i.id = d.id
@@ -116,7 +118,6 @@ SELECT
 	p.dir_timestamp,
 	p.dir_name,
 	p.dir_created,
-	p.total,
 	coalesce(term.loc, '') AS parent_path
 FROM page AS p
 LEFT JOIN climb AS term ON p.id = term.page_id AND term.cur_parent = ?1

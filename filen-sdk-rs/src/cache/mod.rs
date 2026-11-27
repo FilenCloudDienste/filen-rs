@@ -67,8 +67,8 @@ pub use {
 	error::CacheError,
 	handle::{CacheMessage, ResyncProgress, SyncRootHandle},
 	search::{
-		Search, SearchConfig, SearchHit, SearchItemType, SearchResult, SearchSnapshot,
-		SearchWindowCallback, SearchWindowHandle,
+		SEARCH_TOTAL_CAP, Search, SearchConfig, SearchHit, SearchItemType, SearchResult,
+		SearchSnapshot, SearchWindowCallback, SearchWindowHandle,
 	},
 	sqlite::{open_sqlite, open_sqlite_in_memory, open_sqlite_with_flags},
 	state::{

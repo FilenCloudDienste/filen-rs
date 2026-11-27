@@ -31,10 +31,7 @@ SELECT
 	d.name AS dir_name,
 	d.created AS dir_created,
 	-- direct children are always at the root, so the parent path is empty
-	'' AS parent_path,
-	-- the pre-LIMIT match total, piggybacked on every row so one scan
-	-- serves both the window and the count (see hydrate::window_and_count)
-	count(*) OVER () AS total
+	'' AS parent_path
 FROM items AS i
 LEFT JOIN files AS f ON i.id = f.id
 LEFT JOIN dirs AS d ON i.id = d.id

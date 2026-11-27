@@ -176,6 +176,8 @@ pub(crate) struct CacheWorkerShared {
 	/// Ships search read queries to the worker's connection — the WASM read path (no WAL, no
 	/// second connection there). Native searches read via their own connection instead.
 	read_task_sender: UnboundedSender<ReadTask>,
+	/// `true` while the worker applies a resync's listing (see `CacheState::resync_applying`).
+	resync_applying: tokio::sync::watch::Receiver<bool>,
 	next_registration_id: AtomicU64,
 	/// `Some` until either the shared state drops (last handle gone) or [`Client::flush_cache`]
 	/// takes it — inert handles outliving a flush must not keep the websocket subscribed (and
@@ -641,6 +643,7 @@ async fn spawn_cache_worker(
 	let (msg_sender, mut msg_receiver) = tokio::sync::mpsc::channel(100);
 	let (finished_sender, finished_receiver) = tokio::sync::watch::channel(false);
 	let (stop_listing, stop) = tokio::sync::watch::channel(false);
+	let (resync_applying_sender, resync_applying) = tokio::sync::watch::channel(false);
 	let exited = finished_receiver.clone();
 
 	let root_uuid = client.root().uuid();
@@ -670,7 +673,14 @@ async fn spawn_cache_worker(
 			);
 			return;
 		}
-		let state = match CacheState::new(&cache_path, root_uuid, msg_sender, worker_client, stop) {
+		let state = match CacheState::new(
+			&cache_path,
+			root_uuid,
+			msg_sender,
+			worker_client,
+			stop,
+			resync_applying_sender,
+		) {
 			Ok((
 				state,
 				callback,
@@ -788,6 +798,7 @@ async fn spawn_cache_worker(
 			control_sender,
 			manual_event_sender,
 			read_task_sender,
+			resync_applying,
 			next_registration_id: AtomicU64::new(0),
 			listener_handle: std::sync::Mutex::new(Some(listener_handle)),
 			reach,
@@ -902,6 +913,12 @@ impl SyncRootHandle {
 	)]
 	pub(crate) fn read_task_sender(&self) -> UnboundedSender<ReadTask> {
 		self.shared.read_task_sender.clone()
+	}
+
+	/// Whether the worker serving this registration is applying a resync's listing right now,
+	/// and when that changes.
+	pub(crate) fn resync_applying(&self) -> tokio::sync::watch::Receiver<bool> {
+		self.shared.resync_applying.clone()
 	}
 
 	/// How the worker serving this registration hears of remote changes (see [`RemoteEvents`]).
@@ -1044,6 +1061,7 @@ impl SyncRootHandle {
 				control_sender,
 				manual_event_sender,
 				read_task_sender,
+				resync_applying: tokio::sync::watch::Sender::new(false).subscribe(),
 				next_registration_id: AtomicU64::new(0),
 				listener_handle: std::sync::Mutex::new(None),
 				reach,
@@ -1085,6 +1103,7 @@ mod tests {
 				control_sender,
 				manual_event_sender,
 				read_task_sender,
+				resync_applying: tokio::sync::watch::Sender::new(false).subscribe(),
 				next_registration_id: AtomicU64::new(0),
 				listener_handle: std::sync::Mutex::new(None),
 				reach: Arc::default(),

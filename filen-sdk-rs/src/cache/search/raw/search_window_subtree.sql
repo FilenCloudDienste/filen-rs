@@ -42,8 +42,7 @@ page AS (
 		d.color,
 		d.timestamp AS dir_timestamp,
 		d.name AS dir_name,
-		d.created AS dir_created,
-		count(*) OVER () AS total
+		d.created AS dir_created
 	FROM items AS i
 	INNER JOIN subtree AS s ON i.uuid = s.uuid
 	LEFT JOIN files AS f ON i.id = f.id
@@ -106,7 +105,6 @@ SELECT
 	p.dir_timestamp,
 	p.dir_name,
 	p.dir_created,
-	p.total,
 	coalesce(term.loc, '') AS parent_path
 FROM page AS p
 LEFT JOIN climb AS term ON p.id = term.page_id AND term.cur_parent = ?1

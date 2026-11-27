@@ -36,6 +36,8 @@ fn test_file(parent: Uuid, name: &str) -> CacheableFile<'static> {
 struct TestEngine {
 	commands: tokio::sync::mpsc::UnboundedSender<EngineMsg>,
 	pings: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+	/// The worker's side of the resync-apply flag.
+	resync_applying: tokio::sync::watch::Sender<bool>,
 	shared: Arc<SearchShared>,
 	finished: Option<tokio::sync::oneshot::Receiver<()>>,
 }
@@ -45,6 +47,7 @@ impl TestEngine {
 	/// runtime (what `runtime::spawn_async` does on native).
 	fn spawn(db_path: PathBuf, root: Uuid) -> Self {
 		let (ping_sender, ping_receiver) = tokio::sync::mpsc::unbounded_channel();
+		let (applying_sender, applying_receiver) = tokio::sync::watch::channel(false);
 		let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
 		let shared = Arc::new(SearchShared {
 			total: AtomicUsize::new(0),
@@ -57,6 +60,7 @@ impl TestEngine {
 			config: SearchConfig::new(),
 			read_source: ReadSource(db_path),
 			pings: ping_receiver,
+			resync_applying: applying_receiver,
 			commands: command_receiver,
 			shared: shared.clone(),
 			finished: finished_sender,
@@ -71,6 +75,7 @@ impl TestEngine {
 		Self {
 			commands: command_sender,
 			pings: Some(ping_sender),
+			resync_applying: applying_sender,
 			shared,
 			finished: Some(finished_receiver),
 		}
@@ -333,4 +338,121 @@ fn panicking_window_callback_is_dropped_and_engine_survives() {
 	let (_captured3, callback3) = capturing_callback();
 	let (alive, _id3) = engine.get_range(0..10, callback3);
 	assert_eq!(alive.total, 2, "engine still answers after the panic");
+}
+
+/// Pings during a resync apply refresh nothing; the apply ending refreshes every window once.
+#[test]
+fn pings_during_a_resync_apply_refresh_once_after_it() {
+	let (path, root, mut state) = populated_db();
+	let engine = TestEngine::spawn(path, root);
+	let (captured, callback) = capturing_callback();
+	let (snapshot, _id) = engine.get_range(0..10, callback);
+	assert_eq!(snapshot.total, 1);
+
+	engine.resync_applying.send_replace(true);
+	for name in ["a1", "a2", "a3"] {
+		let file = test_file(root, name);
+		state.upsert_files(std::iter::once(&file)).unwrap();
+		engine.send_ping();
+	}
+	// Well past the 250 ms debounce: a refresh not held would have fired by now.
+	std::thread::sleep(Duration::from_millis(600));
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		0,
+		"no refresh during the apply"
+	);
+
+	engine.resync_applying.send_replace(false);
+	let snapshot = wait_for(Duration::from_secs(2), || {
+		captured.lock().unwrap().last().cloned()
+	});
+	assert_eq!(snapshot.total, 4);
+	assert_eq!(snapshot.results.len(), 4);
+	std::thread::sleep(Duration::from_millis(400));
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		1,
+		"one refresh after the apply"
+	);
+}
+
+/// A filter change during a resync apply answers at once and refreshes the windows when the
+/// apply ends.
+#[test]
+fn set_config_during_a_resync_apply_refreshes_after_it() {
+	let (path, root, _state) = populated_db();
+	let engine = TestEngine::spawn(path, root);
+	let (captured, callback) = capturing_callback();
+	let (snapshot, _id) = engine.get_range(0..10, callback);
+	assert_eq!(snapshot.total, 1);
+
+	engine.resync_applying.send_replace(true);
+	engine.set_config(SearchConfig::new().with_name("no-such-name"));
+	std::thread::sleep(Duration::from_millis(300));
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		0,
+		"no refresh during the apply"
+	);
+
+	engine.resync_applying.send_replace(false);
+	let snapshot = wait_for(Duration::from_secs(2), || {
+		captured.lock().unwrap().last().cloned()
+	});
+	assert_eq!(snapshot.total, 0);
+	assert!(snapshot.results.is_empty());
+}
+
+/// A pending refresh that arms before an apply starts waits for the apply too.
+#[test]
+fn a_debounced_refresh_that_falls_due_during_an_apply_waits_for_it() {
+	let (path, root, mut state) = populated_db();
+	let engine = TestEngine::spawn(path, root);
+	let (captured, callback) = capturing_callback();
+	let (_snapshot, _id) = engine.get_range(0..10, callback);
+
+	let file = test_file(root, "b1");
+	state.upsert_files(std::iter::once(&file)).unwrap();
+	engine.send_ping();
+	engine.resync_applying.send_replace(true);
+	std::thread::sleep(Duration::from_millis(600));
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		0,
+		"no refresh during the apply"
+	);
+
+	engine.resync_applying.send_replace(false);
+	let snapshot = wait_for(Duration::from_secs(2), || {
+		captured.lock().unwrap().last().cloned()
+	});
+	assert_eq!(snapshot.total, 2);
+}
+
+/// A worker that exits mid-apply (its sender dropped) no longer holds the refresh.
+#[test]
+fn a_held_refresh_runs_when_the_worker_drops_the_apply_flag() {
+	let (path, root, mut state) = populated_db();
+	let mut engine = TestEngine::spawn(path, root);
+	let (captured, callback) = capturing_callback();
+	let (_snapshot, _id) = engine.get_range(0..10, callback);
+
+	engine.resync_applying.send_replace(true);
+	let file = test_file(root, "b1");
+	state.upsert_files(std::iter::once(&file)).unwrap();
+	engine.send_ping();
+	std::thread::sleep(Duration::from_millis(400));
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		0,
+		"no refresh during the apply"
+	);
+
+	// Replacing the sender drops the engine's one: what a worker exiting mid-apply amounts to.
+	engine.resync_applying = tokio::sync::watch::Sender::new(true);
+	let snapshot = wait_for(Duration::from_secs(2), || {
+		captured.lock().unwrap().last().cloned()
+	});
+	assert_eq!(snapshot.total, 2);
 }

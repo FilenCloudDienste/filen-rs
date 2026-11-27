@@ -12,6 +12,7 @@ use crate::fs::{
 use crate::socket::{DecryptedDriveEvent, FolderRestore, FolderSubCreated};
 use chrono::DateTime;
 use filen_types::{api::v3::dir::color::DirColor, crypto::EncryptedString, fs::ParentUuid};
+use rusqlite::functions::FunctionFlags;
 use std::borrow::Cow;
 
 /// Unit constructors have no resync deps, so these futures never touch the network — a minimal
@@ -6104,4 +6105,78 @@ fn an_undecodable_dir_moved_in_and_renamed_readable_makes_the_next_add_relist() 
 	state.set_test_sync_roots(HashMap::new());
 
 	assert!(add_root_relists(&mut state, inner.uuid));
+}
+
+#[test]
+fn the_applying_flag_is_set_while_the_guard_lives() {
+	let flag = tokio::sync::watch::Sender::new(false);
+	let applying = flag.subscribe();
+	let guard = ApplyingFlag::raise(&flag);
+	assert!(*applying.borrow());
+	drop(guard);
+	assert!(!*applying.borrow());
+}
+
+#[test]
+fn a_panic_out_of_the_apply_clears_the_applying_flag() {
+	let flag = tokio::sync::watch::Sender::new(false);
+	let applying = flag.subscribe();
+	let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _applying = ApplyingFlag::raise(&flag);
+		panic!("the apply panicked");
+	}));
+	assert!(unwound.is_err());
+	assert!(!*applying.borrow());
+}
+
+/// The resync's apply runs with the flag raised: every `cache_meta` write it makes, the watermark
+/// commit among them, sees it set, and it is clear again once the apply returns.
+#[test]
+fn a_resync_applies_its_listing_with_the_applying_flag_raised() {
+	let mut state = CacheState::new_in_memory();
+	let applying = state.resync_applying.subscribe();
+	let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let recorder = Arc::clone(&seen);
+	state
+		.db
+		.create_scalar_function("applying_now", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+			recorder.lock().unwrap().push(*applying.borrow());
+			Ok(true)
+		})
+		.unwrap();
+	state
+		.db
+		.execute_batch(
+			"CREATE TEMP TRIGGER applying_on_insert AFTER INSERT ON cache_meta \
+			BEGIN SELECT applying_now(); END; \
+			CREATE TEMP TRIGGER applying_on_update AFTER UPDATE ON cache_meta \
+			BEGIN SELECT applying_now(); END;",
+		)
+		.unwrap();
+
+	state
+		.apply_resync_listing(ResyncListing {
+			per_root_raw: Vec::new(),
+			file_root_heads: Vec::new(),
+			deleted_file_roots: Vec::new(),
+			file_transient: Vec::new(),
+			deleted_roots: Vec::new(),
+			any_transient: false,
+			memory_refused: Vec::new(),
+			remote_under_lock: 100,
+		})
+		.unwrap();
+
+	assert_eq!(
+		state.watermark().unwrap(),
+		Some(100),
+		"the listing committed"
+	);
+	let seen = seen.lock().unwrap();
+	assert!(!seen.is_empty(), "the apply wrote no cache_meta row");
+	assert!(
+		seen.iter().all(|applying| *applying),
+		"a write saw the flag clear: {seen:?}"
+	);
+	assert!(!*state.resync_applying.subscribe().borrow());
 }

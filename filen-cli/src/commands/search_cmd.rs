@@ -298,20 +298,67 @@ pub(crate) async fn search_cmd_non_interactive(
 	)
 	.await;
 	// Queried after the resync, so the snapshot holds everything it committed. The window
-	// stays open until the results are printed.
+	// stays open until the results are printed. It holds one result past the limit, which tells
+	// whether more match than are printed once the count is past the cap (see `reported_total`).
 	let (snapshot, _window) = search
-		.get_range(0..limit.get(), Box::new(|_| {}))
+		.get_range(0..limit.get().saturating_add(1), Box::new(|_| {}))
 		.await
 		.context("Failed to get search results")?;
 
-	let found = snapshot
+	let mut found = snapshot
 		.results
 		.iter()
 		.map(|hit| FoundItem::new(working_path, hit))
 		.collect::<Vec<_>>();
-	print_found_items(ui, &found, snapshot.total, synced)?;
+	let total = reported_total(
+		snapshot.total,
+		snapshot.total_is_lower_bound,
+		found.len(),
+		limit.get(),
+	);
+	found.truncate(limit.get());
+	print_found_items(ui, &found, total, synced)?;
 
 	Ok(())
+}
+
+/// The match total a search reports: `matches`, or, as a lower bound, at least `matches`, which
+/// it shows as "more than `matches - 1`".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReportedTotal {
+	matches: usize,
+	lower_bound: bool,
+}
+
+/// The match total a search reports when it prints up to `limit` results, from the snapshot's
+/// `total` and `total_is_lower_bound` and from `fetched`, the results of a window one longer than
+/// `limit`. The cache counts matches only up to
+/// [`SEARCH_TOTAL_CAP`](filen_sdk_rs::cache::SEARCH_TOTAL_CAP), so past it the total may be a
+/// lower bound: a window that ended within the limit then holds every match, and one past it shows
+/// that more match than are printed, reported as at least the larger of the lower bound and
+/// `limit + 1`.
+fn reported_total(
+	total: usize,
+	total_is_lower_bound: bool,
+	fetched: usize,
+	limit: usize,
+) -> ReportedTotal {
+	if !total_is_lower_bound {
+		ReportedTotal {
+			matches: total,
+			lower_bound: false,
+		}
+	} else if fetched <= limit {
+		ReportedTotal {
+			matches: fetched,
+			lower_bound: false,
+		}
+	} else {
+		ReportedTotal {
+			matches: total.max(fetched),
+			lower_bound: true,
+		}
+	}
 }
 
 /// How long a search waits for the cache to sync the searched directory before it prints what
@@ -395,11 +442,16 @@ impl FoundItem {
 /// Prints `found`, one path per line or as `{"results", "total", "complete"}` with `--json`,
 /// then warns on stderr when they are fewer than the `total` matches or the resync did not
 /// finish.
-fn print_found_items(ui: &mut UI, found: &[FoundItem], total: usize, resync: Resync) -> Result<()> {
+fn print_found_items(
+	ui: &mut UI,
+	found: &[FoundItem],
+	total: ReportedTotal,
+	resync: Resync,
+) -> Result<()> {
 	if ui.json {
 		ui.print_json(json!({
 			"results": found.iter().map(FoundItem::to_json).collect::<Vec<_>>(),
-			"total": total,
+			"total": total.matches,
 			"complete": resync == Resync::Converged,
 		}))?;
 	} else if found.is_empty() {
@@ -463,7 +515,7 @@ async fn wait_for_resync(
 }
 
 /// What a search says on stderr about the results it printed: `shown` of `total` matches.
-fn search_warnings(resync: Resync, shown: usize, total: usize) -> Vec<String> {
+fn search_warnings(resync: Resync, shown: usize, total: ReportedTotal) -> Vec<String> {
 	let mut warnings = Vec::new();
 	if resync == Resync::Unfinished {
 		warnings.push(format!(
@@ -472,9 +524,18 @@ fn search_warnings(resync: Resync, shown: usize, total: usize) -> Vec<String> {
 			RESYNC_TIMEOUT.as_secs()
 		));
 	}
-	if total > shown {
+	let ReportedTotal {
+		matches,
+		lower_bound,
+	} = total;
+	if matches > shown && lower_bound {
 		warnings.push(format!(
-			"Showing {shown} of {total} results. Use --limit to show more"
+			"Showing {shown} of more than {} results. Use --limit to show more",
+			matches - 1
+		));
+	} else if matches > shown {
+		warnings.push(format!(
+			"Showing {shown} of {matches} results. Use --limit to show more"
 		));
 	}
 	warnings
@@ -566,10 +627,24 @@ mod tests {
 		);
 	}
 
+	fn exact(matches: usize) -> ReportedTotal {
+		ReportedTotal {
+			matches,
+			lower_bound: false,
+		}
+	}
+
+	fn at_least(matches: usize) -> ReportedTotal {
+		ReportedTotal {
+			matches,
+			lower_bound: true,
+		}
+	}
+
 	#[test]
 	fn all_results_of_a_converged_resync_need_no_warning() {
 		assert_eq!(
-			search_warnings(Resync::Converged, 3, 3),
+			search_warnings(Resync::Converged, 3, exact(3)),
 			Vec::<String>::new()
 		);
 	}
@@ -577,15 +652,75 @@ mod tests {
 	#[test]
 	fn more_results_than_the_limit_are_warned_about() {
 		assert_eq!(
-			search_warnings(Resync::Converged, 3, 4),
+			search_warnings(Resync::Converged, 3, exact(4)),
 			["Showing 3 of 4 results. Use --limit to show more"]
+		);
+	}
+
+	#[test]
+	fn a_total_past_the_cache_count_cap_is_warned_about_as_more_than_the_cap() {
+		assert_eq!(
+			search_warnings(Resync::Converged, 100, at_least(10_001)),
+			["Showing 100 of more than 10000 results. Use --limit to show more"]
+		);
+	}
+
+	#[test]
+	fn an_exact_total_past_the_cap_is_warned_about_as_counted() {
+		assert_eq!(
+			search_warnings(Resync::Converged, 100, exact(10_050)),
+			["Showing 100 of 10050 results. Use --limit to show more"]
+		);
+	}
+
+	#[test]
+	fn a_total_below_the_cap_is_reported_as_counted() {
+		assert_eq!(reported_total(4, false, 4, 3), exact(4));
+	}
+
+	#[test]
+	fn an_exact_total_at_the_cap_is_reported_as_counted() {
+		assert_eq!(reported_total(10_000, false, 101, 100), exact(10_000));
+	}
+
+	#[test]
+	fn an_exact_total_past_the_cap_is_reported_as_counted() {
+		assert_eq!(reported_total(10_001, false, 101, 100), exact(10_001));
+	}
+
+	#[test]
+	fn a_short_window_past_the_cap_reports_every_match_it_holds() {
+		assert_eq!(reported_total(10_001, true, 50_000, 100_000), exact(50_000));
+	}
+
+	#[test]
+	fn a_window_past_the_cap_holding_exactly_the_limit_reports_an_exact_count() {
+		let total = reported_total(10_001, true, 20_000, 20_000);
+		assert_eq!(total, exact(20_000));
+		assert!(search_warnings(Resync::Converged, 20_000, total).is_empty());
+	}
+
+	#[test]
+	fn a_window_past_the_limit_and_the_cap_reports_a_lower_bound() {
+		assert_eq!(reported_total(10_001, true, 101, 100), at_least(10_001));
+		assert_eq!(
+			reported_total(10_001, true, 100_001, 100_000),
+			at_least(100_001)
+		);
+	}
+
+	#[test]
+	fn a_lower_bound_past_the_window_is_warned_about_as_more_than_the_window() {
+		assert_eq!(
+			search_warnings(Resync::Converged, 100_000, at_least(100_001)),
+			["Showing 100000 of more than 100000 results. Use --limit to show more"]
 		);
 	}
 
 	#[test]
 	fn an_unfinished_resync_is_warned_about() {
 		assert_eq!(
-			search_warnings(Resync::Unfinished, 1, 2),
+			search_warnings(Resync::Unfinished, 1, exact(2)),
 			[
 				"The search index did not finish syncing within 30 seconds, so results may be \
 				 incomplete",
@@ -634,7 +769,7 @@ mod tests {
 
 	fn printed_results(
 		found: &[FoundItem],
-		total: usize,
+		total: ReportedTotal,
 		resync: Resync,
 		json: bool,
 	) -> (String, String) {
@@ -656,7 +791,7 @@ mod tests {
 		];
 
 		assert_eq!(
-			printed_results(&results, 2, Resync::Converged, false),
+			printed_results(&results, exact(2), Resync::Converged, false),
 			("/dir/needle\n/dir/sub/needle.txt".to_owned(), String::new())
 		);
 	}
@@ -664,7 +799,7 @@ mod tests {
 	#[test]
 	fn no_results_say_so_on_stderr() {
 		assert_eq!(
-			printed_results(&[], 0, Resync::Converged, false),
+			printed_results(&[], exact(0), Resync::Converged, false),
 			(String::new(), "No items match".to_owned())
 		);
 	}
@@ -676,7 +811,7 @@ mod tests {
 			found("/needle.txt", FoundKind::File { size: 7 }, 2),
 		];
 
-		let (out, err) = printed_results(&results, 3, Resync::Unfinished, true);
+		let (out, err) = printed_results(&results, exact(3), Resync::Unfinished, true);
 
 		assert_eq!(
 			serde_json::from_str::<serde_json::Value>(&out).unwrap(),
@@ -707,7 +842,7 @@ mod tests {
 
 	#[test]
 	fn no_json_results_are_an_empty_list() {
-		let (out, err) = printed_results(&[], 0, Resync::Converged, true);
+		let (out, err) = printed_results(&[], exact(0), Resync::Converged, true);
 
 		assert_eq!(
 			serde_json::from_str::<serde_json::Value>(&out).unwrap(),

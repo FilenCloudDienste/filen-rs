@@ -329,6 +329,10 @@ pub(crate) struct CacheState {
 	/// than holding the lease for the rest of a listing nothing will use. `None` in unit-test
 	/// construction, where nothing stops the worker.
 	stop: Option<tokio::sync::watch::Receiver<bool>>,
+	/// `true` while a resync applies its listing: the search engines hold their window refreshes
+	/// until it is `false` again, then refresh once, instead of re-running their queries on every
+	/// batch the apply commits. Unit-test construction gives it no receivers.
+	resync_applying: tokio::sync::watch::Sender<bool>,
 	/// Whether this worker's latest attempt to converge its roots could reach the server, shared
 	/// with the socket callback and with the worker's shared handle state, which a sync pass reads
 	/// it through.
@@ -413,6 +417,7 @@ impl CacheState {
 			catch_ups: None,
 			caught_up_at: None,
 			stop: None,
+			resync_applying: tokio::sync::watch::Sender::new(false),
 			reach: Arc::default(),
 		};
 		state.init_db().unwrap();
@@ -455,6 +460,7 @@ impl CacheState {
 			catch_ups: None,
 			caught_up_at: None,
 			stop: None,
+			resync_applying: tokio::sync::watch::Sender::new(false),
 			reach: Arc::default(),
 		};
 		state.init_db().unwrap();
@@ -495,6 +501,7 @@ impl CacheState {
 			catch_ups: None,
 			caught_up_at: None,
 			stop: None,
+			resync_applying: tokio::sync::watch::Sender::new(false),
 			reach: Arc::default(),
 		};
 		state.init_db().unwrap();
@@ -691,6 +698,26 @@ async fn resync_retry_sleep(deadline: Option<TimerInstant>) {
 	}
 }
 
+/// Holds a [`CacheState::resync_applying`] flag set while it lives and clears it when dropped, so
+/// the search engines resume their refreshes however the apply ends, a panic unwinding out of it
+/// included.
+struct ApplyingFlag(tokio::sync::watch::Sender<bool>);
+
+impl ApplyingFlag {
+	/// Set the flag. The guard keeps its own handle on the channel (a refcount bump), so it
+	/// borrows nothing from the state the apply mutates.
+	fn raise(flag: &tokio::sync::watch::Sender<bool>) -> Self {
+		flag.send_replace(true);
+		Self(flag.clone())
+	}
+}
+
+impl Drop for ApplyingFlag {
+	fn drop(&mut self) {
+		self.0.send_replace(false);
+	}
+}
+
 /// Run one search read task against the worker's connection, catching panics: a poisoned query
 /// must not kill the worker (native unwinds; on wasm panics abort regardless). The panicked
 /// task's reply sender drops, surfacing as an error on the engine side.
@@ -765,6 +792,7 @@ impl CacheState {
 		msg_sender: tokio::sync::mpsc::Sender<Vec<CacheMessage>>,
 		client: Arc<Client>,
 		stop: tokio::sync::watch::Receiver<bool>,
+		resync_applying: tokio::sync::watch::Sender<bool>,
 	) -> Result<InitResult, crate::Error> {
 		let connection = open_sqlite(cache_path).map_err(|e| {
 			crate::Error::custom_with_source(
@@ -804,6 +832,7 @@ impl CacheState {
 			catch_ups: Some(catch_up_receiver),
 			caught_up_at: None,
 			stop: Some(stop),
+			resync_applying,
 		};
 		let reach = cache_state.reach.clone();
 
@@ -3318,7 +3347,7 @@ impl CacheState {
 		};
 
 		Self::send_resync_progress(&self.msg_sender, ResyncProgress::Applying);
-		let finalized = self.finalize_resync(listing);
+		let finalized = self.apply_resync_listing(listing);
 		self.settle_resync(finalized, transport, since)
 	}
 
@@ -3363,6 +3392,16 @@ impl CacheState {
 		progress: ResyncProgress,
 	) {
 		let _ = msg_sender.try_send(vec![CacheMessage::ResyncProgress(progress)]);
+	}
+
+	/// [`finalize_resync`](Self::finalize_resync) with [`Self::resync_applying`] raised for as long
+	/// as it runs, so the search engines hold their window refreshes until the apply is done.
+	fn apply_resync_listing(
+		&mut self,
+		listing: ResyncListing,
+	) -> Result<ResyncRetry, Box<CacheError>> {
+		let _applying = ApplyingFlag::raise(&self.resync_applying);
+		self.finalize_resync(listing)
 	}
 
 	/// Apply the outcome of [`run_resync`]'s locked listing: drop any sync roots the server reported

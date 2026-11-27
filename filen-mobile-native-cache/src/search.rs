@@ -149,6 +149,7 @@ async fn collect_filtered(
 	args: &SearchQueryArgs,
 ) -> Result<Vec<SearchQueryResponseEntry>, CacheError> {
 	let total = first.total;
+	let total_is_lower_bound = first.total_is_lower_bound;
 	let mut entries = snapshot_to_entries(first, root_id, args);
 	if has_post_filter(args) && entries.len() < SEARCH_RESULT_LIMIT && total > SEARCH_RESULT_LIMIT {
 		// Dedup across pages by document path (unique per item): each page is a separate read of a
@@ -157,17 +158,23 @@ async fn collect_filtered(
 		// the next update-driven query.
 		let mut seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
 		let mut offset = SEARCH_RESULT_LIMIT;
-		while entries.len() < SEARCH_RESULT_LIMIT && offset < total {
+		// Past the cache's `SEARCH_TOTAL_CAP` the total may be only a lower bound, and then the pages run on
+		// until one comes back short.
+		while entries.len() < SEARCH_RESULT_LIMIT && (offset < total || total_is_lower_bound) {
 			let (page, window) = search
 				.get_range(offset..offset + SEARCH_RESULT_LIMIT, noop_callback())
 				.await?;
 			drop(window);
+			let page_len = page.results.len();
 			for entry in snapshot_to_entries(page, root_id, args) {
 				if seen.insert(entry.path.clone()) {
 					entries.push(entry);
 				}
 			}
 			offset += SEARCH_RESULT_LIMIT;
+			if page_len < SEARCH_RESULT_LIMIT {
+				break;
+			}
 		}
 		entries.truncate(SEARCH_RESULT_LIMIT);
 	}

@@ -2,6 +2,15 @@ use uuid::Uuid;
 
 use crate::fs::{dir::cache::CacheableDir, file::cache::CacheableFile};
 
+/// How many matches a search counts exactly. Past it, [`SearchSnapshot::total`] (and
+/// [`Search::total`](super::Search::total)) may be a lower bound: `SEARCH_TOTAL_CAP + 1` when the
+/// count stopped there, meaning "more than `SEARCH_TOTAL_CAP`" (show it as `10000+`), raised to
+/// the rows a window holds past it, or the exact total when a window reached the last match.
+/// [`SearchSnapshot::total_is_lower_bound`] tells them apart. The count stops scanning one match
+/// past the cap, so a common needle on a huge drive costs at most this many matches. Windows past
+/// the cap still return their results, and the total is never less than a window's rows.
+pub const SEARCH_TOTAL_CAP: usize = 10_000;
+
 /// One matched item, carrying the full cached payload — the same types the cache's event
 /// dispatch exposes — so a result is directly actionable (a [`CacheableFile`] includes its
 /// `FileKey`) without a second lookup. Paired with its parent path relative to the search root
@@ -85,9 +94,17 @@ pub struct SearchSnapshot {
 	/// The window's current contents (name-ascending, directories first, ties broken by uuid),
 	/// each paired with its [`parent_path`](SearchHit::parent_path) relative to the search root.
 	pub results: Vec<SearchHit>,
-	/// Total matches across the WHOLE result set, not just this window. Any total change marks
-	/// every window dirty, so a delivered total never goes silently stale.
+	/// Total matches across the WHOLE result set, not just this window, exact up to
+	/// [`SEARCH_TOTAL_CAP`]: above the cap it is a lower bound when
+	/// [`total_is_lower_bound`](Self::total_is_lower_bound) says so (`SEARCH_TOTAL_CAP + 1` then
+	/// means "more than `SEARCH_TOTAL_CAP`"), and never less than `results.len()`. Any total
+	/// change marks every window dirty, so a delivered total never goes silently stale.
 	pub total: usize,
+	/// Whether more than [`total`](Self::total) may match: `true` exactly when the count stopped
+	/// one match past [`SEARCH_TOTAL_CAP`], including when the rows a window holds past the cap
+	/// raised the total above that. `false` for an exact total, past the cap too when a window
+	/// reached the last match.
+	pub total_is_lower_bound: bool,
 	/// `false` is TERMINAL (fired at most once per window): the cache stopped feeding this
 	/// search — either the search root was deleted server-side, or the cache worker stopped
 	/// ([`flush_cache`](crate::auth::Client::flush_cache) or a failure). The final fire carries

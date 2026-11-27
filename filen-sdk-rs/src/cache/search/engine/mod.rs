@@ -3,7 +3,8 @@
 //! windowing, and hydration run inside SQLite — the engine keeps no result state beyond each
 //! window's last-delivered snapshot (for equality suppression and the terminal fire). Cache
 //! events reach it as bare refresh PINGS: any committed batch touching the subtree schedules a
-//! debounced re-query of the count and every window.
+//! debounced re-query of the count and every window. While the worker applies a resync's listing,
+//! refreshes are HELD: its pings (and filter changes) coalesce into one refresh once it is done.
 //!
 //! Hosted per platform: native spawns a dedicated thread via
 //! [`runtime::spawn_async`](crate::runtime::spawn_async) (a current-thread tokio runtime, so
@@ -39,7 +40,7 @@ use uuid::Uuid;
 
 use super::{
 	config::{CompiledFilter, SearchConfig},
-	hydrate::{self, ReadConn, Scope},
+	hydrate::{self, MatchTotal, ReadConn, Scope},
 	result::SearchSnapshot,
 };
 
@@ -101,6 +102,19 @@ pub(super) enum EngineMsg {
 	Shutdown,
 }
 
+/// The refresh the engine owes its windows.
+enum PendingRefresh {
+	/// Nothing changed since the last refresh.
+	Idle,
+	/// A ping arrived; the refresh runs at the deadline.
+	Debouncing(TimerInstant),
+	/// Something changed while the worker applies a resync's listing: the apply commits batch
+	/// after batch, and re-running every window on each would scan the scope over and over (and
+	/// on wasm queue behind the apply on the worker's one connection). The refresh runs once, as
+	/// soon as the apply ends.
+	Held,
+}
+
 struct Window {
 	requested_range: Range<usize>,
 	callback: SearchWindowCallback,
@@ -136,6 +150,8 @@ pub(super) struct EngineInit {
 	pub(super) config: SearchConfig,
 	pub(super) read_source: ReadSource,
 	pub(super) pings: tokio::sync::mpsc::UnboundedReceiver<()>,
+	/// `true` while the worker applies a resync's listing (see [`PendingRefresh::Held`]).
+	pub(super) resync_applying: tokio::sync::watch::Receiver<bool>,
 	pub(super) commands: tokio::sync::mpsc::UnboundedReceiver<EngineMsg>,
 	pub(super) shared: Arc<SearchShared>,
 	/// Dropped (after the DB connection) when the loop exits — `Search::close()` awaits it.
@@ -151,6 +167,8 @@ struct Engine {
 	/// failure is visible.
 	build_error: Option<String>,
 	pings: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+	/// `None` once the worker dropped its sender (it exited), like `pings`.
+	resync_applying: Option<tokio::sync::watch::Receiver<bool>>,
 	windows: std::collections::HashMap<u64, Window>,
 	next_window_id: u64,
 	shared: Arc<SearchShared>,
@@ -166,6 +184,7 @@ pub(super) async fn run(init: EngineInit) {
 		config,
 		read_source,
 		pings,
+		resync_applying,
 		mut commands,
 		shared,
 		finished,
@@ -179,6 +198,7 @@ pub(super) async fn run(init: EngineInit) {
 		conn: None,
 		build_error: None,
 		pings: Some(pings),
+		resync_applying: Some(resync_applying),
 		windows: std::collections::HashMap::new(),
 		next_window_id: 0,
 		shared,
@@ -187,7 +207,7 @@ pub(super) async fn run(init: EngineInit) {
 	};
 	engine.build(read_source).await;
 
-	let mut debounce_deadline: Option<TimerInstant> = None;
+	let mut pending = PendingRefresh::Idle;
 	loop {
 		tokio::select! {
 			biased;
@@ -203,10 +223,15 @@ pub(super) async fn run(init: EngineInit) {
 					Some(EngineMsg::SetConfig { config, reply }) => {
 						let result = engine.set_config(&config);
 						// Refresh every window against the new filter right away —
-						// `set_config` semantics stay crisp, no debounce lag.
+						// `set_config` semantics stay crisp, no debounce lag — unless a resync
+						// apply holds refreshes, which then runs it once the apply ends.
 						if result.is_ok() {
-							engine.refresh().await;
-							debounce_deadline = None;
+							pending = if engine.resync_applying() {
+								PendingRefresh::Held
+							} else {
+								engine.refresh().await;
+								PendingRefresh::Idle
+							};
 						}
 						let _ = reply.send(result);
 					}
@@ -215,9 +240,14 @@ pub(super) async fn run(init: EngineInit) {
 			ping = recv_ping(&mut engine.pings), if engine.pings.is_some() => {
 				match ping {
 					Some(()) => {
-						if debounce_deadline.is_none() {
-							debounce_deadline =
-								Some(TimerInstant::now() + next_debounce(engine.last_refresh));
+						if matches!(pending, PendingRefresh::Idle) {
+							pending = if engine.resync_applying() {
+								PendingRefresh::Held
+							} else {
+								PendingRefresh::Debouncing(
+									TimerInstant::now() + next_debounce(engine.last_refresh),
+								)
+							};
 						}
 					}
 					None => {
@@ -226,13 +256,30 @@ pub(super) async fn run(init: EngineInit) {
 						// closed receiver does not spin the select loop hot.
 						engine.pings = None;
 						engine.go_terminal();
-						debounce_deadline = None;
+						pending = PendingRefresh::Idle;
 					}
 				}
 			}
-			_ = sleep_until(debounce_deadline), if debounce_deadline.is_some() => {
-				engine.refresh().await;
-				debounce_deadline = None;
+			sender_alive = applying_changed(&mut engine.resync_applying),
+				if engine.resync_applying.is_some() =>
+			{
+				if !sender_alive {
+					// The worker exited (`changed` errs once the sender is gone): nothing
+					// holds refreshes anymore, so disable the arm like the pings one.
+					engine.resync_applying = None;
+				}
+				if matches!(pending, PendingRefresh::Held) && !engine.resync_applying() {
+					engine.refresh().await;
+					pending = PendingRefresh::Idle;
+				}
+			}
+			() = sleep_until(&pending), if matches!(pending, PendingRefresh::Debouncing(_)) => {
+				pending = if engine.resync_applying() {
+					PendingRefresh::Held
+				} else {
+					engine.refresh().await;
+					PendingRefresh::Idle
+				};
 			}
 		}
 	}
@@ -251,14 +298,31 @@ async fn recv_ping(pings: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>)
 	}
 }
 
-async fn sleep_until(deadline: Option<TimerInstant>) {
-	// The `None` case is unreachable: the select arm is guarded by `deadline.is_some()`.
-	if let Some(deadline) = deadline {
-		timer_sleep_until(deadline).await;
+/// Waits for the apply flag to change and answers whether its sender is still there; `false`
+/// once the worker dropped it.
+async fn applying_changed(receiver: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+	match receiver {
+		Some(receiver) => receiver.changed().await.is_ok(),
+		// Unreachable: the select arm is guarded by `resync_applying.is_some()`.
+		None => false,
+	}
+}
+
+async fn sleep_until(pending: &PendingRefresh) {
+	// The other states are unreachable: the select arm is guarded on `Debouncing`.
+	if let PendingRefresh::Debouncing(deadline) = pending {
+		timer_sleep_until(*deadline).await;
 	}
 }
 
 impl Engine {
+	/// Whether the worker is applying a resync's listing right now.
+	fn resync_applying(&self) -> bool {
+		self.resync_applying
+			.as_ref()
+			.is_some_and(|receiver| *receiver.borrow())
+	}
+
 	/// The query scope, derived per use because [`set_config`](Self::set_config) can flip
 	/// `recursive`.
 	fn scope(&self) -> Scope {
@@ -323,6 +387,7 @@ impl Engine {
 			return Ok(SearchSnapshot {
 				results: Vec::new(),
 				total: 0,
+				total_is_lower_bound: false,
 				live: self.live,
 			});
 		};
@@ -331,15 +396,16 @@ impl Engine {
 		let range = range.clone();
 		let (results, total) = conn
 			.run(move |conn| {
-				// One read transaction so a fallback count (empty page) reads the same DB state
-				// as the window scan (see `refresh` for the torn-snapshot rationale).
+				// One read transaction so the count reads the same DB state as the window scan
+				// (see `refresh` for the torn-snapshot rationale).
 				let tx = conn.unchecked_transaction()?;
 				hydrate::window_and_count(&tx, scope, &filter, &range)
 			})
 			.await?;
 		Ok(SearchSnapshot {
 			results,
-			total,
+			total: total.matches,
+			total_is_lower_bound: total.lower_bound,
 			live: self.live,
 		})
 	}
@@ -403,25 +469,44 @@ impl Engine {
 		let batch = conn
 			.run(move |conn| {
 				let tx = conn.unchecked_transaction()?;
-				// Each window scan carries the match total for free (`count(*) OVER ()`), so a
-				// refresh costs W scans instead of W+1 — and ONE instead of two for the common
-				// single-window search. A dedicated count runs only when no window exists.
-				let mut total: Option<usize> = None;
-				let mut windows = Vec::with_capacity(window_ranges.len());
-				for (id, range) in window_ranges {
-					let results = match hydrate::window_and_count(&tx, scope, &filter, &range) {
-						Ok((results, window_total)) => {
-							total.get_or_insert(window_total);
-							Ok(results)
-						}
-						Err(e) => Err(e),
-					};
-					windows.push((id, results));
-				}
-				let total = match total {
-					Some(total) => total,
-					None => hydrate::count_results(&tx, scope, &filter)?,
+				let windows = window_ranges
+					.into_iter()
+					.map(|(id, range)| {
+						let results = hydrate::window_results(&tx, scope, &filter, &range);
+						(id, range, results)
+					})
+					.collect::<Vec<_>>();
+				// A page that ends the result set gives the total for free; otherwise one count,
+				// which is capped (it stops scanning past `SEARCH_TOTAL_CAP` matches) and
+				// buffers nothing, as each window's sort keeps only its own rows. The count is
+				// raised to the furthest row a window holds, so a full window wider than the cap
+				// never carries a total below its own rows.
+				let from_page = windows.iter().find_map(|(_, range, results)| {
+					results
+						.as_ref()
+						.ok()
+						.and_then(|results| hydrate::total_from_page(range, results))
+				});
+				let total = match from_page {
+					Some(total) => MatchTotal::exact(total),
+					None => MatchTotal::counted(
+						hydrate::count_results(&tx, scope, &filter)?,
+						windows
+							.iter()
+							.filter_map(|(_, range, results)| {
+								results
+									.as_ref()
+									.ok()
+									.map(|results| hydrate::rows_end(range, results))
+							})
+							.max()
+							.unwrap_or(0),
+					),
 				};
+				let windows = windows
+					.into_iter()
+					.map(|(id, _, results)| (id, results))
+					.collect::<Vec<_>>();
 				Ok((total, windows))
 			})
 			.await;
@@ -433,7 +518,7 @@ impl Engine {
 				return;
 			}
 		};
-		self.shared.total.store(total, Ordering::Release);
+		self.shared.total.store(total.matches, Ordering::Release);
 		let mut poisoned: Vec<u64> = Vec::new();
 		for (id, results) in window_results {
 			let results = match results {
@@ -445,12 +530,14 @@ impl Engine {
 			};
 			let snapshot = SearchSnapshot {
 				results,
-				total,
+				total: total.matches,
+				total_is_lower_bound: total.lower_bound,
 				live: self.live,
 			};
 			let window = self.windows.get_mut(&id).expect("window present");
 			if snapshot.results == window.last_delivered.results
 				&& snapshot.total == window.last_delivered.total
+				&& snapshot.total_is_lower_bound == window.last_delivered.total_is_lower_bound
 				&& snapshot.live == window.last_delivered.live
 			{
 				continue;

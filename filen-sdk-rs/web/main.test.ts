@@ -39,7 +39,8 @@ import init, {
 	archiveExtension,
 	archiveFormatLevels,
 	archiveFormatOfName,
-	archiveMaxLevel
+	archiveMaxLevel,
+	searchTotalCap
 } from "./sdk-rs.js"
 import { expect, beforeAll, test, afterAll, afterEach, vi } from "vitest"
 import { server } from "vitest/browser"
@@ -2689,6 +2690,7 @@ test("cache search", { timeout: cap(300_000) }, async () => {
 	const initial = window.initialSnapshot()
 	expect(initial).toBeDefined()
 	expect(initial?.total).toBe(2n)
+	expect(initial?.totalIsLowerBound).toBe(false)
 	expect(initial?.live).toBe(true)
 	const names = initial?.results.map(hit => (hit.result.type === "file" ? getFileMeta(hit.result.file.meta)?.name : null))
 	expect(names).toStrictEqual(["alpha.txt", "Beta.txt"])
@@ -3840,6 +3842,10 @@ test("extractArchive reads an archive from a public link, called without a singl
 	await expect(
 		state.extractArchive({ archive: linked, destination: parent, root: { type: "destination" }, dispose: "trash" })
 	).rejects.toMatchObject({ kind: "InvalidState" })
+})
+
+test("a search total is exact up to searchTotalCap", () => {
+	expect(searchTotalCap()).toBe(10000n)
 })
 
 test("the archive helpers name formats, their levels, what fits and what a name holds", () => {

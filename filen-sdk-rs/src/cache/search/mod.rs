@@ -16,9 +16,10 @@
 //!
 //! Cache events reach the engine as bare refresh pings: any committed batch touching the
 //! subtree schedules a debounced (250 ms) re-query of the count and every window, so bursts (a
-//! resync flood) coalesce. With a name needle a refresh scans the scope — substring matching
-//! cannot use an index; on the order of 100–300 ms for a 100k-item drive — which the debounce
-//! amortizes.
+//! resync flood) coalesce; while a resync applies its listing, the re-query waits for the apply
+//! to end and runs once. The count stops one match past [`SEARCH_TOTAL_CAP`]. With a name needle
+//! a refresh scans the scope — substring matching cannot use an index; on the order of 100–300 ms
+//! for a 100k-item drive — which the debounce amortizes.
 //!
 //! # Name matching & normalization
 //!
@@ -111,7 +112,7 @@ mod result;
 
 pub use config::{SearchConfig, SearchItemType};
 pub use engine::SearchWindowCallback;
-pub use result::{SearchHit, SearchResult, SearchSnapshot};
+pub use result::{SEARCH_TOTAL_CAP, SearchHit, SearchResult, SearchSnapshot};
 
 use engine::{EngineInit, EngineMsg, SearchShared};
 
@@ -203,6 +204,7 @@ impl Client {
 			config,
 			read_source,
 			pings: ping_receiver,
+			resync_applying: sync_root_handle.resync_applying(),
 			commands: command_receiver,
 			shared: shared.clone(),
 			finished: finished_sender,
@@ -264,9 +266,11 @@ impl Search {
 		self.root
 	}
 
-	/// Total matches currently in the result set. Advisory: a cheap atomic read that may LEAD
-	/// the last delivered snapshot by up to the debounce interval — each [`SearchSnapshot`]
-	/// carries its own coherent total.
+	/// Total matches currently in the result set, exact up to [`SEARCH_TOTAL_CAP`] (a value
+	/// above it may be a lower bound, which only a snapshot's
+	/// [`total_is_lower_bound`](SearchSnapshot::total_is_lower_bound) tells). Advisory: a cheap
+	/// atomic read that may LEAD the last delivered snapshot by up to the debounce interval — each
+	/// [`SearchSnapshot`] carries its own coherent total.
 	pub fn total(&self) -> usize {
 		self.shared.total.load(Ordering::Acquire)
 	}
@@ -319,8 +323,9 @@ impl Search {
 
 	/// Replace the filter configuration: the engine swaps its compiled filter and immediately
 	/// re-queries every window on its OWN read connection — no re-registration, no network, no
-	/// cache-worker interaction. This is THE way to change what a search matches; recreating
-	/// the search would re-register its sync root.
+	/// cache-worker interaction. While the cache applies a resync's listing, the re-query waits
+	/// for the apply to end (the windows' callbacks then deliver the new results). This is THE way
+	/// to change what a search matches; recreating the search would re-register its sync root.
 	pub async fn set_config(&self, config: SearchConfig) -> Result<(), Error> {
 		let (reply_sender, reply_receiver) = tokio::sync::oneshot::channel();
 		self.commands

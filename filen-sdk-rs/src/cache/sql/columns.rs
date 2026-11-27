@@ -88,7 +88,6 @@ pub(in crate::cache) const SQLITE_MASTER_NAME: &str = "name";
 // Emitted only by `search/raw/search_window_*.sql`. The remaining window columns reuse the
 // `items`/`files`/`dirs` names above.
 
-pub(in crate::cache) const SEARCH_TOTAL: &str = "total";
 pub(in crate::cache) const SEARCH_PARENT_PATH: &str = "parent_path";
 
 // -- Aggregate / expression aliases -------------------------------------------------------------

@@ -35,13 +35,13 @@ use crate::{
 
 use super::{
 	config::CompiledFilter,
-	result::{SearchHit, SearchResult},
+	result::{SEARCH_TOTAL_CAP, SearchHit, SearchResult},
 };
 use crate::cache::sql::columns::{
 	COUNT, DIR_CREATED, DIR_FAVORITE, DIR_NAME, DIR_TIMESTAMP, DIRS_COLOR, FILE_CREATED,
 	FILE_FAVORITE, FILE_NAME, FILE_TIMESTAMP, FILES_BUCKET, FILES_CHUNKS, FILES_CHUNKS_SIZE,
 	FILES_HASH, FILES_KEY, FILES_KEY_VERSION, FILES_MIME, FILES_MODIFIED, FILES_REGION, FILES_SIZE,
-	FILES_STABLE_UUID, ITEMS_PARENT, ITEMS_TYPE, ITEMS_UUID, SEARCH_PARENT_PATH, SEARCH_TOTAL,
+	FILES_STABLE_UUID, ITEMS_PARENT, ITEMS_TYPE, ITEMS_UUID, SEARCH_PARENT_PATH,
 };
 
 // Bounds the worker round-trip in `ReadConn::run`; wasm-only (native reads are synchronous, so
@@ -244,35 +244,30 @@ fn type_filter_param(filter: &CompiledFilter) -> i64 {
 
 /// One window: scope + filter + order + LIMIT/OFFSET + full hydration, all in one statement.
 /// With a needle this scans the scope (substring matches cannot use an index); without one it
-/// is bounded by the scope and the window.
-/// One window of results PLUS the pre-`LIMIT` match total, from a single scan: the window
-/// statements compute `count(*) OVER ()` on every row, so the count costs nothing on top of the
-/// sort the window already pays for. Two cases still fall back to [`count_results`] (same
-/// connection, so within a caller's transaction the totals agree): an empty requested range
-/// (no window pass to piggyback on) and an empty result page (offset past the end, or zero
-/// matches — no rows means no piggybacked total).
-pub(super) fn window_and_count(
+/// is bounded by the scope and the window. The sort keeps only the best `range.end` rows, so
+/// memory is bounded by the window, not by the match count; the total is
+/// [`count_results`]'s, a separate capped count.
+pub(super) fn window_results(
 	conn: &Connection,
 	scope: Scope,
 	filter: &CompiledFilter,
 	range: &Range<usize>,
-) -> rusqlite::Result<(Vec<SearchHit>, usize)> {
+) -> rusqlite::Result<Vec<SearchHit>> {
 	let limit = i64::try_from(range.end.saturating_sub(range.start)).unwrap_or(i64::MAX);
 	let offset = i64::try_from(range.start).unwrap_or(i64::MAX);
 	if limit == 0 {
-		return Ok((Vec::new(), count_results(conn, scope, filter)?));
+		return Ok(Vec::new());
 	}
 	let needle = filter.needle.as_deref().unwrap_or("");
 	let type_filter = type_filter_param(filter);
 	let case_insensitive = !filter.case_sensitive;
 	let map_row = |row: &Row<'_>| {
-		let hit = SearchHit {
+		Ok(SearchHit {
 			result: row_to_result(row)?,
 			parent_path: row.get::<_, String>(SEARCH_PARENT_PATH)?.into(),
-		};
-		Ok((hit, row.get::<_, i64>(SEARCH_TOTAL)?))
+		})
 	};
-	let rows: rusqlite::Result<Vec<(SearchHit, i64)>> = match scope {
+	match scope {
 		Scope::Account(root) => conn
 			.prepare_cached(SEARCH_WINDOW_ACCOUNT)?
 			.query_map(
@@ -294,27 +289,84 @@ pub(super) fn window_and_count(
 				map_row,
 			)?
 			.collect(),
-	};
-	let rows = rows?;
-	let Some(&(_, total)) = rows.first() else {
-		return Ok((Vec::new(), count_results(conn, scope, filter)?));
-	};
-	let results = rows.into_iter().map(|(hit, _)| hit).collect();
-	Ok((results, usize::try_from(total.max(0)).unwrap_or(usize::MAX)))
+	}
 }
 
-/// Test-facing shim over [`window_and_count`] for assertions that only care about the page.
-#[cfg(test)]
-pub(super) fn window_results(
+/// A search's match total: exact, or, past [`SEARCH_TOTAL_CAP`], possibly only a lower bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MatchTotal {
+	pub(super) matches: usize,
+	/// Whether more than [`matches`](Self::matches) may match: the count stopped one match past
+	/// [`SEARCH_TOTAL_CAP`], whether or not a window's rows then raised the total past that.
+	pub(super) lower_bound: bool,
+}
+
+impl MatchTotal {
+	/// A total that a page ending the result set proves (see [`total_from_page`]).
+	pub(super) fn exact(matches: usize) -> Self {
+		Self {
+			matches,
+			lower_bound: false,
+		}
+	}
+
+	/// The total a [`count_results`] count gives, raised to `rows_end`, the furthest row a window
+	/// holds (see [`rows_end`]). The count is a lower bound once it reached past the cap.
+	pub(super) fn counted(count: usize, rows_end: usize) -> Self {
+		Self {
+			matches: count.max(rows_end),
+			lower_bound: count > SEARCH_TOTAL_CAP,
+		}
+	}
+}
+
+/// The match total a window's page already proves, without a count: a page shorter than its
+/// range that holds rows, or that starts at the top, ends the result set, so the total is its
+/// offset plus its rows. That total is exact, past [`SEARCH_TOTAL_CAP`] too, so it is never less
+/// than the rows of the page it comes from. `None` for a full page, and for an empty one past the
+/// top, which say nothing about what lies beyond.
+pub(super) fn total_from_page(range: &Range<usize>, results: &[SearchHit]) -> Option<usize> {
+	let requested = range.end.saturating_sub(range.start);
+	let ends_the_set = results.len() < requested && (range.start == 0 || !results.is_empty());
+	ends_the_set.then(|| range.start.saturating_add(results.len()))
+}
+
+/// The number of matches a page proves exist: its offset plus its rows, or 0 for an empty
+/// page, which proves nothing. A capped count below it (a full window wider than
+/// [`SEARCH_TOTAL_CAP`]) is raised to it, so a total is never less than the rows it comes with.
+pub(super) fn rows_end(range: &Range<usize>, results: &[SearchHit]) -> usize {
+	if results.is_empty() {
+		0
+	} else {
+		range.start.saturating_add(results.len())
+	}
+}
+
+/// One window plus the match total: the total from the page when it proves one (see
+/// [`total_from_page`]), so a needle with fewer matches than the window costs one scan, else from
+/// [`count_results`] (same connection, so within a caller's transaction the two agree), raised to
+/// the window's last row (see [`rows_end`]).
+pub(super) fn window_and_count(
 	conn: &Connection,
 	scope: Scope,
 	filter: &CompiledFilter,
 	range: &Range<usize>,
-) -> rusqlite::Result<Vec<SearchHit>> {
-	window_and_count(conn, scope, filter, range).map(|(results, _)| results)
+) -> rusqlite::Result<(Vec<SearchHit>, MatchTotal)> {
+	let results = window_results(conn, scope, filter, range)?;
+	let total = match total_from_page(range, &results) {
+		Some(total) => MatchTotal::exact(total),
+		None => MatchTotal::counted(
+			count_results(conn, scope, filter)?,
+			rows_end(range, &results),
+		),
+	};
+	Ok((results, total))
 }
 
-/// The total match count for the same scope + filter as [`window_results`].
+/// The match count for the same scope + filter as [`window_results`], counting no further than
+/// one match past [`SEARCH_TOTAL_CAP`]: exact up to the cap, `SEARCH_TOTAL_CAP + 1` for "more
+/// than the cap". The count stops scanning there, so a common needle on a huge drive costs the
+/// cap, not the drive.
 pub(super) fn count_results(
 	conn: &Connection,
 	scope: Scope,
@@ -323,20 +375,21 @@ pub(super) fn count_results(
 	let needle = filter.needle.as_deref().unwrap_or("");
 	let type_filter = type_filter_param(filter);
 	let case_insensitive = !filter.case_sensitive;
+	let count_limit =
+		i64::try_from(SEARCH_TOTAL_CAP.saturating_add(1)).expect("the cap fits in an i64");
 	let count: i64 = match scope {
-		// The count SQL is unchanged (no path computation, no anchor param), so the account-root
-		// uuid is unused here.
-		Scope::Account(_) => conn
-			.prepare_cached(SEARCH_COUNT_ACCOUNT)?
-			.query_row(params![type_filter, needle, case_insensitive], |row| {
-				row.get(COUNT)
-			})?,
+		// The count SQL computes no path, so it takes no anchor and the account-root uuid is
+		// unused here.
+		Scope::Account(_) => conn.prepare_cached(SEARCH_COUNT_ACCOUNT)?.query_row(
+			params![type_filter, needle, case_insensitive, count_limit],
+			|row| row.get(COUNT),
+		)?,
 		Scope::Subtree(anchor) => conn.prepare_cached(SEARCH_COUNT_SUBTREE)?.query_row(
-			params![anchor, type_filter, needle, case_insensitive],
+			params![anchor, type_filter, needle, case_insensitive, count_limit],
 			|row| row.get(COUNT),
 		)?,
 		Scope::Children(parent) => conn.prepare_cached(SEARCH_COUNT_CHILDREN)?.query_row(
-			params![parent, type_filter, needle, case_insensitive],
+			params![parent, type_filter, needle, case_insensitive, count_limit],
 			|row| row.get(COUNT),
 		)?,
 	};
@@ -376,10 +429,9 @@ fn timestamp_millis(row: &Row<'_>, column: &str, millis: i64) -> rusqlite::Resul
 /// One window-query row → the full result payload, mirroring the column encodings written by
 /// `sql/file.rs` / `sql/dir.rs`.
 ///
-/// Every column is read by NAME, so this is independent of the `SELECT` order — which the three
-/// window queries do NOT agree on (`search_window_children.sql` emits `parent_path` before
-/// `total`, the account/subtree windows after). Shared with `cache::enumerate` (the sync engine's
-/// whole-subtree snapshot projects the SAME columns under the same names).
+/// Every column is read by NAME, so this is independent of the `SELECT` order. Shared with
+/// `cache::enumerate` (the sync engine's whole-subtree snapshot projects the SAME columns under
+/// the same names).
 pub(in crate::cache) fn row_to_result(row: &Row<'_>) -> rusqlite::Result<SearchResult> {
 	let uuid: Uuid = row.get(ITEMS_UUID)?;
 	let parent: Uuid = row.get(ITEMS_PARENT)?;
