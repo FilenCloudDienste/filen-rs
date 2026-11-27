@@ -98,9 +98,16 @@ where
 	}
 }
 
+/// The body length Filen's `X-Cl` header declares, which progress is reported against.
+pub(crate) fn real_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+	headers
+		.get("X-Cl")
+		.and_then(|h| h.to_str().ok().and_then(|h| str::parse::<u64>(h).ok()))
+}
+
 /// The error a failed allocation for a response body is: not retried, since a second attempt
 /// needs the same memory.
-fn body_alloc_error(e: TryReserveError) -> RetryError<Error> {
+pub(crate) fn body_alloc_error(e: TryReserveError) -> RetryError<Error> {
 	RetryError::NoRetry(Error::custom_with_source(
 		ErrorKind::InsufficientMemory,
 		e,
@@ -141,7 +148,7 @@ mod boxed {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	use wasmtimer::std::Instant;
 
-	use super::{append_chunk, body_alloc_error};
+	use super::{append_chunk, body_alloc_error, real_content_length};
 	use crate::{
 		Error, ErrorKind,
 		auth::http::{fetch_timeout::next_body_chunk, retry::RetryError},
@@ -168,10 +175,7 @@ mod boxed {
 			let fut = Box::pin(async move {
 				let resp = inner.await?;
 
-				let real_content_length = resp
-					.headers()
-					.get("X-Cl")
-					.and_then(|h| h.to_str().ok().and_then(|h| str::parse::<u64>(h).ok()));
+				let real_content_length = real_content_length(resp.headers());
 				let content_length: usize = real_content_length
 					.unwrap_or_default()
 					.try_into()
@@ -250,7 +254,7 @@ mod native {
 
 	use http_body::Body;
 
-	use super::{append_chunk, body_alloc_error};
+	use super::{append_chunk, body_alloc_error, real_content_length};
 	use crate::{Error, ErrorKind, auth::http::retry::RetryError, consts::CALLBACK_INTERVAL};
 
 	#[pin_project::pin_project(project = DownloadWithCallbackFutureStateProj)]
@@ -306,10 +310,7 @@ mod native {
 				match this.state.as_mut().project() {
 					DownloadWithCallbackFutureStateProj::AwaitingInner(fut) => match fut.poll(cx) {
 						Poll::Ready(Ok(response)) => {
-							let real_content_length =
-								response.headers().get("X-Cl").and_then(|h| {
-									h.to_str().ok().and_then(|h| str::parse::<u64>(h).ok())
-								});
+							let real_content_length = real_content_length(response.headers());
 							let content_length: usize = real_content_length
 								.unwrap_or_default()
 								.try_into()

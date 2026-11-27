@@ -1,19 +1,21 @@
-pub use filen_types::api::v3::dir::download::{ENDPOINT, Request, Response};
+pub use filen_types::api::v3::dir::download::{ENDPOINT, Request};
 
 use crate::{
-	auth::http::{AuthClient, ProgressCallback},
+	auth::http::{AuthClient, ProgressCallback, msgpack_stream::ListingSink},
 	error::Error,
 };
 
 pub(crate) mod link;
 pub(crate) mod shared;
 
-pub(crate) async fn post_large(
+/// Lists the directory `request` names recursively into `sink`, a batch at a time.
+pub(crate) async fn post_streamed<S: ListingSink>(
 	client: &AuthClient,
 	request: &Request,
+	sink: &S,
 	callback: Option<&ProgressCallback<'_>>,
-) -> Result<Response<'static>, Error> {
+) -> Result<(), Error> {
 	client
-		.post_large_response_auth(ENDPOINT.into(), request, callback)
+		.post_streamed_large_response_auth(ENDPOINT.into(), request, sink, callback)
 		.await
 }

@@ -57,6 +57,7 @@ mod download_body;
 mod fetch_timeout;
 mod limit;
 mod logging;
+pub(crate) mod msgpack_stream;
 mod resizable;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) mod resolver;
@@ -1913,6 +1914,74 @@ impl AuthClient {
 			.await
 	}
 
+	/// Posts like [`Self::post_large_response_auth`], but decodes the msgpack listing as it
+	/// arrives and hands its `folders` and `files` to `sink` in batches instead of returning
+	/// them. A sink is reset as each attempt starts, so after a retry it holds one copy.
+	pub(crate) async fn post_streamed_large_response_auth<Req, S>(
+		&self,
+		endpoint: Cow<'static, str>,
+		body: &Req,
+		sink: &S,
+		callback: Option<&ProgressCallback<'_>>,
+	) -> Result<(), Error>
+	where
+		Req: Serialize + Debug,
+		S: msgpack_stream::ListingSink,
+	{
+		self.post_streamed_large_response_auth_stack(
+			endpoint,
+			serialize::serialize_body(body),
+			msgpack_stream::StreamDecodeLayer::new(sink, callback),
+		)
+		.await
+	}
+
+	/// The stack of [`Self::post_streamed_large_response_auth`].
+	async fn post_streamed_large_response_auth_stack<S: msgpack_stream::ListingSink>(
+		&self,
+		endpoint: Cow<'static, str>,
+		body: Result<Bytes, Error>,
+		decode: msgpack_stream::StreamDecodeLayer<'_, S>,
+	) -> Result<(), Error> {
+		let url = gateway_url(&endpoint);
+
+		let builder = ServiceBuilder::new()
+			.layer(logging::LogLayer::new(endpoint)) // optional logging
+			.layer(serialize::SerializeLayer) // required to fail on a body that did not serialize
+			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
+			.layer(self.unauthed.state.limits.layer(RequestClass::Control)) // the class's concurrency limits
+			.layer(self.unauthed.state.retry.clone()) // required to map RetryError to Error
+			.layer(self.unauthed.state.rate_limiter.clone()) // optional
+			.layer(decode); // required to decode the body into the sink, and retry one cut short
+		let builder = {
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			{
+				builder
+					.layer(UploadBandwidthLimiterLayer::new(
+						&self.unauthed.state.upload_limiter,
+					)) // required to map Request to RequestBuilder
+					.layer(self.unauthed.state.download_limiter.clone()) // optional
+			}
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			{
+				builder.map_request(|r: Request<Bytes, reqwest::Url>| -> RequestBuilder {
+					r.into_builder_map_body(|b| b)
+				})
+			}
+		};
+		builder
+			.layer(auth::AuthLayer::new(&self.api_key))
+			.service_fn(move |request| {
+				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+			})
+			.oneshot(Request::new(
+				RequestMethod::Post(body),
+				url,
+				self.unauthed.reqwest_client.clone(),
+			))
+			.await
+	}
+
 	/// Uploads one file chunk: sent as a [`RequestClass::Transfer`], so it waits for a transfer
 	/// place before it takes a place in the request pool. Its only production caller is
 	/// `api::v3::upload::upload_file_chunk`; any other raw body sent through it would take a
@@ -2070,8 +2139,9 @@ enum ResponseType {
 #[derive(Clone, Debug)]
 struct Request<Body, Url> {
 	method: RequestMethod<Body>,
-	/// Set by the stack's [`deserialize::DeserializeLayer`] to the format it decodes; a stack
-	/// without one asks for the default.
+	/// Set by the stack's [`deserialize::DeserializeLayer`] (or
+	/// [`msgpack_stream::StreamDecodeLayer`]) to the format it decodes; a stack without one asks
+	/// for the default.
 	response_type: ResponseType,
 	url: Url,
 	client: reqwest::Client,

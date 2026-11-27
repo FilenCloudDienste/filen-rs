@@ -1,4 +1,7 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::{
+	num::{NonZeroU32, NonZeroUsize},
+	time::Duration,
+};
 
 use filen_types::auth::{AuthVersion, FileEncryptionVersion, MetaEncryptionVersion};
 
@@ -94,3 +97,19 @@ pub const RSA_KEY_SIZE: usize = 4096;
 
 /// How often callbacks should be called during long operations
 pub(crate) const CALLBACK_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Most items one batch of a streamed recursive listing holds before it is handed on. Smaller on
+/// wasm, whose 1 GiB heap holds the batch beside everything already listed.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) const LISTING_BATCH_MAX_ITEMS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) const LISTING_BATCH_MAX_ITEMS: NonZeroUsize = NonZeroUsize::new(2_000).unwrap();
+
+/// Most encoded bytes of items one batch of a streamed recursive listing holds before it is
+/// handed on, so a batch of unusually large items stays small too.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) const LISTING_BATCH_MAX_BYTES: NonZeroUsize =
+	NonZeroUsize::new(8 * 1024 * 1024).unwrap();
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) const LISTING_BATCH_MAX_BYTES: NonZeroUsize =
+	NonZeroUsize::new(2 * 1024 * 1024).unwrap();
