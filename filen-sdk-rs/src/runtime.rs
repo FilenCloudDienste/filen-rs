@@ -1612,6 +1612,7 @@ mod erased_task {
 	};
 
 	use futures::FutureExt;
+	use pin_project_lite::pin_project;
 	use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 	/// What every [`spawn_erased`] task runs: the caller's future, boxed, resolving to its output
@@ -1639,9 +1640,38 @@ mod erased_task {
 		F: Future<Output = T> + Send + 'static,
 		T: Send + 'static,
 	{
-		let task: ErasedFuture =
-			Box::pin(async move { Box::new(task.await) as Box<dyn Any + Send> });
+		let task: ErasedFuture = Box::pin(BoxOutput { task });
 		TaskJoin::new(tokio::spawn(task))
+	}
+
+	pin_project! {
+		/// A future resolving to `task`'s output, boxed, which polls `task` where it is pinned
+		/// and leaves it there.
+		///
+		/// Neither an `async move` block awaiting `task` nor [`FutureExt::map`] does: the block
+		/// moves `task` out of its captures on its first poll, and `map` builds a value of its
+		/// own size to replace itself with on its last. An unoptimized build makes each of those
+		/// through a copy of `task` in the poll's frame, which every poll then reserves on the
+		/// worker's stack, so a task with a large state overflows it.
+		struct BoxOutput<F> {
+			#[pin]
+			task: F,
+		}
+	}
+
+	impl<F> Future for BoxOutput<F>
+	where
+		F: Future,
+		F::Output: Send + 'static,
+	{
+		type Output = Box<dyn Any + Send>;
+
+		fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+			self.project()
+				.task
+				.poll(cx)
+				.map(|output| Box::new(output) as Box<dyn Any + Send>)
+		}
 	}
 
 	/// Runs `work` on tokio's blocking thread pool, as [`tokio::task::spawn_blocking`] does, and
@@ -1712,9 +1742,73 @@ mod erased_task {
 
 	#[cfg(test)]
 	mod tests {
-		use std::time::Duration;
+		use std::{
+			pin::Pin,
+			task::{Context, Poll},
+			time::Duration,
+		};
 
 		use super::{spawn_blocking, spawn_erased};
+
+		/// The stack each worker of [`run_on_small_stacked_worker`]'s runtime gets, in bytes.
+		const SMALL_WORKER_STACK: usize = 256 * 1024;
+
+		/// The size of a [`LargeState`], in bytes: four times [`SMALL_WORKER_STACK`], so a
+		/// single copy of it on a worker's stack overflows it.
+		const LARGE_STATE: usize = 4 * SMALL_WORKER_STACK;
+
+		/// A future whose state is [`LARGE_STATE`] bytes held inline, that is pending on its
+		/// first poll and resolves to its last byte on the second.
+		struct LargeState {
+			bytes: [u8; LARGE_STATE],
+			polled: bool,
+		}
+
+		impl Future for LargeState {
+			type Output = u8;
+
+			fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u8> {
+				if !self.polled {
+					self.polled = true;
+					cx.waker().wake_by_ref();
+					return Poll::Pending;
+				}
+				Poll::Ready(*std::hint::black_box(&self.bytes).last().unwrap())
+			}
+		}
+
+		/// Builds a [`LargeState`] on a thread with room for several copies of it, spawns it
+		/// with [`spawn_erased`] onto a runtime whose only worker has a [`SMALL_WORKER_STACK`]
+		/// stack, and returns what the task resolves to.
+		fn run_on_small_stacked_worker() -> u8 {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.thread_stack_size(SMALL_WORKER_STACK)
+				.build()
+				.unwrap();
+			std::thread::Builder::new()
+				.stack_size(16 * LARGE_STATE)
+				.spawn(move || {
+					let _entered = runtime.enter();
+					let task = spawn_erased(LargeState {
+						bytes: [7; LARGE_STATE],
+						polled: false,
+					});
+					runtime.block_on(task).unwrap()
+				})
+				.unwrap()
+				.join()
+				.unwrap()
+		}
+
+		// A task copied onto the worker's stack on a poll overflows it, which aborts the test
+		// binary rather than failing this test alone. Only an unoptimized build makes such a
+		// copy (`cargo test --profile dev`): at the test profile's opt-level 3 the optimizer
+		// elides it, and this passes either way.
+		#[test]
+		fn an_erased_task_is_polled_in_place_not_on_the_worker_stack() {
+			assert_eq!(run_on_small_stacked_worker(), 7);
+		}
 
 		#[tokio::test]
 		async fn a_task_resolves_to_the_output_of_its_closure() {
