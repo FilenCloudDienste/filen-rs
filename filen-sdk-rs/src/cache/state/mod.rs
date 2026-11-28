@@ -46,6 +46,7 @@ use crate::cache::{
 	sql::{
 		PersistedEvent, UndecodableItem,
 		columns::{FILES_STABLE_UUID, ITEMS_PARENT},
+		diff::ResyncSynthetics,
 	},
 };
 // Only the in-memory test constructors open an in-memory database.
@@ -524,10 +525,10 @@ pub type SyncRootCallback = Box<dyn Fn(&mut dyn Iterator<Item = &CacheEvent<'_>>
 pub(crate) type RootRegistrations = Vec<(u64, SyncRootCallback)>;
 
 /// The cached items a resync's diff removes, across every listed root.
-fn removals(per_root: &[(Uuid, Vec<CacheEvent<'static>>)]) -> usize {
+fn removals(per_root: &[(Uuid, ResyncSynthetics)]) -> usize {
 	per_root
 		.iter()
-		.flat_map(|(_, events)| events)
+		.flat_map(|(_, synthetics)| &synthetics.deletes_and_changes)
 		.filter(|event| {
 			matches!(
 				event.event,
@@ -1260,17 +1261,36 @@ impl CacheState {
 		// before reaching here). An empty `per_root` means an empty config or an all-roots-deleted
 		// resync — nothing to diff, so the empty-listing guard below must not fire for it.
 		let had_listings = !per_root.is_empty();
-		let mut per_root_synthetics: Vec<(Uuid, Vec<CacheEvent<'static>>)> = Vec::new();
-		let mut any_listed = false;
-		for (anchor, dirs, files) in per_root {
-			any_listed |= !dirs.is_empty() || !files.is_empty();
-
-			// uuid → cacheable maps: the payload source for this root's create/move/change synthetics.
-			let dir_map: HashMap<Uuid, CacheableDir<'static>> =
-				dirs.into_iter().map(|dir| (dir.uuid, dir)).collect();
-			let file_map: HashMap<Uuid, CacheableFile<'static>> =
-				files.into_iter().map(|file| (file.uuid, file)).collect();
-
+		let any_listed = per_root
+			.iter()
+			.any(|(_, dirs, files)| !dirs.is_empty() || !files.is_empty());
+		// uuid → cacheable maps: the payload source for each root's create/move/change synthetics,
+		// and, across every root, what was listed at all.
+		let listings = per_root
+			.into_iter()
+			.map(|(anchor, dirs, files)| {
+				(
+					anchor,
+					dirs.into_iter()
+						.map(|dir| (dir.uuid, dir))
+						.collect::<HashMap<_, _>>(),
+					files
+						.into_iter()
+						.map(|file| (file.uuid, file))
+						.collect::<HashMap<_, _>>(),
+				)
+			})
+			.collect::<Vec<_>>();
+		// An item absent from one root's listing but in another's moved between them: no root
+		// deletes it.
+		let listed_by_any_root = |uuid: Uuid| {
+			listings
+				.iter()
+				.any(|(_, dirs, files)| dirs.contains_key(&uuid) || files.contains_key(&uuid))
+		};
+		let mut per_root_synthetics: Vec<(Uuid, ResyncSynthetics)> =
+			Vec::with_capacity(listings.len());
+		for (anchor, dir_map, file_map) in &listings {
 			self.reset_diff_incoming()
 				.map_err(|e| db_err(e, "resetting diff_incoming for resync"))?;
 			self.insert_dirs_into_diff_incoming(dir_map.values())
@@ -1279,10 +1299,11 @@ impl CacheState {
 				.map_err(|e| db_err(e, "staging listed files for resync"))?;
 
 			let synthetics = self
-				.compute_resync_synthetics(anchor, &dir_map, &file_map)
+				.compute_resync_synthetics(*anchor, dir_map, file_map, listed_by_any_root)
 				.map_err(|e| db_err(e, "computing resync diff"))?;
-			per_root_synthetics.push((anchor, synthetics));
+			per_root_synthetics.push((*anchor, synthetics));
 		}
+		drop(listings);
 
 		// A successful-but-empty listing converges to a full subtree deletion. A transient
 		// failure surfaces as a SKIP in `run_resync` (so that root is absent from `per_root`, never
@@ -1333,7 +1354,14 @@ impl CacheState {
 			.map(|(anchor, _)| *anchor)
 			.filter(|anchor| !short(anchor))
 			.collect();
+		// Every root's creates and moves before any root's deletes: a dir that moved into another
+		// root out of a dir deleted in the same resync re-lands before the delete cascades.
+		let mut deletes_and_changes = Vec::with_capacity(per_root_synthetics.len());
 		for (anchor, synthetics) in per_root_synthetics {
+			self.apply_synthetics_direct(anchor, synthetics.creates_and_moves, all_roots_listed)?;
+			deletes_and_changes.push((anchor, synthetics.deletes_and_changes));
+		}
+		for (anchor, synthetics) in deletes_and_changes {
 			self.apply_synthetics_direct(anchor, synthetics, all_roots_listed)?;
 		}
 		self.apply_file_root_heads(file_root_heads)?;
@@ -1371,8 +1399,9 @@ impl CacheState {
 	///
 	/// Applies run in [`crate::cache::sql::CHUNK_SIZE`]-sized transactions IN EMISSION ORDER —
 	/// the diff's creates/moves → deletes → changes ordering is load-bearing (a descendant
-	/// moving out of a same-resync-deleted dir must re-land before the cascade delete). Each
-	/// chunk dispatches to the sync-root callbacks post-commit, like the drain. The caller
+	/// moving out of a same-resync-deleted dir must re-land before the cascade delete), and the
+	/// caller applies every root's creates and moves before any root's deletes, since the
+	/// descendant can move into another root. Each chunk dispatches to the sync-root callbacks post-commit, like the drain. The caller
 	/// commits the watermark AFTER all of it. The per-chunk work is delegated to
 	/// [`apply_synthetic_chunk`](Self::apply_synthetic_chunk), which multi-row-batches the
 	/// dominant simple-upsert case.

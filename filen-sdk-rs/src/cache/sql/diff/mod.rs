@@ -24,6 +24,16 @@ use crate::cache::{
 	state::{CacheEvent, CacheEventType, DirEvent, FileEvent},
 };
 
+/// One sync root's resync synthetics, split by when they apply: every root's creates and moves
+/// land before any root's deletes and content changes (see
+/// [`compute_resync_synthetics`](CacheState::compute_resync_synthetics)).
+pub(crate) struct ResyncSynthetics {
+	/// Creates and moves, parent-first.
+	pub(crate) creates_and_moves: Vec<CacheEvent<'static>>,
+	/// Deletions, then content changes.
+	pub(crate) deletes_and_changes: Vec<CacheEvent<'static>>,
+}
+
 /// Which upsert-shaped synthetic to emit for a listed item that differs from the cache. All three
 /// resolve to the same `items` upsert at apply time (so they converge identically); the distinction is
 /// kept because it is semantically correct and the per-root dispatch reports the right kind of change.
@@ -168,7 +178,15 @@ impl CacheState {
 	/// Deletions: cached items under the sync root that are absent from the listing → synthetic
 	/// `Removed`, plus an orphan sweep for items the subtree walk cannot reach. Emits one `Removed` per
 	/// vanished row; the cascade trigger makes any redundant child-deletes no-ops.
-	fn resync_deletes(&self, anchor: Uuid) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
+	///
+	/// An item absent from this root's listing that `listed_by_any_root` reports moved into
+	/// another root: that root's diff moves it (or, unchanged under a moved parent, leaves it be),
+	/// so deleting it here would drop it, and its subtree with it.
+	fn resync_deletes(
+		&self,
+		anchor: Uuid,
+		listed_by_any_root: impl Fn(Uuid) -> bool,
+	) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
 		let mut events = Vec::new();
 
 		let mut subtree_stmt = self
@@ -182,6 +200,9 @@ impl CacheState {
 		})?;
 		for row in rows {
 			let (uuid, item_type) = row?;
+			if listed_by_any_root(uuid) {
+				continue;
+			}
 			if let Some(event) = build_removed_event(uuid, item_type) {
 				events.push(event);
 			}
@@ -312,25 +333,30 @@ impl CacheState {
 	}
 
 	/// Run all three diff queries and return the synthetic events in apply order: creates/moves
-	/// (parent-first), THEN deletions, THEN content changes. The caller persists them with `id: None` in
-	/// this order — `seq` (insertion order) is the drain's tiebreaker for synthetics.
+	/// (parent-first), THEN deletions, THEN content changes. `listed_by_any_root` says whether any
+	/// root being resynced listed an item (see [`resync_deletes`](Self::resync_deletes)).
 	///
 	/// Creates/moves MUST precede deletions: a descendant that moves OUT of a directory deleted in the
 	/// same resync would otherwise be cascade-deleted (the cascade trigger removes a deleted dir's
 	/// children) before its `Move` re-parents it — losing the subtree and breaking item-id stability.
 	/// Re-parenting first leaves the doomed directory childless, so its delete cascades into nothing.
-	/// Content changes are same-parent upserts on surviving items, so their position relative to deletes
-	/// is irrelevant (the two never touch the same uuid).
+	/// The descendant can move into another root, so the caller applies every root's creates and
+	/// moves before any root's deletes. Content changes are same-parent upserts on surviving items,
+	/// so their position relative to deletes is irrelevant (the two never touch the same uuid).
 	pub(crate) fn compute_resync_synthetics(
 		&self,
 		anchor: Uuid,
 		dirs: &HashMap<Uuid, CacheableDir<'static>>,
 		files: &HashMap<Uuid, CacheableFile<'static>>,
-	) -> rusqlite::Result<Vec<CacheEvent<'static>>> {
-		let mut events = self.resync_creates_and_moves(anchor, dirs, files)?;
-		events.extend(self.resync_deletes(anchor)?);
-		events.extend(self.resync_content_changes(anchor, dirs, files)?);
-		Ok(events)
+		listed_by_any_root: impl Fn(Uuid) -> bool,
+	) -> rusqlite::Result<ResyncSynthetics> {
+		let creates_and_moves = self.resync_creates_and_moves(anchor, dirs, files)?;
+		let mut deletes_and_changes = self.resync_deletes(anchor, listed_by_any_root)?;
+		deletes_and_changes.extend(self.resync_content_changes(anchor, dirs, files)?);
+		Ok(ResyncSynthetics {
+			creates_and_moves,
+			deletes_and_changes,
+		})
 	}
 }
 

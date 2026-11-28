@@ -19,7 +19,7 @@ use crate::cache::{
 
 mod bulk;
 pub(in crate::cache) mod columns;
-mod diff;
+pub(crate) mod diff;
 mod event;
 pub(crate) use event::PersistedEvent;
 // Read by `cache::enumerate`, compiled under the same gate.

@@ -207,7 +207,7 @@ fn pass1_emits_removed_for_subtree_items_absent_from_listing() {
 	// Listing still has the dir, but the file vanished.
 	stage_diff(&mut state, &[dir.clone()], &[]);
 
-	let events = state.resync_deletes(state.root_uuid).unwrap();
+	let events = state.resync_deletes(state.root_uuid, |_| false).unwrap();
 	assert_eq!(summaries(&events), vec![("file_removed", file.uuid)]);
 }
 
@@ -222,7 +222,7 @@ fn pass1_emits_removed_for_every_vanished_node() {
 	// Empty listing: the whole subtree vanished. Every node is emitted (cascade dedups at apply).
 	stage_diff(&mut state, &[], &[]);
 
-	let mut got = summaries(&state.resync_deletes(state.root_uuid).unwrap());
+	let mut got = summaries(&state.resync_deletes(state.root_uuid, |_| false).unwrap());
 	got.sort();
 	let mut want = vec![("dir_removed", dir.uuid), ("file_removed", file.uuid)];
 	want.sort();
@@ -239,7 +239,10 @@ fn pass1_keeps_present_items() {
 	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
 
 	assert!(
-		state.resync_deletes(state.root_uuid).unwrap().is_empty(),
+		state
+			.resync_deletes(state.root_uuid, |_| false)
+			.unwrap()
+			.is_empty(),
 		"nothing vanished, so no deletions"
 	);
 }
@@ -249,7 +252,12 @@ fn pass1_never_emits_the_sync_root() {
 	// Even with an empty listing, the root row is never a deletion target.
 	let mut state = CacheState::new_in_memory();
 	stage_diff(&mut state, &[], &[]);
-	assert!(state.resync_deletes(state.root_uuid).unwrap().is_empty());
+	assert!(
+		state
+			.resync_deletes(state.root_uuid, |_| false)
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[test]
@@ -261,7 +269,7 @@ fn pass1_orphan_sweep_removes_unreachable_absent_items() {
 	put_items(&mut state, &[orphan.clone()], &[]);
 	stage_diff(&mut state, &[], &[]); // absent from the listing
 
-	let events = state.resync_deletes(state.root_uuid).unwrap();
+	let events = state.resync_deletes(state.root_uuid, |_| false).unwrap();
 	assert_eq!(summaries(&events), vec![("dir_removed", orphan.uuid)]);
 }
 
@@ -467,16 +475,38 @@ fn compute_resync_synthetics_orders_creates_then_deletes_then_changes() {
 
 	let dirs = dir_map(&[keep, created.clone()]);
 	let files = file_map(&[changed.clone()]);
-	let events = state
-		.compute_resync_synthetics(state.root_uuid, &dirs, &files)
+	let synthetics = state
+		.compute_resync_synthetics(state.root_uuid, &dirs, &files, |_| false)
 		.unwrap();
 	assert_eq!(
-		summaries(&events),
-		vec![
-			("dir_new", created.uuid),
-			("file_removed", gone.uuid),
-			("file_changed", changed.uuid),
-		]
+		summaries(&synthetics.creates_and_moves),
+		vec![("dir_new", created.uuid)]
+	);
+	assert_eq!(
+		summaries(&synthetics.deletes_and_changes),
+		vec![("file_removed", gone.uuid), ("file_changed", changed.uuid),]
+	);
+}
+
+/// An item this root's listing lacks is deleted only when no root listed it: one another root
+/// listed moved there.
+#[test]
+fn compute_resync_synthetics_keeps_an_item_another_root_listed() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let moved = make_file(1, root);
+	let gone = make_file(2, root);
+	put_items(&mut state, &[], &[moved.clone(), gone.clone()]);
+	stage_diff(&mut state, &[], &[]);
+
+	let synthetics = state
+		.compute_resync_synthetics(root, &dir_map(&[]), &file_map(&[]), |uuid| {
+			uuid == moved.uuid
+		})
+		.unwrap();
+	assert_eq!(
+		summaries(&synthetics.deletes_and_changes),
+		vec![("file_removed", gone.uuid)]
 	);
 }
 
@@ -489,11 +519,16 @@ fn compute_resync_synthetics_is_empty_when_converged() {
 	put_items(&mut state, &[dir.clone()], &[file.clone()]);
 	stage_diff(&mut state, &[dir.clone()], &[file.clone()]);
 
-	let events = state
-		.compute_resync_synthetics(state.root_uuid, &dir_map(&[dir]), &file_map(&[file]))
+	let synthetics = state
+		.compute_resync_synthetics(
+			state.root_uuid,
+			&dir_map(&[dir]),
+			&file_map(&[file]),
+			|_| false,
+		)
 		.unwrap();
 	assert!(
-		events.is_empty(),
+		synthetics.creates_and_moves.is_empty() && synthetics.deletes_and_changes.is_empty(),
 		"a listing identical to the cache must emit zero synthetics"
 	);
 }

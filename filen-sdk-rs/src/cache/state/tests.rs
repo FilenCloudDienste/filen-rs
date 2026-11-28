@@ -949,11 +949,17 @@ fn resync_self_heals_cache_to_listing_and_is_idempotent() {
 	let file_map: HashMap<Uuid, CacheableFile<'static>> =
 		files.iter().map(|f| (f.uuid, f.clone())).collect();
 	let synthetics = state
-		.compute_resync_synthetics(root, &dir_map, &file_map)
+		.compute_resync_synthetics(root, &dir_map, &file_map, |_| false)
 		.unwrap();
 	assert!(
-		synthetics.is_empty(),
-		"a converged listing must yield zero synthetics, got {synthetics:?}"
+		synthetics.creates_and_moves.is_empty(),
+		"a converged listing must yield zero synthetics, got {:?}",
+		synthetics.creates_and_moves
+	);
+	assert!(
+		synthetics.deletes_and_changes.is_empty(),
+		"a converged listing must yield zero synthetics, got {:?}",
+		synthetics.deletes_and_changes
 	);
 }
 
@@ -1255,6 +1261,144 @@ fn apply_resync_converges_each_sync_root_independently() {
 	assert_eq!(state.watermark().unwrap(), Some(500));
 }
 
+/// Two sibling sync roots A and B, with a dir X cached under A holding a file and a subdir with a
+/// file of its own.
+struct CrossRootMove {
+	state: CacheState,
+	a: CacheableDir<'static>,
+	b: CacheableDir<'static>,
+	x: CacheableDir<'static>,
+	sub: CacheableDir<'static>,
+	file: CacheableFile<'static>,
+	sub_file: CacheableFile<'static>,
+}
+
+impl CrossRootMove {
+	fn new() -> Self {
+		let mut state = CacheState::new_in_memory();
+		let a = cache_dir(1, state.root_uuid);
+		let b = cache_dir(2, state.root_uuid);
+		let x = cache_dir(3, a.uuid);
+		let sub = cache_dir(4, x.uuid);
+		let file = cache_file(10, x.uuid, 100);
+		let sub_file = cache_file(11, sub.uuid, 100);
+		state.upsert_dirs([&a, &b, &x, &sub].into_iter()).unwrap();
+		state.upsert_files([&file, &sub_file].into_iter()).unwrap();
+		let mut sync_roots: HashMap<Uuid, SyncRootCallback> = HashMap::new();
+		sync_roots.insert(a.uuid, Box::new(|_| {}));
+		sync_roots.insert(b.uuid, Box::new(|_| {}));
+		state.set_test_sync_roots(sync_roots);
+		Self {
+			state,
+			a,
+			b,
+			x,
+			sub,
+			file,
+			sub_file,
+		}
+	}
+
+	/// X and everything under it, as a listing that has X directly under `parent`.
+	fn x_under(&self, parent: Uuid) -> (Vec<CacheableDir<'static>>, Vec<CacheableFile<'static>>) {
+		let mut x = self.x.clone();
+		x.parent = parent;
+		(
+			vec![x, self.sub.clone()],
+			vec![self.file.clone(), self.sub_file.clone()],
+		)
+	}
+
+	/// X, its subdir and both files are cached, with X directly under `parent`.
+	fn assert_x_whole_under(&self, parent: Uuid) {
+		for uuid in [
+			self.x.uuid,
+			self.sub.uuid,
+			self.file.uuid,
+			self.sub_file.uuid,
+		] {
+			assert!(item_exists(&self.state, uuid), "{uuid} is still cached");
+		}
+		assert_eq!(item_parent(&self.state, self.x.uuid), Some(parent));
+		assert_eq!(item_parent(&self.state, self.sub.uuid), Some(self.x.uuid));
+		assert_eq!(item_parent(&self.state, self.file.uuid), Some(self.x.uuid));
+		assert_eq!(
+			item_parent(&self.state, self.sub_file.uuid),
+			Some(self.sub.uuid)
+		);
+	}
+}
+
+/// A dir moved from one sync root into another between two resyncs keeps its subtree when the
+/// root it left is applied first: that root's listing lacks it, but the other root's has it.
+#[test]
+fn a_dir_moved_into_another_root_keeps_its_subtree_when_the_root_it_left_applies_first() {
+	let mut moved = CrossRootMove::new();
+	let (dirs, files) = moved.x_under(moved.b.uuid);
+	let per_root = vec![(moved.a.uuid, vec![], vec![]), (moved.b.uuid, dirs, files)];
+	moved
+		.state
+		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.unwrap();
+
+	moved.assert_x_whole_under(moved.b.uuid);
+}
+
+/// The same move, with the root it entered applied first.
+#[test]
+fn a_dir_moved_into_another_root_stays_cached_when_the_root_it_entered_applies_first() {
+	let mut moved = CrossRootMove::new();
+	let (dirs, files) = moved.x_under(moved.b.uuid);
+	let per_root = vec![(moved.b.uuid, dirs, files), (moved.a.uuid, vec![], vec![])];
+	moved
+		.state
+		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.unwrap();
+
+	moved.assert_x_whole_under(moved.b.uuid);
+}
+
+/// A dir moved into another sync root out of a dir deleted in the same resync keeps its subtree:
+/// every root's moves land before any root's deletes cascade.
+#[test]
+fn a_dir_moved_into_another_root_out_of_a_deleted_dir_keeps_its_subtree() {
+	let mut moved = CrossRootMove::new();
+	// X is deleted remotely; its subdir was moved into B first.
+	let mut sub = moved.sub.clone();
+	sub.parent = moved.b.uuid;
+	let per_root = vec![
+		(moved.a.uuid, vec![], vec![]),
+		(moved.b.uuid, vec![sub], vec![moved.sub_file.clone()]),
+	];
+	moved
+		.state
+		.apply_resync(per_root, &[], Vec::new(), 500, false)
+		.unwrap();
+
+	assert!(!item_exists(&moved.state, moved.x.uuid), "X is deleted");
+	assert!(
+		!item_exists(&moved.state, moved.file.uuid),
+		"X's file is deleted with it"
+	);
+	assert!(
+		item_exists(&moved.state, moved.sub.uuid),
+		"the moved subdir is cached"
+	);
+	assert!(
+		item_exists(&moved.state, moved.sub_file.uuid),
+		"the moved subdir's file is cached"
+	);
+	assert_eq!(
+		item_parent(&moved.state, moved.sub.uuid),
+		Some(moved.b.uuid)
+	);
+	assert_eq!(
+		item_parent(&moved.state, moved.sub_file.uuid),
+		Some(moved.sub.uuid),
+		"the moved subdir keeps its file"
+	);
+}
+
 /// The empty-listing warning counts what the diff removes: a root listed empty with nothing
 /// cached under it (a new pair's empty remote) counts nothing, however much else the cache holds,
 /// and only items under the listed root count once it has some.
@@ -1271,7 +1415,7 @@ fn an_empty_listing_counts_only_the_items_it_removes() {
 	fn empty(state: &mut CacheState, root: Uuid) -> usize {
 		state.reset_diff_incoming().unwrap();
 		let synthetics = state
-			.compute_resync_synthetics(root, &HashMap::new(), &HashMap::new())
+			.compute_resync_synthetics(root, &HashMap::new(), &HashMap::new(), |_| false)
 			.unwrap();
 		removals(&[(root, synthetics)])
 	}
