@@ -1092,14 +1092,9 @@ fn build_libheif(libde265_path: &Path, dav1d_path: &Path) -> PathBuf {
 	// system install cannot hijack it (which is exactly what FindAOM.cmake's
 	// CONFIG branch could do back when this vendored libaom).
 	config.define("DAV1D_INCLUDE_DIR", dav1d_path.join("include"));
-	config.define(
-		"DAV1D_LIBRARY",
-		dav1d_path.join(if is_windows_msvc() {
-			"lib/dav1d.lib"
-		} else {
-			"lib/libdav1d.a"
-		}),
-	);
+	// meson names a static library `lib<name>.a` on every target, MSVC
+	// included (unlike CMake, which gives libde265 a `.lib` there).
+	config.define("DAV1D_LIBRARY", dav1d_path.join("lib/libdav1d.a"));
 	config.define("WITH_DAV1D", "ON");
 
 	config.define("WITH_X265", "OFF");
