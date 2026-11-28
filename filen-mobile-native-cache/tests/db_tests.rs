@@ -321,6 +321,10 @@ pub async fn test_query_children_sorting_by_name() {
 
 #[shared_test_runtime]
 pub async fn test_query_children_after_deletion() {
+	// Inside a live window the drainer can apply a stale echo of the dir's creation after the
+	// relist that dropped it, putting the trashed dir back among the children; see
+	// LIVE_WINDOW_LOCK.
+	let _quiescent = LIVE_WINDOW_LOCK.read().await;
 	let (db, rss) = get_db_resources().await;
 	let test_dir_path: FfiId =
 		format!("{}/{}", db.root_uuid().unwrap(), rss.dir.name().unwrap()).into();
@@ -7552,6 +7556,10 @@ pub async fn test_relisting_a_source_dir_reparents_a_moved_file() {
 /// phantom in Spotlight/Recents forever.
 #[shared_test_runtime]
 pub async fn test_relisting_the_trash_drops_a_purged_file() {
+	// Inside a live window the drainer can apply a stale echo of the upload after the first trash
+	// listing, turning the trashed row live again, and the trash relist never touches a live row;
+	// see LIVE_WINDOW_LOCK.
+	let _quiescent = LIVE_WINDOW_LOCK.read().await;
 	let (db, rss) = get_db_resources().await;
 	let mut file = rss
 		.client
