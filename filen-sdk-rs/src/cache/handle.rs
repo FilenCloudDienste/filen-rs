@@ -35,7 +35,9 @@ use crate::cache::{
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::cache::{
 	js_impl::CacheStatusMessage,
-	tabs::{StatusWire, TabWorker, WorkerNotice, page_state, run_tab_worker},
+	opfs::OpfsRoot,
+	state::PurgeAck,
+	tabs::{StatusWire, TabWorker, WorkerNotice, mark_purge, page_state, run_tab_worker},
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::{
@@ -124,6 +126,18 @@ pub enum ResyncProgress {
 pub(crate) struct CacheConfig {
 	path: PathBuf,
 	status: StatusSink,
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+impl CacheConfig {
+	/// What a worker spawned to purge runs with on a client with no cache configured: it opens no
+	/// DB (see `TabWorker::path`), so the path is never read, and nobody listens to its status.
+	fn for_purge() -> Self {
+		Self {
+			path: PathBuf::new(),
+			status: StatusSink::Core(Arc::new(drop::<Vec<CacheMessage>>)),
+		}
+	}
 }
 
 /// Where a worker's status messages go. On the web a tab whose worker follows another tab's
@@ -616,6 +630,91 @@ impl Client {
 		wait_for_worker_exit(&mut slot).await;
 	}
 
+	/// Delete the persisted cache, on the web: what a logout calls, so nothing of the account stays
+	/// in the browser's storage. It first leaves a purge mark beside the account's pool, which the
+	/// next worker to install the pool carries out before it opens the database, whichever tab it
+	/// is in: the purge holds even if no tab carries it out now (this one closes, the tab that
+	/// holds the database goes before it gets the purge). Then the tab that holds the database
+	/// stops it, deletes it, and hands it over; the account's tabs still using the cache, this one
+	/// among them, go on with an empty one, which the next tab to hold it resyncs. Where no tab
+	/// holds it, a worker spawned for the purge deletes it without opening it, configured or not.
+	/// Resolves once the database is deleted. Fails with [`ErrorKind::CacheStorageUnavailable`]
+	/// where the browser context has no usable OPFS, as the first sync root does, and with
+	/// [`ErrorKind::InvalidState`] once the tab that holds the database has shown no progress for
+	/// ten minutes, or does not respond when asked: its mark still carries the purge out later.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub(crate) async fn purge_cache(self: Arc<Self>) -> Result<(), Error> {
+		let root = OpfsRoot::open().await?;
+		mark_purge(&root, self.root().uuid(), Uuid::new_v4()).await?;
+		// One respawn retry, as `add_root` does: the worker can exit between the slot's weak upgrade
+		// and the send.
+		for _ in 0..2 {
+			let (ack, answer) = tokio::sync::oneshot::channel();
+			let (live, config) = {
+				let slot = self.cache_slot.lock().await;
+				let live = slot.worker.upgrade().or_else(|| {
+					let config = slot.config.as_ref()?;
+					join_live_worker(&registry_key(&config.path))
+				});
+				(live, slot.config.clone())
+			};
+			let shared = match live {
+				Some(shared) => {
+					if shared
+						.control_sender
+						.send(CacheControlMessage::Purge { ack })
+						.is_err()
+					{
+						self.mark_worker_stale(&shared).await;
+						continue;
+					}
+					shared
+				}
+				None => self.spawn_purge_worker(config, ack).await?,
+			};
+			// `shared` is held until the answer, so a worker spawned for the purge lives that long.
+			return match answer.await {
+				Ok(result) => result,
+				Err(_) => {
+					self.mark_worker_stale(&shared).await;
+					Err(Error::custom(
+						ErrorKind::Internal,
+						"cache worker shut down before the purge completed; retry",
+					))
+				}
+			};
+		}
+		Err(Error::custom(
+			ErrorKind::Internal,
+			"cache worker repeatedly unavailable while purging the cache",
+		))
+	}
+
+	/// Spawn a worker that carries `purge` from its start: as the owner it deletes the pool's files
+	/// without opening the DB, which a DB that fails to open cannot stop, and as a follower it
+	/// forwards the purge to the owner. It serves the purge alone: the slot does not point at it,
+	/// so this client's next sync root spawns a worker of its own, and its exit signal is its own,
+	/// as no DB of its own is open for a successor to wait out; the owner lock keeps the two apart.
+	/// `config` is the client's, if it configured the cache, whose status listener then hears
+	/// what the owner reports while the purge waits on it.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	async fn spawn_purge_worker(
+		self: &Arc<Self>,
+		config: Option<Arc<CacheConfig>>,
+		purge: PurgeAck,
+	) -> Result<Arc<CacheWorkerShared>, Error> {
+		let config = config.unwrap_or_else(|| Arc::new(CacheConfig::for_purge()));
+		let mut finished = None;
+		spawn_cache_worker(
+			Arc::clone(self),
+			&config,
+			config.path.clone(),
+			&mut finished,
+			Some(purge),
+		)
+		.await
+	}
+
 	/// Wait, for at most `bound`, for the cache worker this client's handles used to exit, once
 	/// they and every other holder are gone: a resync listing it was running under the drive lock
 	/// has ended, and its lock's release is sent or given up on (the worker settles its releases
@@ -677,7 +776,10 @@ impl Client {
 		// briefly overlap it — the same window a single `Client` closed for itself with the slot's
 		// exit signal.)
 		wait_for_worker_exit(&mut slot).await;
-		let shared = spawn_cache_worker(client.clone(), &config, key, &mut slot).await?;
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		let shared = spawn_cache_worker(client.clone(), &config, key, &mut slot.finished).await?;
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		let shared = spawn_cache_worker(client.clone(), &config, key, &mut slot.finished, None).await?;
 		slot.use_worker(&shared);
 		register_worker(&shared);
 		Ok(shared)
@@ -714,15 +816,17 @@ impl Client {
 
 /// Spawn the cache worker (a `runtime::spawn_async` host: a dedicated thread's current-thread
 /// runtime on native, a web worker on wasm) plus its status-bridge task, and register the socket
-/// listener. The exit signal is deposited into `slot` IMMEDIATELY after the spawn — before the
-/// first await — so even if the caller's future is cancelled mid-spawn, the next add/flush waits
-/// the (then channel-disconnected, self-exiting) worker out before touching the DB file. Failure
-/// paths likewise just drop the worker's senders and leave the exit-wait to the slot.
+/// listener. The exit signal is deposited into `finished` (the slot's) IMMEDIATELY after the
+/// spawn — before the first await — so even if the caller's future is cancelled mid-spawn, the next
+/// add/flush waits the (then channel-disconnected, self-exiting) worker out before touching the DB
+/// file. Failure paths likewise just drop the worker's senders and leave the exit-wait to the slot.
 async fn spawn_cache_worker(
 	client: Arc<Client>,
 	config: &CacheConfig,
 	db_path: PathBuf,
-	slot: &mut CacheSlot,
+	finished: &mut Option<tokio::sync::watch::Receiver<bool>>,
+	// A purge the worker carries from its start (see `Client::spawn_purge_worker`).
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))] purge: Option<PurgeAck>,
 ) -> Result<Arc<CacheWorkerShared>, Error> {
 	let (res_sender, res_receiver) = tokio::sync::oneshot::channel();
 	let (msg_sender, mut msg_receiver) = tokio::sync::mpsc::channel(100);
@@ -772,7 +876,9 @@ async fn spawn_cache_worker(
 		{
 			let worker = TabWorker {
 				account: root_uuid,
-				path: cache_path,
+				// A worker spawned to purge opens no DB.
+				path: purge.is_none().then_some(cache_path),
+				purge,
 				client: worker_client,
 				channels,
 				ack: res_sender,
@@ -823,7 +929,7 @@ async fn spawn_cache_worker(
 				.await;
 		}
 	});
-	slot.finished = Some(finished_receiver);
+	*finished = Some(finished_receiver);
 
 	// Bridge the worker's status channel to the app callback. The bridge handle is intentionally
 	// dropped (detached): the loop ends on its own when the worker drops `msg_sender` — on
@@ -905,7 +1011,7 @@ async fn spawn_cache_worker(
 			// is what keeps the cache recoverable.
 			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 			{
-				slot.finished = None;
+				*finished = None;
 			}
 			return Err(Error::custom(
 				ErrorKind::Internal,

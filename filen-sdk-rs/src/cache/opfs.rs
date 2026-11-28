@@ -15,7 +15,8 @@
 //! - There is no shared memory between connections, so the DB cannot use WAL; it keeps SQLite's
 //!   rollback journal (see `CacheState::init_db`).
 //!
-//! Each pool is scoped to one account: its directory is `.filen-sdk-cache-<account>`, so one
+//! Each pool is scoped to one account: its directory is `.filen-sdk-cache-<account>` (see
+//! `cache::tabs`'s `storage`, which also names the purge marks kept beside it), so one
 //! account's worker never holds the files of another. Each worker registers its own VFS name. The
 //! registration lives in SQLite's VFS list, which every worker sharing the module's memory sees,
 //! while the pool behind it holds JS objects (the directory handle, the sync access handles) that
@@ -28,14 +29,21 @@ use rusqlite::{
 	Connection, OpenFlags,
 	ffi::{self, WasmOsCallback},
 };
+use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolCfgBuilder, OpfsSAHPoolUtil, install};
 use uuid::Uuid;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
 use wasmtimer::{std::Instant, tokio::sleep};
-use web_sys::js_sys::{Function, Promise, Reflect, global};
+use web_sys::js_sys::{AsyncIterator, Function, IteratorNext, Object, Promise, Reflect, global};
 
-use crate::{Error, ErrorKind, cache::sqlite::open_sqlite_with_flags_and_vfs};
+use crate::{
+	Error, ErrorKind,
+	cache::{
+		sqlite::open_sqlite_with_flags_and_vfs,
+		tabs::{Root, pool_dir},
+	},
+};
 
 /// A cache worker's OPFS pool, installed and registered with SQLite under a name of its own.
 ///
@@ -60,14 +68,24 @@ impl CachePool {
 	/// pool still in use belongs to the previous owner, whose sync access handles the browser has
 	/// yet to release: the install is retried, backing off from 50 ms to 1 s, for up to `budget`.
 	///
+	/// With `clear`, every file the pool holds is deleted as it is installed, as
+	/// [`purge`](Self::purge) deletes them, without reading what they hold: a pool whose files
+	/// sahpool cannot read (a slot header it rejects) installs then, empty, where it fails
+	/// otherwise.
+	///
 	/// Fails with [`ErrorKind::CacheStorageUnavailable`] when this browser context has no usable
 	/// OPFS (some private windows and partitioned contexts), and with [`ErrorKind::InvalidState`]
 	/// when the pool is still held after `budget`.
-	pub(super) async fn install(account: Uuid, budget: Duration) -> Result<Self, Error> {
+	pub(super) async fn install(
+		account: Uuid,
+		budget: Duration,
+		clear: bool,
+	) -> Result<Self, Error> {
 		let vfs_name = format!("filen-sdk-cache-{account}-{}", Uuid::new_v4().simple());
 		let config = OpfsSAHPoolCfgBuilder::new()
 			.vfs_name(&vfs_name)
-			.directory(&format!(".filen-sdk-cache-{account}"))
+			.directory(&pool_dir(account))
+			.clear_on_init(clear)
 			.build();
 		// Not the default VFS: the cache opens its file through this name, and nothing else in the
 		// module should land in the pool.
@@ -98,6 +116,23 @@ impl CachePool {
 				Err((self, error))
 			}
 		}
+	}
+
+	/// Delete every file the pool holds, the cache DB and its journal among them, keeping the
+	/// pool's empty slots for the next DB; its connection has to be closed. Truncated to their
+	/// headers, the slots hold nothing of the account's. The owner epoch stored in the DB goes with
+	/// it, so the next owner's rests on the clock alone, as after a schema wipe (see
+	/// `claim_owner_epoch`).
+	pub(super) fn purge(&self) -> Result<(), Error> {
+		self.util.clear().map_err(|error| {
+			Error::custom(
+				ErrorKind::Internal,
+				format!(
+					"failed to delete the OPFS cache pool {}: {error}",
+					self.vfs_name
+				),
+			)
+		})
 	}
 
 	/// Open (creating it if needed) the database `path` in the pool, once per pool: sahpool keeps
@@ -152,16 +187,12 @@ impl PausedPool {
 ///
 /// `navigator.storage.getDirectory()` has to resolve and `FileSystemFileHandle` has to have
 /// `createSyncAccessHandle`. Fails with [`ErrorKind::CacheStorageUnavailable`] when either is
-/// missing or the browser refuses this context storage access; any other rejection of
-/// `getDirectory()` fails as the install would on it.
+/// missing or `getDirectory()` rejects, whatever its error: WebKit rejects it with an
+/// `UnknownError` in a private or ephemeral context, where Chromium and Firefox give a
+/// `SecurityError`.
 pub(super) async fn preflight() -> Result<(), Error> {
-	let scope = global();
-	let get_directory = property(&scope, &["navigator", "storage"]).and_then(|storage| {
-		let get_directory = Reflect::get(&storage, &JsValue::from_str("getDirectory")).ok()?;
-		Some((storage, get_directory.dyn_into::<Function>().ok()?))
-	});
 	let sync_access = property(
-		&scope,
+		&global(),
 		&[
 			"FileSystemFileHandle",
 			"prototype",
@@ -169,23 +200,124 @@ pub(super) async fn preflight() -> Result<(), Error> {
 		],
 	)
 	.is_some_and(|create| create.is_function());
-	let Some((storage, get_directory)) = get_directory.filter(|_| sync_access) else {
+	if !sync_access {
+		return Err(install_error(OpfsSAHError::NotSupported));
+	}
+	root_directory().await.map(drop)
+}
+
+/// `navigator.storage.getDirectory()`, the origin's OPFS root. Fails as [`preflight`] does.
+async fn root_directory() -> Result<Directory, Error> {
+	let get_directory = property(&global(), &["navigator", "storage"]).and_then(|storage| {
+		let get_directory = Reflect::get(&storage, &JsValue::from_str("getDirectory")).ok()?;
+		Some((storage, get_directory.dyn_into::<Function>().ok()?))
+	});
+	let Some((storage, get_directory)) = get_directory else {
 		return Err(install_error(OpfsSAHError::NotSupported));
 	};
 	let root = get_directory
 		.call0(&storage)
 		.and_then(|promise| promise.dyn_into::<Promise>());
 	match root {
-		Ok(promise) => JsFuture::from(promise).await.map(drop),
+		Ok(promise) => JsFuture::from(promise).await.map(JsCast::unchecked_into),
 		Err(error) => Err(error),
 	}
-	.map_err(|value| {
-		install_error(OpfsSAHError::Opfs {
-			operation: "get OPFS root",
+	.map_err(|value| opfs_error(GET_ROOT, value))
+}
+
+/// The operation that fails when `navigator.storage.getDirectory()` rejects, here and in sahpool's
+/// install, which names it the same.
+const GET_ROOT: &str = "get OPFS root";
+
+#[wasm_bindgen]
+extern "C" {
+	/// A `FileSystemDirectoryHandle`, which web-sys has only behind features the crate leaves off.
+	type Directory;
+
+	#[wasm_bindgen(method, catch, js_name = getFileHandle)]
+	fn get_file_handle(this: &Directory, name: &str, options: &Object) -> Result<Promise, JsValue>;
+
+	#[wasm_bindgen(method, catch, js_name = removeEntry)]
+	fn remove_entry(this: &Directory, name: &str, options: &Object) -> Result<Promise, JsValue>;
+
+	/// An async iterator over the names of the directory's entries.
+	#[wasm_bindgen(method, catch)]
+	fn keys(this: &Directory) -> Result<AsyncIterator, JsValue>;
+}
+
+/// The origin's OPFS root, reachable from any worker and the page alike: it needs no sync access
+/// handle, only the async API.
+pub(super) struct OpfsRoot(Directory);
+
+impl OpfsRoot {
+	/// The root of this context's OPFS. Fails with [`ErrorKind::CacheStorageUnavailable`] where
+	/// this browser context has none, or refuses it storage access.
+	pub(super) async fn open() -> Result<Self, Error> {
+		root_directory().await.map(Self)
+	}
+}
+
+impl Root for OpfsRoot {
+	async fn names(&self) -> Result<Vec<String>, Error> {
+		let error = |value| opfs_error("list OPFS root", value);
+		let keys = self.0.keys().map_err(error)?;
+		let mut names = Vec::new();
+		loop {
+			let next = JsFuture::from(keys.next().map_err(error)?)
+				.await
+				.map_err(error)?
+				.unchecked_into::<IteratorNext>();
+			if next.done() {
+				return Ok(names);
+			}
+			match next.value().as_string() {
+				Some(name) => names.push(name),
+				None => {
+					return Err(Error::custom(
+						ErrorKind::Internal,
+						"an OPFS directory listed an entry with no name",
+					));
+				}
+			}
+		}
+	}
+
+	async fn create_file(&self, name: &str) -> Result<(), Error> {
+		let options = Object::new();
+		Reflect::set(&options, &"create".into(), &JsValue::TRUE)
+			.map_err(|value| opfs_error("create OPFS file", value))?;
+		let created = match self.0.get_file_handle(name, &options) {
+			Ok(promise) => JsFuture::from(promise).await.map(drop),
+			Err(error) => Err(error),
+		};
+		created.map_err(|value| opfs_error("create OPFS file", value))
+	}
+
+	async fn remove(&self, name: &str) -> Result<(), Error> {
+		let options = Object::new();
+		Reflect::set(&options, &"recursive".into(), &JsValue::TRUE)
+			.map_err(|value| opfs_error("remove OPFS entry", value))?;
+		let removed = match self.0.remove_entry(name, &options) {
+			Ok(promise) => JsFuture::from(promise).await.map(drop),
+			Err(error) => Err(error),
+		};
+		match removed {
+			Err(value) if js_error_name(&value).as_deref() == Some("NotFoundError") => Ok(()),
+			removed => removed.map_err(|value| opfs_error("remove OPFS entry", value)),
+		}
+	}
+}
+
+/// Map a failed OPFS call onto the crate's error, as [`install_error`] maps a failed install.
+fn opfs_error(operation: &'static str, value: JsValue) -> Error {
+	storage_error(
+		&OpfsSAHError::Opfs {
+			operation,
 			message: js_error_text(&value),
 			value,
-		})
-	})
+		},
+		"failed to access the OPFS cache storage",
+	)
 }
 
 /// The value at `path` under `value`, if each step is an object that has it.
@@ -244,14 +376,29 @@ fn is_busy(error: &OpfsSAHError) -> bool {
 }
 
 /// Map a failed install onto the crate's error.
+fn install_error(error: OpfsSAHError) -> Error {
+	storage_error(&error, "Failed to install the OPFS SQLite VFS")
+}
+
+/// Map a failed install or OPFS call onto the crate's error, a failure with no kind of its own
+/// onto [`ErrorKind::Internal`] with `failed` before its text.
 ///
 /// `OpfsSAHError` holds a `JsValue`, which is not `Send`, so it cannot be the error's source: its
 /// text is carried in the message instead.
-fn install_error(error: OpfsSAHError) -> Error {
-	match &error {
+fn storage_error(error: &OpfsSAHError, failed: &str) -> Error {
+	match error {
 		OpfsSAHError::NotSupported => {
 			Error::custom(ErrorKind::CacheStorageUnavailable, OPFS_UNAVAILABLE)
 		}
+		// The origin's OPFS root is out of reach, so this context has no OPFS, whatever the
+		// rejection's name: WebKit's private and ephemeral contexts give an `UnknownError`.
+		OpfsSAHError::Opfs {
+			operation: GET_ROOT,
+			..
+		} => Error::custom(
+			ErrorKind::CacheStorageUnavailable,
+			format!("{OPFS_UNAVAILABLE}: {error}"),
+		),
 		OpfsSAHError::Opfs { value, .. } => match js_error_name(value).as_deref() {
 			// The browser refuses this context storage access.
 			Some("SecurityError" | "NotAllowedError") => Error::custom(
@@ -263,7 +410,7 @@ fn install_error(error: OpfsSAHError) -> Error {
 				ErrorKind::InvalidState,
 				format!("the cache database is in use by another tab: {error}"),
 			),
-			_ => install_failed(&error),
+			_ => internal(error, failed),
 		},
 		// A pool this worker installed already, under this name with another directory, or in
 		// this directory under another name. The name is the worker's own and the directory follows
@@ -272,7 +419,7 @@ fn install_error(error: OpfsSAHError) -> Error {
 			ErrorKind::Internal,
 			format!("the OPFS cache pool is installed in this worker already: {error}"),
 		),
-		_ => install_failed(&error),
+		_ => internal(error, failed),
 	}
 }
 
@@ -286,11 +433,8 @@ fn held_elsewhere(name: &str) -> bool {
 	matches!(name, "NoModificationAllowedError" | "InvalidStateError")
 }
 
-fn install_failed(error: &OpfsSAHError) -> Error {
-	Error::custom(
-		ErrorKind::Internal,
-		format!("Failed to install the OPFS SQLite VFS: {error}"),
-	)
+fn internal(error: &OpfsSAHError, failed: &str) -> Error {
+	Error::custom(ErrorKind::Internal, format!("{failed}: {error}"))
 }
 
 /// The `name` of a JS exception (`DOMException.name`), if it has one.

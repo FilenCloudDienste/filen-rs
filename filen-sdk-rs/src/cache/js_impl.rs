@@ -195,6 +195,22 @@ impl JsClient {
 		report_page_state(state.into());
 	}
 
+	/// Delete the cache's persisted database, for a logout: nothing of the account stays in the
+	/// browser's storage. The purge is recorded in OPFS first, so if no tab can carry it out now
+	/// (this one closes, the tab holding the database goes first), the next tab to open the
+	/// account's cache deletes it before it reads it. The tab that holds it stops it, deletes it and
+	/// hands it over, and the account's tabs still searching, this one among them, go on with an
+	/// empty cache, which the next tab to hold it resyncs. Resolves once the database is deleted.
+	/// Works without `configureCache`; fails with `CacheStorageUnavailable` where the browser
+	/// context has no usable OPFS, and with `InvalidState` once the tab holding the database has
+	/// shown no progress for ten minutes, the purge still recorded for the next tab. Opening an account's cache also deletes those of other accounts
+	/// that no tab has open.
+	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "purgeCache")]
+	pub async fn purge_cache(&self) -> Result<(), Error> {
+		let this = self.inner();
+		do_on_commander(move || async move { this.purge_cache().await }).await
+	}
+
 	/// Pre-warm the cache: store the DB name and the global status listener on the client.
 	/// PURE STORAGE — the worker starts with the first sync root. Its SQLite DB, `cache_path`,
 	/// lives in OPFS, in a pool of the account's own, so it survives a reload and the startup

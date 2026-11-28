@@ -17,6 +17,11 @@ import init, {
 	type StringifiedClient
 } from "./sdk-rs.js"
 
+/// The DOMException a context without OPFS rejects `navigator.storage.getDirectory()` with:
+/// Chromium and Firefox give a SecurityError, WebKit's private and ephemeral contexts an
+/// UnknownError.
+export type OpfsRejection = "SecurityError" | "UnknownError"
+
 const SEARCH_CONFIG = { name: undefined, itemType: undefined, recursive: true, caseSensitive: false }
 
 let client: Client | undefined
@@ -46,13 +51,17 @@ const api = {
 	crossOriginIsolated: () => self.crossOriginIsolated,
 
 	/// Run every SDK worker this frame spawns from now on without OPFS, as a private window may be
-	/// (cross-tab-no-opfs-worker.js). Before `boot`, which spawns the first of them.
-	withoutOpfs() {
+	/// (cross-tab-no-opfs-worker.js), `getDirectory()` rejecting with `rejection`. Before `boot`,
+	/// which spawns the first of them.
+	withoutOpfs(rejection: OpfsRejection) {
 		const SdkWorker = window.Worker
+		const worker = new URL("./cross-tab-no-opfs-worker.js", document.baseURI)
+
+		worker.searchParams.set("rejection", rejection)
 
 		window.Worker = class extends SdkWorker {
 			constructor(url: string | URL, options?: WorkerOptions) {
-				super(String(url).endsWith("/filen-sdk-worker-thread.js") ? new URL("./cross-tab-no-opfs-worker.js", document.baseURI) : url, options)
+				super(String(url).endsWith("/filen-sdk-worker-thread.js") ? worker : url, options)
 			}
 		}
 	},
@@ -103,6 +112,10 @@ const api = {
 
 	setCachePageState(state: CachePageState) {
 		booted().setCachePageState(state)
+	},
+
+	async purgeCache() {
+		await booted().purgeCache()
 	},
 
 	/// The error messages the cache status listener received, mirrored ones among them.

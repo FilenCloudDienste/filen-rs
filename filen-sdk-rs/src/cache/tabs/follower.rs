@@ -3,11 +3,11 @@
 //!
 //! It reads the same channel ends a cache state would. A search's registration (a dir root with a
 //! ping listener) is forwarded and its acknowledgement and pings relayed back; a search read is
-//! forwarded and its reply relayed. Everything else a handle can send is answered here, as a tab
-//! that does not hold the DB can (see each arm); a catch-up request is left unanswered, as only
-//! the native sync engine sends one. Correctness never rests on message order: on
-//! every owner change, and on a gap in the owner's frames, the follower re-sends what it still
-//! waits on and pings every registration once, which makes its searches re-read.
+//! forwarded and its reply relayed, and so is a purge. Everything else a handle can send is
+//! answered here, as a tab that does not hold the DB can (see each arm); a catch-up request is
+//! left unanswered, as only the native sync engine sends one. Correctness never rests on message
+//! order: on every owner change, and on a gap in the owner's frames, the follower re-sends what it
+//! still waits on and pings every registration once, which makes its searches re-read.
 //!
 //! A follower queues for the owner lock for as long as it runs, but while its page is in the
 //! back/forward cache: a frozen page could not serve the cache it were granted. Once the page is
@@ -22,7 +22,9 @@
 //! liveness may go unanswered for that long. While it reports that it applies, or holds its busy
 //! lock (`Scope::busy_lock`), the follower waits for it instead of calling it unresponsive or
 //! absent, but only until [`BUSY_CEILING`] passes with no sign of progress from it: each report it
-//! relays between chunks, and each answer, is one.
+//! relays between chunks, and each answer, is one. A purge waits for its answer that long too,
+//! counted from when it was asked, even on an owner that answers nothing, for which every other
+//! request fails sooner; then it fails as well, and the mark it left carries it out later.
 
 use std::collections::HashMap;
 
@@ -39,7 +41,9 @@ use super::{
 	lifecycle::PageState,
 	lock::{Locks, Wanted},
 	sleep_until_some,
-	wire::{DecodeError, Frame, Msg, ProgressWire, Sender, StatusWire, decode, post, refused},
+	wire::{
+		DecodeError, ErrorWire, Frame, Msg, ProgressWire, Sender, StatusWire, decode, post, refused,
+	},
 };
 use crate::{
 	Error, ErrorKind,
@@ -47,7 +51,8 @@ use crate::{
 		CacheControlMessage, CacheError, RootKey,
 		search::{ReadReply, ReadRequest, ReadTask},
 		state::{
-			AddSyncRootAck, CacheThreadEvent, RemoveRegistrationAck, RootListener, WorkerChannels,
+			AddSyncRootAck, CacheThreadEvent, PurgeAck, RemoveRegistrationAck, RootListener,
+			WorkerChannels,
 		},
 	},
 };
@@ -78,6 +83,9 @@ pub(super) struct FollowerIo<'a, B: Bus, L: Locks> {
 	/// The epoch this worker owned the cache under, when it handed it over: frames of that epoch
 	/// or an older one are not a new owner's.
 	pub(super) left_epoch: Option<u64>,
+	/// Whether the worker was spawned to purge, and opens no DB: it leaves once its purge is
+	/// answered, rather than queue on for the owner lock with nothing to serve.
+	pub(super) spawned_to_purge: bool,
 }
 
 pub(super) enum FollowerExit<G> {
@@ -95,6 +103,19 @@ pub(super) struct Carry {
 	pub(super) regs: Vec<CarriedReg>,
 	pub(super) reads: Vec<ReadTask>,
 	pub(super) evicts: Vec<CarriedEvict>,
+	/// Purges no owner answered yet: the worker that takes them on deletes the cache before it
+	/// opens it.
+	pub(super) purges: Vec<PurgeAck>,
+}
+
+impl Carry {
+	/// Whether the tab has nothing registered and waits on nothing.
+	pub(super) fn is_empty(&self) -> bool {
+		self.regs.is_empty()
+			&& self.reads.is_empty()
+			&& self.evicts.is_empty()
+			&& self.purges.is_empty()
+	}
 }
 
 pub(super) struct CarriedReg {
@@ -126,6 +147,11 @@ struct PendingEvict {
 	since: Instant,
 }
 
+struct PendingPurge {
+	ack: PurgeAck,
+	since: Instant,
+}
+
 struct PendingRead {
 	request: ReadRequest,
 	reply: oneshot::Sender<Result<ReadReply, String>>,
@@ -149,6 +175,9 @@ struct Follower<'a, P> {
 	owner: Option<Owner<P>>,
 	/// The highest owner epoch seen: an older owner's frames are ignored.
 	last_epoch: Option<u64>,
+	/// The epoch this worker owned the cache under before it followed again: owners up to it
+	/// answered the requests of an earlier follower on this worker, whose ids this one reuses.
+	left_epoch: Option<u64>,
 	/// Since when there is no owner, and whether what waited on one was failed for it.
 	no_owner: (Instant, bool),
 	/// When the owner last proved alive, and when a question about it must be answered by.
@@ -175,6 +204,8 @@ struct Follower<'a, P> {
 	regs: HashMap<u64, Reg>,
 	reads: HashMap<u64, PendingRead>,
 	evicts: HashMap<u64, PendingEvict>,
+	/// Purges, keyed like reads by a request id of their own.
+	purges: HashMap<u64, PendingPurge>,
 	next_req: u64,
 	hello_seq: u64,
 }
@@ -298,7 +329,9 @@ impl<P: Port> Follower<'_, P> {
 				self.alive_at = now;
 				return;
 			}
-			// What still waits is failed, as for an owner that does not answer.
+			// What still waits is failed, as for an owner that does not answer; a purge goes on
+			// waiting, for this owner or the next, until its own deadline (see
+			// `Self::purge_deadline`).
 			if !self.unresponsive {
 				self.unresponsive = true;
 				self.status_error(UNRESPONSIVE);
@@ -315,7 +348,7 @@ impl<P: Port> Follower<'_, P> {
 			self.probe = None;
 			self.unresponsive = true;
 			self.status_error(UNRESPONSIVE);
-			self.fail_all(UNRESPONSIVE);
+			self.fail_requests(UNRESPONSIVE);
 		}
 	}
 
@@ -348,7 +381,20 @@ impl<P: Port> Follower<'_, P> {
 		self.send_to_owner(Msg::Remove { reg: id });
 	}
 
+	/// Fail everything waiting with `message`.
 	fn fail_all(&mut self, message: &'static str) {
+		self.fail_requests(message);
+		for (_, purge) in self.purges.drain() {
+			let _ = purge
+				.ack
+				.send(Err(Error::custom(ErrorKind::InvalidState, message)));
+		}
+	}
+
+	/// Fail everything waiting with `message` but the purges, which an owner that does not answer
+	/// may still carry out: each waits for its answer, from that owner or the next, until its
+	/// deadline (see [`Self::purge_deadline`]).
+	fn fail_requests(&mut self, message: &'static str) {
 		self.fail_adds(ErrorKind::InvalidState, message);
 		for (_, read) in self.reads.drain() {
 			let _ = read.reply.send(Err(message.to_owned()));
@@ -442,7 +488,20 @@ impl<P: Port> Follower<'_, P> {
 			CacheControlMessage::Shutdown => {}
 			// Sent only by an owner to its own state.
 			CacheControlMessage::Yield => {}
+			CacheControlMessage::Purge { ack } => self.purge(ack, now),
 		}
+	}
+
+	/// Forward a purge to the owner, which answers it once the cache is deleted.
+	fn purge(&mut self, ack: PurgeAck, now: Instant) {
+		if let Some(refusal) = self.refusal() {
+			let _ = ack.send(Err(Error::custom(ErrorKind::InvalidState, refusal)));
+			return;
+		}
+		let req = self.next_req;
+		self.next_req += 1;
+		self.send_to_owner(Msg::Purge { req });
+		self.purges.insert(req, PendingPurge { ack, since: now });
 	}
 
 	fn read(&mut self, task: ReadTask, now: Instant) {
@@ -483,6 +542,23 @@ impl<P: Port> Follower<'_, P> {
 		self.status_error(INCOMPATIBLE);
 	}
 
+	/// Count the frame `seq` of the owner of `epoch` as read, making every registration re-read on
+	/// a gap before it: the frames missed may be pings. Whether `epoch` is the current owner's.
+	fn count_seq(&mut self, epoch: u64, seq: u64) -> bool {
+		let Some(owner) = &mut self.owner else {
+			return false;
+		};
+		if epoch != owner.epoch {
+			return false;
+		}
+		let gap = seq > owner.next_seq;
+		owner.next_seq = owner.next_seq.max(seq.saturating_add(1));
+		if gap {
+			self.ping_all();
+		}
+		true
+	}
+
 	fn on_owner_frame(&mut self, bytes: &[u8]) {
 		let frame = match decode(bytes) {
 			Ok(frame) => frame,
@@ -490,16 +566,8 @@ impl<P: Port> Follower<'_, P> {
 			Err(DecodeError::Skew { .. }) => return self.incompatible(),
 			Err(DecodeError::Foreign) => return,
 		};
-		let Some(owner) = &mut self.owner else {
+		if !self.count_seq(frame.epoch, frame.seq) {
 			return;
-		};
-		if frame.epoch != owner.epoch {
-			return;
-		}
-		let gap = frame.seq > owner.next_seq;
-		owner.next_seq = owner.next_seq.max(frame.seq.saturating_add(1));
-		if gap {
-			self.ping_all();
 		}
 		match frame.body {
 			Msg::AddAck { reg, result } => {
@@ -554,6 +622,8 @@ impl<P: Port> Follower<'_, P> {
 			| Msg::Remove { .. }
 			| Msg::Evict { .. }
 			| Msg::Read { .. }
+			| Msg::Purge { .. }
+			| Msg::PurgeAck { .. }
 			| Msg::Bye
 			| Msg::WhoOwns
 			| Msg::OwnerReady { .. }
@@ -642,7 +712,12 @@ impl<P: Port> Follower<'_, P> {
 						request: read.request.clone(),
 					})
 					.collect();
-				for body in adds.into_iter().chain(evicts).chain(reads) {
+				let purges: Vec<Msg> = self
+					.purges
+					.keys()
+					.map(|req| Msg::Purge { req: *req })
+					.collect();
+				for body in adds.into_iter().chain(evicts).chain(reads).chain(purges) {
 					self.send_to_owner(body);
 				}
 				self.ping_all();
@@ -658,8 +733,26 @@ impl<P: Port> Follower<'_, P> {
 				self.note_progress(&messages, now);
 				let _ = self.notices.send(WorkerNotice::Mirror(messages));
 			}
+			// An owner answers its purges as it leaves, so the answer may come from an owner that
+			// is gone already: it is taken from any owner this follower has known, under the
+			// epoch an earlier follower on this worker did not use.
+			Msg::PurgeAck { peer, req, result } if peer == self.peer.0 => {
+				let known = self.last_epoch.is_some_and(|last| frame.epoch <= last)
+					&& self.left_epoch.is_none_or(|left| frame.epoch > left);
+				if known && let Some(purge) = self.purges.remove(&req) {
+					let _ = purge.ack.send(result.map_err(ErrorWire::into_error));
+				}
+			}
 			_ => {}
 		}
+	}
+
+	/// When the purge asked for at `since` fails with [`UNRESPONSIVE`] if no owner answered it:
+	/// once [`BUSY_CEILING`] passed with no progress from the owner since it was asked, whatever
+	/// the busy lock says, as for every other request. It need not wait longer: the mark it left
+	/// carries it out once a worker installs the pool again (see `storage`).
+	fn purge_deadline(&self, since: Instant) -> Instant {
+		since.max(self.progress_at) + BUSY_CEILING
 	}
 
 	/// The earliest moment something waiting has to be looked at.
@@ -682,7 +775,11 @@ impl<P: Port> Follower<'_, P> {
 			}
 			_ => None,
 		};
-		adds.chain(no_owner).chain(liveness).min()
+		let purges = self
+			.purges
+			.values()
+			.map(|purge| self.purge_deadline(purge.since));
+		adds.chain(purges).chain(no_owner).chain(liveness).min()
 	}
 
 	fn oldest_waiting(&self) -> Option<Instant> {
@@ -691,6 +788,7 @@ impl<P: Port> Follower<'_, P> {
 			.filter_map(|reg| reg.ack.as_ref().map(|(_, since)| *since))
 			.chain(self.reads.values().map(|read| read.since))
 			.chain(self.evicts.values().map(|evict| evict.since))
+			.chain(self.purges.values().map(|purge| purge.since))
 			.min()
 	}
 
@@ -698,6 +796,7 @@ impl<P: Port> Follower<'_, P> {
 	/// that is due (see [`Self::busy_answered`]).
 	fn tick(&mut self, hello: &P, now: Instant) -> bool {
 		self.reads.retain(|_, read| !read.reply.is_closed());
+		self.purges.retain(|_, purge| !purge.ack.is_closed());
 		let busy = self.busy_since.is_some();
 		let expired: Vec<u64> = self
 			.regs
@@ -713,6 +812,19 @@ impl<P: Port> Follower<'_, P> {
 			.collect();
 		for id in expired {
 			self.give_up_add(id, ErrorKind::InvalidState, NO_ANSWER);
+		}
+		let overdue: Vec<u64> = self
+			.purges
+			.iter()
+			.filter(|(_, purge)| now >= self.purge_deadline(purge.since))
+			.map(|(req, _)| *req)
+			.collect();
+		for req in overdue {
+			if let Some(purge) = self.purges.remove(&req) {
+				let _ = purge
+					.ack
+					.send(Err(Error::custom(ErrorKind::InvalidState, UNRESPONSIVE)));
+			}
 		}
 		if self.asking_busy {
 			return false;
@@ -749,6 +861,7 @@ impl<P: Port> Follower<'_, P> {
 			regs,
 			reads,
 			evicts,
+			purges,
 		} = carry;
 		for CarriedReg { id, key, ping, ack } in regs {
 			self.regs.insert(
@@ -785,6 +898,20 @@ impl<P: Port> Follower<'_, P> {
 				},
 			);
 		}
+		// Likewise a purge, which an owner answers before it hands over.
+		for ack in purges {
+			let req = self.next_req;
+			self.next_req += 1;
+			self.purges.insert(req, PendingPurge { ack, since: now });
+		}
+	}
+
+	/// Whether the tab has nothing registered and waits on nothing.
+	fn waits_on_nothing(&self) -> bool {
+		self.regs.is_empty()
+			&& self.reads.is_empty()
+			&& self.evicts.is_empty()
+			&& self.purges.is_empty()
 	}
 
 	fn into_carry(self) -> Carry {
@@ -813,6 +940,7 @@ impl<P: Port> Follower<'_, P> {
 					ack: evict.ack,
 				})
 				.collect(),
+			purges: self.purges.into_values().map(|purge| purge.ack).collect(),
 		}
 	}
 }
@@ -846,6 +974,7 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 		notices,
 		mut page,
 		left_epoch,
+		spawned_to_purge,
 	} = io;
 	let now = Instant::now();
 	let mut follower = Follower::<B::Port> {
@@ -854,6 +983,7 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 		notices,
 		owner: None,
 		last_epoch: left_epoch,
+		left_epoch,
 		no_owner: (now, false),
 		alive_at: now,
 		probe: None,
@@ -865,6 +995,7 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 		regs: HashMap::new(),
 		reads: HashMap::new(),
 		evicts: HashMap::new(),
+		purges: HashMap::new(),
 		next_req: 0,
 		hello_seq: 0,
 	};
@@ -905,6 +1036,11 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 		(true, true, true, true, true);
 	follower.send_to_hello(&hello, Msg::WhoOwns);
 	loop {
+		// Its purge answered (or given up on by its asker), it has nothing left to do: granted the
+		// owner lock, it would install the pool for nobody.
+		if spawned_to_purge && follower.waits_on_nothing() {
+			break;
+		}
 		let wakeup = follower.next_wakeup();
 		tokio::select! {
 			biased;

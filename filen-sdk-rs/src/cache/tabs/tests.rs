@@ -20,9 +20,10 @@ use super::{
 		Locks,
 		fake::{FakeGuard, FakeLocks},
 	},
-	owner::{OwnerExit, OwnerIo, OwnerSplice, run_owner},
+	owner::{OwnerExit, OwnerIo, OwnerSplice, opening_lock, run_owner},
 	wire::{
-		AddErrorWire, DecodeError, Frame, KindWire, Msg, ProgressWire, Sender, decode, encode, post,
+		AddErrorWire, DecodeError, ErrorWire, Frame, KindWire, Msg, ProgressWire, Sender, decode,
+		encode, post,
 	},
 };
 use crate::{
@@ -88,6 +89,7 @@ async fn fake_state(mut channels: WorkerChannels, registered: Registered) -> Run
 					}
 				}
 				Some(CacheControlMessage::Shutdown) => return RunExit::Done,
+				Some(CacheControlMessage::Purge { .. }) => panic!("the owner answers a purge"),
 				// The real state applies what it buffered first.
 				None => {
 					tokio::time::sleep(Duration::from_millis(5)).await;
@@ -169,6 +171,9 @@ fn scope() -> Scope {
 struct OwnerRun {
 	registered: Registered,
 	local_done: Rc<Cell<bool>>,
+	/// How many times the owner deleted the cache, and whether that fails.
+	purged: Rc<Cell<u32>>,
+	fail_purge: Rc<Cell<bool>>,
 	/// The fake state's status channel, to report a resync's progress on.
 	status: mpsc::Sender<Vec<CacheMessage>>,
 	task: JoinHandle<OwnerExit>,
@@ -185,10 +190,22 @@ fn start_owner(net: &Net, channels: WorkerChannels, epoch: u64, carry: Option<Ca
 
 fn start_owner_on(
 	net: &Net,
+	channels: WorkerChannels,
+	epoch: u64,
+	carry: Option<Carry>,
+	page: watch::Receiver<PageState>,
+) -> OwnerRun {
+	start_owner_opened(net, channels, epoch, carry, page, None)
+}
+
+/// Start an owner that held `opening` while it opened the cache.
+fn start_owner_opened(
+	net: &Net,
 	mut channels: WorkerChannels,
 	epoch: u64,
 	carry: Option<Carry>,
 	page: watch::Receiver<PageState>,
+	opening: Option<FakeGuard>,
 ) -> OwnerRun {
 	let splice = OwnerSplice::splice(&mut channels);
 	if let Some(carry) = carry {
@@ -199,6 +216,17 @@ fn start_owner_on(
 	let cache_run = fake_state(channels, Rc::clone(&registered));
 	let local_done = Rc::new(Cell::new(false));
 	let done = Rc::clone(&local_done);
+	let purged = Rc::new(Cell::new(0));
+	let fail_purge = Rc::new(Cell::new(false));
+	let (purges, fails) = (Rc::clone(&purged), Rc::clone(&fail_purge));
+	let purge = move || {
+		purges.set(purges.get() + 1);
+		if fails.get() {
+			Err(Error::custom(ErrorKind::InvalidState, "the pool is held"))
+		} else {
+			Ok(())
+		}
+	};
 	let Net { bus, locks } = net.clone();
 	let task = spawn_local(async move {
 		let scope = scope();
@@ -212,12 +240,15 @@ fn start_owner_on(
 			bus: &bus,
 			locks: &locks,
 			page,
+			opening,
 		};
-		run_owner(io, splice, cache_run, move || done.set(true)).await
+		run_owner(io, splice, cache_run, move || done.set(true), purge).await
 	});
 	OwnerRun {
 		registered,
 		local_done,
+		purged,
+		fail_purge,
 		status,
 		task,
 	}
@@ -231,15 +262,27 @@ fn start_follower(
 	peer: u64,
 	user_version: i64,
 ) -> (FollowerRun, UnboundedReceiver<WorkerNotice>) {
-	start_follower_with(
-		net,
-		channels,
-		peer,
-		user_version,
-		visible(),
-		Carry::default(),
-		None,
-	)
+	start_follower_with(net, channels, peer, user_version, Joining::default())
+}
+
+/// How a follower starts: on what page, carrying what, after owning under which epoch, and whether
+/// its worker was spawned to purge.
+struct Joining {
+	page: watch::Receiver<PageState>,
+	carry: Carry,
+	left_epoch: Option<u64>,
+	spawned_to_purge: bool,
+}
+
+impl Default for Joining {
+	fn default() -> Self {
+		Self {
+			page: visible(),
+			carry: Carry::default(),
+			left_epoch: None,
+			spawned_to_purge: false,
+		}
+	}
 }
 
 fn start_follower_with(
@@ -247,10 +290,14 @@ fn start_follower_with(
 	mut channels: WorkerChannels,
 	peer: u64,
 	user_version: i64,
-	page: watch::Receiver<PageState>,
-	carry: Carry,
-	left_epoch: Option<u64>,
+	joining: Joining,
 ) -> (FollowerRun, UnboundedReceiver<WorkerNotice>) {
+	let Joining {
+		page,
+		carry,
+		left_epoch,
+		spawned_to_purge,
+	} = joining;
 	let (notices, notice_receiver) = unbounded_channel();
 	let Net { bus, locks } = net.clone();
 	let task = spawn_local(async move {
@@ -268,6 +315,7 @@ fn start_follower_with(
 			notices: &notices,
 			page,
 			left_epoch,
+			spawned_to_purge,
 		};
 		let exit = run_follower(io, &mut channels, carry).await;
 		(exit, channels)
@@ -318,6 +366,16 @@ fn evict(senders: &WorkerSenders, id: u64) -> oneshot::Receiver<Result<bool, Box
 			evict: true,
 			ack: Some(ack),
 		})
+		.unwrap();
+	answer
+}
+
+/// Ask for a purge through `senders`, answered on the receiver.
+fn purge(senders: &WorkerSenders) -> oneshot::Receiver<Result<(), Error>> {
+	let (ack, answer) = oneshot::channel();
+	senders
+		.control
+		.send(CacheControlMessage::Purge { ack })
 		.unwrap();
 	answer
 }
@@ -377,6 +435,7 @@ fn every_message_survives_the_wire_and_others_are_told_apart() {
 			key: RootKey::Dir(ROOT).into(),
 		},
 		Msg::Read { req: 4, request },
+		Msg::Purge { req: 10 },
 		Msg::Bye,
 		Msg::WhoOwns,
 		Msg::AddAck {
@@ -394,6 +453,14 @@ fn every_message_survives_the_wire_and_others_are_told_apart() {
 		Msg::ReadReply {
 			req: 7,
 			result: Ok(ReadReply::Count(u64::MAX)),
+		},
+		Msg::PurgeAck {
+			peer: 12,
+			req: 11,
+			result: Err(ErrorWire::from(&Error::custom(
+				ErrorKind::InvalidState,
+				"held",
+			))),
 		},
 		Msg::Ping { reg: 8 },
 		Msg::RegistrationEnded { reg: 9 },
@@ -1098,9 +1165,10 @@ async fn a_follower_out_of_the_back_forward_cache_waits_for_its_own_promotion() 
 			follower.channels,
 			1,
 			USER_VERSION,
-			page_watch,
-			Carry::default(),
-			None,
+			Joining {
+				page: page_watch,
+				..Joining::default()
+			},
 		);
 		tokio::time::sleep(Duration::from_secs(20)).await;
 
@@ -1271,9 +1339,12 @@ async fn a_hidden_owner_hands_over_to_a_follower_and_its_search_goes_on_through_
 			channels,
 			7,
 			USER_VERSION,
-			watch::channel(PageState::Hidden).1,
-			carry,
-			Some(1),
+			Joining {
+				page: watch::channel(PageState::Hidden).1,
+				carry,
+				left_epoch: Some(1),
+				..Joining::default()
+			},
 		);
 		settle().await;
 		let remote = promoted
@@ -1317,9 +1388,10 @@ async fn a_hidden_owner_keeps_the_cache_while_no_follower_queues_for_it() {
 			follower.channels,
 			1,
 			USER_VERSION,
-			follower_watch,
-			Carry::default(),
-			None,
+			Joining {
+				page: follower_watch,
+				..Joining::default()
+			},
 		);
 		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
 		added.unwrap();
@@ -1358,9 +1430,10 @@ async fn a_hidden_owner_keeps_the_cache_from_a_hidden_follower_until_it_is_shown
 			follower.channels,
 			1,
 			USER_VERSION,
-			follower_watch,
-			Carry::default(),
-			None,
+			Joining {
+				page: follower_watch,
+				..Joining::default()
+			},
 		);
 		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
 		added.unwrap();
@@ -1394,9 +1467,10 @@ async fn a_follower_holds_its_visible_lock_only_while_its_page_is_visible() {
 			follower.channels,
 			1,
 			USER_VERSION,
-			page_watch,
-			Carry::default(),
-			None,
+			Joining {
+				page: page_watch,
+				..Joining::default()
+			},
 		);
 		let visible = scope().visible_lock(PeerId(1));
 		settle().await;
@@ -1479,9 +1553,10 @@ async fn a_follower_in_the_back_forward_cache_does_not_queue_for_the_cache() {
 			follower.channels,
 			1,
 			USER_VERSION,
-			page_watch,
-			Carry::default(),
-			None,
+			Joining {
+				page: page_watch,
+				..Joining::default()
+			},
 		);
 		settle().await;
 		assert!(
@@ -1492,6 +1567,182 @@ async fn a_follower_in_the_back_forward_cache_does_not_queue_for_the_cache() {
 		page.send_replace(PageState::Visible);
 		let (exit, _channels) = run.await.unwrap();
 		assert!(matches!(exit, FollowerExit::Promoted { .. }));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_s_purge_deletes_the_cache_once_closed_and_the_owner_hands_over() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+		let (own, _own_pings) = add(&local.senders, 3, ROOT).await;
+		own.unwrap();
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let (added, _pinged) = add(&follower.senders, 0, ROOT).await;
+		added.unwrap();
+
+		let purged = purge(&follower.senders);
+		settle().await;
+		assert_eq!(owner.purged.get(), 1);
+		purged.await.unwrap().unwrap();
+		assert!(
+			owner.task.is_finished(),
+			"the owner stopped its state for it"
+		);
+		let purges = Rc::clone(&owner.purged);
+		let (_channels, _carry, ids) = handed_over(owner).await;
+		assert_eq!(ids, vec![3], "its own tab follows with its search");
+		assert_eq!(purges.get(), 1, "deleted once");
+
+		// The follower's search goes on with the next owner, the follower itself here.
+		drop(lock);
+		let (exit, _channels) = run.await.unwrap();
+		let FollowerExit::Promoted {
+			guard: _guard,
+			carry,
+		} = exit
+		else {
+			panic!("the follower was granted the lock");
+		};
+		assert_eq!(carry.regs.len(), 1);
+		assert!(carry.purges.is_empty(), "answered already");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_that_purged_for_a_tab_using_the_cache_no_more_is_done() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+
+		purge(&local.senders).await.unwrap().unwrap();
+		assert_eq!(owner.purged.get(), 1);
+		assert!(matches!(owner.task.await.unwrap(), OwnerExit::Done));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_purge_reaches_the_follower_that_asked_with_its_kind() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+		owner.fail_purge.set(true);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+
+		let error = purge(&follower.senders).await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidState);
+		assert!(
+			error.to_string().contains("the pool is held"),
+			"got {error}"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_asked_before_any_owner_is_sent_to_the_first() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let mut purged = purge(&follower.senders);
+		settle().await;
+		assert!(purged.try_recv().is_err(), "nobody answered yet");
+
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+		settle().await;
+		purged.await.unwrap().unwrap();
+		assert_eq!(owner.purged.get(), 1);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_granted_the_lock_carries_the_purge_it_waits_on() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let follower = tab();
+		let (run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let mut purged = purge(&follower.senders);
+		settle().await;
+
+		drop(lock);
+		let (exit, _channels) = run.await.unwrap();
+		let FollowerExit::Promoted {
+			guard: _guard,
+			carry,
+		} = exit
+		else {
+			panic!("the follower was granted the lock");
+		};
+		assert_eq!(
+			carry.purges.len(),
+			1,
+			"for the worker to delete the cache first"
+		);
+		assert!(purged.try_recv().is_err(), "unanswered until then");
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_spawned_to_purge_leaves_once_its_purge_is_answered() {
+	in_local(async {
+		let net = Net::default();
+		let lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut first = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let (ack, mut purged) = oneshot::channel();
+		// Its spawner holds the worker's senders until the purge is answered, and a while after.
+		let worker = tab();
+		let (run, _notices) = start_follower_with(
+			&net,
+			worker.channels,
+			1,
+			USER_VERSION,
+			Joining {
+				carry: Carry {
+					purges: vec![ack],
+					..Carry::default()
+				},
+				spawned_to_purge: true,
+				..Joining::default()
+			},
+		);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		assert_eq!(purges_sent(&mut first), vec![0]);
+
+		// The owner answers, hands over and lets its lock go.
+		post(&hello, &purge_answer(1, 1, 0));
+		post(&hello, &owner_frame(1, 2, Msg::OwnerLeaving));
+		settle().await;
+		drop(lock);
+		settle().await;
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
+		let (exit, _channels) = run.await.unwrap();
+		assert!(
+			matches!(exit, FollowerExit::Left),
+			"rather than install the pool for nobody"
+		);
+		assert!(!net.locks.is_held(scope.lock_name()));
+		drop(worker.senders);
 	})
 	.await;
 }
@@ -1514,6 +1765,298 @@ fn owner_ready(epoch: u64) -> Frame {
 			user_version: USER_VERSION,
 		},
 	)
+}
+
+/// The requests of the purges a follower sent to an owner's `inbox` so far.
+fn purges_sent(inbox: &mut impl Port) -> Vec<u64> {
+	std::iter::from_fn(|| inbox.inbox().try_recv().ok())
+		.filter_map(|bytes| match decode(&bytes).unwrap().body {
+			Msg::Purge { req } => Some(req),
+			_ => None,
+		})
+		.collect()
+}
+
+/// An owner's answer to the purge `req` of the follower with peer id 1.
+fn purge_answer(epoch: u64, seq: u64, req: u64) -> Frame {
+	owner_frame(
+		epoch,
+		seq,
+		Msg::PurgeAck {
+			peer: 1,
+			req,
+			result: Ok(()),
+		},
+	)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_answers_a_follower_s_purge_on_the_hello_channel_before_it_leaves() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let mut listener = net.bus.open(&scope().hello_channel(), true).unwrap();
+		let local = tab();
+		let owner = start_owner(&net, local.channels, 1, None);
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+
+		purge(&follower.senders).await.unwrap().unwrap();
+		settle().await;
+		assert_eq!(owner.purged.get(), 1);
+		let answered: Vec<Msg> = sent(&mut listener)
+			.into_iter()
+			.filter(|body| matches!(body, Msg::PurgeAck { .. } | Msg::OwnerLeaving))
+			.collect();
+		assert_eq!(
+			answered,
+			vec![
+				Msg::PurgeAck {
+					peer: 1,
+					req: 0,
+					result: Ok(()),
+				},
+				Msg::OwnerLeaving,
+			]
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_its_owner_answered_as_it_left_is_not_asked_of_the_next() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut first = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let mut second = net.bus.open(&scope.owner_inbox(2), true).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		let mut purged = purge(&follower.senders);
+		settle().await;
+		assert_eq!(purges_sent(&mut first), vec![0]);
+
+		// The owner answers and leaves, and the next announces itself, all on the one channel.
+		post(&hello, &purge_answer(1, 1, 0));
+		post(&hello, &owner_frame(1, 2, Msg::OwnerLeaving));
+		post(&hello, &owner_ready(2));
+		settle().await;
+		assert_eq!(
+			purges_sent(&mut second),
+			Vec::<u64>::new(),
+			"the next owner's new cache is not deleted again"
+		);
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_its_owner_left_unanswered_is_asked_of_the_next_under_the_same_request() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut first = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let mut second = net.bus.open(&scope.owner_inbox(2), true).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		let mut purged = purge(&follower.senders);
+		settle().await;
+		assert_eq!(purges_sent(&mut first), vec![0]);
+
+		post(&hello, &owner_frame(1, 1, Msg::OwnerLeaving));
+		post(&hello, &owner_ready(2));
+		settle().await;
+		assert_eq!(purges_sent(&mut second), vec![0]);
+		assert!(
+			purged.try_recv().is_err(),
+			"unanswered until the next owner answers"
+		);
+		post(&hello, &purge_answer(2, 1, 0));
+		settle().await;
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_waiting_on_an_unresponsive_owner_waits_for_its_answer_and_the_next_is_refused_at_once()
+ {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		// An owner that announced itself and froze.
+		let hello = net.bus.open(&scope().hello_channel(), false).unwrap();
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+
+		let mut purged = purge(&follower.senders);
+		tokio::time::sleep(Duration::from_secs(10)).await;
+		settle().await;
+		assert!(
+			notices.try_recv().is_ok(),
+			"the owner is reported unresponsive after 10 s"
+		);
+		assert!(
+			purged.try_recv().is_err(),
+			"but the purge it may still carry out waits for its answer"
+		);
+		let begin = tokio::time::Instant::now();
+		let error = purge(&follower.senders).await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidState);
+		assert!(error.to_string().contains("not responding"), "got {error}");
+		assert_eq!(begin.elapsed().as_secs(), 0, "a new one is refused at once");
+
+		post(&hello, &purge_answer(1, 1, 0));
+		settle().await;
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_on_an_owner_that_holds_its_busy_lock_with_no_progress_fails_after_the_ceiling() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		// An owner trapped in its apply: its worker runs no more, and its locks stay held.
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		post(
+			&hello,
+			&owner_frame(1, 1, progress_status(ProgressWire::Applying)),
+		);
+		settle().await;
+
+		let begin = tokio::time::Instant::now();
+		let purged = tokio::time::timeout(Duration::from_secs(700), purge(&follower.senders))
+			.await
+			.expect("the purge is failed, not left waiting");
+		let error = purged.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidState);
+		assert!(error.to_string().contains("not responding"), "got {error}");
+		assert_eq!(
+			begin.elapsed().as_secs(),
+			600,
+			"once ten minutes passed with no report from the owner"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_waits_ten_minutes_from_the_owner_s_last_report_not_from_when_it_was_asked() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let _busy = net.locks.try_acquire(&scope.busy_lock()).await.unwrap();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		post(
+			&hello,
+			&owner_frame(1, 1, progress_status(ProgressWire::Applying)),
+		);
+		settle().await;
+
+		let begin = tokio::time::Instant::now();
+		let mut purged = purge(&follower.senders);
+		tokio::time::sleep(Duration::from_secs(300)).await;
+		// The apply reports again between two of its chunks.
+		post(
+			&hello,
+			&owner_frame(1, 2, progress_status(ProgressWire::Applying)),
+		);
+		let error = tokio::time::timeout(Duration::from_secs(1000), &mut purged)
+			.await
+			.expect("the purge is failed, not left waiting")
+			.unwrap()
+			.unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidState);
+		assert!(error.to_string().contains("not responding"), "got {error}");
+		assert_eq!(
+			begin.elapsed().as_secs(),
+			900,
+			"ten minutes after the owner's last report"
+		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_no_owner_takes_on_fails_once_no_tab_opened_the_cache() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+
+		let begin = tokio::time::Instant::now();
+		let error = purge(&follower.senders).await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidState);
+		assert!(
+			error.to_string().contains("no tab could open"),
+			"got {error}"
+		);
+		assert_eq!(begin.elapsed().as_secs(), 15);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_waits_for_an_owner_that_opens_the_cache_past_the_no_owner_limit() {
+	in_local(async {
+		let net = Net::default();
+		let scope = scope();
+		// The worker granted the owner lock opens the cache: a contended pool install and a
+		// left-over stage dropped, for 40 s with nothing announced.
+		let _lock = net.locks.try_acquire(scope.lock_name()).await.unwrap();
+		let opening = opening_lock(&net.locks, &scope).await;
+		let follower = tab();
+		let (_run, mut notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		let mut read = count_later(&follower.senders);
+		tokio::time::sleep(Duration::from_secs(40)).await;
+		assert!(
+			read.try_recv().is_err(),
+			"past the no-owner limit, the read waits for the owner that opens"
+		);
+
+		let local = tab();
+		let _owner = start_owner_opened(&net, local.channels, 1, None, visible(), opening);
+		settle().await;
+		assert_eq!(read.try_recv().unwrap(), Ok(ReadReply::Count(42)));
+		assert!(
+			!net.locks.is_held(&scope.busy_lock()),
+			"let go once the owner announced itself"
+		);
+		assert!(
+			std::iter::from_fn(|| notices.try_recv().ok())
+				.all(|notice| !matches!(notice, WorkerNotice::Mirror(messages) if messages.iter().any(|message| matches!(message, StatusWire::Errors(_))))),
+			"no error is reported"
+		);
+	})
+	.await;
 }
 
 /// The frames a follower sent to an owner's `inbox` so far.
@@ -1561,8 +2104,9 @@ async fn an_owner_relays_that_it_applies_before_the_apply_blocks_its_worker() {
 			bus: &bus,
 			locks: &locks,
 			page: visible(),
+			opening: None,
 		};
-		let exit = run_owner(io, splice, cache_run, || {}).await;
+		let exit = run_owner(io, splice, cache_run, || {}, || Ok(())).await;
 		assert!(matches!(exit, OwnerExit::Done));
 		assert_eq!(
 			*relayed.borrow(),
@@ -1774,8 +2318,9 @@ async fn an_owner_holds_its_busy_lock_from_a_resync_s_start_to_its_end() {
 			bus: &bus,
 			locks: &locks,
 			page: visible(),
+			opening: None,
 		};
-		let exit = run_owner(io, splice, cache_run, || {}).await;
+		let exit = run_owner(io, splice, cache_run, || {}, || Ok(())).await;
 		assert!(matches!(exit, OwnerExit::Done));
 	})
 	.await;
@@ -2107,6 +2652,74 @@ async fn a_registration_a_new_owner_refuses_ends_the_search() {
 			Err(mpsc::error::TryRecvError::Disconnected),
 			"terminal"
 		);
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_answer_from_an_owner_gone_already_is_taken() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut first = net.bus.open(&scope.owner_inbox(1), true).unwrap();
+		let _second = net.bus.open(&scope.owner_inbox(2), true).unwrap();
+		let follower = tab();
+		let (_run, _notices) = start_follower(&net, follower.channels, 1, USER_VERSION);
+		settle().await;
+		post(&hello, &owner_ready(1));
+		settle().await;
+		let mut purged = purge(&follower.senders);
+		settle().await;
+		assert_eq!(purges_sent(&mut first), vec![0]);
+
+		// One tab's post may overtake another's: the next owner is read announcing itself before
+		// the answer of the one it took over from.
+		post(&hello, &owner_ready(2));
+		settle().await;
+		post(&hello, &purge_answer(1, 1, 0));
+		settle().await;
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
+	})
+	.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purge_answer_of_an_owner_before_the_follower_last_owned_is_not_taken() {
+	in_local(async {
+		let net = Net::default();
+		let _lock = net.locks.try_acquire(scope().lock_name()).await.unwrap();
+		let scope = scope();
+		let hello = net.bus.open(&scope.hello_channel(), false).unwrap();
+		let mut third = net.bus.open(&scope.owner_inbox(3), true).unwrap();
+		let follower = tab();
+		// This worker owned the cache under epoch 2, and followed under epoch 1 before that.
+		let (_run, _notices) = start_follower_with(
+			&net,
+			follower.channels,
+			1,
+			USER_VERSION,
+			Joining {
+				page: visible(),
+				left_epoch: Some(2),
+				..Joining::default()
+			},
+		);
+		settle().await;
+		post(&hello, &owner_ready(3));
+		settle().await;
+		let mut purged = purge(&follower.senders);
+		settle().await;
+		assert_eq!(purges_sent(&mut third), vec![0]);
+
+		// A late answer to the purge this worker asked of epoch 1, under the same request id.
+		post(&hello, &purge_answer(1, 0, 0));
+		settle().await;
+		assert!(purged.try_recv().is_err(), "not this purge's answer");
+		post(&hello, &purge_answer(3, 1, 0));
+		settle().await;
+		assert!(matches!(purged.try_recv(), Ok(Ok(()))));
 	})
 	.await;
 }

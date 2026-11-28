@@ -21,7 +21,8 @@ use super::{
 	follower::{Carry, FollowerExit, FollowerIo, run_follower},
 	lifecycle::PageState,
 	lock::{Locks, WebLocks},
-	owner::{OwnerExit, OwnerIo, OwnerSplice, run_owner},
+	owner::{OwnerExit, OwnerIo, OwnerSplice, opening_lock, run_owner},
+	storage::{beside_sweep, purge_marks, remove_marks, sweep_other_accounts},
 	wire::StatusWire,
 };
 use crate::{
@@ -29,9 +30,9 @@ use crate::{
 	auth::Client,
 	cache::{
 		CacheState,
-		opfs::{self, CachePool, PausedPool},
+		opfs::{self, CachePool, OpfsRoot, PausedPool},
 		sql::statements::SQL_USER_VERSION,
-		state::{SocketCallback, WorkerChannels},
+		state::{PurgeAck, SocketCallback, WorkerChannels},
 	},
 	sync::lock::LOCK_RELEASE_SETTLE_BOUND,
 };
@@ -43,7 +44,12 @@ const POOL_BUDGET: Duration = Duration::from_secs(10);
 /// A web cache worker's inputs, from its spawner.
 pub(in crate::cache) struct TabWorker {
 	pub(in crate::cache) account: Uuid,
-	pub(in crate::cache) path: PathBuf,
+	/// The DB to open in the account's pool; `None` for a worker spawned to purge, which carries
+	/// [`purge`](Self::purge) and never opens a DB: nothing else reaches it.
+	pub(in crate::cache) path: Option<PathBuf>,
+	/// A purge the worker carries from its start, as a follower granted the owner lock carries
+	/// those it waited on: an owner carries it out before it opens the DB, a follower forwards it.
+	pub(in crate::cache) purge: Option<PurgeAck>,
 	pub(in crate::cache) client: Arc<Client>,
 	pub(in crate::cache) channels: WorkerChannels,
 	/// Answered once the worker serves its tab: with the socket listener to register as owner,
@@ -64,6 +70,7 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 	let TabWorker {
 		account,
 		path,
+		purge,
 		client,
 		mut channels,
 		ack,
@@ -92,20 +99,17 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 	// Taken before this worker's first frame as a follower, so an owner never mistakes it for a
 	// gone one, and held while it lives.
 	let mut peer_lock = None;
-	let mut carry = Carry::default();
+	let mut carry = Carry {
+		purges: purge.into_iter().collect(),
+		..Carry::default()
+	};
 	let mut left_epoch = None;
 	loop {
 		let guard = match held.take() {
 			Some(guard) => guard,
 			None => {
-				if peer_lock.is_none() {
-					match locks.try_acquire(&scope.peer_lock(peer)).await {
-						Ok(Some(guard)) => peer_lock = Some(guard),
-						Ok(None) => {
-							tracing::warn!("another cache worker holds this one's peer lock");
-						}
-						Err(e) => return fail(ack, &notices, e),
-					}
+				if let Err(e) = hold_peer_lock(&locks, &scope, peer, &mut peer_lock).await {
+					return fail(ack, &notices, e);
 				}
 				let ports = bus
 					.open(&scope.hello_channel(), true)
@@ -130,6 +134,7 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 					notices: &notices,
 					page: page.clone(),
 					left_epoch,
+					spawned_to_purge: path.is_none(),
 				};
 				match run_follower(io, &mut channels, mem::take(&mut carry)).await {
 					FollowerExit::Left => return,
@@ -145,7 +150,7 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 		};
 		let owner = Owner {
 			account,
-			path: &path,
+			path: path.as_deref(),
 			client: Arc::clone(&client),
 			channels,
 			scope: &scope,
@@ -172,6 +177,12 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 				carry: carried,
 				epoch,
 			}) => {
+				// Taken while the owner lock is still held, so this worker never holds no lock of
+				// the account's while its paused pool keeps the pool's files: another account's
+				// sweep would take the pool for one no tab uses.
+				if let Err(e) = hold_peer_lock(&locks, &scope, peer, &mut peer_lock).await {
+					return fail(ack, &notices, e);
+				}
 				// Released after the pool, so the next owner finds it free.
 				drop(guard);
 				pool = Some(paused);
@@ -183,6 +194,23 @@ pub(in crate::cache) async fn run_tab_worker<D>(worker: TabWorker, exit: D) {
 		}
 	}
 	drop(exit);
+}
+
+/// Take this worker's peer lock, unless it holds it already. Another context holding it is only
+/// logged.
+async fn hold_peer_lock<L: Locks>(
+	locks: &L,
+	scope: &Scope,
+	peer: PeerId,
+	peer_lock: &mut Option<L::Guard>,
+) -> Result<(), Error> {
+	if peer_lock.is_none() {
+		match locks.try_acquire(&scope.peer_lock(peer)).await? {
+			Some(guard) => *peer_lock = Some(guard),
+			None => tracing::warn!("another cache worker holds this one's peer lock"),
+		}
+	}
+	Ok(())
 }
 
 /// Fail what waits on this worker: the spawner's ack while it waits, or else (a worker that
@@ -205,7 +233,8 @@ type Ack = oneshot::Sender<Result<Option<SocketCallback>, Error>>;
 /// What an owner serves with.
 struct Owner<'a> {
 	account: Uuid,
-	path: &'a Path,
+	/// `None` for a worker spawned to purge (see [`TabWorker::path`]).
+	path: Option<&'a Path>,
 	client: Arc<Client>,
 	channels: WorkerChannels,
 	scope: &'a Scope,
@@ -230,16 +259,21 @@ enum Served {
 }
 
 impl Owner<'_> {
-	/// Open the DB in the account's pool (installing it on the worker's first turn as owner,
-	/// resuming `paused` on a later one), answer `ack` (or, promoted, have the bridge register the
-	/// socket listener), take on what the tab carried, and serve until the cache state ends or
-	/// hands over. Fails, handing `ack` back, if the DB does not open; the pool is released then,
-	/// as when the worker is done.
+	/// Open the DB in the account's pool (installing it on the worker's first turn as owner, or
+	/// resuming `paused` on a later one) after deleting it for the purges the tab carried and the
+	/// purge marks beside the pool (see `storage`), answer `ack` (or, promoted, have the bridge
+	/// register the socket listener), take on what else the tab carried, and serve until the cache
+	/// state ends or hands over, sweeping other accounts' pools meanwhile on the first turn. A tab that carried only
+	/// purges, and sent nothing since, is done once they are answered, as an owner that purged for
+	/// it would be, answering `ack` as a follower does. Fails, handing `ack` back, if the purge
+	/// marks cannot be read, or the purges or the DB fail; the pool is released then, as when the
+	/// worker is done. It holds the busy lock until it announces itself (see
+	/// [`opening_lock`]).
 	async fn serve(
 		self,
 		paused: Option<PausedPool>,
 		ack: Option<Ack>,
-		carry: Carry,
+		mut carry: Carry,
 		notices: &UnboundedSender<WorkerNotice>,
 		on_local_done: impl FnOnce(),
 	) -> Result<Served, (Error, Option<Ack>)> {
@@ -254,15 +288,83 @@ impl Owner<'_> {
 			locks,
 			page,
 		} = self;
+		// Held until the owner announces itself, or the turn fails: installing the pool, a purge
+		// and the DB's migrations, a left-over stage dropped among them, announce nothing.
+		let opening = opening_lock(locks, scope).await;
+		let root = match OpfsRoot::open().await {
+			Ok(root) => root,
+			Err(e) => return Err((e, ack)),
+		};
+		// Purges asked for while no worker could carry them out (one that went before, a tab that
+		// closed): listed before the pool is installed or cleared, so one asked for while it
+		// clears stays for the next owner.
+		let marks = match purge_marks(&root, account).await {
+			Ok(marks) => marks,
+			Err(e) => return Err((e, ack)),
+		};
+		// Purges a promoted follower waited on, or the worker was spawned for: the DB it opens next
+		// is a new one.
+		let purges = mem::take(&mut carry.purges);
+		let had_purges = !purges.is_empty();
+		let purging = had_purges || !marks.is_empty();
+		// Other accounts' pools are swept on the worker's first turn as owner, beside its serving:
+		// deleting a large one should not hold up this tab's first request.
+		let installs = paused.is_none();
 		// Declared before the state so it drops after it: releasing the pool's files needs the
 		// connection closed.
 		let opened = match paused {
 			Some(paused) => paused.resume(POOL_BUDGET).await,
-			None => CachePool::install(account, POOL_BUDGET).await,
+			// A pool to purge is cleared as it is installed, so one whose files cannot be read is
+			// purged too, where an install that reads them would fail.
+			None => CachePool::install(account, POOL_BUDGET, purging).await,
 		};
 		let pool = match opened {
 			Ok(pool) => pool,
 			Err(e) => return Err((e, ack)),
+		};
+		if purging {
+			// Installed cleared already; a resumed pool is cleared now.
+			let purged = if installs { Ok(()) } else { pool.purge() };
+			if purged.is_ok() {
+				remove_marks(&root, marks).await;
+			}
+			// One failure, several waiters: each gets its kind and message, as a follower would.
+			for purge in purges {
+				let _ = purge.send(match &purged {
+					Ok(()) => Ok(()),
+					Err(e) => Err(Error::custom(e.kind(), e.to_string())),
+				});
+			}
+			// Opening a DB now would serve nobody (see `run_owner`). Only a purge the tab carried
+			// makes it so: a worker that finds only marks opens the DB it was spawned for.
+			let idle = had_purges
+				&& carry.is_empty()
+				&& channels.control.is_empty()
+				&& channels.read_tasks.is_empty();
+			match purged {
+				Ok(()) => {}
+				Err(e) if idle => tracing::error!("{e}"),
+				// sahpool refuses new files once a clear failed, so the DB would not open: the
+				// tab's registrations fail with the cause instead.
+				Err(e) => return Err((e, ack)),
+			}
+			if idle {
+				// A worker spawned to purge, whose spawner waits on its purge from here on.
+				if let Some(ack) = ack {
+					let _ = ack.send(Ok(None));
+				}
+				if installs {
+					sweep_other_accounts(&root, locks, account).await;
+				}
+				return Ok(Served::Done);
+			}
+		}
+		let Some(path) = path else {
+			let e = Error::custom(
+				ErrorKind::Internal,
+				"a cache worker spawned to purge was asked to open the cache",
+			);
+			return Err((e, ack));
 		};
 		let db = match pool.open(path) {
 			Ok(db) => db,
@@ -329,8 +431,15 @@ impl Owner<'_> {
 			hello,
 			inbox,
 			page,
+			opening,
 		};
-		let exit = run_owner(io, splice, cache_run, on_local_done).await;
+		let run = run_owner(io, splice, cache_run, on_local_done, || pool.purge());
+		// What the sweep leaves once the turn ends, the next owner's sweep deletes.
+		let exit = if installs {
+			beside_sweep(&root, locks, account, run).await
+		} else {
+			run.await
+		};
 		// The state is gone, and its connection closed, by now.
 		let handed = match exit {
 			OwnerExit::Done => None,

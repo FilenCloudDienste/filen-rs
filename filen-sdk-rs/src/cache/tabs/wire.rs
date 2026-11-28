@@ -55,6 +55,9 @@ pub(super) enum Msg {
 	/// Run a search read, answered by [`Msg::ReadReply`]. Re-sent under the same `req` after an
 	/// owner change.
 	Read { req: u64, request: ReadRequest },
+	/// Delete the persisted cache, answered by [`Msg::PurgeAck`] once it is gone. Re-sent under
+	/// the same `req` after an owner change.
+	Purge { req: u64 },
 	/// The follower is leaving. Best effort: its peer lock is the reliable signal.
 	Bye,
 	// Follower to every tab, on the hello channel.
@@ -82,6 +85,16 @@ pub(super) enum Msg {
 	OwnerReady { user_version: i64 },
 	/// The owner of the frame's epoch is going; wait for the next one.
 	OwnerLeaving,
+	/// The answer to the purge `req` of the follower `peer`. On this channel, not the follower's
+	/// inbox: two channels keep no order between them, while this one delivers it before the
+	/// owner's `OwnerLeaving`, and before the next owner's `OwnerReady`, which is posted only once
+	/// this owner has let go of the lock. So a follower never asks the next owner for a purge this
+	/// one carried out, which would delete the new owner's cache again.
+	PurgeAck {
+		peer: u64,
+		req: u64,
+		result: Result<(), ErrorWire>,
+	},
 	/// The owner's status messages, for the followers' status callbacks.
 	Status { messages: Vec<StatusWire> },
 }
@@ -192,6 +205,29 @@ impl AddErrorWire {
 			},
 			Self::Other { kind, message } => refused(key, kind.into(), message),
 		}
+	}
+}
+
+/// An [`Error`] on the wire: its kind and its message, which is all of it that can cross.
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct ErrorWire {
+	kind: KindWire,
+	message: String,
+}
+
+impl From<&Error> for ErrorWire {
+	fn from(error: &Error) -> Self {
+		Self {
+			kind: error.kind().into(),
+			message: error.to_string(),
+		}
+	}
+}
+
+impl ErrorWire {
+	/// The error on the other side, of the kind the original had.
+	pub(super) fn into_error(self) -> Error {
+		Error::custom(self.kind.into(), self.message)
 	}
 }
 

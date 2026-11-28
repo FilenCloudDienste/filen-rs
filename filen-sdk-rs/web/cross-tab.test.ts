@@ -14,7 +14,7 @@
 
 import init, { initThreadPool, UnauthClient, type Client, type Dir, type DirMeta, type FilenSdkError, type StringifiedClient } from "./sdk-rs.js"
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest"
-import type { CrossTabFrame } from "./cross-tab-frame.ts"
+import type { CrossTabFrame, OpfsRejection } from "./cross-tab-frame.ts"
 
 const TIMEOUT_MULT = Number(import.meta.env.VITE_TEST_TIMEOUT_MULT) || 1
 
@@ -132,8 +132,9 @@ class Frame {
 		this.api = api
 	}
 
-	/// Open `label`'s frame, `withoutOpfs` to have its SDK workers see no OPFS (cross-tab-frame.ts).
-	static async open(label: string, withoutOpfs = false): Promise<Frame> {
+	/// Open `label`'s frame, with `withoutOpfs` to have its SDK workers see no OPFS, their
+	/// `getDirectory()` rejecting with it (cross-tab-frame.ts).
+	static async open(label: string, withoutOpfs?: OpfsRejection): Promise<Frame> {
 		const iframe = document.createElement("iframe")
 		const loaded = new Promise<void>((resolve, reject) => {
 			iframe.onload = () => resolve()
@@ -156,7 +157,7 @@ class Frame {
 		expect(api.crossOriginIsolated(), `frame ${label} is not cross-origin isolated`).toBe(true)
 
 		if (withoutOpfs) {
-			api.withoutOpfs()
+			api.withoutOpfs(withoutOpfs)
 		}
 
 		await api.boot(serialized)
@@ -190,10 +191,50 @@ async function poll(predicate: () => boolean | Promise<boolean>, timeoutMs: numb
 	return false
 }
 
-/// Remove the account's cache pool, once the browser has released the sync access handles of the
-/// tabs that held it.
+/// The names of the entries in the origin's OPFS root.
+async function rootNames(): Promise<string[]> {
+	const names: string[] = []
+
+	for await (const name of (await navigator.storage.getDirectory()).keys()) {
+		names.push(name)
+	}
+
+	return names
+}
+
+/// The account's purge marks, which a purge leaves beside the pool until a worker carries it out
+/// (src/cache/tabs/storage.rs).
+async function purgeMarks(): Promise<string[]> {
+	const prefix = `.filen-sdk-cache-${client.root().uuid}.purge-`
+
+	return (await rootNames()).filter(name => name.startsWith(prefix))
+}
+
+/// Hold the Web Lock `name` from this page, as a tab of its own, until the returned function is
+/// called.
+async function holdLock(name: string): Promise<() => void> {
+	let release = () => {}
+	const held = new Promise<void>(resolve => (release = resolve))
+
+	await new Promise<void>(granted => {
+		void navigator.locks.request(name, () => {
+			granted()
+
+			return held
+		})
+	})
+
+	return release
+}
+
+/// Remove the account's cache pool and purge marks, once the browser has released the sync access
+/// handles of the tabs that held the pool.
 async function removePool() {
 	const root = await navigator.storage.getDirectory()
+
+	for (const mark of await purgeMarks()) {
+		await root.removeEntry(mark)
+	}
 	const deadline = Date.now() + RELEASE_BUDGET_MS
 
 	for (;;) {
@@ -214,6 +255,50 @@ async function removePool() {
 		}
 	}
 }
+
+/// The size of sahpool's header, which opens every slot file: the name of the file the slot holds,
+/// then that file's bytes. A slot it frees is truncated to its header.
+const SLOT_HEADER = 4096
+
+/// The slot files of the account's cache pool, which sahpool keeps in the pool's `.opaque`
+/// directory, once the browser has released the sync access handles of the tabs that held them.
+async function poolSlots(): Promise<Uint8Array[]> {
+	const root = await navigator.storage.getDirectory()
+	const deadline = Date.now() + RELEASE_BUDGET_MS
+
+	for (;;) {
+		try {
+			const pool = await root.getDirectoryHandle(`.filen-sdk-cache-${client.root().uuid}`)
+			const opaque = await pool.getDirectoryHandle(".opaque")
+			const slots: Uint8Array[] = []
+
+			for await (const entry of opaque.values()) {
+				if (entry.kind === "file") {
+					slots.push(new Uint8Array(await (await (entry as FileSystemFileHandle).getFile()).arrayBuffer()))
+				}
+			}
+
+			return slots
+		} catch (e) {
+			if (Date.now() > deadline) {
+				throw new Error("the cache pool is still in use after its tabs went", { cause: e })
+			}
+
+			await new Promise(resolve => setTimeout(resolve, 50))
+		}
+	}
+}
+
+/// How many slots hold `text` in the file they hold. The cache DB keeps item names in plain text;
+/// latin1 decodes each byte to one char, so an ASCII name matches its bytes.
+function slotsHolding(slots: Uint8Array[], text: string): number {
+	const decoder = new TextDecoder("latin1")
+
+	return slots.filter(slot => decoder.decode(slot.subarray(SLOT_HEADER)).includes(text)).length
+}
+
+/// The rejections of `getDirectory()` a context without OPFS gives, one per test of it.
+const OPFS_REJECTIONS: OpfsRejection[] = ["SecurityError", "UnknownError"]
 
 /// A test's own cache: its DB, and the account's owner lock.
 function scope(label: string) {
@@ -359,15 +444,16 @@ describe.runIf(supported)("cache shared across tabs", () => {
 	// A tab without OPFS, as in a private window, fails its first search with the no-OPFS error at
 	// once and leaves the election alone. Were it to follow whoever holds the owner lock, as a
 	// second private tab would follow the first, it would see the cause only once promoted, or as
-	// an owner that never answers.
-	test("a tab without OPFS fails its search with the no-OPFS error instead of following", async () => {
-		const cache = scope("no-opfs")
-		const root = await searchDir("no-opfs", 1)
+	// an owner that never answers. Whatever the browser rejects `getDirectory()` with, WebKit's
+	// private contexts included, the error is the same.
+	test.each(OPFS_REJECTIONS)("a tab without OPFS (%s) fails its search with the no-OPFS error instead of following", async rejection => {
+		const cache = scope(`no-opfs-${rejection}`)
+		const root = await searchDir(`no-opfs-${rejection}`, 1)
 		const [a, searchA] = await tabWithSearch("A", cache.path, root)
 
 		await expectTotals([[a, searchA]], 1n)
 
-		const b = await Frame.open("B", true)
+		const b = await Frame.open("B", rejection)
 
 		await b.call(api => api.configureCache(cache.path))
 
@@ -605,5 +691,160 @@ describe.runIf(supported)("cache shared across tabs", () => {
 		)
 		expect((await cache.owner()).holders, "B keeps the cache once A is shown again").toStrictEqual(taken.holders)
 		await expectNoStatusErrors(a, b)
+	})
+
+	// What a logout does: the follower asks, the owner deletes the DB and hands the cache over, and
+	// both searches go on with an empty cache, which the next owner resyncs. A tab with no worker
+	// running spawns one to purge, and leaves nothing of the account in the pool.
+	test("a purge deletes the cache while the tabs search on, and leaves the pool empty", { timeout: cap(300_000) }, async () => {
+		const cache = scope("purge")
+		const root = await searchDir("purge", 2)
+		const [a, searchA] = await tabWithSearch("A", cache.path, root)
+
+		await expectTotals([[a, searchA]], 2n)
+
+		// A root nobody searches once the purge is done, so only the DB from before it holds the
+		// marker: a closed search leaves its root's rows in the DB, and the next owner resyncs only
+		// the roots still searched.
+		const marker = `purge-marker-${random()}.txt`
+		const markerDir = await client.createDir(testDir, "purge-marker")
+
+		await client.uploadFile(new TextEncoder().encode("m"), { parent: markerDir, name: marker })
+
+		const markerSearch = await a.call(api => api.openSearch(markerDir.uuid))
+
+		await expectTotals([[a, markerSearch]], 1n)
+		await a.call(api => api.closeSearch(markerSearch))
+
+		const [b, searchB] = await tabWithSearch("B", cache.path, root)
+
+		await expectTotals([[b, searchB]], 2n)
+		await b.call(api => api.purgeCache())
+		await client.uploadFile(new TextEncoder().encode("c"), { parent: root, name: "after-purge.txt" })
+		await expectTotals(
+			[
+				[a, searchA],
+				[b, searchB]
+			],
+			3n
+		)
+		await expectNoStatusErrors(a, b)
+
+		a.remove()
+		b.remove()
+
+		// The follower's purge reached the owner, which deleted the DB the marker was in; the DB the
+		// next owner resynced holds the change made after it.
+		const resynced = await poolSlots()
+
+		expect(slotsHolding(resynced, "after-purge.txt"), "a slot holds the DB resynced after the purge").toBeGreaterThan(0)
+		expect(slotsHolding(resynced, marker), "a slot still holds the DB from before the purge").toBe(0)
+
+		const c = await Frame.open("C")
+
+		await c.call(api => api.configureCache(cache.path))
+		await c.call(api => api.purgeCache())
+		c.remove()
+
+		const purged = await poolSlots()
+
+		expect(purged.length, "the pool keeps its slots").toBeGreaterThan(0)
+		expect(purged.map(slot => slot.length).filter(size => size > SLOT_HEADER), "a slot still holds data").toStrictEqual([])
+	})
+
+	// A tab without OPFS fails a purge with the same error as a search: the purge records itself
+	// in OPFS first, which such a tab cannot.
+	test.each(OPFS_REJECTIONS)("a tab without OPFS (%s) fails its purge with the no-OPFS error", async rejection => {
+		const b = await Frame.open("B", rejection)
+
+		const failed = await b.call(api =>
+			api.purgeCache().then(
+				() => undefined,
+				(e: FilenSdkError) => ({ kind: e.kind, message: e.message })
+			)
+		)
+
+		expect(failed?.kind).toBe("CacheStorageUnavailable")
+		expect(failed?.message).toContain("persistent cache storage is unavailable in this browser context")
+	})
+
+	// A purge asked for while the cache cannot be deleted (the owner lock is held elsewhere, as by a
+	// tab whose worker is stuck) leaves a mark, and the tab that asked goes before anyone carries it
+	// out. The next tab to open the account's cache deletes it before it opens it. The tab that asks
+	// never configured the cache, as a logout path may not.
+	test("a purge whose tab went before it was carried out deletes the cache before the next tab opens it", { timeout: cap(300_000) }, async () => {
+		const cache = scope("purge-mark")
+		const marker = `purge-mark-${random()}.txt`
+		const markerDir = await client.createDir(testDir, "purge-mark")
+
+		await client.uploadFile(new TextEncoder().encode("m"), { parent: markerDir, name: marker })
+
+		const [a, searchA] = await tabWithSearch("A", cache.path, markerDir)
+
+		await expectTotals([[a, searchA]], 1n)
+		a.remove()
+		expect(slotsHolding(await poolSlots(), marker), "a slot holds the DB A searched").toBeGreaterThan(0)
+
+		const release = await holdLock(`filen-sdk-cache:${client.root().uuid}`)
+
+		try {
+			const b = await Frame.open("B")
+
+			// Never settles: B goes first.
+			void b.api.purgeCache().catch(() => {})
+			expect(await poll(async () => (await purgeMarks()).length === 1, cap(10_000)), "B's purge left a mark").toBe(true)
+			b.remove()
+			// B's worker queued for the owner lock as a follower; only once its request is gone can
+			// it no longer take the lock and carry the purge out after all.
+			expect(await poll(async () => (await cache.owner()).waiting === 0, RELEASE_BUDGET_MS), "B's worker went with its frame").toBe(true)
+		} finally {
+			release()
+		}
+		expect(slotsHolding(await poolSlots(), marker), "the DB is still there once B went").toBeGreaterThan(0)
+
+		// Another root, whose resync cannot put the marker back.
+		const other = await searchDir("purge-mark-next", 1)
+		const [c, searchC] = await tabWithSearch("C", cache.path, other)
+
+		await expectTotals([[c, searchC]], 1n)
+		expect(await purgeMarks(), "C carried the purge out").toStrictEqual([])
+		c.remove()
+		expect(slotsHolding(await poolSlots(), marker), "a slot still holds the DB from before the purge").toBe(0)
+	})
+
+	// Opening the cache deletes the pools other accounts left behind, as after a logout of a tab that
+	// never purged, unless a tab of theirs holds a lock of their cache.
+	test("opening the cache deletes other accounts' pools no tab uses", { timeout: cap(300_000) }, async () => {
+		const opfs = await navigator.storage.getDirectory()
+		const unused = `.filen-sdk-cache-${crypto.randomUUID()}`
+		const unusedMark = `${unused}.purge-${crypto.randomUUID().replaceAll("-", "")}`
+		const usedAccount = crypto.randomUUID()
+		const used = `.filen-sdk-cache-${usedAccount}`
+
+		await (await opfs.getDirectoryHandle(unused, { create: true })).getFileHandle("slot", { create: true })
+		await opfs.getFileHandle(unusedMark, { create: true })
+		await opfs.getDirectoryHandle(used, { create: true })
+
+		const release = await holdLock(`filen-sdk-cache:${usedAccount}`)
+
+		try {
+			const cache = scope("sweep")
+			const root = await searchDir("sweep", 1)
+			const [a, searchA] = await tabWithSearch("A", cache.path, root)
+
+			await expectTotals([[a, searchA]], 1n)
+
+			const names = await rootNames()
+
+			expect(names, "the unused account's pool is gone").not.toContain(unused)
+			expect(names, "the unused account's purge mark is gone").not.toContain(unusedMark)
+			expect(names, "the pool of an account a tab uses stays").toContain(used)
+			await expectNoStatusErrors(a)
+		} finally {
+			release()
+			await opfs.removeEntry(used, { recursive: true })
+			await opfs.removeEntry(unused, { recursive: true }).catch(() => {})
+			await opfs.removeEntry(unusedMark).catch(() => {})
+		}
 	})
 })

@@ -30,7 +30,15 @@
 //! resync's apply blocks its worker, which then answers no follower, and a follower that hears
 //! nothing reads the lock before it calls the owner unresponsive or absent. Between chunks the
 //! state reports that it applies, and lets the owner run: it relays the report, which tells the
-//! followers the owner still makes progress, and answers what they asked meanwhile.
+//! followers the owner still makes progress, and answers what they asked meanwhile. A worker
+//! granted the owner lock holds the busy lock as it opens the cache too (see [`opening_lock`]):
+//! installing the pool and migrating the DB announce nothing, and may take longer than a
+//! follower waits on no owner at all.
+//!
+//! A purge, from its own tab or a follower, stops the state the same way: once the state has
+//! closed the DB, the owner deletes the pool's files, answers every purge waiting, and hands over
+//! as above, so the tabs still using the cache go on with an empty one, which the next owner
+//! resyncs. With nothing of its own tab's left to follow with, it is done instead.
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -57,17 +65,17 @@ use super::{
 	lifecycle::PageState,
 	lock::{Locks, Wanted},
 	sleep_until_some,
-	wire::{AddErrorWire, Frame, Msg, ProgressWire, StatusWire, decode, post},
+	wire::{AddErrorWire, ErrorWire, Frame, Msg, ProgressWire, StatusWire, decode, post},
 };
 use crate::{
-	Error,
+	Error, ErrorKind,
 	cache::{
 		CacheControlMessage, CacheError, RootKey,
 		handle::CacheMessage,
 		search::{ReadReply, ReadTask},
 		state::{
-			RemoveRegistrationAck, RootListener, RunExit, WorkerChannels, Yielded, YieldedChannels,
-			YieldedRegistration,
+			PurgeAck, RemoveRegistrationAck, RootListener, RunExit, WorkerChannels, Yielded,
+			YieldedChannels, YieldedRegistration,
 		},
 	},
 };
@@ -91,6 +99,24 @@ pub(super) struct OwnerIo<'a, B: Bus, L: Locks> {
 	pub(super) inbox: B::Port,
 	/// The page's lifecycle, which decides when the owner hands over.
 	pub(super) page: watch::Receiver<PageState>,
+	/// The busy lock taken while the owner opened the cache (see [`opening_lock`]), let go once it
+	/// has announced itself.
+	pub(super) opening: Option<L::Guard>,
+}
+
+/// The busy lock (`Scope::busy_lock`) for a worker granted the owner lock to hold while it opens
+/// the cache, before it can announce itself: a follower that heard no owner for its whole limit
+/// then waits for it, as for an owner that resyncs unannounced, until the busy ceiling passes with
+/// no progress. `None` if another context holds it, which tells the followers as much, or if the
+/// locks fail, which costs the followers only that wait.
+pub(super) async fn opening_lock<L: Locks>(locks: &L, scope: &Scope) -> Option<L::Guard> {
+	match locks.try_acquire(&scope.busy_lock()).await {
+		Ok(guard) => guard,
+		Err(e) => {
+			tracing::warn!("cannot tell the other tabs the cache is opening: {e}");
+			None
+		}
+	}
 }
 
 /// How an owner ended.
@@ -144,7 +170,15 @@ impl OwnerSplice {
 			regs,
 			reads,
 			evicts,
+			purges,
 		} = carry;
+		// The caller deletes the cache for these before it opens the DB (see `role`).
+		for ack in purges {
+			let _ = ack.send(Err(Error::custom(
+				ErrorKind::Internal,
+				"a purge reached the cache owner after it opened the database",
+			)));
+		}
 		for reg in regs {
 			let _ = self.control.send(CacheControlMessage::AddSyncRoot {
 				key: reg.key,
@@ -210,6 +244,12 @@ struct Peer<P> {
 	seq: u64,
 }
 
+/// Who waits on a purge.
+enum PurgeWaiter {
+	Local(PurgeAck),
+	Remote { peer: PeerId, req: u64 },
+}
+
 /// A registration's ping listener's next note: a ping, or its end.
 type Pings = SelectAll<LocalBoxStream<'static, (u64, bool)>>;
 
@@ -253,6 +293,8 @@ struct Served<P> {
 	control: Option<UnboundedSender<CacheControlMessage>>,
 	reads: Option<UnboundedSender<ReadTask>>,
 	stop: Option<watch::Sender<bool>>,
+	/// The purges asked for, answered once the state has stopped and the cache is deleted.
+	purges: Vec<PurgeWaiter>,
 }
 
 impl<P: Port> Served<P> {
@@ -437,12 +479,15 @@ impl<P: Port> Served<P> {
 						.boxed_local(),
 				);
 			}
+			// Taken even while the state shuts down: it is deleted once the state is gone.
+			Msg::Purge { req } => self.purges.push(PurgeWaiter::Remote { peer, req }),
 			Msg::Bye => self.drop_peer(peer),
 			// Not addressed to an owner's inbox.
 			Msg::WhoOwns
 			| Msg::AddAck { .. }
 			| Msg::EvictAck { .. }
 			| Msg::ReadReply { .. }
+			| Msg::PurgeAck { .. }
 			| Msg::Ping { .. }
 			| Msg::RegistrationEnded { .. }
 			| Msg::OwnerReady { .. }
@@ -607,6 +652,26 @@ impl<P: Port> Served<P> {
 		self.send(peer, Msg::RegistrationEnded { reg });
 	}
 
+	/// Answer every purge waiting with `result`, a follower's on the hello channel (see
+	/// [`Msg::PurgeAck`]).
+	fn answer_purges(&mut self, hello: &P, result: &Result<(), ErrorWire>) {
+		for waiter in mem::take(&mut self.purges) {
+			match waiter {
+				PurgeWaiter::Local(ack) => {
+					let _ = ack.send(result.clone().map_err(ErrorWire::into_error));
+				}
+				PurgeWaiter::Remote { peer, req } => self.announce(
+					hello,
+					Msg::PurgeAck {
+						peer: peer.0,
+						req,
+						result: result.clone(),
+					},
+				),
+			}
+		}
+	}
+
 	fn flush_due(&mut self, now: Instant) {
 		let due: Vec<u64> = self
 			.due
@@ -719,7 +784,8 @@ impl Handover {
 				..
 			}
 			| CacheControlMessage::Shutdown
-			| CacheControlMessage::Yield => {}
+			| CacheControlMessage::Yield
+			| CacheControlMessage::Purge { .. } => {}
 		}
 	}
 
@@ -808,13 +874,14 @@ fn ping_stream(
 /// Serve this tab and the followers until the cache state behind `splice` ends (`cache_run`,
 /// which runs it), then announce the owner is leaving. `on_local_done` runs once this tab's
 /// handles are all gone while followers still hold registrations, when the state outlives them.
-/// The owner hands over as its page says (see the module docs), and returns what its tab then
-/// follows with.
+/// The owner hands over as its page says, or after a purge, which `purge` carries out once the
+/// state has closed the DB (see the module docs), and returns what its tab then follows with.
 pub(super) async fn run_owner<B: Bus, L: Locks>(
 	io: OwnerIo<'_, B, L>,
 	splice: OwnerSplice,
 	cache_run: impl Future<Output = RunExit>,
 	on_local_done: impl FnOnce(),
+	purge: impl FnOnce() -> Result<(), Error>,
 ) -> OwnerExit {
 	let OwnerIo {
 		scope,
@@ -826,6 +893,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 		mut hello,
 		mut inbox,
 		mut page,
+		opening,
 	} = io;
 	let OwnerSplice {
 		mut local_control,
@@ -852,6 +920,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 		control: Some(control),
 		reads: Some(reads),
 		stop: Some(stop),
+		purges: Vec::new(),
 	};
 	let mut on_local_done = Some(on_local_done);
 	let mut pings = Pings::new();
@@ -890,6 +959,9 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 	let mut cache_run = pin!(cache_run);
 
 	served.ready(&hello);
+	// Announced: the followers wait on the owner from here on, and the state's resync takes the
+	// busy lock itself.
+	drop(opening);
 	let exit = loop {
 		let next_due = served.due.values().min().copied();
 		let yield_due = (!yielding && taker.is_none() && served.control.is_some())
@@ -899,6 +971,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 			biased;
 			exit = &mut cache_run => break exit,
 			message = local_control.recv(), if local_open && !yielding => match message {
+				Some(CacheControlMessage::Purge { ack }) => served.purges.push(PurgeWaiter::Local(ack)),
 				Some(message) => {
 					handover.local(&message);
 					if let Some(control) = &served.control {
@@ -1056,6 +1129,11 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 				}
 			},
 		}
+		// The state closes the DB as it yields; one shutting down already closes it all the same.
+		if !served.purges.is_empty() && !yielding {
+			yielding = true;
+			served.start_yield();
+		}
 		if !local_open && !yielding && served.control.is_some() {
 			if served.remotes.is_empty() {
 				// Nobody needs the state any more: let it shut down.
@@ -1067,6 +1145,15 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 			}
 		}
 	};
+	// The state is gone, and the DB closed with it: delete it before a follower can promote.
+	let purged = !served.purges.is_empty();
+	if purged {
+		let result = purge().map_err(|e| {
+			tracing::error!("{e}");
+			ErrorWire::from(&e)
+		});
+		served.answer_purges(&hello, &result);
+	}
 	served.announce(&hello, Msg::OwnerLeaving);
 	// Before the yielded reads are sorted: a follower's read is one whose asker went with these.
 	drop(relays);
@@ -1075,7 +1162,19 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 		// This tab's handles went while the owner served its followers: nobody is left to follow.
 		RunExit::Yielded(_) if !local_open => OwnerExit::Done,
 		RunExit::Yielded(yielded) => {
-			hand_back(yielded, local_control, local_reads, local_stop, status_out)
+			match hand_back(yielded, local_control, local_reads, local_stop, status_out) {
+				// A tab that purged and uses the cache no more would follow only to open a new DB
+				// as the next owner, for nobody.
+				OwnerExit::Yielded { channels, carry }
+					if purged
+						&& carry.is_empty()
+						&& channels.control.is_empty()
+						&& channels.read_tasks.is_empty() =>
+				{
+					OwnerExit::Done
+				}
+				exit => exit,
+			}
 		}
 	}
 }

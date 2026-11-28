@@ -636,6 +636,9 @@ pub(crate) type AddSyncRootAck = tokio::sync::oneshot::Sender<Result<(), Box<Cac
 /// Ack for [`CacheControlMessage::RemoveRegistration`]: `Ok(true)` iff the root's cached
 /// subtree was evicted (the registration was the last one for its uuid and `evict` was requested).
 pub(crate) type RemoveRegistrationAck = tokio::sync::oneshot::Sender<Result<bool, Box<CacheError>>>;
+/// Ack for [`CacheControlMessage::Purge`]: `Ok(())` once the persisted cache is deleted.
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) type PurgeAck = tokio::sync::oneshot::Sender<Result<(), crate::Error>>;
 
 /// Control-plane messages delivered to the worker over the control channel — sync-root
 /// reconfiguration that must be serialized against the drain. Distinct from the data-plane
@@ -667,6 +670,13 @@ pub(crate) enum CacheControlMessage {
 	/// sender stops the state first, which ends a resync listing and lets its drive lock go.
 	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
 	Yield,
+	/// Delete the persisted cache, on the web (see `cache::tabs`). The owner tab's worker answers
+	/// it, around the state: it stops the state, which closes the DB, then deletes what the pool
+	/// holds. A state that gets one refuses it.
+	#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+	Purge {
+		ack: PurgeAck,
+	},
 }
 
 /// How [`CacheState::run`] ended.
@@ -2307,6 +2317,14 @@ impl CacheState {
 				// The next owner validates and converges a root this burst added, as it is new there.
 				#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
 				CacheControlMessage::Yield => return BurstEnd::Yield,
+				// Answered by the owner around the state, which holds the DB open.
+				#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+				CacheControlMessage::Purge { ack } => {
+					let _ = ack.send(Err(crate::Error::custom(
+						ErrorKind::Internal,
+						"the cache state cannot purge the database it holds open",
+					)));
+				}
 				CacheControlMessage::AddSyncRoot {
 					key,
 					registration_id,

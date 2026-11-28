@@ -11,9 +11,13 @@
 //! whose page is hidden, or frozen in the back/forward cache, hands the cache over the same way
 //! and follows from then on (`owner`, as `lifecycle` reports the page).
 //!
-//! Only data crosses between tabs: registrations, search reads and their replies, pings and
-//! status mirrors. No cache event payload does. Each tab keeps its own search engines; an owner
-//! change only re-registers their roots and re-sends their pending reads.
+//! A purge writes a durable mark beside the pool first, which the next worker to install the pool
+//! carries out before it opens the DB, and every worker that installs a pool deletes the pools of
+//! other accounts no tab uses (`storage`).
+//!
+//! Only data crosses between tabs: registrations, search reads and their replies, purges (a
+//! logout's), pings and status mirrors. No cache event payload does. Each tab keeps its own
+//! search engines; an owner change only re-registers their roots and re-sends their pending reads.
 //!
 //! The cores (`owner`, `follower`) are generic over the transport and the locks, so the native
 //! unit tests run them over in-memory fakes. Only `role` and the browser halves of `bus` and
@@ -26,6 +30,7 @@ mod lock;
 mod owner;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod role;
+mod storage;
 mod wire;
 
 #[cfg(test)]
@@ -44,6 +49,8 @@ pub(in crate::cache) use lifecycle::{
 };
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(in crate::cache) use role::{TabWorker, run_tab_worker};
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(in crate::cache) use storage::{Root, mark_purge, pool_dir};
 pub(in crate::cache) use wire::StatusWire;
 
 // The cores run in the cache worker: tokio's clock natively (paused in the tests), wasmtimer's in
@@ -111,6 +118,12 @@ impl Scope {
 		&self.lock
 	}
 
+	/// What the name of every other lock of the scope starts with: the followers' peer locks, the
+	/// busy lock and the visible locks.
+	fn member_prefix(&self) -> String {
+		format!("{}:", self.lock)
+	}
+
 	/// Every tab's channel: owner announcements and status, and the followers' questions.
 	fn hello_channel(&self) -> String {
 		format!("{}:hello", self.lock)
@@ -132,10 +145,10 @@ impl Scope {
 		format!("{}:peer:{}", self.lock, peer.0)
 	}
 
-	/// The lock an owner holds while it resyncs. Each chunk of its apply blocks its worker, for
-	/// tens of seconds on a large drive, so a follower that asked who owns and heard nothing checks
-	/// it before calling the owner gone or unresponsive, until [`BUSY_CEILING`] passes with no
-	/// progress (see `follower`).
+	/// The lock an owner holds while it resyncs, and while it opens the cache before it announces
+	/// itself. Each chunk of its apply blocks its worker, for tens of seconds on a large drive, so a
+	/// follower that asked who owns and heard nothing checks it before calling the owner gone or
+	/// unresponsive, until [`BUSY_CEILING`] passes with no progress (see `follower`).
 	fn busy_lock(&self) -> String {
 		format!("{}:busy", self.lock)
 	}
