@@ -7034,8 +7034,16 @@ impl SyncEngine {
 		// the caller, and a watch loop backs off and runs the next one instead of dying with the
 		// pass and leaving the pair silently unsynced. Everything the pass held is released by the
 		// unwind; the next pass is forced whole below, like any failed one.
-		let result =
-			pass_panics_as_errors(pair, "the pass", self.run_pass(pair, observer, when_idle)).await;
+		//
+		// Boxed: held inline, the pass's state is copied into the poll frame of every future above
+		// it, the panic guard, the watch loop and the binding call, which in a debug build left a
+		// 2 MiB worker little room under an upload.
+		let result = pass_panics_as_errors(
+			pair,
+			"the pass",
+			Box::pin(self.run_pass(pair, observer, when_idle)),
+		)
+		.await;
 		// What this pass's outcome means for the NEXT one's scope, wherever it ended. A pass that
 		// failed outright took both changelists and applied nothing, so what it took is reflected
 		// nowhere and the next pass cannot rely on them.
@@ -8010,7 +8018,9 @@ impl SyncEngine {
 			streaked: &streaked,
 			free_space: self.free_space_check(pair).await,
 		};
-		let local_full = apply::apply(ctx, plan, &mut report, observer).await;
+		// Boxed: the apply's state is the largest of the pass, and held inline it is copied into
+		// the poll frame of every future above it (see `sync_pass`).
+		let local_full = Box::pin(apply::apply(ctx, plan, &mut report, observer)).await;
 		self.note_local_full(pair, local_full).await;
 		// The pass let go of its hold of the drive lock; what it looked up during it goes too.
 		self.client.forget_ended_hold_targets();
