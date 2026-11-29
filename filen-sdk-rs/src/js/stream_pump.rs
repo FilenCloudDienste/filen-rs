@@ -44,8 +44,7 @@ pub(crate) type PumpedChunks = DropOnCommander<mpsc::Receiver<Result<Vec<u8>, Er
 /// the commander puts what it reads into the channel.
 ///
 /// Reads at most 64 KiB at a time, and no more than `size_hint` when the caller knows how much
-/// there is, and reads the next only once the last is in the channel. `progress` gets the bytes
-/// handed over so far after each read.
+/// there is, and reads the next only once the last is in the channel.
 ///
 /// A consumer that stops reading drops the receiver; the pump notices when its next read is done,
 /// and ends, cancelling the stream.
@@ -64,7 +63,6 @@ pub(crate) type PumpedChunks = DropOnCommander<mpsc::Receiver<Result<Vec<u8>, Er
 pub(crate) fn spawn_stream_pump(
 	stream: web_sys::ReadableStream,
 	size_hint: Option<u64>,
-	progress: Option<impl Fn(u64) + 'static>,
 ) -> Result<PumpedChunks, Error> {
 	let reader = stream_reader(stream)?;
 	// Making the channel locks nothing; from here on only the commander touches it, but for an
@@ -72,12 +70,7 @@ pub(crate) fn spawn_stream_pump(
 	let (sender, receiver) = mpsc::channel(10);
 	let sender = UnfedSender(Some(sender));
 	let request = port_from_worker(move |port| match port {
-		Some(port) => spawn_local(pump_stream(
-			reader,
-			size_hint,
-			progress,
-			ToCommander::new(port),
-		)),
+		Some(port) => spawn_local(pump_stream(reader, size_hint, ToCommander::new(port))),
 		// The commander was given up on before it opened the channel: nothing takes the reads any
 		// more, and the stream is cancelled as for a consumer that is gone.
 		None => drop(reader),
@@ -224,7 +217,6 @@ pub(crate) trait PumpSink: Sized {
 pub(crate) async fn pump_stream(
 	mut reader: impl AsyncRead + Unpin,
 	size_hint: Option<u64>,
-	progress: Option<impl Fn(u64)>,
 	mut sink: impl PumpSink,
 ) {
 	// A zero hint (an empty file) must not size the buffer: a read into an empty buffer returns 0,
@@ -234,7 +226,6 @@ pub(crate) async fn pump_stream(
 		.and_then(|size| usize::try_from(size).ok())
 		.map_or(MAX_READ_LEN, |size| size.min(MAX_READ_LEN));
 	let mut buffer = vec![0u8; read_len];
-	let mut written = 0u64;
 	loop {
 		match reader.read(&mut buffer).await {
 			// EOF
@@ -246,10 +237,6 @@ pub(crate) async fn pump_stream(
 				// the consumer has ended, with a result of its own
 				if !sink.hand_over(&buffer[..n]).await {
 					return;
-				}
-				if let Some(progress) = &progress {
-					written += n as u64;
-					progress(written);
 				}
 			}
 			Err(e) => {
@@ -451,7 +438,7 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
-	use std::{cell::RefCell, io};
+	use std::io;
 
 	use futures::{TryStreamExt, io::Cursor, stream};
 	use tokio::sync::mpsc;
@@ -463,10 +450,9 @@ mod tests {
 	async fn pump(
 		reader: impl AsyncRead + Unpin,
 		size_hint: Option<u64>,
-		progress: Option<impl Fn(u64)>,
 	) -> Vec<Result<Vec<u8>, Error>> {
 		let (sender, mut receiver) = mpsc::channel(16);
-		pump_stream(reader, size_hint, progress, sender).await;
+		pump_stream(reader, size_hint, sender).await;
 		let mut items = Vec::new();
 		while let Some(item) = receiver.recv().await {
 			items.push(item);
@@ -480,34 +466,22 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_pump_reads_at_most_the_size_hint_at_a_time() {
-		let progress = RefCell::new(Vec::new());
-		let items = pump(
-			Cursor::new(b"abcdefghij".to_vec()),
-			Some(4),
-			Some(|written| progress.borrow_mut().push(written)),
-		)
-		.await;
+		let items = pump(Cursor::new(b"abcdefghij".to_vec()), Some(4)).await;
 		assert_eq!(
 			chunks(items),
 			[b"abcd".to_vec(), b"efgh".to_vec(), b"ij".to_vec()]
 		);
-		assert_eq!(progress.into_inner(), [4, 8, 10]);
 	}
 
 	#[tokio::test]
 	async fn a_pump_with_a_zero_size_hint_still_reads_the_stream() {
-		let items = pump(Cursor::new(b"abc".to_vec()), Some(0), None::<fn(u64)>).await;
+		let items = pump(Cursor::new(b"abc".to_vec()), Some(0)).await;
 		assert_eq!(chunks(items), [b"abc".to_vec()]);
 	}
 
 	#[tokio::test]
 	async fn a_pump_without_a_size_hint_reads_up_to_64_kib_at_a_time() {
-		let items = pump(
-			Cursor::new(vec![7u8; MAX_READ_LEN + 1]),
-			None,
-			None::<fn(u64)>,
-		)
-		.await;
+		let items = pump(Cursor::new(vec![7u8; MAX_READ_LEN + 1]), None).await;
 		let lens = chunks(items).iter().map(Vec::len).collect::<Vec<_>>();
 		assert_eq!(lens, [MAX_READ_LEN, 1]);
 	}
@@ -520,7 +494,7 @@ mod tests {
 			Ok(b"never read".to_vec()),
 		])
 		.into_async_read();
-		let mut items = pump(reader, None, None::<fn(u64)>).await;
+		let mut items = pump(reader, None).await;
 
 		let error = items.pop().unwrap().unwrap_err();
 		assert_eq!(error.kind(), ErrorKind::IO);
@@ -535,18 +509,10 @@ mod tests {
 	async fn a_pump_stops_once_its_consumer_is_gone() {
 		let (sender, receiver) = mpsc::channel(16);
 		drop(receiver);
-		let progress = RefCell::new(Vec::new());
 		let mut reader = Cursor::new(b"abcdefgh".to_vec());
 
-		pump_stream(
-			&mut reader,
-			Some(4),
-			Some(|written| progress.borrow_mut().push(written)),
-			sender,
-		)
-		.await;
+		pump_stream(&mut reader, Some(4), sender).await;
 
 		assert_eq!(reader.position(), 4);
-		assert!(progress.into_inner().is_empty());
 	}
 }

@@ -1760,7 +1760,7 @@ mod js_impls {
 	/// pump ends with it.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	fn stream_chunks(reader: web_sys::ReadableStream) -> Result<PumpedChunks, Error> {
-		spawn_stream_pump(reader, None, None::<fn(u64)>)
+		spawn_stream_pump(reader, None)
 	}
 
 	/// Collects the whole stream into one buffer, or fails with
@@ -2428,7 +2428,7 @@ mod js_impls {
 			let (sender, mut chunks) = tokio::sync::mpsc::channel(10);
 
 			let ((), buffered) = tokio::join!(
-				pump_stream(reader, None, None::<fn(u64)>, sender),
+				pump_stream(reader, None, sender),
 				buffer_source_stream(&mut chunks, None, 1024),
 			);
 

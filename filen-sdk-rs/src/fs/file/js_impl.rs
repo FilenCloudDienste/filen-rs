@@ -1,7 +1,15 @@
 use std::sync::Arc;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use crate::{ErrorKind, fs::file::traits::HasFileInfo, js::stream_pump::spawn_stream_pump};
+use std::rc::Rc;
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::{
+	ErrorKind,
+	fs::file::traits::HasFileInfo,
+	js::{spawn_local_dispatch, stream_pump::spawn_stream_pump},
+	util::MaybeSendCallback,
+};
 
 use crate::{
 	Error,
@@ -58,6 +66,17 @@ impl AsyncRead for StreamReader {
 	}
 }
 
+/// Turns the byte deltas an upload reports (the bytes uploaded since its last report) into the
+/// running total handed to `report`, which is what a JS `progress` callback gets.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+fn running_total(report: impl Fn(u64)) -> impl FnMut(u64) {
+	let mut total = 0u64;
+	move |delta| {
+		total = total.saturating_add(delta);
+		report(total);
+	}
+}
+
 #[filen_macros::js_exports]
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_class = "Client")]
@@ -86,13 +105,20 @@ impl JsClient {
 		&self,
 		params: crate::js::UploadFileStreamParams,
 	) -> Result<File, JsValue> {
-		let progress_callback = params.progress.map(|progress| {
-			move |bytes: u64| {
-				let _ = progress.call1(&JsValue::UNDEFINED, &bytes.into());
-			}
-		});
+		let data_receiver = spawn_stream_pump(params.reader, params.known_size)?;
 
-		let data_receiver = spawn_stream_pump(params.reader, params.known_size, progress_callback)?;
+		// `progress` gets the bytes uploaded so far, as the writer counts them once each chunk is
+		// uploaded, not once it is read from the stream: the reads run ahead of the uploads by as
+		// much as the file IO budget. The writer reports on the commander, where the JS function
+		// cannot go, so the reports cross to this thread.
+		let (progress_sender, progress_delivered) = params
+			.progress
+			.map(|progress| {
+				spawn_local_dispatch(running_total(move |uploaded: u64| {
+					let _ = progress.call1(&JsValue::UNDEFINED, &uploaded.into());
+				}))
+			})
+			.unzip();
 
 		let this = self.inner();
 
@@ -106,11 +132,25 @@ impl JsClient {
 				};
 				async move {
 					let builder = params.file_builder_params.into_file_builder(&this)?;
-					this.upload_file_from_reader(builder, &mut reader, None, params.known_size)
+					let progress =
+						progress_sender.map(|sender| -> MaybeSendCallback<'static, u64> {
+							Rc::new(move |uploaded| {
+								// the dispatch ends only once every sender is gone
+								let _ = sender.send(uploaded);
+							})
+						});
+					this.upload_file_from_reader(builder, &mut reader, progress, params.known_size)
 						.await
 				}
 			})?
 			.await?;
+
+		// The upload has ended and dropped its sender, so this returns once every report is
+		// delivered: the last one, the file's size, before the call resolves. A failed or aborted
+		// call does not wait for its reports.
+		if let Some(delivered) = progress_delivered {
+			let _ = delivered.await;
+		}
 
 		Ok(file.into())
 	}
@@ -436,11 +476,16 @@ impl UnauthJsClient {
 
 #[cfg(all(test, feature = "uniffi"))]
 mod tests {
+	use std::cell::RefCell;
+
 	use filen_types::fs::Uuid;
 	use futures::{AsyncReadExt, TryStreamExt, stream};
 
 	use super::*;
-	use crate::{ErrorKind, auth::test_support::offline_client, js::stream_pump::pump_stream};
+	use crate::{
+		ErrorKind, auth::test_support::offline_client, consts::CHUNK_SIZE_U64,
+		js::stream_pump::pump_stream,
+	};
 
 	/// A reader over `items`, its channel closed after the last one as the pump closes it at the
 	/// end of the stream.
@@ -459,6 +504,29 @@ mod tests {
 
 	fn read_error() -> Error {
 		Error::custom(ErrorKind::IO, "error reading from stream: broken")
+	}
+
+	#[test]
+	fn upload_progress_reaches_js_as_a_running_total_ending_at_the_bytes_uploaded() {
+		let reported = RefCell::new(Vec::new());
+		let mut report = running_total(|total| reported.borrow_mut().push(total));
+		// as the writer reports: the bytes uploaded since its last report, once a chunk or a few
+		// are up, and what the throttle held back at the end
+		for delta in [2 * CHUNK_SIZE_U64, CHUNK_SIZE_U64, 5] {
+			report(delta);
+		}
+		drop(report);
+		assert_eq!(reported.into_inner(), [2_097_152, 3_145_728, 3_145_733]);
+	}
+
+	#[test]
+	fn upload_progress_saturates_rather_than_wrapping_past_u64_max() {
+		let reported = RefCell::new(Vec::new());
+		let mut report = running_total(|total| reported.borrow_mut().push(total));
+		report(u64::MAX - 1);
+		report(5);
+		drop(report);
+		assert_eq!(reported.into_inner(), [u64::MAX - 1, u64::MAX]);
 	}
 
 	#[tokio::test]
@@ -528,7 +596,7 @@ mod tests {
 		};
 
 		let ((), uploaded) = tokio::join!(
-			pump_stream(source, None, None::<fn(u64)>, sender),
+			pump_stream(source, None, sender),
 			client.upload_file_from_reader(builder, &mut reader, None, None),
 		);
 
