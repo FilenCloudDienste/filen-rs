@@ -511,6 +511,22 @@ describe("transfers against the server", { skip: email && password ? false : "TE
 		assert.equal(events.length, seen, "no event after Unsubscribed")
 	})
 
+	test("getLastEventIds returns six bigint counters and drive does not go back after an upload", async () => {
+		const keys = ["general", "chat", "contact", "note", "drive", "lock"]
+		const first = await client.getLastEventIds()
+		assert.deepEqual(Object.keys(first).sort(), [...keys].sort())
+		for (const key of keys) {
+			assert.equal(typeof first[key], "bigint", key)
+			assert.ok(first[key] >= 0n, key)
+		}
+		await client.uploadFileFromBytes(randomBytes(16), {
+			fileBuilderParams: { parent: asNormalDir(remote), name: "last-event-ids.bin" },
+			managedFuture: noSignals
+		})
+		const second = await client.getLastEventIds()
+		assert.ok(second.drive >= first.drive, `drive went from ${first.drive} back to ${second.drive}`)
+	})
+
 	test("chats, contacts and blocked contacts list, and the signed-in user's id is known", async () => {
 		const { userId } = await client.toStringified()
 		assert.ok(userId > 0n)

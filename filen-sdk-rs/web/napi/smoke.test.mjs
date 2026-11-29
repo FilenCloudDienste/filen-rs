@@ -1382,6 +1382,18 @@ describe("socket, offline", () => {
 		assert.equal(client.isSocketConnected(), false)
 		assert.deepEqual(events, [])
 	})
+
+	test("getLastEventIds is a JsClient method", () => {
+		assert.equal(typeof JsClient.prototype.getLastEventIds, "function")
+	})
+
+	test("getLastEventIds with an aborted signal rejects with an AbortError", async () => {
+		await assert.rejects(synthClient(randomUUID()).getLastEventIds({ signal: AbortSignal.abort() }), e => {
+			assert.equal(e.name, "AbortError")
+			assert.equal(FilenSdkError.hasInner(e), false)
+			return true
+		})
+	})
 })
 
 describe("rclone, offline", () => {

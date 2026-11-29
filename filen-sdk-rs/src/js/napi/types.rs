@@ -1,14 +1,16 @@
-//! napi mirrors of the filen-types items that the file and directory types hold: filen-types
-//! derives their uniffi types itself and has no napi build, so they are written here, in the
-//! shape ubrn prints them.
+//! napi mirrors of the filen-types items that the file and directory types hold, and of the
+//! API responses the client returns as they are: filen-types derives their uniffi types itself
+//! and has no napi build, so they are written here, in the shape ubrn prints them.
 
 use std::borrow::Cow;
 
 use filen_types::{
+	api::v3::message_ids::Response,
 	auth::FileEncryptionVersion,
 	crypto::{EncryptedStringStatic, MaybeEncrypted, MaybeEncryptedStatic},
 	fs::{ParentUuid, Uuid},
 };
+use napi::bindgen_prelude::BigInt;
 use napi_derive::napi;
 
 use super::{FromWire, IntoWire, Wire};
@@ -160,6 +162,42 @@ impl IntoWire for MaybeEncryptedStatic {
 			MaybeEncrypted::Encrypted(encrypted) => MaybeEncryptedUniffiNapi::Encrypted {
 				inner: (encrypted.into_wire(),),
 			},
+		}
+	}
+}
+
+/// The last event id of each socket event category, which ubrn prints with `lock` required.
+#[napi(object, js_name = "Response", object_from_js = false)]
+pub struct ResponseNapi {
+	#[napi(js_name = "general", ts_type = "bigint")]
+	pub general: BigInt,
+	#[napi(js_name = "chat", ts_type = "bigint")]
+	pub chat: BigInt,
+	#[napi(js_name = "contact", ts_type = "bigint")]
+	pub contact: BigInt,
+	#[napi(js_name = "note", ts_type = "bigint")]
+	pub note: BigInt,
+	#[napi(js_name = "drive", ts_type = "bigint")]
+	pub drive: BigInt,
+	#[napi(js_name = "lock", ts_type = "bigint")]
+	pub lock: BigInt,
+}
+
+#[deny(unsafe_code)]
+impl Wire for Response {
+	type Wire = ResponseNapi;
+}
+
+#[deny(unsafe_code)]
+impl IntoWire for Response {
+	fn into_wire(self) -> ResponseNapi {
+		ResponseNapi {
+			general: self.general.into_wire(),
+			chat: self.chat.into_wire(),
+			contact: self.contact.into_wire(),
+			note: self.note.into_wire(),
+			drive: self.drive.into_wire(),
+			lock: self.lock.into_wire(),
 		}
 	}
 }
@@ -357,6 +395,31 @@ mod tests {
 		assert_eq!(
 			Blake3Hash::from_wire(Uint8Array::new(vec![0; 31])).map_err(|e| e.kind()),
 			Err(ErrorKind::Conversion)
+		);
+	}
+
+	#[test]
+	fn the_last_event_ids_cross_as_ubrns_bigint_record() {
+		let wire = Response {
+			general: 1,
+			chat: 2,
+			contact: 3,
+			note: 4,
+			drive: u64::MAX,
+			lock: 0,
+		}
+		.into_wire();
+		let read = |b| u64::from_wire(b).unwrap();
+		assert_eq!(
+			(
+				read(wire.general),
+				read(wire.chat),
+				read(wire.contact),
+				read(wire.note),
+				read(wire.drive),
+				read(wire.lock)
+			),
+			(1, 2, 3, 4, u64::MAX, 0)
 		);
 	}
 }
