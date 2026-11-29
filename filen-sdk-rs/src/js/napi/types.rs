@@ -219,17 +219,24 @@ mod tests {
 		auth::MetaKey,
 		connect::{
 			PasswordState,
-			fs::{ShareInfo, SharedDirectory, SharingRole},
+			fs::{
+				ShareInfo, SharedDirInfo, SharedDirectory, SharedRootDirectory, SharedRootFile,
+				SharingRole,
+			},
 		},
 		crypto::file::FileKey,
 		fs::{
 			dir::{RootDirectoryWithMeta, meta::DirectoryMeta},
-			file::meta::{DecryptedFileMeta, FileMeta},
+			file::{
+				RemoteRootFile,
+				meta::{DecryptedFileMeta, FileMeta},
+			},
 		},
 		io::{RemoteDirectory, RemoteFile},
 		js::{
 			AnyDirWithContext, AnyLinkedDir, AnyLinkedDirWithContext, AnyNormalDir, AnySharedDir,
 			AnySharedDirWithContext, Dir, DirPublicLink, File, LinkedRootDir, SharedDir,
+			SharedFile, SharedRootDir,
 		},
 	};
 
@@ -434,5 +441,62 @@ mod tests {
 		.into_wire();
 		assert_eq!(Vec::<Dir>::from_wire(wire.dirs).unwrap(), vec![dir]);
 		assert_eq!(Vec::<File>::from_wire(wire.files).unwrap(), vec![file]);
+	}
+
+	#[test]
+	fn shared_listings_cross_with_every_entry() {
+		let receiver = SharingRole::Receiver(ShareInfo {
+			email: "a@example.com".to_owned(),
+			id: u64::MAX,
+		});
+		let dir = SharedDir::from(SharedDirectory {
+			inner: remote_dir(),
+		});
+		let file = file(FileMeta::DecryptedRaw(Cow::Owned(vec![0, 1, 255])));
+		let wire = crate::connect::js_impls::SharedDirsAndFiles {
+			dirs: vec![dir.clone()],
+			files: vec![file.clone()],
+		}
+		.into_wire();
+		assert_eq!(Vec::<SharedDir>::from_wire(wire.dirs).unwrap(), vec![dir]);
+		assert_eq!(Vec::<File>::from_wire(wire.files).unwrap(), vec![file]);
+
+		let root_dir = SharedRootDir::from(SharedRootDirectory {
+			info: SharedDirInfo {
+				sharing_role: receiver.clone(),
+				write_access: false,
+			},
+			dir: RootDirectoryWithMeta::from_meta(
+				Uuid::from_u128(6),
+				DirColor::Default,
+				date(1_700_000_000_000),
+				DirectoryMeta::DecryptedUTF8(Cow::Borrowed("not json")),
+			),
+		});
+		let root_file = SharedFile::from(SharedRootFile {
+			file: RemoteRootFile::from_meta(
+				Uuid::from_u128(7),
+				u64::MAX,
+				1,
+				"de-1",
+				"bucket",
+				date(1_700_000_000_123),
+				FileMeta::DecryptedRaw(Cow::Owned(vec![0, 1, 255])),
+			),
+			sharing_role: receiver,
+		});
+		let wire = crate::connect::js_impls::SharedRootDirsAndFiles {
+			dirs: vec![root_dir.clone()],
+			files: vec![root_file.clone()],
+		}
+		.into_wire();
+		assert_eq!(
+			Vec::<SharedRootDir>::from_wire(wire.dirs).unwrap(),
+			vec![root_dir]
+		);
+		assert_eq!(
+			Vec::<SharedFile>::from_wire(wire.files).unwrap(),
+			vec![root_file]
+		);
 	}
 }

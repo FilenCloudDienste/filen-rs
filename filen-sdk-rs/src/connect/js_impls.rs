@@ -212,13 +212,13 @@ impl<'a> From<&'a ContactRequestOut>
 	}
 }
 
-#[js_type(export)]
+#[js_type(export, napi)]
 pub struct SharedDirsAndFiles {
 	pub dirs: Vec<SharedDir>,
 	pub files: Vec<File>,
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct SharedRootDirsAndFiles {
 	pub dirs: Vec<SharedRootDir>,
 	pub files: Vec<SharedFile>,
@@ -858,6 +858,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "listSharedDir")
 	)]
+	#[napi_export]
 	pub async fn list_shared_dir(
 		&self,
 		dir: AnySharedDir,
@@ -882,6 +883,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "listInShared")
 	)]
+	#[napi_export]
 	pub async fn list_in_shared_root(&self) -> Result<SharedRootDirsAndFiles, Error> {
 		let this = self.inner();
 		let (dirs, files) = runtime::do_on_commander(move || async move {

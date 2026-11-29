@@ -31,6 +31,7 @@ import {
 	AnyDirWithContext_Tags,
 	AnyFile_Tags,
 	AnyNormalDir_Tags,
+	AnySharedDir_Tags,
 	DriveEvent_Tags,
 	ErrorKind,
 	FileMeta_Tags,
@@ -545,6 +546,19 @@ describe("transfers against the server", { skip: email && password ? false : "TE
 		assert.equal(await client.getFileOptional(randomUUID()), undefined)
 		assert.equal(await client.getFileByStableUuidOptional(randomUUID()), undefined)
 		assert.equal(await client.getDirOptional(randomUUID()), undefined)
+	})
+
+	test("listInSharedRoot lists what is shared with the account, and listSharedDir lists its first shared directory", async t => {
+		const { dirs, files } = await client.listInSharedRoot()
+		assert.ok(Array.isArray(dirs), "listInSharedRoot dirs")
+		assert.ok(Array.isArray(files), "listInSharedRoot files")
+		if (dirs.length === 0) {
+			t.skip("nothing is shared with the test account")
+			return
+		}
+		const listing = await client.listSharedDir({ tag: AnySharedDir_Tags.Root, inner: [dirs[0]] }, dirs[0].sharingRole)
+		assert.ok(Array.isArray(listing.dirs), "listSharedDir dirs")
+		assert.ok(Array.isArray(listing.files), "listSharedDir files")
 	})
 
 	test("chats, contacts and blocked contacts list, and the signed-in user's id is known", async () => {

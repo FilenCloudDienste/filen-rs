@@ -21,6 +21,7 @@ const {
 	AnyDirWithContext_Tags,
 	AnyFile_Tags,
 	AnyNormalDir_Tags,
+	AnySharedDir_Tags,
 	Backlog,
 	CacheStatusMessage_Tags,
 	ConflictReason,
@@ -52,6 +53,7 @@ const {
 	RefuseReason,
 	ResyncProgressMessage_Tags,
 	ServeProtocol,
+	SharingRole_Tags,
 	SyncMode,
 	SyncPairActivity,
 	SyncRefusal_Tags,
@@ -741,6 +743,25 @@ function watchInWorker(dbPath, rootUuid) {
 	})
 }
 
+// A ubrn `Dir` that converts, of a directory no request is made for.
+const synthDir = () => ({
+	uuid: randomUUID(),
+	parent: { tag: ParentUuid_Tags.Uuid, inner: [randomUUID()] },
+	color: { tag: DirColor_Tags.Default },
+	timestamp: 0n,
+	favorited: false,
+	meta: { tag: DirMeta_Tags.Decoded, inner: [{ name: "target", created: undefined }] }
+})
+
+const receiver = { tag: SharingRole_Tags.Receiver, inner: [{ email: "a@example.com", id: 1n }] }
+
+// A ubrn `AnySharedDir` of each variant, of a directory no request is made for.
+const synthSharedDir = (uuid = randomUUID()) => ({ tag: AnySharedDir_Tags.Dir, inner: [{ inner: { ...synthDir(), uuid }, sharedTag: true }] })
+const synthSharedRootDir = (uuid = randomUUID()) => {
+	const { parent: _parent, favorited: _favorited, ...root } = synthDir()
+	return { tag: AnySharedDir_Tags.Root, inner: [{ inner: { ...root, uuid }, sharingRole: receiver, writeAccess: false }] }
+}
+
 describe("files and directories, offline", () => {
 	test("root() names the client's root", () => {
 		const rootUuid = randomUUID()
@@ -789,6 +810,34 @@ describe("files and directories, offline", () => {
 			assert.ok(pending instanceof Promise, name)
 			await assert.rejects(pending, e => {
 				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion, name)
+				return true
+			})
+		}
+	})
+
+	test("listSharedDir and listInSharedRoot with an aborted signal reject with an AbortError", async () => {
+		const client = synthClient(randomUUID())
+		const aborted = () => ({ signal: AbortSignal.abort() })
+		const calls = {
+			listSharedDir: () => client.listSharedDir(synthSharedDir(), receiver, aborted()),
+			listInSharedRoot: () => client.listInSharedRoot(aborted())
+		}
+		for (const [name, call] of Object.entries(calls)) {
+			await assert.rejects(call(), e => {
+				assert.equal(e.name, "AbortError", name)
+				assert.equal(FilenSdkError.hasInner(e), false, name)
+				return true
+			})
+		}
+	})
+
+	test("listSharedDir with a uuid that is not one rejects with a conversion error", async () => {
+		const client = synthClient(randomUUID())
+		for (const dir of [synthSharedDir("not-a-uuid"), synthSharedRootDir("not-a-uuid")]) {
+			const pending = client.listSharedDir(dir, receiver)
+			assert.ok(pending instanceof Promise, dir.tag)
+			await assert.rejects(pending, e => {
+				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion, dir.tag)
 				return true
 			})
 		}
@@ -1317,16 +1366,6 @@ describe("transfers, offline", () => {
 		const methods = ["onScanProgress", "onScanErrors", "onScanComplete", "onUploadUpdate", "onUploadErrors"]
 		return Object.fromEntries(methods.map(name => [name, (...args) => calls.push([name, ...args])]))
 	}
-
-	// A ubrn `Dir` that converts, of a directory no request is made for.
-	const synthDir = () => ({
-		uuid: randomUUID(),
-		parent: { tag: ParentUuid_Tags.Uuid, inner: [randomUUID()] },
-		color: { tag: DirColor_Tags.Default },
-		timestamp: 0n,
-		favorited: false,
-		meta: { tag: DirMeta_Tags.Decoded, inner: [{ name: "target", created: undefined }] }
-	})
 
 	test("uploadDirRecursively of a missing directory rejects with a FilenSdkError and reports no scan", async () => {
 		const calls = []
