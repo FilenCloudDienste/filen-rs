@@ -67,6 +67,13 @@
  * Conversion error. progress is called on the JS thread, every call before the promise settles
  * unless the upload was aborted.
  *
+ * A socket listener (addEventListener) is read once, when the call is made: its onEvent is called
+ * bound to it, on the JS thread, in the order the socket received the events, and one that throws
+ * is logged and loses only that event. The socket hands each event over without waiting on JS.
+ * The listener stays registered until its ListenerHandle's uniffiDestroy is called or the handle
+ * is garbage-collected; its last event is then Unsubscribed, after any still queued for the JS
+ * thread. A registered listener does not keep Node's event loop alive.
+ *
  * A data enum (AnyFile, ParentUuid, FileMeta and the rest) is a plain { tag, inner } object,
  * not an instance of a class as ubrn's are: build one as an object literal, its tag taken from
  * the enum's X_Tags (ParentUuid_Tags.Uuid), and tell one apart by its tag. A variant without a
@@ -87,6 +94,7 @@ export type JsSyncEngineInterface = JsSyncEngine
 export type JsSyncPlanInterface = JsSyncPlan
 export type JsSyncWatchInterface = JsSyncWatch
 export type JsRcloneDaemonInterface = JsRcloneDaemon
+export type ListenerHandleInterface = ListenerHandle
 export type PauseSignalInterface = PauseSignal
 export type ManagedAbortControllerInterface = ManagedAbortController
 export type ManagedAbortSignalInterface = ManagedAbortSignal
@@ -102,6 +110,9 @@ export type StableUuid = string
 export type LinkPasswordSalt = string
 export type LinkHashedPasswordStatic = string
 export type MaybeEncryptedStatic = MaybeEncryptedUniffi
+export type NoteOrChatKey = string
+/** An RSA public key: its DER in base64. */
+export type RsaPublicKey = string
 
 /** What a managed call can be paused and aborted through. */
 export type ManagedFuture = {
@@ -153,6 +164,11 @@ export interface SyncEngineListener {
 	onEvents(events: Array<SyncPassEvent>): void
 	/** A watch's status changed (and once when the watch starts). */
 	onWatchStatus(pairId: bigint, status: WatchStatus): void
+}
+
+/** Receives the socket's events (see addEventListener). */
+export interface SocketEventListener {
+	onEvent(event: SocketEvent): void
 }
 
 /** Receives a file download's progress. */

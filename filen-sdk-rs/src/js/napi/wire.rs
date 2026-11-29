@@ -8,7 +8,7 @@
 //! milliseconds in a `BigInt`, and a BLAKE3 hash as a `Uint8Array`. `f32` has no wire type: napi
 //! reads none.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, str::FromStr};
 
 use chrono::{DateTime, Utc};
 use filen_types::{
@@ -18,13 +18,15 @@ use filen_types::{
 		LinkHashedPasswordStatic,
 	},
 	fs::{StableUuid, UuidStr},
+	serde::rsa::RsaDerPublicKey,
 };
 use napi::bindgen_prelude::{BigInt, Either, Undefined};
+use rsa::PublicKey;
 use serde::{Deserialize, de::IntoDeserializer};
 use uuid::Uuid;
 
 use super::bytes::{self, Bytes};
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, crypto::notes_and_chats::NoteOrChatKey};
 
 /// A type that crosses the napi boundary as `Self::Wire`.
 pub(crate) trait Wire {
@@ -274,6 +276,42 @@ impl IntoWire for LinkPasswordSalt {
 	}
 }
 
+/// A chat's or a note's key as uniffi lowers it: its text.
+impl Wire for NoteOrChatKey {
+	type Wire = String;
+}
+
+impl FromWire for NoteOrChatKey {
+	fn from_wire(wire: String) -> Result<Self, Error> {
+		Self::from_cow_str(Cow::Owned(wire)).map_err(conversion)
+	}
+}
+
+impl IntoWire for NoteOrChatKey {
+	fn into_wire(self) -> String {
+		self.to_string()
+	}
+}
+
+/// An RSA public key as uniffi lowers it (`RsaPublicKey`): its DER in base64.
+impl Wire for PublicKey {
+	type Wire = String;
+}
+
+impl FromWire for PublicKey {
+	fn from_wire(wire: String) -> Result<Self, Error> {
+		RsaDerPublicKey::from_str(&wire)
+			.map(|key| key.0.into_owned())
+			.map_err(conversion)
+	}
+}
+
+impl IntoWire for PublicKey {
+	fn into_wire(self) -> String {
+		RsaDerPublicKey(Cow::Owned(self)).to_string()
+	}
+}
+
 impl<T: Wire> Wire for Option<T> {
 	type Wire = Option<T::Wire>;
 }
@@ -393,6 +431,24 @@ mod tests {
 		);
 		let uuid = Uuid::from_u128(7);
 		assert_eq!(Uuid::from_wire(uuid.into_wire()).ok(), Some(uuid));
+	}
+
+	#[test]
+	fn keys_that_are_not_keys_are_conversion_errors() {
+		assert_eq!(
+			NoteOrChatKey::from_wire("short".to_owned()).map_err(|e| e.kind()),
+			Err(ErrorKind::Conversion)
+		);
+		assert_eq!(
+			PublicKey::from_wire("not base64 DER".to_owned()).map_err(|e| e.kind()),
+			Err(ErrorKind::Conversion)
+		);
+		let key = NoteOrChatKey::from_wire("a".repeat(64)).unwrap();
+		assert_eq!(key.clone().into_wire(), "a".repeat(64));
+		assert_eq!(
+			NoteOrChatKey::from_wire(key.clone().into_wire()).ok(),
+			Some(key)
+		);
 	}
 
 	#[test]

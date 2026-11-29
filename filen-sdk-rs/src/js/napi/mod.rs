@@ -9,11 +9,13 @@
 //! no raw `i64`, `u64` or `f32` (only their wire types).
 
 mod error;
+mod events;
 mod managed;
 mod types;
 // Plain Rust, so back under the workspace's `unsafe_code` deny, which `js` lifts for this module
-// because of the glue napi-derive generates for the `#[napi]` items here, in `error`, `managed`
-// and `types`. The hand-written impls and helpers beside those items carry the deny one by one.
+// because of the glue napi-derive generates for the `#[napi]` items here, in `error`, `events`,
+// `managed` and `types`. The hand-written impls and helpers beside those items carry the deny one
+// by one.
 #[deny(unsafe_code)]
 pub(crate) mod bytes;
 #[deny(unsafe_code)]

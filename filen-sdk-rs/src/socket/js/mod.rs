@@ -1,6 +1,9 @@
+#[cfg(any(feature = "uniffi", feature = "wasm-full"))]
 use crate::{Error, auth::JsClient, runtime::do_on_commander};
 
 mod events;
+#[cfg(feature = "napi")]
+mod napi_impl;
 
 #[cfg_attr(feature = "uniffi", ::uniffi::export)]
 #[cfg_attr(

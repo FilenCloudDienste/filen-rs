@@ -28,7 +28,7 @@ use crate::socket::events::{
 	DecryptedLockEvent, DecryptedNoteEvent,
 };
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum SocketEvent {
 	AuthSuccess,
 	AuthFailed,
@@ -43,7 +43,7 @@ pub enum SocketEvent {
 	Lock(LockSocketEvent),
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct DriveSocketEvent {
 	pub inner: DriveEvent,
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
@@ -53,34 +53,34 @@ pub struct DriveSocketEvent {
 /// A drive event that was received (its id is known) but whose kind is unknown
 /// or whose payload could not be parsed/decrypted. Carries only the id so apps
 /// tracking drive message ids can advance their own counters past it.
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct DriveMalformedSocketEvent {
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
 	pub drive_message_id: u64,
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct ChatSocketEvent {
 	pub inner: ChatEvent,
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
 	pub chat_message_id: u64,
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct NoteSocketEvent {
 	pub inner: NoteEvent,
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
 	pub note_message_id: u64,
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct ContactSocketEvent {
 	pub inner: ContactEvent,
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
 	pub contact_message_id: u64,
 }
 
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct GeneralSocketEvent {
 	pub inner: GeneralEvent,
 	#[cfg_attr(feature = "wasm-full", tsify(type = "bigint"))]
@@ -90,7 +90,7 @@ pub struct GeneralSocketEvent {
 /// A user lock's lease began or ended, whoever caused it. A hint for showing lock state, never
 /// proof of holding a lock: announcements may arrive out of order or be lost, and nothing is
 /// replayed after a reconnect.
-#[js_type(export, no_deser)]
+#[js_type(export, no_deser, napi)]
 pub struct LockSocketEvent {
 	pub inner: LockAnnouncementEvent,
 	/// The user's lock announcement counter (`lock` in `v3/messageIds`). It does not give the
@@ -99,7 +99,7 @@ pub struct LockSocketEvent {
 	pub lock_message_id: u64,
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum DriveEvent {
 	FileNew(FileNew),
 	FileRestore(FileRestore),
@@ -122,7 +122,7 @@ pub enum DriveEvent {
 	DeleteVersioned,
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum ChatEvent {
 	MessageNew(ChatMessageNew),
 	Typing(ChatTyping),
@@ -136,7 +136,7 @@ pub enum ChatEvent {
 	ConversationParticipantNew(ChatConversationParticipantNew),
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum NoteEvent {
 	ContentEdited(NoteContentEdited),
 	Archived(NoteArchived),
@@ -149,18 +149,18 @@ pub enum NoteEvent {
 	New(NoteNew),
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum ContactEvent {
 	ContactRequestReceived(ContactRequestReceived),
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum GeneralEvent {
 	PasswordChanged,
 	NewEvent(NewEvent),
 }
 
-#[js_type(export, no_deser, tagged)]
+#[js_type(export, no_deser, tagged, napi)]
 pub enum LockAnnouncementEvent {
 	/// A new lease began: an acquire took the free lock.
 	Acquired(LockAnnouncement),
@@ -171,6 +171,7 @@ pub enum LockAnnouncementEvent {
 }
 
 /// One lease of a user lock, as a lock announcement reports it.
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct LockAnnouncement {
 	/// The lock's resource (e.g. `drive-write`).
@@ -340,6 +341,7 @@ impl From<&DecryptedSocketEvent<'_>> for SocketEvent {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct NewEvent {
 	pub uuid: Uuid,
@@ -364,6 +366,7 @@ impl From<&crate::socket::events::NewEvent<'_>> for NewEvent {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FileArchiveRestored {
 	pub current_uuid: Uuid,
@@ -379,6 +382,7 @@ impl From<&crate::socket::events::FileArchiveRestored> for FileArchiveRestored {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FileNew {
 	pub file: File,
@@ -392,6 +396,7 @@ impl From<&crate::socket::events::FileNew> for FileNew {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FileRestore {
 	pub file: File,
@@ -405,6 +410,7 @@ impl From<&crate::socket::events::FileRestore> for FileRestore {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FileMove {
 	pub file: File,
@@ -418,6 +424,7 @@ impl From<&crate::socket::events::FileMove> for FileMove {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FolderMove {
 	pub dir: Dir,
@@ -431,6 +438,7 @@ impl From<&crate::socket::events::FolderMove> for FolderMove {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FolderSubCreated {
 	pub dir: Dir,
@@ -444,6 +452,7 @@ impl From<&crate::socket::events::FolderSubCreated> for FolderSubCreated {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FolderRestore {
 	pub dir: Dir,
@@ -457,6 +466,7 @@ impl From<&crate::socket::events::FolderRestore> for FolderRestore {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FolderColorChanged {
 	pub uuid: Uuid,
@@ -472,6 +482,7 @@ impl From<&crate::socket::events::FolderColorChanged<'_>> for FolderColorChanged
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatMessageNew {
 	pub msg: ChatMessage,
@@ -485,6 +496,7 @@ impl From<&crate::socket::events::ChatMessageNew> for ChatMessageNew {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatTyping {
 	pub chat: Uuid,
@@ -515,6 +527,7 @@ impl From<&crate::socket::events::ChatTyping<'_>> for ChatTyping {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatConversationsNew {
 	pub chat: Chat,
@@ -528,6 +541,7 @@ impl From<&crate::socket::events::ChatConversationsNew> for ChatConversationsNew
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct NoteContentEdited {
 	pub note: Uuid,
@@ -554,6 +568,7 @@ impl From<&crate::socket::events::NoteContentEdited<'_>> for NoteContentEdited {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct NoteTitleEdited {
 	pub note: Uuid,
@@ -569,6 +584,7 @@ impl From<&crate::socket::events::NoteTitleEdited<'_>> for NoteTitleEdited {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct NoteParticipantNew {
 	pub note: Uuid,
@@ -584,6 +600,7 @@ impl From<&crate::socket::events::NoteParticipantNew> for NoteParticipantNew {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct NoteNew {
 	pub note: Uuid,
@@ -594,6 +611,7 @@ impl From<&crate::socket::events::NoteNew> for NoteNew {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatMessageEdited {
 	pub chat: Uuid,
@@ -618,6 +636,7 @@ impl From<&crate::socket::events::ChatMessageEdited<'_>> for ChatMessageEdited {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatConversationNameEdited {
 	pub chat: Uuid,
@@ -633,6 +652,7 @@ impl From<&crate::socket::events::ChatConversationNameEdited<'_>> for ChatConver
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ContactRequestReceived {
 	pub uuid: Uuid,
@@ -661,6 +681,7 @@ impl From<&crate::socket::events::ContactRequestReceived<'_>> for ContactRequest
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type(no_deser)]
 pub struct ItemFavorite {
 	pub item: NonRootItemTagged,
@@ -674,6 +695,7 @@ impl From<&crate::socket::events::ItemFavorite> for ItemFavorite {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FolderMetadataChanged {
 	pub uuid: Uuid,
@@ -689,6 +711,7 @@ impl From<&crate::socket::events::FolderMetadataChanged<'_>> for FolderMetadataC
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct FileMetadataChanged {
 	pub uuid: Uuid,

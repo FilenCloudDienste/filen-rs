@@ -31,6 +31,7 @@ import {
 	AnyDirWithContext_Tags,
 	AnyFile_Tags,
 	AnyNormalDir_Tags,
+	DriveEvent_Tags,
 	ErrorKind,
 	FileMeta_Tags,
 	FilenSdkError,
@@ -41,6 +42,7 @@ import {
 	ServeAuth_Tags,
 	ServeProtocol,
 	SyncEventMessage_Tags,
+	SocketEvent_Tags,
 	SyncMode,
 	UnauthJsClient,
 	WatchState
@@ -480,6 +482,45 @@ describe("transfers against the server", { skip: email && password ? false : "TE
 			assert.equal(digest(await downloadBack(file, `from-bytes-${size}`)), digest(data))
 		})
 	}
+
+	test("a socket listener gets the drive event of an upload, in ubrn's shape, until its handle is destroyed", async () => {
+		const events = []
+		const handle = await client.addEventListener({ onEvent: event => events.push(event) }, ["fileNew"])
+		assert.equal(client.isSocketConnected(), true)
+		const file = await client.uploadFileFromBytes(randomBytes(16), {
+			fileBuilderParams: { parent: asNormalDir(remote), name: "socket-event.bin" },
+			managedFuture: noSignals
+		})
+		const isFileNew = event =>
+			event.tag === SocketEvent_Tags.Drive &&
+			event.inner[0].inner.tag === DriveEvent_Tags.FileNew &&
+			event.inner[0].inner.inner[0].file.uuid === file.uuid
+		const event = await until("the upload's fileNew event", () => events.find(isFileNew), 60_000)
+		assert.equal(typeof event.inner[0].driveMessageId, "bigint")
+		assert.ok(events.every(event => event.tag === SocketEvent_Tags.Drive), "only the event type asked for")
+		// A removed listener's last event is Unsubscribed.
+		handle.uniffiDestroy()
+		handle.uniffiDestroy()
+		await until("Unsubscribed", () => events.some(event => event.tag === SocketEvent_Tags.Unsubscribed), 60_000)
+		const seen = events.length
+		await client.uploadFileFromBytes(randomBytes(16), {
+			fileBuilderParams: { parent: asNormalDir(remote), name: "socket-event-after.bin" },
+			managedFuture: noSignals
+		})
+		await sleep(3_000)
+		assert.equal(events.length, seen, "no event after Unsubscribed")
+	})
+
+	test("chats, contacts and blocked contacts list, and the signed-in user's id is known", async () => {
+		const { userId } = await client.toStringified()
+		assert.ok(userId > 0n)
+		for (const chat of await client.listChats()) {
+			assert.equal(typeof chat.muted, "boolean")
+			assert.ok(Array.isArray(chat.participants))
+		}
+		assert.ok(Array.isArray(await client.getContacts()))
+		assert.ok(Array.isArray(await client.getBlockedContacts()))
+	})
 
 	/** The names of the files directly in `remoteDir`. */
 	const fileNames = async remoteDir => {

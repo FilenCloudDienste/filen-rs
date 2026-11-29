@@ -1123,6 +1123,7 @@ impl<'a> ItemFavorite {
 	}
 }
 
+#[filen_macros::napi_mirror(export)]
 #[js_type]
 pub struct ChatConversationParticipantNew {
 	pub chat: Uuid,

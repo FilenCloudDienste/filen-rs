@@ -9,17 +9,15 @@ use filen_types::{
 };
 use rsa::PublicKey;
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), feature = "napi"))]
 use crate::auth::js_impls::UnauthJsClient;
 use crate::{
 	Error,
 	auth::{JsClient, shared_client::SharedClient},
 	connect::{FilePublicLink, PasswordState, PublicLinkSharedClientExt, fs::SharingRole},
-	fs::categories::{DirType, Linked},
 	js::{
-		AnyLinkedDir, AnySharedDir, Dir, DirPublicLink, DirPublicLinkRW, File, LinkedDir,
-		LinkedDirsAndFiles, LinkedFile, LinkedRootDir, NormalDirsAndFiles, SharedDir, SharedFile,
-		SharedInItem, SharedRootDir, SharedRootItem,
+		AnySharedDir, Dir, DirPublicLink, DirPublicLinkRW, File, LinkedFile, LinkedRootDir,
+		NormalDirsAndFiles, SharedDir, SharedFile, SharedInItem, SharedRootDir, SharedRootItem,
 	},
 	runtime::{self, do_on_commander},
 };
@@ -28,8 +26,13 @@ use crate::{
 	auth::js_impls::UnauthJsClient, fs::dir::js_impl::DirContentDownloadProgressCallback,
 	js::spawn_ordered_dispatch,
 };
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
+use crate::{
+	fs::categories::{DirType, Linked},
+	js::{AnyLinkedDir, LinkedDir, LinkedDirsAndFiles},
+};
 
-#[js_type(import, export)]
+#[js_type(import, export, napi)]
 pub struct Contact {
 	pub uuid: Uuid,
 	pub user_id: u64,
@@ -92,7 +95,7 @@ impl From<Contact> for filen_types::api::v3::contacts::Contact<'static> {
 	}
 }
 
-#[js_type(import, export)]
+#[js_type(import, export, napi)]
 pub struct BlockedContact {
 	pub uuid: Uuid,
 	pub user_id: u64,
@@ -693,6 +696,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "getContacts")
 	)]
+	#[napi_export]
 	pub async fn get_contacts(&self) -> Result<Vec<Contact>, Error> {
 		let this = self.inner();
 		let contacts = runtime::do_on_commander(move || async move {
@@ -801,6 +805,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "getBlockedContacts")
 	)]
+	#[napi_export]
 	pub async fn get_blocked_contacts(&self) -> Result<Vec<BlockedContact>, Error> {
 		let this = self.inner();
 		let contacts = do_on_commander(move || async move {
@@ -969,6 +974,8 @@ where
 	.await
 }
 
+// The linked listings' bindings, which napi does not export.
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
 async fn list_linked_dir_inner_generic<F, T>(
 	client: Arc<T>,
 	dir: AnyLinkedDir,

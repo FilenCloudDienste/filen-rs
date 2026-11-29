@@ -47,7 +47,7 @@ use crate::{
 
 pub mod contacts;
 pub mod fs;
-#[cfg(any(feature = "wasm-full", feature = "uniffi"))]
+#[cfg(any(feature = "wasm-full", feature = "uniffi", feature = "napi"))]
 pub mod js_impls;
 
 /// The expiry a link status reports: `None` for a link that never expires, whatever timestamp the

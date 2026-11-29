@@ -99,7 +99,7 @@ struct NoteParticipantParts {
 	email: String,
 }
 
-#[js_type(import, export)]
+#[js_type(import, export, napi)]
 pub struct NoteParticipant {
 	user_id: u64,
 	is_owner: bool,

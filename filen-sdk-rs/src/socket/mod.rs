@@ -5,7 +5,7 @@ use std::borrow::Cow;
 mod acks;
 mod consts;
 mod events;
-#[cfg(any(feature = "wasm-full", feature = "uniffi"))]
+#[cfg(any(feature = "wasm-full", feature = "uniffi", feature = "napi"))]
 mod js;
 mod listener_manager;
 mod lock_transport;

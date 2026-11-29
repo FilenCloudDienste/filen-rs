@@ -40,6 +40,7 @@ const {
 	JsSyncEngine,
 	JsSyncPlan,
 	JsSyncWatch,
+	ListenerHandle,
 	LogLevel,
 	ManagedAbortController,
 	ManagedAbortSignal,
@@ -117,7 +118,7 @@ function assertThrownLikeUbrn(e) {
 }
 
 describe("exports", () => {
-	test("are the classes, enums and functions ubrn exposes for login, the cache, the managed futures, files and directories, the sync engine and rclone", () => {
+	test("are the classes, enums and functions ubrn exposes for login, the cache, the managed futures, files and directories, the socket, chats and contacts, the sync engine and rclone", () => {
 		// napi's loader also exports each enum and class under its Rust name where that differs
 		// (the *Napi mirrors, *Tags), and the binding flavor it loaded.
 		assert.deepEqual(Object.keys(sdk).sort(), [
@@ -135,16 +136,24 @@ describe("exports", () => {
 			"BacklogNapi",
 			"CacheStatusMessageTags",
 			"CacheStatusMessage_Tags",
+			"ChatEventTags",
+			"ChatEvent_Tags",
+			"ChatTypingType",
+			"ChatTypingTypeNapi",
 			"ConflictReason",
 			"ConflictReasonNapi",
 			"ConflictResolution",
 			"ConflictResolutionNapi",
+			"ContactEventTags",
+			"ContactEvent_Tags",
 			"DeleteGuardStateTags",
 			"DeleteGuardState_Tags",
 			"DirColorTags",
 			"DirColor_Tags",
 			"DirMetaTags",
 			"DirMeta_Tags",
+			"DriveEventTags",
+			"DriveEvent_Tags",
 			"ErrorKind",
 			"ErrorKindNapi",
 			"FileEncryptionVersion",
@@ -157,6 +166,8 @@ describe("exports", () => {
 			"FuseProviderNapi",
 			"FuseStatusTags",
 			"FuseStatus_Tags",
+			"GeneralEventTags",
+			"GeneralEvent_Tags",
 			"HaltReason",
 			"HaltReasonNapi",
 			"IgnoreLevelTags",
@@ -166,6 +177,9 @@ describe("exports", () => {
 			"JsSyncEngine",
 			"JsSyncPlan",
 			"JsSyncWatch",
+			"ListenerHandle",
+			"LockAnnouncementEventTags",
+			"LockAnnouncementEvent_Tags",
 			"LogLevel",
 			"LogLevelNapi",
 			"ManagedAbortController",
@@ -176,6 +190,10 @@ describe("exports", () => {
 			"NonRootDir_Tags",
 			"NonRootItemTags",
 			"NonRootItem_Tags",
+			"NoteEventTags",
+			"NoteEvent_Tags",
+			"NoteType",
+			"NoteTypeNapi",
 			"ParentUuidTags",
 			"ParentUuid_Tags",
 			"PasswordStateTags",
@@ -203,6 +221,8 @@ describe("exports", () => {
 			"ServeProtocolNapi",
 			"SharingRoleTags",
 			"SharingRole_Tags",
+			"SocketEventTags",
+			"SocketEvent_Tags",
 			"SyncEventMessageTags",
 			"SyncEventMessage_Tags",
 			"SyncGuardReasonTags",
@@ -1318,6 +1338,49 @@ describe("transfers, offline", () => {
 				return true
 			}
 		)
+	})
+})
+
+describe("socket, offline", () => {
+	test("a fresh client's socket is not connected", () => {
+		assert.equal(synthClient(randomUUID()).isSocketConnected(), false)
+	})
+
+	test("ListenerHandle carries ubrn's methods", () => {
+		assert.equal(typeof ListenerHandle, "function")
+		assert.deepEqual(
+			Object.getOwnPropertyNames(ListenerHandle.prototype)
+				.filter(name => name !== "constructor")
+				.sort(),
+			["uniffiDestroy"]
+		)
+	})
+
+	test("a socket listener without onEvent throws napi's own error", () => {
+		assert.throws(
+			() => synthClient(randomUUID()).addEventListener({}, undefined),
+			e => {
+				assert.ok(e instanceof Error)
+				assert.equal(e.code, "InvalidArg")
+				assert.equal(FilenSdkError.hasInner(e), false)
+				return true
+			}
+		)
+	})
+
+	test("addEventListener with an aborted signal rejects with an AbortError and opens no socket", async () => {
+		const client = synthClient(randomUUID())
+		const events = []
+		await assert.rejects(
+			client.addEventListener({ onEvent: event => events.push(event) }, ["chat"], { signal: AbortSignal.abort() }),
+			e => {
+				assert.equal(e.name, "AbortError")
+				assert.equal(FilenSdkError.hasInner(e), false)
+				return true
+			}
+		)
+		assert.equal(client.isSocketConnected(), false)
+		assert.deepEqual(events, [])
 	})
 })
 

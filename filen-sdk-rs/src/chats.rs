@@ -33,7 +33,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Eq)]
-#[js_type(import, export, no_default)]
+#[js_type(import, export, no_default, napi)]
 pub struct ChatParticipant {
 	pub(crate) user_id: u64,
 	pub(crate) email: String,
@@ -79,7 +79,7 @@ impl ChatParticipant {
 	}
 }
 
-#[js_type(import, export)]
+#[js_type(import, export, napi)]
 pub struct Chat {
 	pub(crate) uuid: Uuid,
 	#[cfg_attr(
@@ -316,6 +316,7 @@ fn blocking_decrypt_chat_key(
 	NoteOrChatKeyStruct::blocking_try_decrypt_rsa(private_key, &participant.metadata)
 }
 
+#[filen_macros::napi_mirror(import, export)]
 #[js_type(import)]
 pub struct ChatMessagePartial {
 	uuid: Uuid,
@@ -358,7 +359,7 @@ impl ChatMessagePartial {
 	}
 }
 
-#[js_type(import, export)]
+#[js_type(import, export, napi)]
 pub struct ChatMessage {
 	chat: Uuid,
 	#[cfg_attr(feature = "wasm-full", serde(flatten))]
@@ -989,7 +990,7 @@ impl Client {
 	}
 }
 
-#[cfg(any(feature = "wasm-full", feature = "uniffi"))]
+#[cfg(any(feature = "wasm-full", feature = "uniffi", feature = "napi"))]
 pub mod js_impls {
 	use chrono::TimeZone;
 	use filen_types::{api::v3::chat::typing::ChatTypingType, fs::UuidStr};
@@ -1045,6 +1046,7 @@ pub mod js_impls {
 			all(target_family = "wasm", target_os = "unknown"),
 			wasm_bindgen::prelude::wasm_bindgen(js_name = "listChats")
 		)]
+		#[napi_export]
 		pub async fn list_chats(&self) -> Result<Vec<Chat>, Error> {
 			let this = self.inner();
 			do_on_commander(move || async move { this.list_chats().await }).await
