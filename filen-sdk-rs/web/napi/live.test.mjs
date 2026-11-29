@@ -527,6 +527,26 @@ describe("transfers against the server", { skip: email && password ? false : "TE
 		assert.ok(second.drive >= first.drive, `drive went from ${first.drive} back to ${second.drive}`)
 	})
 
+	test("listDir lists an uploaded file, and the optional lookups find it or resolve undefined", async t => {
+		const parent = await client.createDir(asNormalDir(remote), "optional-lookups")
+		const file = await client.uploadFileFromBytes(randomBytes(16), {
+			fileBuilderParams: { parent: asNormalDir(parent), name: "lookup.bin" },
+			managedFuture: noSignals
+		})
+		const listing = await client.listDir(asNormalDir(parent))
+		assert.ok(listing.files.some(listed => listed.uuid === file.uuid), "listDir has the uploaded file")
+		assert.equal((await client.getFileOptional(file.uuid))?.uuid, file.uuid)
+		if (file.stableUuid === undefined) {
+			t.diagnostic("the upload returned no stableUuid, so getFileByStableUuidOptional is not checked against it")
+		} else {
+			assert.equal((await client.getFileByStableUuidOptional(file.stableUuid))?.stableUuid, file.stableUuid)
+		}
+		assert.equal((await client.getDirOptional(parent.uuid))?.uuid, parent.uuid)
+		assert.equal(await client.getFileOptional(randomUUID()), undefined)
+		assert.equal(await client.getFileByStableUuidOptional(randomUUID()), undefined)
+		assert.equal(await client.getDirOptional(randomUUID()), undefined)
+	})
+
 	test("chats, contacts and blocked contacts list, and the signed-in user's id is known", async () => {
 		const { userId } = await client.toStringified()
 		assert.ok(userId > 0n)

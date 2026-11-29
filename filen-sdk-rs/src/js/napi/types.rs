@@ -422,4 +422,17 @@ mod tests {
 			(1, 2, 3, 4, u64::MAX, 0)
 		);
 	}
+
+	#[test]
+	fn a_normal_listing_crosses_with_every_entry() {
+		let dir = Dir::from(remote_dir());
+		let file = file(FileMeta::DecryptedRaw(Cow::Owned(vec![0, 1, 255])));
+		let wire = crate::js::NormalDirsAndFiles {
+			dirs: vec![dir.clone()],
+			files: vec![file.clone()],
+		}
+		.into_wire();
+		assert_eq!(Vec::<Dir>::from_wire(wire.dirs).unwrap(), vec![dir]);
+		assert_eq!(Vec::<File>::from_wire(wire.files).unwrap(), vec![file]);
+	}
 }

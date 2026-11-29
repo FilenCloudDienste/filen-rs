@@ -763,6 +763,36 @@ describe("files and directories, offline", () => {
 			return true
 		})
 	})
+
+	test("listDir, getFileOptional, getFileByStableUuidOptional and getDirOptional with an aborted signal reject with an AbortError", async () => {
+		const client = synthClient(randomUUID())
+		const aborted = () => ({ signal: AbortSignal.abort() })
+		const calls = {
+			listDir: () => client.listDir({ tag: AnyNormalDir_Tags.Root, inner: [client.root()] }, aborted()),
+			getFileOptional: () => client.getFileOptional(randomUUID(), aborted()),
+			getFileByStableUuidOptional: () => client.getFileByStableUuidOptional(randomUUID(), aborted()),
+			getDirOptional: () => client.getDirOptional(randomUUID(), aborted())
+		}
+		for (const [name, call] of Object.entries(calls)) {
+			await assert.rejects(call(), e => {
+				assert.equal(e.name, "AbortError", name)
+				assert.equal(FilenSdkError.hasInner(e), false, name)
+				return true
+			})
+		}
+	})
+
+	test("getFileOptional, getFileByStableUuidOptional and getDirOptional with a uuid that is not one reject with a conversion error, not undefined", async () => {
+		const client = synthClient(randomUUID())
+		for (const name of ["getFileOptional", "getFileByStableUuidOptional", "getDirOptional"]) {
+			const pending = client[name]("not-a-uuid")
+			assert.ok(pending instanceof Promise, name)
+			await assert.rejects(pending, e => {
+				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion, name)
+				return true
+			})
+		}
+	})
 })
 
 // A ubrn `File` that converts, of a file no request is made for.

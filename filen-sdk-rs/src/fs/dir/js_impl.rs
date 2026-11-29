@@ -566,6 +566,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "getDirOptional")
 	)]
+	#[napi_export]
 	pub async fn get_dir_optional(&self, uuid: UuidStr) -> Result<Option<Dir>, Error> {
 		self.get_dir(uuid).await.optional()
 	}
@@ -589,6 +590,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "listDir")
 	)]
+	#[napi_export]
 	pub async fn list_dir(&self, dir: AnyNormalDir) -> Result<NormalDirsAndFiles, Error> {
 		self.list_dir_inner_wasm(
 			DirType::<'static, Normal>::from(dir),

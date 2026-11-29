@@ -23,6 +23,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "getFileOptional")
 	)]
+	#[napi_export]
 	pub async fn get_file_optional(&self, uuid: UuidStr) -> Result<Option<File>, Error> {
 		self.get_file(uuid).await.optional()
 	}
@@ -34,6 +35,7 @@ impl JsClient {
 		all(target_family = "wasm", target_os = "unknown"),
 		wasm_bindgen::prelude::wasm_bindgen(js_name = "getFileByStableUuidOptional")
 	)]
+	#[napi_export]
 	pub async fn get_file_by_stable_uuid_optional(
 		&self,
 		stable_uuid: StableUuid,

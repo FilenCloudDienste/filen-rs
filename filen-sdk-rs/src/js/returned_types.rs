@@ -15,7 +15,7 @@ pub struct DirsAndFiles {
 	pub files: Vec<File>,
 }
 
-#[js_type(export)]
+#[js_type(export, napi)]
 pub struct NormalDirsAndFiles {
 	pub dirs: Vec<Dir>,
 	pub files: Vec<File>,
