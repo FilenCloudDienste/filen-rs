@@ -107,6 +107,9 @@ fn path_ts(ty: &Type, path: &TypePath, pos: Position) -> syn::Result<String> {
 		("Arc", [inner]) => ubrn_ts(inner, pos)?,
 		// uniffi crosses it as its custom type of that name (filen-types' `crypto`).
 		("MaybeEncrypted", [inner]) if is_str(inner) => "MaybeEncryptedStatic".to_owned(),
+		// rsa's key, which the bindings ship as the custom type `RsaPublicKey`, its name before
+		// rsa 0.10 (filen-sdk-rs `js/uniffi.rs`).
+		("PublicKey", []) => "RsaPublicKey".to_owned(),
 		// `#[js_type]`'s `XTagged` twin is wasm's; on uniffi and napi it is an alias of `X`,
 		// which is the type ubrn prints.
 		(_, []) => upper_camel(
@@ -398,6 +401,14 @@ mod tests {
 		assert!(
 			error(syn::parse_quote!(MaybeEncrypted<'a, [u8]>), Position::Field)
 				.contains("generic type has no napi rule")
+		);
+	}
+
+	#[test]
+	fn an_rsa_public_key_is_uniffis_custom_type() {
+		assert_eq!(
+			ts(syn::parse_quote!(rsa::PublicKey), Position::Field),
+			"RsaPublicKey"
 		);
 	}
 
