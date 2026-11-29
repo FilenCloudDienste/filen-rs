@@ -16,6 +16,10 @@ self.onmessage = async event => {
 		}
 		globalThis.__filenMainTimeOrigin = data.mainTimeOrigin
 	}
-	const { worker_entry_point } = await init({ module_or_path: "./sdk-rs_bg.wasm", memory: data.memory })
+	// The spawning thread hands over its compiled module, as wasm-bindgen-rayon does for its
+	// workers, so this one only instantiates it on the shared memory. The URL is a fallback for a
+	// spawner that sent none.
+	const module_or_path = data.module instanceof WebAssembly.Module ? data.module : "./sdk-rs_bg.wasm"
+	const { worker_entry_point } = await init({ module_or_path, memory: data.memory })
 	worker_entry_point(data.closurePtr, data.worker)
 }

@@ -1110,6 +1110,14 @@ mod wasm_threading {
 			serde(with = "serde_wasm_bindgen::preserve")
 		)]
 		memory: JsValue,
+		/// The compiled module, which the worker instantiates instead of fetching and compiling
+		/// the `.wasm` again, as wasm-bindgen-rayon's workers do.
+		#[cfg_attr(
+			all(target_family = "wasm", target_os = "unknown"),
+			tsify(type = "WebAssembly.Module"),
+			serde(with = "serde_wasm_bindgen::preserve")
+		)]
+		module: JsValue,
 		closure_ptr: usize,
 		main_time_origin: f64,
 	}
@@ -1173,10 +1181,11 @@ mod wasm_threading {
 		// we can cast it to a `u32` and back.
 		let ptr = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce()>));
 
-		// Send the worker a reference to our memory chunk, so it can initialize a wasm module
-		// using the same memory.
+		// Send the worker a reference to our memory chunk and the compiled module, so it can
+		// instantiate the module on the same memory without fetching or compiling it again.
 		let event = WorkerInitEvent {
 			memory: wasm_bindgen::memory(),
+			module: wasm_bindgen::module(),
 			closure_ptr: ptr as usize,
 			main_time_origin: reference_time_origin(),
 		};
