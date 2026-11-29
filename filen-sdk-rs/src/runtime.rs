@@ -616,15 +616,13 @@ mod commander_thread {
 				// Fails only once the worker was given up on: the task drops here, and its
 				// handle reports why.
 				let _ = self.sender.send(Box::new(move || {
-					Box::pin(async move {
-						fut_builder.build().await;
-					}) as Pin<Box<dyn Future<Output = ()> + 'static>>
+					Box::pin(CommanderTask::new(fut_builder))
+						as Pin<Box<dyn Future<Output = ()> + 'static>>
 				}));
 			}
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			{
-				self.tokio_handle
-					.spawn(async move { fut_builder.build().await });
+				self.tokio_handle.spawn(CommanderTask::new(fut_builder));
 			}
 		}
 	}
@@ -800,6 +798,90 @@ mod commander_thread {
 				result_sender: Some(self.result_sender),
 				paused: false,
 				_pause_open: self.pause_open,
+			}
+		}
+	}
+
+	pin_project! {
+		/// What the commander runs for a call: its builder until the first poll, which builds the
+		/// call's future on the commander, then that future, polled where it is pinned.
+		///
+		/// Not an `async move` block awaiting the built future: the block moves it into its await
+		/// slot on its first poll, and an unoptimized build makes that move through a copy of the
+		/// future in the block's poll frame, which every poll then reserves on the worker's
+		/// stack, so a call with a large state costs its size again under everything it runs.
+		/// The first poll still builds the future on the worker's stack, as the builder must run
+		/// on the commander, but only that poll, and only until it is built.
+		#[project = CommanderTaskProj]
+		#[project_replace = CommanderTaskProjReplace]
+		enum CommanderTask<F, Fut, T>
+		// One bound to a line: pin_project_lite's where clause takes no `+`.
+		where
+			F: FnOnce() -> Fut,
+			F: Send,
+			F: 'static,
+			Fut: Future<Output = T>,
+			Fut: 'static,
+			T: Send,
+			T: 'static,
+		{
+			Unbuilt {
+				// `None` only while the first poll builds the future, or after it panicked doing so
+				builder: Option<CommanderFutBuilder<F, Fut, T>>,
+			},
+			Running {
+				#[pin]
+				fut: CommanderFut<Fut, T>,
+			},
+		}
+	}
+
+	impl<F, Fut, T> CommanderTask<F, Fut, T>
+	where
+		F: FnOnce() -> Fut + Send + 'static,
+		Fut: Future<Output = T> + 'static,
+		T: Send + 'static,
+	{
+		fn new(builder: CommanderFutBuilder<F, Fut, T>) -> Self {
+			Self::Unbuilt {
+				builder: Some(builder),
+			}
+		}
+
+		/// Builds the call's future into `self`. Out of line so that the built future's
+		/// temporaries live in this function's frame, which only the first poll enters, and not
+		/// in `poll`'s; through `project_replace`, not [`Pin::set`], whose argument an
+		/// unoptimized build copies into this frame once more.
+		#[inline(never)]
+		fn build_in_place(self: Pin<&mut Self>, builder: CommanderFutBuilder<F, Fut, T>) {
+			self.project_replace(Self::Running {
+				fut: builder.build(),
+			});
+		}
+	}
+
+	impl<F, Fut, T> Future for CommanderTask<F, Fut, T>
+	where
+		F: FnOnce() -> Fut + Send + 'static,
+		Fut: Future<Output = T> + 'static,
+		T: Send + 'static,
+	{
+		type Output = ();
+
+		fn poll(
+			mut self: Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+		) -> std::task::Poll<Self::Output> {
+			loop {
+				match self.as_mut().project() {
+					CommanderTaskProj::Unbuilt { builder } => {
+						let builder = builder.take().expect(
+							"a commander task is polled again only once it is built (should be impossible)",
+						);
+						self.as_mut().build_in_place(builder);
+					}
+					CommanderTaskProj::Running { fut } => return fut.poll(cx).map(drop),
+				}
 			}
 		}
 	}
@@ -1058,6 +1140,101 @@ mod commander_thread {
 					std::future::ready(())
 				}));
 			}
+		}
+	}
+
+	#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
+	mod tests {
+		use std::{
+			pin::Pin,
+			task::{Context, Poll},
+		};
+
+		use super::{RuntimeHandle, WorkerStart, make_future_builder_with_handle};
+
+		/// The stack the only worker of [`run_on_small_stacked_worker`]'s runtime gets, in bytes.
+		const SMALL_WORKER_STACK: usize = 1024 * 1024;
+
+		/// The size of a [`LargeState`], in bytes: an eighth of [`SMALL_WORKER_STACK`], so the
+		/// worker has room to build it.
+		const LARGE_STATE: usize = SMALL_WORKER_STACK / 8;
+
+		/// The stack a [`LargeState`]'s second poll uses, in bytes: all of
+		/// [`SMALL_WORKER_STACK`] but one [`LARGE_STATE`], so that two copies of the state on
+		/// the worker's stack under that poll overflow it.
+		const DEEP_POLL: usize = SMALL_WORKER_STACK - LARGE_STATE;
+
+		/// A future whose state is [`LARGE_STATE`] bytes held inline, that is pending on its
+		/// first poll and on the second uses [`DEEP_POLL`] bytes of the stack, then resolves to
+		/// its last byte.
+		struct LargeState {
+			bytes: [u8; LARGE_STATE],
+			polled: bool,
+		}
+
+		impl Future for LargeState {
+			type Output = u8;
+
+			fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u8> {
+				if !self.polled {
+					self.polled = true;
+					cx.waker().wake_by_ref();
+					return Poll::Pending;
+				}
+				go_deep();
+				Poll::Ready(*std::hint::black_box(&self.bytes).last().unwrap())
+			}
+		}
+
+		/// Uses [`DEEP_POLL`] bytes of the stack, as a call that goes deep does.
+		#[inline(never)]
+		fn go_deep() {
+			let scratch = [0_u8; DEEP_POLL];
+			std::hint::black_box(&scratch);
+		}
+
+		/// Spawns a call building a [`LargeState`] through the commander's
+		/// `build_and_spawn`, from a thread with room for several copies of it, onto a runtime
+		/// whose only worker has a [`SMALL_WORKER_STACK`] stack, and returns what the call
+		/// resolves to.
+		fn run_on_small_stacked_worker() -> u8 {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.thread_stack_size(SMALL_WORKER_STACK)
+				.build()
+				.unwrap();
+			std::thread::Builder::new()
+				.stack_size(16 * LARGE_STATE)
+				.spawn(move || {
+					let (close_sender, _close_receiver) = tokio::sync::oneshot::channel();
+					let commander = RuntimeHandle {
+						tokio_handle: runtime.handle().clone(),
+						_close_sender: close_sender,
+					};
+					let (fut_builder, handle) = make_future_builder_with_handle(
+						None,
+						|| LargeState {
+							bytes: [7; LARGE_STATE],
+							polled: false,
+						},
+						WorkerStart::default(),
+					);
+					commander.build_and_spawn(fut_builder);
+					runtime.block_on(handle)
+				})
+				.unwrap()
+				.join()
+				.unwrap()
+		}
+
+		// A call copied onto the worker's stack on a poll leaves too little of it for the
+		// call's deep second poll, which then overflows it and aborts the test binary rather
+		// than failing this test alone. Only an unoptimized build makes such a copy
+		// (`cargo test --profile dev`): at the test profile's opt-level 3 the optimizer elides
+		// it, and this passes either way.
+		#[test]
+		fn a_commander_task_is_polled_in_place_not_on_the_worker_stack() {
+			assert_eq!(run_on_small_stacked_worker(), 7);
 		}
 	}
 }
