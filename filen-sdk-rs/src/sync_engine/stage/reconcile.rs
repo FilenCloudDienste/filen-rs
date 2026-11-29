@@ -855,4 +855,58 @@ mod tests {
 			"the plan the resident reconcile makes of the same sides"
 		);
 	}
+
+	/// The join's reads of its sources and of a push's targets are not RE-PREPARED when they run
+	/// again with other values: each page of sources binds a role, a rowid and a `LIMIT`, and each
+	/// push target lookup a key in a statement with an `ORDER BY`, any of which would parse and plan
+	/// the statement again on every call without the planner stability guarantee the stage's
+	/// connection opens with.
+	#[test]
+	fn the_join_reads_again_with_new_values_without_being_prepared_again() {
+		let (_dir, stage) = Stage::in_temp_dir();
+		stage.conn.execute_batch(SCHEMA).unwrap();
+		stage.conn.execute_batch(BY_CONTENT).unwrap();
+		for (role, path, key) in [
+			(PULL_FROM, "a", [1u8]),
+			(PUSH_FROM, "b", [2]),
+			(PUSH_TO, "c", [3]),
+		] {
+			stage
+				.conn
+				.execute(INSERT_CAND, params![role, path, key.as_slice()])
+				.unwrap();
+		}
+		let runs: [(&str, [Vec<rusqlite::types::Value>; 2]); 2] = [
+			(
+				SOURCES,
+				[
+					vec![PULL_FROM.into(), 0.into(), SOURCE_PAGE.into()],
+					vec![PUSH_FROM.into(), 1.into(), 2.into()],
+				],
+			),
+			(
+				PUSH_TARGETS,
+				[vec![vec![3u8].into()], vec![vec![4u8].into()]],
+			),
+		];
+		for (sql, bindings) in runs {
+			for binding in bindings {
+				let mut statement = stage.conn.prepare_cached(sql).unwrap();
+				let mut rows = statement
+					.query(rusqlite::params_from_iter(binding))
+					.unwrap();
+				while rows.next().unwrap().is_some() {}
+			}
+			let statement = stage.conn.prepare_cached(sql).unwrap();
+			assert_eq!(
+				statement.get_status(rusqlite::StatementStatus::RePrepare),
+				0,
+				"re-prepared on a new binding: {sql}"
+			);
+			assert!(
+				statement.get_status(rusqlite::StatementStatus::VmStep) > 0,
+				"the statement never ran, so its counter says nothing: {sql}"
+			);
+		}
+	}
 }

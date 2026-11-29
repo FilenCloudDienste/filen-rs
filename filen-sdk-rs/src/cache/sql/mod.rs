@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, config::DbConfig};
 use uuid::Uuid;
 
 use crate::cache::{
-	CacheState,
+	CacheState, keep_plans_across_bindings,
 	sql::{
 		columns::{FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_USER_VERSION},
 		statements::VACUUM,
@@ -373,6 +373,14 @@ impl CacheState {
 			"PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON; PRAGMA synchronous = NORMAL;",
 		)?;
 		bound_memory(&self.db)?;
+		// Per connection too, here and in `open_read_connection`: the drain's batch, the resync's
+		// pages and the search windows bind a `LIMIT` or a key, and would otherwise be prepared
+		// again on every call. No bound value can choose a better plan on this DB: it is never
+		// `ANALYZE`d, its partial indexes' conditions are literals in the statements that use them
+		// (`resync_stage_dirs`'s `type = 1`) or follow from an equality whatever its value
+		// (`idx_events_unique_id`'s `drive_message_id IS NOT NULL`), and search matches names with
+		// `filen_name_matches`, never a `LIKE` or `GLOB`.
+		keep_plans_across_bindings(&self.db)?;
 
 		let version: i64 = self.db.query_one(statements::GET_USER_VERSION, (), |row| {
 			row.get(PRAGMA_USER_VERSION)

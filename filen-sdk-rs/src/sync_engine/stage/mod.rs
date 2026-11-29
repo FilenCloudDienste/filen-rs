@@ -51,6 +51,13 @@
 //!   files go and why Android keeps them in memory whatever this says).
 //! - `mmap_size = 0`: no mapped page of the file counts in the process's resident set.
 //!
+//! The connection also keeps its statements prepared across new bindings
+//! ([`keep_plans_across_bindings`]): the stage's pages are read with a bound `LIMIT` and a bound
+//! key, which would otherwise re-prepare the statement on every page. No bound value can choose a
+//! better plan here: the file is never `ANALYZE`d, its partial indexes' conditions (`kind = 1`,
+//! `op = 3`, `role = 2`, `kind = 2 AND hash IS NULL`) are literals in the statements that use them,
+//! and no statement has a `LIKE` or `GLOB`.
+//!
 //! # A failed read
 //!
 //! A staged plan is the only copy of what the pass is applying, so a read that fails is never the
@@ -106,7 +113,10 @@ pub(super) use side::{Pages, Paging, StagedSide};
 pub(super) use test_support::{assert_views_alike, paging_of, staged_sides, staged_view};
 
 use super::baseline::{BaselineEntry, NodeKind, PairId};
-use crate::{Error, ErrorKind, cache::open_sqlite};
+use crate::{
+	Error, ErrorKind,
+	cache::{keep_plans_across_bindings, open_sqlite},
+};
 
 /// Every pragma of a stage's connection, set before its first page is written (see the module
 /// docs for why each).
@@ -162,6 +172,7 @@ impl Stage {
 		let file = StageFile(path);
 		let conn = open_sqlite(&file.0)
 			.and_then(|conn| conn.execute_batch(PRAGMAS).map(|()| conn))
+			.and_then(|conn| keep_plans_across_bindings(&conn).map(|()| conn))
 			.map_err(|error| {
 				super::engine::db_error(
 					error,

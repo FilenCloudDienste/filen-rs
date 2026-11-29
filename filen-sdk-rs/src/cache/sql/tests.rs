@@ -1325,3 +1325,39 @@ fn init_bumps_user_version_to_current() {
 		.unwrap();
 	assert_eq!(version, statements::SQL_USER_VERSION);
 }
+
+/// The drain's batch read and a file root's lookup are not RE-PREPARED when they run again with
+/// other values. Each binds a value SQLite would plan with (a `LIMIT`, an equality in a join), so
+/// each new binding would parse and plan the statement again without the planner stability
+/// guarantee the connection opens with.
+#[test]
+fn a_cached_statement_runs_again_with_new_values_without_being_prepared_again() {
+	let state = test_cache_state();
+	let runs: [(&str, [[rusqlite::types::Value; 1]; 2]); 2] = [
+		(statements::EVENT_LOAD_BATCH, [[3.into()], [5.into()]]),
+		(
+			statements::FILE_UUIDS_OF_STABLE,
+			[
+				[Uuid::from_u128(1).as_bytes().to_vec().into()],
+				[Uuid::from_u128(2).as_bytes().to_vec().into()],
+			],
+		),
+	];
+	for (sql, bindings) in runs {
+		for binding in bindings {
+			let mut statement = state.db.prepare_cached(sql).unwrap();
+			let mut rows = statement.query(binding).unwrap();
+			while rows.next().unwrap().is_some() {}
+		}
+		let statement = state.db.prepare_cached(sql).unwrap();
+		assert_eq!(
+			statement.get_status(rusqlite::StatementStatus::RePrepare),
+			0,
+			"re-prepared on a new binding: {sql}"
+		);
+		assert!(
+			statement.get_status(rusqlite::StatementStatus::VmStep) > 0,
+			"the statement never ran, so its counter says nothing: {sql}"
+		);
+	}
+}

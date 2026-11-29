@@ -20,7 +20,7 @@ use filen_types::{crypto::Blake3Hash, fs::StableUuid};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use uuid::Uuid;
 
-use crate::cache::open_sqlite;
+use crate::cache::{keep_plans_across_bindings, open_sqlite};
 // Only the test rows connection opens an in-memory database.
 #[cfg(test)]
 use crate::cache::open_sqlite_in_memory;
@@ -1072,6 +1072,7 @@ impl Readers {
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
 	let conn = open_sqlite(path)?;
 	conn.busy_timeout(std::time::Duration::from_millis(30_000))?;
+	keep_plans_across_bindings(&conn)?;
 	conn.execute_batch(&format!(
 		"PRAGMA query_only = ON; PRAGMA cache_size = -{READER_CACHE_KIB};"
 	))?;
@@ -1119,6 +1120,7 @@ const _: () = {
 #[cfg(test)]
 pub(super) fn test_rows_connection(pair: PairId) -> Connection {
 	let conn = open_sqlite_in_memory().expect("opening a test connection");
+	keep_plans_across_bindings(&conn).expect("pinning the test connection's plans");
 	conn.execute_batch(&format!(
 		"PRAGMA page_size = {PAGE_SIZE}; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;
 		 {SCHEMA} {ADDITIVE_SCHEMA}"
@@ -1525,6 +1527,11 @@ impl BaselineStore {
 		// the flag a pause fails to persist is the one that protects the pair on the next open.
 		conn.busy_timeout(std::time::Duration::from_millis(30_000))
 			.map_err(open_error)?;
+		// No bound value can choose a better plan on this DB, here or on the readers: it is never
+		// `ANALYZE`d, every secondary index a read relies on is named (`INDEXED BY`), and the
+		// partial indexes' conditions are literals in the statements that use them (see
+		// `no_statement_a_pass_reads_with_is_prepared_again_per_call`).
+		keep_plans_across_bindings(&conn).map_err(open_error)?;
 		// `recursive_triggers` is what makes the counting triggers see a row that REPLACE deletes
 		// (see [`SCHEMA`]); every connection that writes rows needs it, and this is the only one.
 		conn.execute_batch(&format!(

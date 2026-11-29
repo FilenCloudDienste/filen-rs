@@ -23,7 +23,7 @@ use uuid::Uuid;
 // worker), so these are unused on the wasm cache build.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use {
-	crate::cache::{open_sqlite_with_flags, sql::bound_memory},
+	crate::cache::{keep_plans_across_bindings, open_sqlite_with_flags, sql::bound_memory},
 	rusqlite::OpenFlags,
 	std::path::Path,
 };
@@ -190,6 +190,8 @@ pub(in crate::cache) fn open_read_connection(path: &Path) -> rusqlite::Result<Co
 	)?;
 	conn.busy_timeout(Duration::from_millis(5000))?;
 	bound_memory(&conn)?;
+	// As the worker's connection does (see `CacheState::init_db`).
+	keep_plans_across_bindings(&conn)?;
 	register_name_matches(&conn)?;
 	Ok(conn)
 }

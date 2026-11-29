@@ -10,7 +10,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use filen_sdk_rs::{
 	auth::{Client, StringifiedClient, http::ClientConfig, unauth::UnauthClient},
-	cache::{open_sqlite, open_sqlite_in_memory},
+	cache::{keep_plans_across_bindings, open_sqlite, open_sqlite_in_memory},
 	crypto::{shared::DataCrypter, v3::EncryptionKey},
 	fs::HasUUID,
 	thumbnail::{DEFAULT_THUMBNAIL_MEM_BUDGET, REMOTE_SOURCE_RESIDENT_BYTES},
@@ -311,6 +311,13 @@ pub(crate) fn configure_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
 		PRAGMA temp_store = MEMORY;
 		PRAGMA foreign_keys = ON;",
 	)?;
+	// Every item upsert and most reads bind a key in a statement with a join or an `ORDER BY`,
+	// which would otherwise be prepared again on every call. No bound value can choose a better
+	// plan on this DB: it is never `ANALYZE`d, its partial indexes' conditions are literals in the
+	// statements that use them (`trashed = TRUE`, `is_stale = TRUE`, `pending_upload_at IS NOT
+	// NULL`) or follow from an equality whatever its value (`stable_uuid IS NOT NULL`), and no
+	// statement has a `LIKE` or `GLOB`.
+	keep_plans_across_bindings(conn)?;
 	// The slot-remint TABLE (not the trigger — that needs `items` to exist and is installed by
 	// `sql::install_slot_remint_log` once the schema is up). Created here because the identity
 	// sweep's query joins against it on every connection, schema or no schema. Deliberately
@@ -1761,10 +1768,15 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod connection_pragma_tests {
-	use filen_sdk_rs::cache::open_sqlite;
+	use filen_sdk_rs::cache::{open_sqlite, open_sqlite_in_memory};
+	use filen_types::fs::Uuid;
 
 	use super::{configure_conn, test_support::TempDbDir};
-	use crate::sql;
+	use crate::sql::{
+		self,
+		item::{combine_parent, upsert_dir_item_with_stmts},
+		statements::UPSERT_ITEM,
+	};
 
 	// The pragmas are per-connection state, so they must arrive via `configure_conn` (which every
 	// open path calls), not via `init.sql` (which only the creation path executes). Pin that on a
@@ -1812,6 +1824,38 @@ mod connection_pragma_tests {
 		assert_eq!(
 			remaining, 0,
 			"cascade stopped early: a reopened connection is missing PRAGMA recursive_triggers"
+		);
+	}
+
+	// The item upsert binds its keys in subqueries with a join and an `ORDER BY`, which SQLite
+	// plans with the bound values in view and would prepare again for every new item, every
+	// listing's row included, unless `configure_conn` keeps the plans across bindings.
+	#[test]
+	fn the_item_upsert_runs_for_a_new_item_without_being_prepared_again() {
+		let conn = open_sqlite_in_memory().unwrap();
+		configure_conn(&conn).unwrap();
+		conn.execute_batch(sql::statements::INIT).unwrap();
+		let parent = Uuid::from_bytes([9; 16]);
+		for (byte, name) in [(1, "a"), (2, "b")] {
+			let mut statement = conn.prepare_cached(UPSERT_ITEM).unwrap();
+			upsert_dir_item_with_stmts(
+				Uuid::from_bytes([byte; 16]),
+				combine_parent(Some(parent), false),
+				Some(name),
+				None,
+				&mut statement,
+			)
+			.unwrap();
+		}
+		let statement = conn.prepare_cached(UPSERT_ITEM).unwrap();
+		assert_eq!(
+			statement.get_status(rusqlite::StatementStatus::RePrepare),
+			0,
+			"the item upsert was prepared again for a new item"
+		);
+		assert!(
+			statement.get_status(rusqlite::StatementStatus::VmStep) > 0,
+			"the upsert never ran, so its counter says nothing"
 		);
 	}
 }

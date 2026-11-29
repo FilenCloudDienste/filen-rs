@@ -8,7 +8,7 @@
 
 use std::{path::Path, sync::Once};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, config::DbConfig};
 
 /// Open (creating it if needed) the SQLite database at `path`, as [`Connection::open`] does.
 ///
@@ -36,6 +36,23 @@ pub fn open_sqlite_with_flags(
 pub fn open_sqlite_in_memory() -> rusqlite::Result<Connection> {
 	initialize_sqlite_once();
 	Connection::open_in_memory()
+}
+
+/// Turn on SQLite's query planner stability guarantee (`SQLITE_DBCONFIG_ENABLE_QPSG`) for `conn`,
+/// so that binding new values to a prepared statement never re-prepares it.
+///
+/// Without it SQLite plans a statement with its bound values in view and marks it to be
+/// re-prepared once one of those bindings changes: a bound `LIMIT`, and since 3.54 a bound value
+/// in an equality of a statement with an `ORDER BY` or a join. rusqlite clears a cached
+/// statement's bindings when it goes back to the cache, and clearing re-prepares any statement so
+/// marked, so each reuse of a `prepare_cached` statement would parse and plan it again.
+///
+/// With it the planner ignores bound values, so turn it on only for a DB where no bound value can
+/// choose a better plan: one that is never `ANALYZE`d, with no partial index whose condition a
+/// statement meets only through a bound value, and no `LIKE` or `GLOB` with a bound pattern.
+pub fn keep_plans_across_bindings(conn: &Connection) -> rusqlite::Result<()> {
+	conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+		.map(drop)
 }
 
 /// Run SQLite's first-time initialization on this thread, exactly once per process, before any

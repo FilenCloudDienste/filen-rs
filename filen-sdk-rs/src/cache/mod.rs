@@ -70,7 +70,9 @@ pub use {
 		SEARCH_TOTAL_CAP, Search, SearchConfig, SearchHit, SearchItemType, SearchResult,
 		SearchSnapshot, SearchWindowCallback, SearchWindowHandle,
 	},
-	sqlite::{open_sqlite, open_sqlite_in_memory, open_sqlite_with_flags},
+	sqlite::{
+		keep_plans_across_bindings, open_sqlite, open_sqlite_in_memory, open_sqlite_with_flags,
+	},
 	state::{
 		CacheEvent, CacheEventType, DirEvent, FileEvent, GlobalEvent, RootKey, SyncRootCallback,
 	},
