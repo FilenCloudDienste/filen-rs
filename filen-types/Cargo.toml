@@ -14,7 +14,7 @@ hex = { package = "const-hex", version = "1.18.1", features = ["serde"] }
 # 0.10 does its private-key arithmetic in constant time with crypto-bigint, which closes the timing
 # side channel 0.9 had through num-bigint-dig (RUSTSEC-2023-0071).
 rsa = "0.10.0"
-rusqlite = { version = "0.39", optional = true, default-features = false, features = [
+rusqlite = { version = "0.43", optional = true, default-features = false, features = [
 	"uuid",
 ] }
 serde = { version = "1.0.219", features = ["serde_derive"] }

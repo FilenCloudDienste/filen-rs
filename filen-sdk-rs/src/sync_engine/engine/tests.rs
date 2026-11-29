@@ -6969,21 +6969,9 @@ async fn a_finished_pass_gives_back_the_pair_writers_page_cache() {
 }
 
 /// A watch wake with nothing announced runs no pass, so it gives back no page cache: it read
-/// nothing, and a release reaches every connection in the process.
-///
-/// A page STILL cached is evicted by a release from any test running alongside as well (see
-/// `rewrite_behind_sqlite`), so the scenario runs again in a process of its own (see
-/// [`answer_alone`]) and answers with what the writer read.
+/// nothing.
 #[tokio::test]
 async fn an_idle_wake_keeps_the_pair_writers_page_cache() {
-	let Some(answer) = std::env::var_os(ALONE) else {
-		assert_eq!(
-			answer_alone("an_idle_wake_keeps_the_pair_writers_page_cache"),
-			"kept-page",
-			"the idle wake gave the page cache back"
-		);
-		return;
-	};
 	let (_root, engine, pair, path) = engine_with_pair("idle_wake_release").await;
 	// Watched, with nothing announced on either side: the wake a quiet tree's watch makes.
 	let changes = engine.pair_changes(pair).await;
@@ -6997,39 +6985,13 @@ async fn an_idle_wake_keeps_the_pair_writers_page_cache() {
 		.await
 		.expect("an idle wake runs no pass");
 
-	std::fs::write(answer, writers_page(&store)).unwrap();
+	assert_eq!(
+		writers_page(&store),
+		"kept-page",
+		"the idle wake gave the page cache back"
+	);
 	drop(engine);
 	std::fs::remove_file(&path).ok();
-}
-
-/// Where [`answer_alone`] tells the test it runs to write its answer.
-const ALONE: &str = "FILEN_SYNC_ENGINE_TEST_ALONE";
-
-/// Run this module's test `name` again, alone in a process of its own with [`ALONE`] naming a
-/// file, and return what it wrote there: for an assertion no other test may disturb, such as a
-/// page still cached in the page cache every connection in a process shares.
-fn answer_alone(name: &str) -> String {
-	let dir = tempfile::tempdir().unwrap();
-	let answer = dir.path().join("answer");
-	let (_, module) = module_path!()
-		.split_once("::")
-		.expect("a module path starts with its crate");
-	let test = format!("{module}::{name}");
-	let alone = std::process::Command::new(
-		std::env::current_exe().expect("a test binary knows its own path"),
-	)
-	.args([test.as_str(), "--exact", "--test-threads=1"])
-	.env(ALONE, &answer)
-	.output()
-	.expect("running the test alone");
-	assert!(
-		alone.status.success(),
-		"{test}, run alone, exited {}:\n{}",
-		alone.status,
-		String::from_utf8_lossy(&alone.stdout)
-	);
-	// No file at all when the name matched no test: libtest then runs none and exits 0.
-	std::fs::read_to_string(&answer).expect("the test run alone wrote no answer")
 }
 
 /// A dry run reads what a pass reads and gives back what that cached when it ends, as a pass

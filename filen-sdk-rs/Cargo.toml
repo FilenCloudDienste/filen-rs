@@ -43,7 +43,13 @@ multi-threaded-crypto = ["dep:rayon", "dep:wasm-bindgen-rayon", "blake3/rayon"]
 # Apple targets log to stdout, which the desktop app captures into its log file.
 oslog = ["dep:tracing-oslog"]
 http-provider = ["dep:axum", "dep:axum-extra"]
-cache = ["dep:rusqlite", "dep:itertools", "filen-types/rusqlite"]
+cache = [
+	"dep:rusqlite",
+	"dep:itertools",
+	"filen-types/rusqlite",
+	# wasm only (a target dependency): the SQLite build's host hooks
+	"dep:sqlite-wasm-rs",
+]
 # The folder<->folder sync engine (local <-> remote). Native-only (the module is cfg'd off on
 # wasm); builds on the cache's remote mirror plus the io/ transfer + fs-tree primitives, and the
 # `notify` FS watcher for the continuous engine, `ignore` for gitignore-syntax `.filenignore`
@@ -258,7 +264,7 @@ rkyv = { version = "0.8.16", features = ["uuid-1"] }
 # wasm-pack.sh); `bundled` only affects the native libsqlite3-sys build. `fallible_uint`
 # restores the u64/usize ToSql/FromSql impls that 0.38 made opt-in (the cache binds u64
 # sizes/chunks throughout).
-rusqlite = { version = "0.39", features = [
+rusqlite = { version = "0.43", features = [
 	"bundled",
 	"functions",
 	"uuid",
@@ -478,19 +484,20 @@ getrandom = { version = "0.2", features = ["js"] }
 uuid = { version = "1.18.0", default-features = false, features = [
 	"rng-getrandom",
 ] }
-wasm-bindgen-futures = "0.4.50"
-wasm-bindgen = "0.2.104"
+wasm-bindgen-futures = "0.4.80"
+wasm-bindgen = "0.2.130"
 wasmtimer = "0.4.2"
 tsify = { version = "0.5.5", default-features = false, features = [
 	"wasm-bindgen",
 	"js",
 ] }
 serde-wasm-bindgen = "0.6.5"
-web-sys = { version = "0.3.22", default-features = false, features = [
+web-sys = { version = "0.3.107", default-features = false, features = [
 	"WebSocket",
 	"MessageEvent",
 	"CloseEvent",
 	"ErrorEvent",
+	"Worker",
 	"WorkerOptions",
 	"WorkerType",
 	"DedicatedWorkerGlobalScope",
@@ -512,6 +519,13 @@ wasm-streams = "0.4.2"
 parking_lot = { version = "0.12", features = ["nightly"] }
 wasm-bindgen-rayon = { version = "1.3.0", optional = true }
 futures-timer = { version = "3.0.3", features = ["wasm-bindgen"] }
+# The SQLite that rusqlite's `ffi-sqlite-wasm-rs` backend builds. Its `wasm-bindgen` feature
+# implements in JS the host hooks SQLite calls (sleep, clock, entropy, local time); without it
+# they stay imports from `env`, which nothing provides in the browser. Its version moves with
+# rusqlite's.
+sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = [
+	"wasm-bindgen",
+], optional = true }
 
 [build-dependencies]
 napi-build = { version = "2.4.3", optional = true }
@@ -582,7 +596,7 @@ sevenz-rust2 = { version = "0.23", default-features = false, features = [
 
 # wasm only dev-dependencies
 [target.'cfg(all(target_family="wasm", target_os= "unknown"))'.dev-dependencies]
-wasm-bindgen-test = "0.3.54"
+wasm-bindgen-test = "0.3.80"
 
 [lints]
 workspace = true

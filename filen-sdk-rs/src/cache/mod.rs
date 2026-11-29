@@ -94,10 +94,9 @@ pub(crate) mod test_support {
 	/// wrap `sqlite3_db_status`). The page has to be in the main file, not the WAL, so a test
 	/// checkpoints before it reads the page in.
 	///
-	/// Only the read after the release under test is worth asserting. The bundled SQLite shares one
-	/// page cache among every connection in the process (it is built with
-	/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`), so a release by any other test running alongside evicts
-	/// the page too: a read asserting the page is STILL cached is a race with those tests.
+	/// The bundled SQLite gives every connection a page cache of its own (it is built without
+	/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`), so only a release through the connection that read the
+	/// page evicts it.
 	pub(crate) fn rewrite_behind_sqlite(path: &Path, from: &[u8], to: &[u8]) {
 		assert_eq!(from.len(), to.len(), "a rewrite in place keeps the length");
 		let bytes = fs::read(path).expect("reading the database file");

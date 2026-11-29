@@ -106,12 +106,15 @@ mod pausable {
 				})
 			}?;
 			// __wbg_ptr is a wasm32 address; a missing or out-of-range value reads as null.
-			let ptr = ptr.as_f64().and_then(|ptr| ptr.to_u32()).unwrap_or(0);
+			let ptr = ptr.as_f64().and_then(|ptr| ptr.to_usize()).unwrap_or(0);
 			if ptr == 0 {
 				Err(value.clone())
 			} else {
-				let rc_ref =
-					unsafe { <Self as wasm_bindgen::convert::RefFromWasmAbi>::ref_from_abi(ptr) };
+				let rc_ref = unsafe {
+					<Self as wasm_bindgen::convert::RefFromWasmAbi>::ref_from_abi(
+						wasm_bindgen::__rt::WasmPtr::from_usize(ptr),
+					)
+				};
 				Ok(rc_ref)
 			}
 		}

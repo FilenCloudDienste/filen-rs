@@ -1865,11 +1865,10 @@ impl CacheState {
 	/// otherwise stay for the life of the worker. The drains between resyncs touch a few pages each
 	/// and read them back from the OS page cache, so the cost is a cold first drain.
 	///
-	/// On native the release reaches further than this connection. The bundled SQLite is built with
-	/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`, which puts every connection's pages in one shared cache,
-	/// and a release empties all of it that no statement is using: every other connection in the
-	/// process (the search and snapshot readers, a sync engine's baseline) loses its cached pages
-	/// too, and reads them back the same way. Only clean pages are dropped.
+	/// The release reaches this connection's cache only: the bundled SQLite gives every connection
+	/// a page cache of its own (it is built without `SQLITE_ENABLE_MEMORY_MANAGEMENT`), so the
+	/// search and snapshot readers, and a sync engine's baseline, keep theirs. Only clean pages are
+	/// dropped.
 	async fn run_resync_surfacing_errors(&mut self) {
 		if let Err(e) = self.run_resync().await {
 			self.surface_one(e);

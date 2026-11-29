@@ -1041,12 +1041,9 @@ impl Readers {
 	/// the life of the store.
 	///
 	/// The one kept is parked with its page cache (up to [`READER_CACHE_KIB`]) still full, and gives
-	/// it back once the pass is over (see [`BaselineStore::release_page_caches`]), not here: a pass
-	/// parks its reader once its plan is made, with the apply still to run, and a release reaches
-	/// every connection in the process (see [`release_page_cache`]), so one here would drop the
-	/// pages that pass's own apply is still reading. The end spares only that pass: whatever else
-	/// is reading when a release lands, another pair's pass in flight included, loses its cached
-	/// pages all the same.
+	/// it back once the pass is over, together with the writing connection's (see
+	/// [`BaselineStore::release_page_caches`]), not here. A release reaches only the connection it
+	/// is made through (see [`release_page_cache`]).
 	pub(super) fn give(&self, conn: Connection) {
 		let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
 		if idle.is_empty() {
@@ -1086,13 +1083,10 @@ fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
 
 /// Give back the pages `conn` caches. A failure is memory kept, not a pass lost, so it is logged.
 ///
-/// It reaches further than `conn`. The bundled SQLite is built with
-/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`, which puts every connection's pages in one shared cache, and
-/// a release empties all of it that no statement is using: the other pairs' connections and the
-/// cache's lose their cached pages too, and read them back from the OS page cache. Only clean pages
-/// are dropped. A pass calls this once it is over, when its own reads are done (see
-/// [`BaselineStore::release_page_caches`]), but not once every pass is: another pair's pass still
-/// in flight when it lands loses its cached pages all the same.
+/// It reaches `conn`'s cache only: the bundled SQLite gives every connection a page cache of its
+/// own (it is built without `SQLITE_ENABLE_MEMORY_MANAGEMENT`), so the other pairs' connections
+/// and the cache's keep theirs. Only clean pages are dropped. A pass calls this once it is over,
+/// when its own reads are done (see [`BaselineStore::release_page_caches`]).
 fn release_page_cache(conn: &Connection, whose: &str) {
 	if let Err(error) = conn.release_memory() {
 		tracing::warn!("baseline store: could not give back the page cache of {whose}: {error}");
@@ -1983,11 +1977,10 @@ impl BaselineStore {
 	/// the parked reader's, which hold the rows the pass read (up to [`READER_CACHE_KIB`]). Both
 	/// would otherwise stay cached while the pair idles.
 	///
-	/// At the end and not sooner: the reader is parked once the plan is made, but a release reaches
-	/// every connection in the process (see [`release_page_cache`]), and one before the apply would
-	/// drop the pages the pass's own apply is still reading. The end spares only that pass's reads:
-	/// another pair's pass still in flight when the release lands loses its cached pages all the
-	/// same.
+	/// At the end and not sooner: the reader is parked once the plan is made, but the apply still
+	/// runs through the writing connection, and a release of its cache before the apply would drop
+	/// the pages the apply reads. Each release reaches only its own connection (see
+	/// [`release_page_cache`]), so another pair's pass in flight keeps its cached pages.
 	pub(crate) fn release_page_caches(&self) {
 		release_page_cache(&self.conn, "the writing connection");
 		self.readers.release_idle();

@@ -27,15 +27,15 @@ filen-sdk-rs = { path = "../filen-sdk-rs", default-features = false, features = 
 futures = "0.3.31"
 uniffi = "0.29.4"
 # Must track the libsqlite3-sys version rusqlite resolves to: `links = "sqlite3"` allows only
-# one copy workspace-wide (filen-sdk-rs's cache pulls rusqlite 0.39).
-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
+# one copy workspace-wide (filen-sdk-rs's cache pulls rusqlite 0.43).
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 uuid = { version = "1.18.0", default-features = false }
 chrono = { version = "0.4.41", features = ["serde"] }
 filen-macros = { path = "../filen-macros" }
 # `fallible_uint` restores the u64/usize ToSql/FromSql impls that rusqlite 0.38 made opt-in.
 # `functions` registers the `uuid_text` scalar (renders a BLOB uuid as canonical text for
 # path fallbacks / uuid-based path navigation now that uuids are stored as BLOBs).
-rusqlite = { version = "0.39", features = [
+rusqlite = { version = "0.43", features = [
 	"bundled",
 	"fallible_uint",
 	"functions",

@@ -46,8 +46,8 @@ pub fn open_sqlite_in_memory() -> rusqlite::Result<Connection> {
 /// `xMutexAlloc` set goes on to load and call `xMutexInit` with no barrier between the two loads.
 /// On a weakly ordered CPU (arm64: Apple Silicon, iOS, Android) the loads can be reordered, so a
 /// second thread making its first SQLite call at the same moment can call a NULL `xMutexInit` and
-/// crash. That is the code in SQLite 3.51.3, which libsqlite3-sys 0.37 bundles, and in every
-/// release through 3.54.1.
+/// crash. That is the code in every SQLite release from 3.51.3 through 3.54.1, the one
+/// libsqlite3-sys 0.40 bundles.
 ///
 /// Opening and dropping an in-memory connection runs `sqlite3_initialize` to completion on the
 /// thread that wins the [`Once`]; every other caller blocks until it returns, and the `Once`'s

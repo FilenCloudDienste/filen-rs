@@ -1479,9 +1479,8 @@ fn overlapping_snapshots_leave_one_idle_reader() {
 
 /// A pass pages the pair's rows through its reader's cache and parks the reader with that cache
 /// full; the end of the pass gives it back, so the parked connection's next read of a page goes
-/// to the file again. A release reaches every connection on this build (see
-/// [`release_page_cache`]), so the writer's half alone passes this too: it fails when the end of
-/// a pass gives nothing back.
+/// to the file again. A release reaches only its own connection (see [`release_page_cache`]), so
+/// the writer's half alone does not pass this.
 #[test]
 fn the_end_of_a_pass_gives_back_the_parked_readers_page_cache() {
 	let store = BaselineStore::open_in_memory().unwrap();

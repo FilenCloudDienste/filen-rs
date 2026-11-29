@@ -7077,13 +7077,11 @@ impl SyncEngine {
 	/// ([`reconfigure_pair`](Self::reconfigure_pair) with [`Backlog::AdoptDestination`]) and a
 	/// confirmation sweep left, which read as much.
 	///
-	/// A release reaches every connection in the process, so one landing while another pair's pass
-	/// reads makes that pass read its interior pages back from the OS page cache: a few MiB at most,
-	/// against the reader's and the writer's whole caches (`baseline::READER_CACHE_KIB`,
-	/// `baseline::WRITER_CACHE_KIB`) the pair would otherwise keep until its next pass ends — on a
-	/// watched pair nothing changes in, the watch's next safety-net read, and on an unwatched one,
-	/// whenever its caller next syncs it. The end of every pass that reads already releases while
-	/// other pairs read.
+	/// A release reaches only `pair`'s own connections, so another pair's pass reading meanwhile
+	/// keeps its cached pages. Without it the pair would keep the reader's and the writer's whole
+	/// caches (`baseline::READER_CACHE_KIB`, `baseline::WRITER_CACHE_KIB`) until its next pass ends
+	/// — on a watched pair nothing changes in, the watch's next safety-net read, and on an
+	/// unwatched one, whenever its caller next syncs it.
 	///
 	/// Only a store that is already open: a pass that never opened one filled no cache, and opening
 	/// one here would pay the schema parse that keeping it open saves. Off the runtime thread,

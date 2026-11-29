@@ -212,10 +212,7 @@ pub(in crate::cache) fn register_name_matches(conn: &Connection) -> rusqlite::Re
 				ValueRef::Null => return Ok(false),
 				ValueRef::Text(bytes) => bytes,
 				other => {
-					return Err(rusqlite::Error::InvalidFunctionParameterType(
-						0,
-						other.data_type(),
-					));
+					return Err(rusqlite::Error::InvalidParameterType(0, other.data_type()));
 				}
 			};
 			if matches!(ctx.get_raw(1), ValueRef::Text(needle) if needle.is_empty()) {
