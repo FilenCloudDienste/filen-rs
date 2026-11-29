@@ -32,6 +32,8 @@ pub mod enums;
 pub(crate) mod exif;
 #[cfg(any(feature = "wasm-full", feature = "uniffi"))]
 pub mod js_impl;
+#[cfg(any(feature = "wasm-full", feature = "uniffi", feature = "napi"))]
+pub mod js_lookup;
 pub mod meta;
 pub mod read;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
