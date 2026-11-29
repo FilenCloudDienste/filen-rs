@@ -97,11 +97,14 @@ where
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod boxed {
-	use futures::{StreamExt, future::LocalBoxFuture};
+	use futures::future::LocalBoxFuture;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	use wasmtimer::std::Instant;
 
-	use crate::{Error, ErrorKind, auth::http::retry::RetryError};
+	use crate::{
+		Error, ErrorKind,
+		auth::http::{fetch_timeout::next_body_chunk, retry::RetryError},
+	};
 
 	use crate::consts::CALLBACK_INTERVAL;
 
@@ -148,7 +151,12 @@ mod boxed {
 				})?;
 				let mut stream = resp.bytes_stream();
 				let mut last_update_time = Instant::now();
-				while let Some(chunk_res) = stream.next().await {
+				// fails fast once the body stops arriving, as a read timeout does on the other
+				// targets
+				while let Some(chunk_res) = next_body_chunk(&mut stream)
+					.await
+					.map_err(|timeout| RetryError::NoRetry(timeout.into()))?
+				{
 					let chunk = match chunk_res {
 						Ok(c) => c,
 						// NOTE: opposite polarity from the native pipeline (which fails fast

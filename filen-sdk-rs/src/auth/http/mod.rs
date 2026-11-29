@@ -53,6 +53,8 @@ mod bandwidth_limit;
 mod class_limit;
 mod deserialize;
 mod download_body;
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+mod fetch_timeout;
 mod limit;
 mod logging;
 mod resizable;
@@ -318,7 +320,8 @@ impl ClientConfig {
 	/// client's TLS configuration (see [`crate::platform_net`]).
 	///
 	/// On wasm the timeouts and the keepalive are not set — reqwest's fetch-based client exposes
-	/// no socket knobs; the browser governs those instead.
+	/// no socket knobs; the browser governs those instead, and every request gets the timeouts of
+	/// `fetch_timeout` in their place.
 	pub(crate) fn build_http(&self) -> Result<HttpClients, Error> {
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		{
@@ -1054,9 +1057,19 @@ async fn execute_request(
 	let request = request
 		.map_err(Error::from)
 		.map_err(retry::RetryError::NoRetry)?;
-	client
-		.execute(request)
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	let body_len = request
+		.body()
+		.and_then(reqwest::Body::as_bytes)
+		.map_or(0, |body| u64::try_from(body.len()).unwrap_or(u64::MAX));
+	let response = client.execute(request);
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	let response = fetch_timeout::within_response_deadline(body_len, response)
 		.await
+		.map_err(|timeout| retry::RetryError::NoRetry(Error::from(timeout)))?;
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	let response = response.await;
+	response
 		.inspect(|resp| answers.note(resp.url(), resp.status()))
 		.and_then(|resp| resp.error_for_status())
 		.map_err(|e| {

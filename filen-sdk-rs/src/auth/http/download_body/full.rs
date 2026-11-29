@@ -9,6 +9,8 @@ use tower::{Layer, Service};
 
 use crate::Error;
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use super::super::fetch_timeout::next_body_chunk;
 use super::super::retry::RetryError;
 
 #[derive(Clone, Default)]
@@ -63,14 +65,24 @@ where
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
 			Box::pin(async move {
-				match fut.await?.bytes().await {
-					Ok(body) => Ok(Vec::from(body)),
-					// NOTE: opposite polarity from the native pipeline (which fails fast on
-					// timeouts and retries other transport loss) and no truncation check —
-					// the truncated-body class is intentionally unhandled here; truncated
-					// API documents are still caught by the deserialize layer's EOF
-					// classification, which is target-agnostic.
-					Err(e) => Err(RetryError::from_retryable(e.is_timeout(), e.into())),
+				// read a chunk at a time, so that a body which stops arriving times out
+				let mut body = fut.await?.bytes_stream();
+				let mut collected = Vec::new();
+				loop {
+					match next_body_chunk(&mut body).await {
+						Ok(Some(Ok(chunk))) => collected.extend_from_slice(&chunk),
+						Ok(None) => return Ok(collected),
+						// NOTE: opposite polarity from the native pipeline (which fails fast on
+						// timeouts and retries other transport loss) and no truncation check —
+						// the truncated-body class is intentionally unhandled here; truncated
+						// API documents are still caught by the deserialize layer's EOF
+						// classification, which is target-agnostic.
+						Ok(Some(Err(e))) => {
+							return Err(RetryError::from_retryable(e.is_timeout(), e.into()));
+						}
+						// fails fast, as a read timeout does on the other targets
+						Err(timeout) => return Err(RetryError::NoRetry(timeout.into())),
+					}
 				}
 			})
 		}
