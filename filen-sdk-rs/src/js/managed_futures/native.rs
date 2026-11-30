@@ -236,6 +236,10 @@ mod managed {
 	}
 
 	impl ManagedFuture {
+		/// Runs the future `fut_builder` builds on the commander, unless the abort signal has
+		/// already aborted: then nothing is built or spawned, and the returned future resolves
+		/// to the abort's [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) error on its
+		/// first poll. Like the plain `AbortSignal` path, it never runs the call.
 		pub(crate) fn into_js_managed_commander_future<F, Fut>(
 			self,
 			fut_builder: F,
@@ -245,15 +249,20 @@ mod managed {
 			Fut: Future + Send + 'static,
 			Fut::Output: Send + 'static,
 		{
+			let already_aborted = self
+				.abort_signal
+				.as_deref()
+				.is_some_and(ManagedAbortSignal::aborted);
 			let abort_fut = abort_future(self.abort_signal);
-			let pausable = match self.pause_signal {
+			// an aborted signal stays aborted, so `abort_fut` resolves on the first poll
+			let main_fut = (!already_aborted).then(|| match self.pause_signal {
 				Some(signal_arc) => {
 					Arc::unwrap_or_clone(signal_arc).into_pausable_on_commander(fut_builder)
 				}
 				None => crate::runtime::do_on_commander(fut_builder),
-			};
+			});
 			JSManagedFuture {
-				main_fut: Some(pausable),
+				main_fut,
 				abort_fut,
 			}
 		}
@@ -391,6 +400,51 @@ mod managed {
 			let error = futures::executor::block_on(job).unwrap_err();
 			assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
 			assert!(started.elapsed() >= grace);
+		}
+
+		/// Asserts that an already-aborted future with `pause_signal` never builds its call and
+		/// resolves to a Cancelled error.
+		fn assert_already_aborted_is_cancelled_unbuilt(pause_signal: Option<Arc<PauseSignal>>) {
+			let controller = ManagedAbortController::new();
+			controller.abort();
+			let managed = ManagedFuture {
+				abort_signal: Some(Arc::new(controller.signal())),
+				pause_signal,
+			};
+			let (built_tx, built_rx) = std::sync::mpsc::channel();
+			let fut = managed.into_js_managed_commander_future(move || {
+				built_tx.send(()).unwrap();
+				async { Ok::<_, Error>(()) }
+			});
+			// Held unpolled: a builder spawned on the commander would run and send, one never
+			// spawned is dropped with its sender.
+			assert_eq!(
+				built_rx.recv_timeout(Duration::from_secs(10)),
+				Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+			);
+			let error = futures::executor::block_on(fut).unwrap_err();
+			assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
+		}
+
+		#[test]
+		fn an_already_aborted_future_without_a_pause_signal_is_cancelled_without_being_built() {
+			assert_already_aborted_is_cancelled_unbuilt(None);
+		}
+
+		#[test]
+		fn an_already_aborted_future_with_a_pause_signal_is_cancelled_without_being_built() {
+			assert_already_aborted_is_cancelled_unbuilt(Some(Arc::new(PauseSignal::new())));
+		}
+
+		#[test]
+		fn a_future_whose_signal_has_not_aborted_runs() {
+			let controller = ManagedAbortController::new();
+			let managed = ManagedFuture {
+				abort_signal: Some(Arc::new(controller.signal())),
+				pause_signal: Some(Arc::new(PauseSignal::new())),
+			};
+			let fut = managed.into_js_managed_commander_future(|| async { Ok::<_, Error>(7) });
+			assert_eq!(futures::executor::block_on(fut).unwrap(), 7);
 		}
 
 		#[test]

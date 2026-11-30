@@ -68,6 +68,12 @@ mod pausable {
 			})
 		}
 
+		/// Rejects a value that is no `PauseSignal`, as
+		/// [`into_pausable_on_commander`](Self::into_pausable_on_commander) would.
+		pub(super) fn check(&self) -> Result<(), Error> {
+			self.rust_signal().map(drop)
+		}
+
 		/// The pause requests, for a job that pauses itself instead of being stopped from polling.
 		pub(super) fn into_receiver(
 			self,
@@ -177,6 +183,14 @@ mod abortable {
 	}
 
 	impl AbortSignal {
+		/// Whether the signal has aborted already; `false` without a signal, or for a value
+		/// that is no `AbortSignal`, which [`into_future`](Self::into_future) rejects.
+		pub(super) fn aborted(&self) -> bool {
+			self.0
+				.dyn_ref::<WasmAbortSignal>()
+				.is_some_and(WasmAbortSignal::aborted)
+		}
+
 		pub(super) fn into_future(
 			self,
 		) -> Result<AbortSignalFuture<impl Future<Output = AbortedError>>, Error> {
@@ -396,6 +410,11 @@ mod managed {
 	}
 
 	impl ManagedFuture {
+		/// Runs the future `f` builds on the commander, unless the abort signal has already
+		/// aborted: then `f` is never handed to the commander, and the returned future resolves
+		/// to the abort's [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) error on its
+		/// first poll. A pause signal that is no `PauseSignal` is still rejected. Only the call
+		/// is skipped: a stream the caller already pumps into it is not stopped by this.
 		pub(crate) fn into_js_managed_commander_future<F, Fut, T>(
 			self,
 			f: F,
@@ -411,10 +430,18 @@ mod managed {
 			Fut: Future<Output = Result<T, Error>> + 'static,
 			T: Send + 'static,
 		{
+			let already_aborted = self.abort_signal.aborted();
 			let abort_fut = self.abort_signal.into_future()?;
-			let pausable = self.pause_signal.into_pausable_on_commander(f)?;
+			// an aborted signal stays aborted, so `abort_fut` resolves on the first poll
+			let main_fut = if already_aborted {
+				// still rejects a pause signal of the wrong type, as a run would
+				self.pause_signal.check()?;
+				None
+			} else {
+				Some(self.pause_signal.into_pausable_on_commander(f)?)
+			};
 			Ok(JSManagedFuture {
-				main_fut: Some(pausable),
+				main_fut,
 				abort_fut,
 			})
 		}
