@@ -1206,8 +1206,12 @@ describe("transfers, offline", () => {
 		assert.match(typings, /^export type UploadFileStreamParams = FileBuilderParams & \{$/m)
 	})
 
+	// The streams in the pre-aborted tests below stay open: with a ManagedAbortSignal the upload may
+	// still read a chunk before it sees the abort, and a stream the source has closed by then would
+	// take the cancel without calling its cancel hook. An AbortSignal rejects before the upload
+	// reads; those tests use the same stream for symmetry.
 	test("uploadFileFromReader with an aborted signal rejects with an AbortError and cancels the stream", awaitsCancel, async () => {
-		const { stream, cancelled } = streamOf([new Uint8Array([1])])
+		const { stream, cancelled } = streamOf([new Uint8Array([1])], "open")
 		await assert.rejects(synthClient(randomUUID()).uploadFileFromReader(streamParams(stream), { signal: AbortSignal.abort() }), e => {
 			assert.equal(e.name, "AbortError")
 			assert.equal(FilenSdkError.hasInner(e), false)
@@ -1217,7 +1221,7 @@ describe("transfers, offline", () => {
 	})
 
 	test("uploadFileFromReader with noExif and noExifOverride set gets past argument conversion", awaitsCancel, async () => {
-		const { stream, cancelled } = streamOf([new Uint8Array([1])])
+		const { stream, cancelled } = streamOf([new Uint8Array([1])], "open")
 		await assert.rejects(
 			synthClient(randomUUID()).uploadFileFromReader(streamParams(stream, { noExif: true, noExifOverride: true }), {
 				signal: AbortSignal.abort()
@@ -1233,7 +1237,7 @@ describe("transfers, offline", () => {
 	test("uploadFileFromReader with an aborted ManagedAbortSignal rejects as Cancelled and cancels the stream", awaitsCancel, async () => {
 		const controller = new ManagedAbortController()
 		controller.abort()
-		const { stream, cancelled } = streamOf([new Uint8Array([1])])
+		const { stream, cancelled } = streamOf([new Uint8Array([1])], "open")
 		await assert.rejects(
 			synthClient(randomUUID()).uploadFileFromReader(
 				streamParams(stream, { managedFuture: { abortSignal: controller.signal(), pauseSignal: undefined } })
