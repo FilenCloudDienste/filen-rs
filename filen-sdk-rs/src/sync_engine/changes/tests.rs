@@ -1285,3 +1285,104 @@ fn a_degraded_watch_lets_go_of_its_root() {
 	changes.mark_local_degraded(watch);
 	assert!(changes.state().watched_root.is_none());
 }
+
+/// Whether `path` names an unlisted short name below [`ROOT`], against a fake file system whose
+/// directories list `listings` and nothing else: a directory not in it cannot be listed.
+fn unlisted_short_name(path: &str, listings: &[(&str, &[&str])]) -> bool {
+	names_unlisted_short_name(Path::new(ROOT), Path::new(path), |dir| {
+		listings
+			.iter()
+			.find(|(listed, _)| Path::new(listed) == dir)
+			.map(|(_, names)| names.iter().map(OsString::from))
+			.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+	})
+}
+
+/// A component shaped like a short name that its directory lists under that very name is a long
+/// name of its own, and is keyed as it stands.
+#[test]
+fn a_short_looking_name_its_directory_lists_is_its_own_name() {
+	assert!(!unlisted_short_name(
+		"/sync/root/report~1.txt",
+		&[("/sync/root", &["report~1.txt", "other.txt"])]
+	));
+}
+
+/// One its directory does not list under that name is a short name for something else, or for
+/// nothing any more, so it cannot be keyed.
+#[test]
+fn a_short_name_its_directory_does_not_list_cannot_be_keyed() {
+	assert!(unlisted_short_name(
+		"/sync/root/LONGFI~1.TXT",
+		&[("/sync/root", &["Long file name.txt"])]
+	));
+}
+
+/// Names are compared as NTFS compares them, case-insensitively.
+#[test]
+fn a_listed_name_differing_only_in_case_vouches_for_the_component() {
+	assert!(!unlisted_short_name(
+		"/sync/root/LONGFI~1.TXT",
+		&[("/sync/root", &["longfi~1.txt"])]
+	));
+	assert!(!unlisted_short_name(
+		"/sync/root/ÄRGER~1.TXT",
+		&[("/sync/root", &["ärger~1.txt"])]
+	));
+}
+
+/// A `~` that no digit follows is no short name: nothing is listed for it.
+#[test]
+fn a_tilde_without_a_digit_lists_nothing() {
+	for path in [
+		"/sync/root/a~b.txt",
+		"/sync/root/backup~",
+		"/sync/root/~$document.docx",
+	] {
+		assert!(!unlisted_short_name(path, &[]), "{path}");
+	}
+}
+
+/// Every component below the root is checked in its own directory, and the first one its
+/// directory does not list decides.
+#[test]
+fn each_nested_component_is_checked_in_its_own_directory() {
+	let listings: &[(&str, &[&str])] = &[
+		("/sync/root", &["DIRECT~1"]),
+		("/sync/root/DIRECT~1", &["notes~2.md"]),
+	];
+	assert!(!unlisted_short_name(
+		"/sync/root/DIRECT~1/notes~2.md",
+		listings
+	));
+	assert!(unlisted_short_name(
+		"/sync/root/DIRECT~1/LONGFI~1.TXT",
+		listings
+	));
+	assert!(unlisted_short_name(
+		"/sync/root/PROGRA~1/plain.txt",
+		listings
+	));
+}
+
+/// A directory that cannot be listed vouches for no name below it.
+#[test]
+fn an_unlistable_directory_vouches_for_no_name() {
+	assert!(unlisted_short_name("/sync/root/gone/LONGFI~1.TXT", &[]));
+}
+
+/// The root's own spelling is the one the watch was given, short names and all, and a path
+/// outside the root is another check's: neither lists anything.
+#[test]
+fn only_components_below_the_root_are_considered() {
+	let root = Path::new("/home/RUNNER~1/sync");
+	let never = |dir: &Path| -> io::Result<std::iter::Empty<OsString>> {
+		panic!("listed {}", dir.display())
+	};
+	assert!(!names_unlisted_short_name(root, &root.join("a.txt"), never));
+	assert!(!names_unlisted_short_name(
+		root,
+		Path::new("/elsewhere/LONGFI~1.TXT"),
+		never
+	));
+}

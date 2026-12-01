@@ -195,9 +195,7 @@ run-to-run figure, and that is the one to compare against.
 
 ## What the harness has not run on
 
-Windows. The harness covers the local side itself instead of starting a watch, so the
-`LocalEventsDegraded` a Windows watch starts with never reaches it, but it has never
-been run there. Every figure published here was taken on macOS.
+Windows. Every figure published here was taken on macOS.
 
 ## Why every scenario asserts a plan
 

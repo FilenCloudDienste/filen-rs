@@ -15,6 +15,12 @@
 //! watcher error at runtime is recorded the same way, and wakes the loop for a pass. A refused
 //! subscription is asked for again after every pass that succeeds, until the cache takes it.
 //!
+//! A watcher that covers the whole tree still does not see everything the scan reads. On Windows
+//! a change inside the target of a junction below the root (`ReadDirectoryChangesW` does not
+//! follow one, the scan does), and a change made on an SMB share by its server or another client
+//! (reported only as far as the server sends change notifications), produce no event. Nothing
+//! marks the watch degraded for them: such changes are synced by the safety-net pass alone.
+//!
 //! Self-induced changes (the engine's own writes/uploads) re-trigger the watcher and the cache
 //! subscription; that costs at most one extra pass, which the baseline recognizes as already
 //! synced and no-ops. The engine's own *staging* writes — download temp files and the quarantine
@@ -53,6 +59,8 @@ use tokio::{sync::Notify, time::Instant};
 use tracing::Instrument;
 use uuid::Uuid;
 
+#[cfg(windows)]
+use super::changes::names_unlisted_short_name;
 use super::{
 	SyncEvent, SyncObserver, SyncReport,
 	baseline::PairId,
@@ -1241,17 +1249,10 @@ fn start_local_watch<W: Watcher>(
 		id,
 	);
 	let watcher = start_local_watcher::<W>(pair, &root, handler, status);
-	// `notify`'s ReadDirectoryChangesW backend (8.2.0 `windows.rs`) sets no `Flag::Rescan` and no
-	// info string on any event, so a dropped event there is indistinguishable from a quiet tree
-	// and a local changelist can never be known to be complete. Treat the watch as degraded from
-	// its start rather than narrow a pass down on it, and say so on its status, or a caller sees a
-	// healthy watch whose passes are all full and has nothing to point at.
-	#[cfg(target_os = "windows")]
-	degrade_local(pair, status, &FullPassReason::LocalEventsDegraded);
 	if status.borrow().local_events_degraded.is_some() {
-		// The root's identity could not be read, or the watcher could not be created, could not
-		// cover the whole tree, or (on Windows) cannot report what it drops: what it misses is
-		// unknown, so no pass of this watch may narrow its local half down.
+		// The root's identity could not be read, or the watcher could not be created or could not
+		// cover the whole tree: what it misses is unknown, so no pass of this watch may narrow its
+		// local half down.
 		changes.mark_local_degraded(id);
 	}
 	// From here on something IS recording local changes, so a pass may narrow its local half down
@@ -1413,7 +1414,9 @@ fn start_local_watcher<W: Watcher>(
 /// An error that arrives after `watch` ended reaches only that watch's status: the pair's coverage
 /// is a newer watch's by then, or nobody's.
 ///
-/// `notify` delivers on its own thread, so everything here is a lock, a compare and a push.
+/// `notify` delivers on its own thread, so everything here is a lock, a compare and a push, but
+/// on Windows: an event path with a component that may be a short name also lists that
+/// component's directory there (see `changes::names_unlisted_short_name`).
 fn local_event_handler(
 	pair: PairId,
 	root: PathBuf,
@@ -1425,9 +1428,16 @@ fn local_event_handler(
 ) -> impl FnMut(notify::Result<notify::Event>) + Send + 'static {
 	move |res| match res {
 		Ok(event) => {
-			changes.note_local_event(&root, &event, |path| {
-				is_engine_staging(&root, pair_root, path)
-			});
+			// In place of the event's paths, not beside them: noted after the collapse, in a lock
+			// hold of their own, they could land on a list a pass took in between, and narrow the
+			// next pass to the short name.
+			if names_a_short_name(&root, &event) {
+				changes.collapse_local(FullPassReason::UnmappedLocalPath);
+			} else {
+				changes.note_local_event(&root, &event, |path| {
+					is_engine_staging(&root, pair_root, path)
+				});
+			}
 			if removes_root(&root, &event) {
 				degrade_local(pair, &status, &FullPassReason::RootChanged);
 				changes.mark_local_degraded(watch);
@@ -1444,6 +1454,30 @@ fn local_event_handler(
 			dirty.notify_one();
 		}
 	}
+}
+
+/// Whether `event` names a path by an 8.3 short name its directory does not list (see
+/// `changes::names_unlisted_short_name`): Windows reports a path as the change was made to it, a
+/// short name included, which keys no node of the scan. An entry the listing fails to read is left
+/// out, so it vouches for no name either.
+#[cfg(windows)]
+fn names_a_short_name(root: &Path, event: &notify::Event) -> bool {
+	event.paths.iter().any(|path| {
+		names_unlisted_short_name(root, path, |dir| {
+			std::fs::read_dir(dir).map(|entries| {
+				entries
+					.filter_map(Result::ok)
+					.map(|entry| entry.file_name())
+			})
+		})
+	})
+}
+
+/// Whether `event` names a path by an 8.3 short name: never outside Windows, where a file has the
+/// one name.
+#[cfg(not(windows))]
+fn names_a_short_name(_: &Path, _: &notify::Event) -> bool {
+	false
 }
 
 /// Record on the status that the watch no longer hears about every local change, and why: the

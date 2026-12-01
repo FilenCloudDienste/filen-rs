@@ -86,6 +86,11 @@ use std::{
 	path::Path,
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+#[cfg(any(windows, test))]
+use std::{
+	ffi::{OsStr, OsString},
+	io,
+};
 
 use filen_types::crypto::Blake3Hash;
 #[cfg(target_os = "macos")]
@@ -165,7 +170,8 @@ pub enum FullPassReason {
 	/// reason's text on the watch's status.
 	RootChanged,
 	/// A local event named a path that cannot be keyed against the scan — outside the watch root,
-	/// or not a plain UTF-8 path.
+	/// not a plain UTF-8 path, or (on Windows) one naming a component by what may be its 8.3 short
+	/// name, which its directory does not list under that name.
 	UnmappedLocalPath,
 	/// More local paths changed than a change-scoped pass narrows itself to: more than
 	/// [`dirty_cap`] allows, or one directory among them renamed, moved or deleted with more than
@@ -361,13 +367,15 @@ pub fn local_event_scope(event: &Event) -> LocalEventScope {
 /// Whether `event` removes or renames the watch root itself, the directory the watcher was started
 /// on. No watcher keeps covering the tree at the root's path after that, and none of them says so
 /// with an error: inotify drops the watch with the directory (or follows it to where it was
-/// moved), and FSEvents reports the change on the root. So what the watcher reports from here on,
-/// if anything, no longer describes the tree at the root's path.
+/// moved), FSEvents reports the change on the root, and `notify`'s Windows backend reports the
+/// root's deletion as a removal and stops watching. So what the watcher reports from here on, if
+/// anything, no longer describes the tree at the root's path.
 ///
-/// Not every such change arrives as an event. On Linux a rename of one of the root's ancestors
-/// reports nothing: the watcher goes on reporting the moved tree under the old paths. That is
-/// caught by the check of the root's identity before a pass narrows its local half
-/// ([`PairChanges::degrade_if_root_replaced`]).
+/// Not every such change arrives as an event. On Windows a rename or move of the root (Explorer's
+/// Delete, which moves it to the Recycle Bin, among them) reports nothing, and on Linux neither
+/// does a rename of one of its ancestors: the watcher goes on reporting the moved tree under the
+/// old paths. Those are caught by the check of the root's identity before a pass narrows its local
+/// half ([`PairChanges::degrade_if_root_replaced`]).
 pub(super) fn removes_root(root: &Path, event: &Event) -> bool {
 	removes_its_path(event)
 		&& event
@@ -812,6 +820,13 @@ impl PairChanges {
 				}
 			}
 		}
+	}
+
+	/// Collapse the local list to a whole-tree read for the next pass, in place of recording an
+	/// event, for what [`note_local_event`](Self::note_local_event) cannot tell from the event
+	/// alone: on Windows, a path named by a short name (see `names_unlisted_short_name`).
+	pub(super) fn collapse_local(&self, reason: FullPassReason) {
+		self.state().local.collapse(reason);
 	}
 
 	/// Record one committed cache batch's events for this pair, in dispatch order.
@@ -1329,6 +1344,78 @@ pub(super) fn watched(changes: &PairChanges) -> WatchId {
 	changes.cover_local(watch);
 	let _gap = changes.take();
 	watch
+}
+
+/// Whether `path`, an event's path under `root`, names one of its components by what may be a
+/// Windows 8.3 short name (`LONGFI~1.TXT`) that its directory does not list under that name.
+///
+/// `ReadDirectoryChangesW` reports a path as the change was made to it, and a program that wrote
+/// a file through its short name gets that name back in the event. The scan keys the file by its
+/// long name, so keyed as it stands the short one would name a second path, which a narrowed pass
+/// finds and uploads beside the file it is. A component may be a short name when it holds a `~`
+/// followed by a digit; such a component counts as its own name only if `list`, asked for its
+/// directory's entries, names it exactly, compared case-insensitively as NTFS compares names. A
+/// directory that cannot be listed vouches for no name. Only components below the root count: the
+/// root's own spelling is the one the watch was given. Nothing is listed for a path without such a
+/// component, which is nearly every path.
+///
+/// Asked for every event kind, removals and the old path of a rename included, though a path they
+/// name is gone from its listing whether or not it is a short name: a long name removed through its
+/// short one is reported by the short one, and the long name's removal would go unseen by a pass
+/// narrowed to it. The cost, accepted, is a whole local read after a file or directory whose own
+/// long name holds a `~` followed by a digit (`report~1.docx`) is removed or renamed away, and one
+/// listing of its parent per such event.
+///
+/// Pure but for `list`, so the decision is tested on every host; only the watcher on Windows asks
+/// it.
+#[cfg(any(windows, test))]
+pub(super) fn names_unlisted_short_name<I>(
+	root: &Path,
+	path: &Path,
+	mut list: impl FnMut(&Path) -> io::Result<I>,
+) -> bool
+where
+	I: Iterator<Item = OsString>,
+{
+	let Ok(rel) = path.strip_prefix(root) else {
+		return false;
+	};
+	let mut dir = root.to_path_buf();
+	for component in rel.components() {
+		let name = component.as_os_str();
+		if may_be_short_name(name)
+			&& !list(&dir)
+				.is_ok_and(|mut entries| entries.any(|entry| same_name_ignoring_case(&entry, name)))
+		{
+			return true;
+		}
+		dir.push(name);
+	}
+	false
+}
+
+/// Whether `name` may be a Windows 8.3 short name: one holding a `~` followed by a digit, the
+/// shape of every generated short name (`LONGFI~1.TXT`, `LONGFI~12.TXT`, `LO1F2E~1.TXT`).
+#[cfg(any(windows, test))]
+fn may_be_short_name(name: &OsStr) -> bool {
+	name.to_str().is_some_and(|name| {
+		name.as_bytes()
+			.array_windows()
+			.any(|&[tilde, digit]| tilde == b'~' && digit.is_ascii_digit())
+	})
+}
+
+/// Whether two names are the same name to NTFS, which compares names by their upper case. A name
+/// that is not UTF-8 is compared exactly.
+#[cfg(any(windows, test))]
+fn same_name_ignoring_case(a: &OsStr, b: &OsStr) -> bool {
+	match (a.to_str(), b.to_str()) {
+		(Some(a), Some(b)) => a
+			.chars()
+			.flat_map(char::to_uppercase)
+			.eq(b.chars().flat_map(char::to_uppercase)),
+		_ => a == b,
+	}
 }
 
 /// `path` as the key the local scan would give it: root-relative, NFC, `/`-joined. `None` for a

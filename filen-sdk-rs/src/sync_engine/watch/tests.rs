@@ -10,7 +10,7 @@ use std::{
 use futures::FutureExt;
 use notify::{
 	EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind,
-	event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode},
+	event::{CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::sync::Notify;
 
@@ -128,10 +128,6 @@ fn start_local_reading<W: Watcher>(
 /// healthy, says so on its status, and narrows its passes again once its first has read the gap
 /// before it.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_new_watch_after_a_degraded_one_starts_healthy() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
@@ -167,10 +163,6 @@ fn a_new_watch_after_a_degraded_one_starts_healthy() {
 /// A watcher error delivered after its watch ended (notify's delivery thread is not joined when
 /// its watcher is dropped) belongs to that watch, not to the one started since.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_stopped_watchers_late_error_does_not_degrade_the_next_watch() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
@@ -199,10 +191,6 @@ fn a_stopped_watchers_late_error_does_not_degrade_the_next_watch() {
 /// A watch that ends after a newer one on the same pair started gives up its own coverage, not
 /// the newer watch's.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn an_ended_watch_does_not_uncover_the_one_started_after_it() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
@@ -223,10 +211,6 @@ fn an_ended_watch_does_not_uncover_the_one_started_after_it() {
 /// A remote subscription the cache refused reads the remote half whole, and is not a local
 /// problem: the watch's local status stays clear.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_refused_remote_subscription_never_reads_as_a_local_degrade() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
@@ -239,14 +223,44 @@ fn a_refused_remote_subscription_never_reads_as_a_local_degrade() {
 	);
 }
 
-/// A watch whose root is removed or renamed away stops covering the tree without an error of its own
-/// (inotify drops the watch with the directory), so it is degraded from then on, and says so on its
-/// status: the passes after it read the local side whole even though no error arrived.
+/// A watcher that reports its own overflow (notify's rescan notice, as inotify, FSEvents and,
+/// since notify 9, Windows give one) costs the one pass that reads the tree whole, and nothing
+/// more: the watch still covers the tree, so it is not degraded and the passes after narrow again.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
+fn a_reported_overflow_costs_one_whole_pass_and_leaves_the_watch_healthy() {
+	let root = tempfile::tempdir().unwrap();
+	let changes = Arc::new(PairChanges::new());
+	let (mut watching, health) = start_local::<Healthy>(&changes, root.path());
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsUnwatched)
+	);
+
+	watching
+		.watcher
+		.as_mut()
+		.and_then(|watcher| watcher.handler.as_mut())
+		.expect("a watcher that started")
+		.handle_event(Ok(
+			notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)
+		));
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::KernelDropped)
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the watcher still sees every change after the one it lost"
+	);
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A watch whose root is removed or renamed away stops covering the tree without an error of its own
+/// (inotify drops the watch with the directory, notify's Windows backend reports the removal and
+/// stops watching), so it is degraded from then on, and says so on its status: the passes after
+/// it read the local side whole even though no error arrived.
+#[test]
 fn a_removed_watch_root_degrades_the_watch() {
 	// FSEvents marks a real change to the root with `ROOT_CHANGED` (a plain rename or removal on
 	// the root there may be a stale flag, see
@@ -329,10 +343,6 @@ fn a_stale_rename_or_removal_flag_on_the_root_leaves_the_watch_healthy() {
 /// A change to a directory below the root, or to the root's own metadata, is an ordinary event:
 /// the watch stays healthy and the pass after it narrows to it.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_change_below_the_root_or_to_its_metadata_leaves_the_watch_healthy() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
@@ -397,10 +407,6 @@ fn handler_of(watching: &mut LocalWatch<Healthy>) -> &mut Box<dyn EventHandler> 
 /// side whole, and the status says the root changed. What the watcher goes on reporting under the
 /// old paths, about the moved tree, narrows nothing.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_watch_root_replaced_without_an_event_degrades_the_watch() {
 	let dir = tempfile::tempdir().unwrap();
 	let root = root_in(&dir);
@@ -433,10 +439,6 @@ fn a_watch_root_replaced_without_an_event_degrades_the_watch() {
 /// A watch root that is gone when a narrowed pass checks it, with nothing at its path, degrades
 /// the watch the same way.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_watch_root_missing_at_the_check_degrades_the_watch() {
 	let dir = tempfile::tempdir().unwrap();
 	let root = root_in(&dir);
@@ -488,10 +490,6 @@ fn a_renamed_ancestor_of_the_watch_root_degrades_the_watch() {
 /// A root that is still the directory the watch started on passes the check, changes below it
 /// included, and the pass narrows to what the watcher reported.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn an_unchanged_watch_root_still_narrows_the_pass() {
 	let dir = tempfile::tempdir().unwrap();
 	let root = root_in(&dir);
@@ -605,10 +603,6 @@ fn descriptors_on(path: &Path) -> usize {
 /// A watch superseded by a newer one has no root to answer for: its root replaced, or offered
 /// late, degrades neither the newer watch nor its own status.
 #[test]
-#[cfg_attr(
-	target_os = "windows",
-	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
-)]
 fn a_superseded_watchs_root_never_degrades_the_newer_watch() {
 	let dir = tempfile::tempdir().unwrap();
 	let (old_root, new_root) = (dir.path().join("old"), dir.path().join("new"));
@@ -2269,4 +2263,42 @@ async fn a_socket_that_connects_within_the_grace_never_shows_as_down() {
 		"the status never said the socket was down"
 	);
 	assert_eq!(health.borrow().remote_events_degraded, None);
+}
+
+/// On Windows the handler collapses the local list for an event path naming a short name its
+/// directory does not list, and keys a short-looking name that is a real entry as it stands. The
+/// short name is made up: no volume is relied on to generate one.
+#[cfg(windows)]
+#[test]
+fn an_event_path_named_by_an_unlisted_short_name_collapses_the_local_list() {
+	let root = tempfile::tempdir().unwrap();
+	let (status, _health) = tokio::sync::watch::channel(WatchStatus::default());
+	let changes = Arc::new(PairChanges::new());
+	changes.note_tree_size(100);
+	let watch = watched(&changes);
+	let mut handler = local_event_handler(
+		1,
+		root.path().to_path_buf(),
+		PairRoot::Directory,
+		Arc::new(Notify::new()),
+		status,
+		Arc::clone(&changes),
+		watch,
+	);
+
+	std::fs::write(root.path().join("report~1.txt"), b"a").unwrap();
+	handler(Ok(notify::Event::new(EventKind::Create(CreateKind::File))
+		.add_path(root.path().join("report~1.txt"))));
+	let scope = changes.take();
+	assert_eq!(scope.full_pass_reason(10), None);
+	assert_eq!(scope.sizes(), (1, 0));
+
+	handler(Ok(notify::Event::new(EventKind::Modify(ModifyKind::Data(
+		DataChange::Content,
+	)))
+	.add_path(root.path().join("LONGFI~1.TXT"))));
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::UnmappedLocalPath)
+	);
 }
