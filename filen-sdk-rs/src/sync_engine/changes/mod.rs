@@ -187,11 +187,13 @@ pub enum FullPassReason {
 	/// catch up with the server before it reads the remote, and reports this reason instead; passes
 	/// in between stay change-scoped, and the cache relists on its own once the socket is back.
 	RemoteEventsDegraded,
-	/// No filesystem watcher is attached to this pair, so nothing is recording what changes
-	/// locally: a pair only ever passed over by [`sync_once`](super::SyncEngine::sync_once), one
-	/// whose watch has not started yet, and one whose watch has ended. Unlike
-	/// [`LocalEventsDegraded`](Self::LocalEventsDegraded) it is not permanent — a watcher that
-	/// starts and covers the whole tree clears it.
+	/// No filesystem watcher was attached to this pair for some stretch the pass must cover, so
+	/// nothing recorded what changed locally then: a pair only ever passed over by
+	/// [`sync_once`](super::SyncEngine::sync_once), one whose watch has not started yet, one whose
+	/// watch has ended, and the first pass of a watch that just started, which reads the time
+	/// before it began. Unlike [`LocalEventsDegraded`](Self::LocalEventsDegraded) it is not
+	/// permanent — after a watcher that starts and covers the whole tree has had that first pass,
+	/// passes narrow again.
 	LocalEventsUnwatched,
 	/// The periodic safety-net tick — the backstop for anything both changelists silently missed.
 	SafetyNet,
@@ -581,7 +583,8 @@ struct ChangeState {
 	local: LocalDirty,
 	remote: RemoteDelta,
 	/// Recorded by the engine for the NEXT pass — the previous pass's outcome, a rules change, the
-	/// safety-net tick, a caller's request. Keeps the FIRST reason recorded (the one that made the
+	/// safety-net tick, a caller's request, a watch that just started
+	/// ([`PairChanges::cover_local`]). Keeps the FIRST reason recorded (the one that made the
 	/// pass mandatory) and is TAKEN by the next pass to start, in the same breath as the
 	/// changelists ([`PairChanges::take`]).
 	///
@@ -726,9 +729,20 @@ impl PairChanges {
 	}
 
 	/// Record that a filesystem watcher is now recording local changes here (it started and covers
-	/// the whole tree), so a pass may narrow its local half down to what the list holds.
+	/// the whole tree), so a pass AFTER the next one may narrow its local half down to what the
+	/// list holds.
+	///
+	/// The next pass itself reads the local side whole ([`FullPassReason::LocalEventsUnwatched`]):
+	/// whatever changed while no watcher ran, before this one or between an earlier watch's end
+	/// and now, is on no list. Forced in the same lock hold that covers the pair, so no pass can
+	/// take the lists between the two and narrow over that stretch. Like any forced reason it
+	/// keeps the first one recorded, so a watch started after an open, an add or a resume still
+	/// has its first pass report [`FullPassReason::FirstPass`]. A watch started on a paused pair
+	/// records this reason before the resume does, and the pass after the resume reports it.
 	pub(super) fn cover_local(&self) {
-		self.state().local_covered = true;
+		let mut state = self.state();
+		state.local_covered = true;
+		state.forced = state.forced.or(Some(FullPassReason::LocalEventsUnwatched));
 	}
 
 	/// Record that no watcher is recording local changes any more (a watch ended, its handle went
@@ -1007,6 +1021,17 @@ impl PassScope {
 	pub(super) fn sizes(&self) -> (usize, usize) {
 		(self.local.len(), self.remote.len())
 	}
+}
+
+/// Cover `changes` with a watcher and run the pass a new watch starts with, which reads the local
+/// side whole for the stretch before it (see [`PairChanges::cover_local`]): what is left is the
+/// state of a pair whose watch has been running, the next take narrowing to what the lists hold.
+/// That pass takes everything recorded so far, so this comes before anything a caller wants the
+/// next take to see.
+#[cfg(any(test, feature = "bench-internals"))]
+pub(super) fn watched(changes: &PairChanges) {
+	changes.cover_local();
+	let _gap = changes.take();
 }
 
 /// `path` as the key the local scan would give it: root-relative, NFC, `/`-joined. `None` for a

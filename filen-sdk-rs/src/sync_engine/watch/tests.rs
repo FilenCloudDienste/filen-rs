@@ -25,6 +25,7 @@ use crate::{
 	sync_engine::{
 		HaltReason,
 		apply::{LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure},
+		changes::watched,
 	},
 };
 
@@ -1298,8 +1299,8 @@ fn the_handler_records_what_changed_for_the_next_pass() {
 	let (status, _health) = tokio::sync::watch::channel(WatchStatus::default());
 	let dirty = Arc::new(Notify::new());
 	let changes = Arc::new(PairChanges::new());
-	// What `watch_with` does once the watcher is running: only then is the list evidence.
-	changes.cover_local();
+	// A watch that is running and has read the gap before it: only then is the list evidence.
+	watched(&changes);
 	let root = PathBuf::from("/sync/root");
 	let mut handler = local_event_handler(
 		1,

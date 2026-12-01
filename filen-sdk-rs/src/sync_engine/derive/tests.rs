@@ -19,6 +19,7 @@ use crate::{
 		changes::{
 			DIRTY_CAP, PairChanges, RemoteChange, RemoteDeltaEntry, SUBTREE_CAP,
 			tests::{cache_event, cacheable_file},
+			watched,
 		},
 		engine::assembly_bounds,
 		facts::carry_over,
@@ -670,7 +671,7 @@ fn an_interrupted_passs_remote_action_is_re_planned_from_both_halves() {
 
 	// Both halves, through the changelist the next pass takes from: the same action again.
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 	changes.note_owed(owed.iter().map(String::as_str));
 	changes.note_owed_remote(announced);
 	let mut scope = changes.take();

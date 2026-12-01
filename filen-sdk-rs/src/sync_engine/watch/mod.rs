@@ -349,8 +349,9 @@ impl SyncEngine {
 		#[cfg(target_os = "windows")]
 		changes.degrade(FullPassReason::LocalEventsDegraded);
 		// From here on something IS recording local changes, so a pass may narrow its local half
-		// down to what the list holds. Before this — and after the loop below ends — an empty list
-		// means "nobody was looking", which is not evidence of a quiet tree.
+		// down to what the list holds, from the second pass on: the first reads the stretch before
+		// this, which nothing recorded. Before this — and after the loop below ends — an empty
+		// list means "nobody was looking", which is not evidence of a quiet tree.
 		changes.cover_local();
 		// A platform whose watcher cannot report a dropped event (see above) has its
 		// events permanently distrusted; say so on the status, or a caller sees a healthy watch

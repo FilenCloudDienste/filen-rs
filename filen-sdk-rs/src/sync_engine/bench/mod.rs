@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use super::{
 	FullPassReason, SyncEngine, SyncMode,
 	baseline::{BaselineEntry, NodeKind, PairId},
-	changes::{PassScope, RemoteChange, RemoteDeltaEntry},
+	changes::{PassScope, RemoteChange, RemoteDeltaEntry, watched},
 	engine::PassStructures,
 	plan,
 	probe::{self, Fixture, NameStyle, Shape, baseline_rows, probe_rules},
@@ -1716,10 +1716,11 @@ async fn prepare_bed(scenario: &Scenario) -> Bed {
 		0
 	};
 
-	// The pair's changelists, as a watched pair's are: a local watcher is covering the tree, and the
-	// caps scale with a tree this size rather than with the floor.
+	// The pair's changelists, as a watched pair's are: a local watcher is covering the tree and has
+	// had the first pass that reads the stretch before it, and the caps scale with a tree this size
+	// rather than with the floor.
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
+	watched(&changes);
 	changes.note_tree_size(seeded);
 
 	// The change is applied here, with the baseline rows still in scope to build it from — and the
@@ -2573,10 +2574,10 @@ async fn measure_in_child(floor: u64, handover: &Handover) -> MemAnswer {
 	let pair_loaded_rss = probe::current_rss_bytes();
 
 	// The in-memory half of `prepare_bed`, which no DB carries: the carried state of a previous
-	// whole pass, and a watched pair's changelist caps.
+	// whole pass, and a watched pair's changelists past its first pass, with their caps.
 	engine.bench_seed_carry(handover.pair).await;
 	let changes = engine.pair_changes(handover.pair).await;
-	changes.cover_local();
+	watched(&changes);
 	changes.note_tree_size(handover.rows);
 	let stood = engine
 		.bench_seed_stood_pushes(handover.pair)

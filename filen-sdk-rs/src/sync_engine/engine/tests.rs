@@ -29,7 +29,10 @@ use crate::{
 			PruneSummary,
 			test_support::{bucket, dated_bin, day},
 		},
-		changes::tests::{cacheable_dir, cacheable_file},
+		changes::{
+			tests::{cacheable_dir, cacheable_file},
+			watched,
+		},
 		derive::Derived,
 		ignore::{FILENIGNORE, IgnoreRules},
 		observe::FoldedNames,
@@ -4472,7 +4475,7 @@ async fn read_of_a_marked_path(
 	);
 	let changes = engine.pair_changes(pair).await;
 	changes.note_tree_size(2);
-	changes.cover_local();
+	watched(&changes);
 	changes.note_owed(["a.txt"]);
 	let mut scope = changes.take();
 	let converged = engine
@@ -5742,8 +5745,7 @@ async fn a_retry_makes_the_next_pass_read_both_sides_whole() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
-	changes.take();
+	watched(&changes);
 	assert!(!changes.full_pending());
 
 	engine.retry_path(pair, "a.txt").await.unwrap();
@@ -6975,7 +6977,7 @@ async fn an_idle_wake_keeps_the_pair_writers_page_cache() {
 	let (_root, engine, pair, path) = engine_with_pair("idle_wake_release").await;
 	// Watched, with nothing announced on either side: the wake a quiet tree's watch makes.
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
+	watched(&changes);
 	assert!(changes.is_idle());
 	let store = cache_a_rewritten_page(&engine, pair, &path).await;
 
@@ -7150,7 +7152,7 @@ async fn an_approval_makes_the_next_pass_due_and_wakes_the_watch() {
 		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
+	watched(&changes);
 	changes.note_deletion_hold();
 	let doorbell = changes.doorbell();
 	assert!(changes.is_idle(), "a hold alone wakes nothing");
@@ -7195,7 +7197,7 @@ async fn a_restoration_names_one_batch_and_wakes_the_watch() {
 		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
+	watched(&changes);
 	changes.note_deletion_hold();
 	let doorbell = changes.doorbell();
 	assert!(changes.is_idle(), "a hold alone wakes nothing");
@@ -7851,7 +7853,7 @@ async fn a_requested_pass_is_due_whole_and_wakes_the_watch() {
 		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	let changes = engine.pair_changes(pair).await;
-	changes.cover_local();
+	watched(&changes);
 	let requested = changes.request_signal();
 
 	let unknown = engine.request_pass(pair + 9_999).await.unwrap_err();

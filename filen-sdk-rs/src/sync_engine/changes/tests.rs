@@ -49,7 +49,7 @@ fn root_changed() -> Event {
 /// A WATCHED pair whose changelists are sized for a tree big enough not to collapse.
 fn sized_pair() -> PairChanges {
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 	changes.note_tree_size(4_000);
 	changes
 }
@@ -72,7 +72,7 @@ fn create(name: &str) -> Event {
 #[test]
 fn the_carry_over_set_joins_the_next_pass_outside_the_cap() {
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 	// Nothing recorded yet, so `dirty_cap` sits at its floor of one path.
 	let owed: BTreeSet<String> = (0..50).map(|i| format!("owed{i:02}.txt")).collect();
 	changes.note_owed(owed.iter().map(String::as_str));
@@ -197,7 +197,7 @@ fn an_interrupted_passs_announced_changes_come_back_ahead_of_the_newer_ones() {
 fn the_handed_back_changes_join_the_next_pass_outside_the_cap() {
 	let handed = minted_delta(&(200..250).collect::<Vec<u128>>());
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 
 	changes.note_owed_remote(handed.clone());
 	let mut scope = changes.take();
@@ -528,7 +528,7 @@ fn the_dirty_cap_is_a_quarter_of_the_tree_within_bounds() {
 #[test]
 fn too_many_local_paths_collapse_to_a_full_pass() {
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 	changes.note_tree_size(40); // cap: 10
 	for i in 0..10 {
 		note(&changes, &create(&format!("f{i}")));
@@ -717,7 +717,7 @@ fn a_wipe_or_an_overflow_collapses_the_delta() {
 	assert_eq!(changes.take().full, Some(R::RemoteWiped));
 
 	let changes = PairChanges::new();
-	changes.cover_local();
+	watched(&changes);
 	changes.note_tree_size(40); // cap: 10
 	let batch: Vec<CacheEvent<'static>> = (0..11)
 		.map(|i| {
@@ -733,7 +733,8 @@ fn a_wipe_or_an_overflow_collapses_the_delta() {
 
 /// With no filesystem watcher attached, nothing is recording local changes, so an empty local
 /// list means "nobody looked" rather than "nothing changed" — every pass reads the local side
-/// whole. A watcher that starts clears it; one that ends brings it back.
+/// whole. A watcher that starts clears it once its first pass has read the stretch before it; one
+/// that ends brings it back.
 #[test]
 fn an_unwatched_pair_never_narrows_its_local_half() {
 	let changes = PairChanges::new();
@@ -744,7 +745,7 @@ fn an_unwatched_pair_never_narrows_its_local_half() {
 		"a pair nothing is watching cannot narrow a pass down"
 	);
 
-	changes.cover_local();
+	watched(&changes);
 	note(&changes, &create("a.txt"));
 	assert_eq!(
 		changes.take().full_pass_reason(10),
@@ -1003,4 +1004,49 @@ fn every_reason_says_why() {
 	] {
 		assert!(!reason.to_string().is_empty(), "{reason:?}");
 	}
+}
+
+/// A watch that ends and a new one that starts with no pass in between: what changed in the gap
+/// is on no list, so the new watch's first pass reads the local side whole, and only the pass
+/// after it narrows again.
+#[test]
+fn a_new_watch_reads_its_first_pass_whole() {
+	let changes = sized_pair();
+	note(&changes, &create("seen.txt"));
+	assert_eq!(changes.take().full_pass_reason(10), None);
+
+	changes.uncover_local();
+	// `gap.txt` is written here, with nothing recording it.
+	changes.cover_local();
+	note(&changes, &create("after.txt"));
+	let (paths, full) = taken(&changes);
+	assert_eq!(
+		full,
+		Some(R::LocalEventsUnwatched),
+		"the new watch's first pass narrowed over a stretch nobody recorded"
+	);
+	assert_eq!(paths, ["after.txt"]);
+
+	note(&changes, &create("later.txt"));
+	assert_eq!(
+		taken(&changes),
+		(vec!["later.txt".to_string()], None),
+		"once the gap is read, the running watch's list is evidence again"
+	);
+}
+
+/// The gap a new watch reads is forced like any other reason, which keeps the first one
+/// recorded: the first pass after an open, an add or a resume still says it is the first.
+#[test]
+fn a_watch_started_after_an_open_keeps_its_first_pass_reason() {
+	let changes = PairChanges::new();
+	changes.note_tree_size(4_000);
+	changes.force(FullPassReason::FirstPass);
+	changes.cover_local();
+	assert_eq!(changes.take().full_pass_reason(10), Some(R::FirstPass));
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the first pass read the gap too, so nothing is left over for the next"
+	);
 }
