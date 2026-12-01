@@ -1,4 +1,5 @@
 use std::{
+	panic::AssertUnwindSafe,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
@@ -12,12 +13,12 @@ use notify::{
 use tokio::sync::Notify;
 
 use super::{
-	BASE_BACKOFF, Backoff, DEBOUNCE, FullPassReason, MAX_BACKOFF, MAX_DEBOUNCE_BURST,
+	BASE_BACKOFF, Backoff, DEBOUNCE, FullPassReason, LocalWatch, MAX_BACKOFF, MAX_DEBOUNCE_BURST,
 	MAX_SAFETY_NET, PairChanges, PairRoot, RemoteDoorbell, RemoteLiveness, SAFETY_NET,
 	SAFETY_NET_DUTY, SOCKET_CONNECT_GRACE, SOCKET_NOT_CONNECTED, Stop, SyncReport, WatchConfig,
 	WatchState, WatchStatus, backoff, local_event_handler, net_due, net_interval, owes_a_pass,
 	pass_outcome, publish_pass, reached_no_server, read_both_sides_whole, settle_pass,
-	start_local_watcher, triggers_pass, wait_for_next_pass, wait_while_paused,
+	start_local_watch, start_local_watcher, triggers_pass, wait_for_next_pass, wait_while_paused,
 };
 use crate::{
 	Error, ErrorKind,
@@ -69,6 +70,176 @@ impl Watcher for OverLimit {
 	}
 }
 
+/// A watcher that starts and covers the whole tree. It keeps its handler where a test can reach
+/// it, to deliver what the OS would, even after the watch it served has ended: notify's own
+/// backends deliver from a thread that a dropped watcher does not wait for.
+struct Healthy {
+	handler: Option<Box<dyn EventHandler>>,
+}
+
+impl Watcher for Healthy {
+	fn new<F: EventHandler>(handler: F, _: notify::Config) -> notify::Result<Self> {
+		Ok(Self {
+			handler: Some(Box::new(handler)),
+		})
+	}
+	fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+		Ok(())
+	}
+	fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+		Ok(())
+	}
+	fn kind() -> WatcherKind {
+		WatcherKind::NullWatcher
+	}
+}
+
+/// Start a watch's local half on `changes` the way the watch itself does, with watcher `W`, and
+/// the receiving end of its status.
+fn start_local<W: Watcher>(
+	changes: &Arc<PairChanges>,
+) -> (LocalWatch<W>, tokio::sync::watch::Receiver<WatchStatus>) {
+	let (status, health) = tokio::sync::watch::channel(WatchStatus::default());
+	let local = start_local_watch::<W>(
+		1,
+		PathBuf::from("/sync/root"),
+		PairRoot::Directory,
+		Arc::new(Notify::new()),
+		&status,
+		Arc::clone(changes),
+	);
+	(local, health)
+}
+
+/// A watch that lost local coverage costs only that watch: the next one on the same pair starts
+/// healthy, says so on its status, and narrows its passes again once its first has read the gap
+/// before it.
+#[test]
+#[cfg_attr(
+	target_os = "windows",
+	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
+)]
+fn a_new_watch_after_a_degraded_one_starts_healthy() {
+	let changes = Arc::new(PairChanges::new());
+	let (lost, health) = start_local::<OverLimit>(&changes);
+	assert_eq!(
+		health.borrow().local_events_degraded.as_deref(),
+		Some("OS file watch limit reached.")
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsDegraded)
+	);
+	drop(lost);
+
+	let (_watching, health) = start_local::<Healthy>(&changes);
+	assert_eq!(
+		health.borrow().local_events_degraded,
+		None,
+		"the coverage the last watch lost is this one's"
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsUnwatched),
+		"its first pass reads the stretch before it"
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"and the passes after it narrow again"
+	);
+}
+
+/// A watcher error delivered after its watch ended (notify's delivery thread is not joined when
+/// its watcher is dropped) belongs to that watch, not to the one started since.
+#[test]
+#[cfg_attr(
+	target_os = "windows",
+	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
+)]
+fn a_stopped_watchers_late_error_does_not_degrade_the_next_watch() {
+	let changes = Arc::new(PairChanges::new());
+	let (mut ended, _ended_health) = start_local::<Healthy>(&changes);
+	let mut late = ended
+		.watcher
+		.as_mut()
+		.and_then(|watcher| watcher.handler.take())
+		.expect("a watcher that started");
+	drop(ended);
+
+	let (_watching, health) = start_local::<Healthy>(&changes);
+	late.handle_event(Err(watch_limit()));
+	assert_eq!(health.borrow().local_events_degraded, None);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsUnwatched)
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the running watch lost nothing"
+	);
+}
+
+/// A watch that ends after a newer one on the same pair started gives up its own coverage, not
+/// the newer watch's.
+#[test]
+#[cfg_attr(
+	target_os = "windows",
+	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
+)]
+fn an_ended_watch_does_not_uncover_the_one_started_after_it() {
+	let changes = Arc::new(PairChanges::new());
+	let (ended, _ended_health) = start_local::<Healthy>(&changes);
+	let (_watching, _health) = start_local::<Healthy>(&changes);
+	drop(ended);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsUnwatched)
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the newer watch still records every local change"
+	);
+}
+
+/// A remote subscription the cache refused reads the remote half whole, and is not a local
+/// problem: the watch's local status stays clear.
+#[test]
+#[cfg_attr(
+	target_os = "windows",
+	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
+)]
+fn a_refused_remote_subscription_never_reads_as_a_local_degrade() {
+	let changes = Arc::new(PairChanges::new());
+	changes.degrade(FullPassReason::RemoteEventsDegraded);
+	let (_watching, health) = start_local::<Healthy>(&changes);
+	assert_eq!(health.borrow().local_events_degraded, None);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::RemoteEventsDegraded)
+	);
+}
+
+/// Regression guard: a watch whose loop unwinds still gives up the pair's local coverage, so the
+/// passes after it read the local side whole rather than trust a list nothing fills.
+#[test]
+fn a_watch_that_unwinds_gives_its_coverage_up() {
+	let changes = Arc::new(PairChanges::new());
+	let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+		let _watching = start_local::<Healthy>(&changes);
+		panic!("the loop panicked");
+	}));
+	assert!(unwound.is_err());
+	for _ in 0..2 {
+		assert_eq!(
+			changes.take().full_pass_reason(10),
+			Some(FullPassReason::LocalEventsUnwatched)
+		);
+	}
+}
+
 /// A watcher that cannot be set up must not take the watch down with it: the watch starts on
 /// the safety net alone, and says so on its status instead of failing.
 #[test]
@@ -106,6 +277,7 @@ async fn a_watcher_error_wakes_the_loop_and_marks_the_watch_degraded() {
 	let (_rules_tx, mut rules) = user_ignore();
 	let (status, health) = tokio::sync::watch::channel(WatchStatus::default());
 	let changes = Arc::new(PairChanges::new());
+	let watch = watched(&changes);
 	let mut handler = local_event_handler(
 		1,
 		PathBuf::from("/sync/root"),
@@ -113,6 +285,7 @@ async fn a_watcher_error_wakes_the_loop_and_marks_the_watch_degraded() {
 		Arc::clone(&dirty),
 		status.clone(),
 		Arc::clone(&changes),
+		watch,
 	);
 
 	handler(Err(watch_limit()));
@@ -1300,7 +1473,7 @@ fn the_handler_records_what_changed_for_the_next_pass() {
 	let dirty = Arc::new(Notify::new());
 	let changes = Arc::new(PairChanges::new());
 	// A watch that is running and has read the gap before it: only then is the list evidence.
-	watched(&changes);
+	let watch = watched(&changes);
 	let root = PathBuf::from("/sync/root");
 	let mut handler = local_event_handler(
 		1,
@@ -1309,6 +1482,7 @@ fn the_handler_records_what_changed_for_the_next_pass() {
 		Arc::clone(&dirty),
 		status,
 		Arc::clone(&changes),
+		watch,
 	);
 
 	handler(Ok(event(

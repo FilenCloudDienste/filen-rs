@@ -14031,7 +14031,7 @@ async fn a_refused_subscription_is_asked_for_again() {
 		assert!(!engine.roots.lock().await.contains_key(&pair));
 	}
 	assert_eq!(
-		engine.pair_changes(pair).await.degraded(),
+		engine.pair_changes(pair).await.take().full_pass_reason(10),
 		Some(FullPassReason::RemoteEventsDegraded),
 		"a pass reads the remote whole while nothing announces it"
 	);

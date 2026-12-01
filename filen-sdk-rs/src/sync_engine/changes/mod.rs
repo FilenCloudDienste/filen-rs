@@ -175,25 +175,25 @@ pub enum FullPassReason {
 	/// directory displaced at its own path. Deriving a path for it would be a guess, and guessing
 	/// on this side ends in a deletion.
 	RemoteUnplaceable,
-	/// The filesystem watcher does not see every local change, for the life of the watch: it could
-	/// not start, could not cover the whole tree, or reported an error. Permanent, so every pass
-	/// stays full.
+	/// The filesystem watcher does not see every local change: it could not start, could not cover
+	/// the whole tree, or reported an error. For the life of the watch, so every pass it runs stays
+	/// full; a watch started on the pair afterwards starts with its own coverage.
 	LocalEventsDegraded,
 	/// No remote change is announced for this pair. Either the cache refused its sync-root
-	/// subscription, which is permanent, like [`LocalEventsDegraded`](Self::LocalEventsDegraded);
-	/// or the cache's socket is not connected (a firewall or proxy that blocks it, a server outage,
-	/// a reconnect under way), so the cache is only as current as its last listing. A
-	/// [`SafetyNet`](Self::SafetyNet) or [`Requested`](Self::Requested) pass then asks the cache to
-	/// catch up with the server before it reads the remote, and reports this reason instead; passes
-	/// in between stay change-scoped, and the cache relists on its own once the socket is back.
+	/// subscription, which is permanent; or the cache's socket is not connected (a firewall or
+	/// proxy that blocks it, a server outage, a reconnect under way), so the cache is only as
+	/// current as its last listing. A [`SafetyNet`](Self::SafetyNet) or
+	/// [`Requested`](Self::Requested) pass then asks the cache to catch up with the server before
+	/// it reads the remote, and reports this reason instead; passes in between stay change-scoped,
+	/// and the cache relists on its own once the socket is back.
 	RemoteEventsDegraded,
 	/// No filesystem watcher was attached to this pair for some stretch the pass must cover, so
 	/// nothing recorded what changed locally then: a pair only ever passed over by
 	/// [`sync_once`](super::SyncEngine::sync_once), one whose watch has not started yet, one whose
 	/// watch has ended, and the first pass of a watch that just started, which reads the time
-	/// before it began. Unlike [`LocalEventsDegraded`](Self::LocalEventsDegraded) it is not
-	/// permanent — after a watcher that starts and covers the whole tree has had that first pass,
-	/// passes narrow again.
+	/// before it began. Unlike [`LocalEventsDegraded`](Self::LocalEventsDegraded) it does not last
+	/// for the life of a watch — after a watcher that starts and covers the whole tree has had that
+	/// first pass, passes narrow again.
 	LocalEventsUnwatched,
 	/// The periodic safety-net tick — the backstop for anything both changelists silently missed.
 	SafetyNet,
@@ -602,8 +602,8 @@ struct ChangeState {
 	/// `forced` keeps the FIRST reason recorded, so a hold parked there would swallow the reason
 	/// that actually made the next pass due.
 	held: bool,
-	/// A trigger source that no longer reports everything. Never cleared: the coverage does not
-	/// come back for the life of the watch.
+	/// Set when the cache refused the pair's remote subscription, so no remote change is announced.
+	/// Never cleared.
 	degraded: Option<FullPassReason>,
 	/// Set with a [`SafetyNet`](FullPassReason::SafetyNet) or
 	/// [`Requested`](FullPassReason::Requested) reason, and taken with the lists like
@@ -613,14 +613,17 @@ struct ChangeState {
 	/// the safety net had moments ago does not answer. Kept apart from `forced`, which keeps only
 	/// the FIRST reason recorded and would lose a safety-net tick behind any earlier one.
 	current_remote: Option<CatchUp>,
-	/// Whether a filesystem watcher is currently recording local changes onto this list.
+	/// Whether a filesystem watcher is currently recording local changes onto this list, and which
+	/// watch's it is.
 	///
-	/// False until one starts and true only while it runs, because the local list is evidence only
-	/// for as long as something is filling it: a pair passed over by `sync_once` alone, a pair
-	/// whose watch has not started yet, and a pair whose watch has ended all have an EMPTY local
-	/// list for the same reason a quiet tree does, and nothing in the list itself tells the two
-	/// apart. So the answer is the watcher's presence, not the list's contents.
-	local_covered: bool,
+	/// Covered only while a watch runs, because the local list is evidence only for as long as
+	/// something is filling it: a pair passed over by `sync_once` alone, a pair whose watch has not
+	/// started yet, and a pair whose watch has ended all have an EMPTY local list for the same
+	/// reason a quiet tree does, and nothing in the list itself tells the two apart. So the answer
+	/// is the watcher's presence, not the list's contents.
+	coverage: LocalCoverage,
+	/// The id the next watch to start gets (see [`PairChanges::begin_watch`]).
+	next_watch: u64,
 	/// Items the last full pass tracked — what [`dirty_cap`] scales with.
 	last_items: usize,
 	/// What the previous pass's plan left owing (`facts::carry_over`), unioned into the next pass's
@@ -642,11 +645,34 @@ struct ChangeState {
 	owed_remote: Vec<RemoteDeltaEntry>,
 }
 
+/// One watch of a pair, told apart from the pair's earlier and later ones, so a watch that ended
+/// can neither uncover nor degrade the one that runs now (see [`LocalCoverage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchId(u64);
+
+/// Who, if anyone, records a pair's local changes, and how well. Every state but
+/// [`Unwatched`](Self::Unwatched) names the watch it belongs to, and every transition checks it: a
+/// stopped watch's watcher can still deliver an error after a new watch has started (notify does
+/// not join its delivery thread on drop), and a stopped watch's loop can end after a new one began.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LocalCoverage {
+	/// No watch is running.
+	#[default]
+	Unwatched,
+	/// A watch is setting up its watcher, which does not cover the tree yet.
+	Starting(WatchId),
+	/// A watch's watcher covers the whole tree: its list is evidence.
+	Covered(WatchId),
+	/// A watch's watcher does not see every local change, for the rest of that watch's life (see
+	/// [`FullPassReason::LocalEventsDegraded`]).
+	Degraded(WatchId),
+}
+
 impl ChangeState {
 	/// See [`PairChanges::full_pending`].
 	fn full_pending(&self) -> bool {
 		self.degraded.is_some()
-			|| !self.local_covered
+			|| !matches!(self.coverage, LocalCoverage::Covered(_))
 			|| self.local.full.is_some()
 			|| self.remote.full.is_some()
 			|| self.forced.is_some()
@@ -728,9 +754,40 @@ impl PairChanges {
 		}
 	}
 
-	/// Record that a filesystem watcher is now recording local changes here (it started and covers
-	/// the whole tree), so a pass AFTER the next one may narrow its local half down to what the
-	/// list holds.
+	/// Record that a watch is starting on this pair, before its watcher exists, and hand back the
+	/// id the rest of its life is recorded under. The pair is not covered yet: its watcher may
+	/// still fail to start or to cover the whole tree (see
+	/// [`mark_local_degraded`](Self::mark_local_degraded)). Supersedes any earlier watch, whose
+	/// late calls then change nothing.
+	pub(super) fn begin_watch(&self) -> WatchId {
+		let mut state = self.state();
+		let id = WatchId(state.next_watch);
+		// Ids only need to differ between the watches of one pair in one process: 2^64 starts
+		// do not happen.
+		state.next_watch = state.next_watch.saturating_add(1);
+		state.coverage = LocalCoverage::Starting(id);
+		id
+	}
+
+	/// Record that `watch`'s filesystem watcher does not see every local change, for the rest of
+	/// that watch's life: it could not start, could not cover the whole tree, or reported an error.
+	/// A call for a watch that has since ended or been superseded changes nothing.
+	pub(super) fn mark_local_degraded(&self, watch: WatchId) {
+		let mut state = self.state();
+		match state.coverage {
+			LocalCoverage::Starting(id) | LocalCoverage::Covered(id) if id == watch => {
+				state.coverage = LocalCoverage::Degraded(watch);
+			}
+			LocalCoverage::Unwatched
+			| LocalCoverage::Starting(_)
+			| LocalCoverage::Covered(_)
+			| LocalCoverage::Degraded(_) => {}
+		}
+	}
+
+	/// Record that `watch`'s filesystem watcher is now recording local changes here, so a pass
+	/// AFTER the next one may narrow its local half down to what the list holds — unless the
+	/// watcher already lost coverage while it started, which leaves the watch degraded.
 	///
 	/// The next pass itself reads the local side whole ([`FullPassReason::LocalEventsUnwatched`]):
 	/// whatever changed while no watcher ran, before this one or between an earlier watch's end
@@ -739,26 +796,46 @@ impl PairChanges {
 	/// keeps the first one recorded, so a watch started after an open, an add or a resume still
 	/// has its first pass report [`FullPassReason::FirstPass`]. A watch started on a paused pair
 	/// records this reason before the resume does, and the pass after the resume reports it.
-	pub(super) fn cover_local(&self) {
+	///
+	/// A watch superseded before it got here covers nothing: the pair's local side is the newer
+	/// watch's.
+	pub(super) fn cover_local(&self, watch: WatchId) {
 		let mut state = self.state();
-		state.local_covered = true;
-		state.forced = state.forced.or(Some(FullPassReason::LocalEventsUnwatched));
+		match state.coverage {
+			LocalCoverage::Starting(id) if id == watch => {
+				state.coverage = LocalCoverage::Covered(watch);
+				state.forced = state.forced.or(Some(FullPassReason::LocalEventsUnwatched));
+			}
+			LocalCoverage::Unwatched
+			| LocalCoverage::Starting(_)
+			| LocalCoverage::Covered(_)
+			| LocalCoverage::Degraded(_) => {}
+		}
 	}
 
-	/// Record that no watcher is recording local changes any more (a watch ended, its handle went
-	/// away, or the pair was taken out from under it). What the list holds is still true; what it
-	/// does NOT hold stops being evidence, so every pass reads the local side whole again.
-	pub(super) fn uncover_local(&self) {
-		self.state().local_covered = false;
+	/// Record that `watch` no longer records local changes (it ended, its handle went away, or the
+	/// pair was taken out from under it). What the list holds is still true; what it does NOT hold
+	/// stops being evidence, so every pass reads the local side whole again. A call for a watch
+	/// that has been superseded changes nothing: the newer watch still covers the pair.
+	pub(super) fn uncover_local(&self, watch: WatchId) {
+		let mut state = self.state();
+		match state.coverage {
+			LocalCoverage::Starting(id)
+			| LocalCoverage::Covered(id)
+			| LocalCoverage::Degraded(id)
+				if id == watch =>
+			{
+				state.coverage = LocalCoverage::Unwatched;
+			}
+			LocalCoverage::Unwatched
+			| LocalCoverage::Starting(_)
+			| LocalCoverage::Covered(_)
+			| LocalCoverage::Degraded(_) => {}
+		}
 	}
 
-	/// The trigger source this pair has permanently lost, if any — for a caller that wants to SEE
-	/// that its watch's events are not trusted (see `WatchStatus::local_events_degraded`).
-	pub(super) fn degraded(&self) -> Option<FullPassReason> {
-		self.state().degraded
-	}
-
-	/// Record that a trigger source no longer reports every change, for the life of the watch.
+	/// Record that the cache refused the pair's remote subscription, so no remote change is
+	/// announced.
 	pub(super) fn degrade(&self, reason: FullPassReason) {
 		let mut state = self.state();
 		if state.degraded.is_none() {
@@ -920,13 +997,20 @@ impl PairChanges {
 		let forced = mem::take(&mut state.forced);
 		let current_remote = mem::take(&mut state.current_remote);
 		let held = mem::take(&mut state.held).then_some(FullPassReason::DeletionHold);
-		// Most specific first: a permanently degraded source, then no watcher at all, then evidence
-		// that events were lost, then what the engine itself recorded about the previous pass, and
-		// a deletion hold last: it only needs this pass to read whole, which any reason above
-		// already makes it.
-		let full = state
-			.degraded
-			.or((!state.local_covered).then_some(FullPassReason::LocalEventsUnwatched))
+		// Most specific first: a watcher that lost coverage, a refused remote subscription, then no
+		// watcher covering the tree at all, then evidence that events were lost, then what the
+		// engine itself recorded about the previous pass, and a deletion hold last: it only needs
+		// this pass to read whole, which any reason above already makes it.
+		let (lost, unwatched) = match state.coverage {
+			LocalCoverage::Degraded(_) => (Some(FullPassReason::LocalEventsDegraded), None),
+			LocalCoverage::Unwatched | LocalCoverage::Starting(_) => {
+				(None, Some(FullPassReason::LocalEventsUnwatched))
+			}
+			LocalCoverage::Covered(_) => (None, None),
+		};
+		let full = lost
+			.or(state.degraded)
+			.or(unwatched)
 			.or(local.full)
 			.or(remote.full)
 			.or(forced)
@@ -1023,15 +1107,18 @@ impl PassScope {
 	}
 }
 
-/// Cover `changes` with a watcher and run the pass a new watch starts with, which reads the local
-/// side whole for the stretch before it (see [`PairChanges::cover_local`]): what is left is the
-/// state of a pair whose watch has been running, the next take narrowing to what the lists hold.
-/// That pass takes everything recorded so far, so this comes before anything a caller wants the
-/// next take to see.
+/// Cover `changes` with a watch whose watcher covers the whole tree and run the pass a new watch
+/// starts with, which reads the local side whole for the stretch before it (see
+/// [`PairChanges::cover_local`]): what is left is the state of a pair whose watch has been running,
+/// the next take narrowing to what the lists hold. That pass takes everything recorded so far, so
+/// this comes before anything a caller wants the next take to see. Returns the watch, for a caller
+/// that ends it.
 #[cfg(any(test, feature = "bench-internals"))]
-pub(super) fn watched(changes: &PairChanges) {
-	changes.cover_local();
+pub(super) fn watched(changes: &PairChanges) -> WatchId {
+	let watch = changes.begin_watch();
+	changes.cover_local(watch);
 	let _gap = changes.take();
+	watch
 }
 
 /// `path` as the key the local scan would give it: root-relative, NFC, `/`-joined. `None` for a

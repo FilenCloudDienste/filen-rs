@@ -342,7 +342,9 @@ fn a_pass_takes_the_hold() {
 /// next pass a whole-tree one, which would say its own narrowed read may be missing something.
 #[test]
 fn a_pending_whole_read_is_visible_while_a_pass_is_still_reading() {
-	let changes = sized_pair();
+	let changes = PairChanges::new();
+	let watch = watched(&changes);
+	changes.note_tree_size(4_000);
 	assert!(!changes.full_pending());
 
 	changes.force(FullPassReason::ConflictResolved);
@@ -351,7 +353,7 @@ fn a_pending_whole_read_is_visible_while_a_pass_is_still_reading() {
 	let _ = changes.take();
 	assert!(!changes.full_pending());
 
-	changes.uncover_local();
+	changes.uncover_local(watch);
 	assert!(
 		changes.full_pending(),
 		"with no watcher recording them, every pass reads the local side whole"
@@ -745,7 +747,7 @@ fn an_unwatched_pair_never_narrows_its_local_half() {
 		"a pair nothing is watching cannot narrow a pass down"
 	);
 
-	watched(&changes);
+	let watch = watched(&changes);
 	note(&changes, &create("a.txt"));
 	assert_eq!(
 		changes.take().full_pass_reason(10),
@@ -753,7 +755,7 @@ fn an_unwatched_pair_never_narrows_its_local_half() {
 		"a watcher that covers the tree is what makes the list evidence"
 	);
 
-	changes.uncover_local();
+	changes.uncover_local(watch);
 	assert_eq!(
 		changes.take().full_pass_reason(10),
 		Some(R::LocalEventsUnwatched),
@@ -836,22 +838,83 @@ fn a_rule_file_change_collapses_its_side() {
 	assert_eq!(scope.sizes().1, 1);
 }
 
-/// A degraded trigger source forces every pass full for the life of the watch: a pass does not
-/// clear it, and it outranks every other reason.
+/// A refused remote subscription forces every pass full: a pass does not clear it, and it
+/// outranks every reason but a watcher that lost local coverage.
 #[test]
 fn a_degraded_source_keeps_every_pass_full() {
-	for reason in [R::LocalEventsDegraded, R::RemoteEventsDegraded] {
-		let changes = sized_pair();
-		changes.degrade(reason);
-		changes.force(R::SafetyNet);
-		assert_eq!(changes.take().full, Some(reason));
-		changes.note_tree_size(4_000);
+	let changes = sized_pair();
+	changes.degrade(R::RemoteEventsDegraded);
+	changes.force(R::SafetyNet);
+	assert_eq!(changes.take().full, Some(R::RemoteEventsDegraded));
+	changes.note_tree_size(4_000);
+	assert_eq!(
+		changes.take().full,
+		Some(R::RemoteEventsDegraded),
+		"nothing announces the remote yet"
+	);
+}
+
+/// Regression guard: a watcher that lost coverage while its watch runs keeps every pass of that
+/// watch full, whatever else is recorded, and its reason outranks every other.
+#[test]
+fn a_watch_that_lost_coverage_stays_degraded_for_its_life() {
+	let changes = PairChanges::new();
+	let watch = watched(&changes);
+	changes.note_tree_size(4_000);
+	changes.mark_local_degraded(watch);
+	changes.degrade(R::RemoteEventsDegraded);
+	changes.force(R::SafetyNet);
+	assert_eq!(changes.take().full, Some(R::LocalEventsDegraded));
+	note(&changes, &create("a.txt"));
+	assert_eq!(
+		changes.take().full,
+		Some(R::LocalEventsDegraded),
+		"lost coverage does not come back while the watch runs"
+	);
+	assert!(changes.full_pending());
+}
+
+/// Regression guard: a watcher error that arrives while the watch is still setting up, before it
+/// covers the tree, degrades that watch just the same: covering it does not make it healthy.
+#[test]
+fn an_error_before_the_watch_covers_the_tree_still_degrades_it() {
+	let changes = PairChanges::new();
+	let watch = changes.begin_watch();
+	changes.mark_local_degraded(watch);
+	changes.cover_local(watch);
+	for _ in 0..2 {
 		assert_eq!(
-			changes.take().full,
-			Some(reason),
-			"lost coverage does not come back"
+			changes.take().full_pass_reason(10),
+			Some(R::LocalEventsDegraded)
 		);
 	}
+}
+
+/// A watch that lost coverage costs only that watch: once it ends, a new watch on the pair
+/// covers it again and, after its first pass has read the gap, narrows its passes.
+#[test]
+fn a_degraded_watch_does_not_degrade_the_next_one() {
+	let changes = PairChanges::new();
+	changes.note_tree_size(4_000);
+	let lost = changes.begin_watch();
+	changes.mark_local_degraded(lost);
+	changes.cover_local(lost);
+	assert_eq!(changes.take().full, Some(R::LocalEventsDegraded));
+	changes.uncover_local(lost);
+
+	let next = changes.begin_watch();
+	changes.cover_local(next);
+	assert_eq!(
+		changes.take().full,
+		Some(R::LocalEventsUnwatched),
+		"the new watch is healthy"
+	);
+	note(&changes, &create("a.txt"));
+	assert_eq!(
+		taken(&changes),
+		(vec!["a.txt".to_string()], None),
+		"its list is evidence again"
+	);
 }
 
 /// A forced reason goes to exactly one pass — the next one to START — keeps the first reason
@@ -1011,13 +1074,16 @@ fn every_reason_says_why() {
 /// after it narrows again.
 #[test]
 fn a_new_watch_reads_its_first_pass_whole() {
-	let changes = sized_pair();
+	let changes = PairChanges::new();
+	let ended = watched(&changes);
+	changes.note_tree_size(4_000);
 	note(&changes, &create("seen.txt"));
 	assert_eq!(changes.take().full_pass_reason(10), None);
 
-	changes.uncover_local();
+	changes.uncover_local(ended);
 	// `gap.txt` is written here, with nothing recording it.
-	changes.cover_local();
+	let next = changes.begin_watch();
+	changes.cover_local(next);
 	note(&changes, &create("after.txt"));
 	let (paths, full) = taken(&changes);
 	assert_eq!(
@@ -1042,7 +1108,8 @@ fn a_watch_started_after_an_open_keeps_its_first_pass_reason() {
 	let changes = PairChanges::new();
 	changes.note_tree_size(4_000);
 	changes.force(FullPassReason::FirstPass);
-	changes.cover_local();
+	let watch = changes.begin_watch();
+	changes.cover_local(watch);
 	assert_eq!(changes.take().full_pass_reason(10), Some(R::FirstPass));
 	assert_eq!(
 		changes.take().full_pass_reason(10),

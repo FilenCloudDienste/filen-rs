@@ -36,6 +36,7 @@
 use std::{
 	borrow::Cow,
 	ffi::OsStr,
+	fmt::Display,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
@@ -50,7 +51,7 @@ use uuid::Uuid;
 use super::{
 	SyncEvent, SyncObserver, SyncReport,
 	baseline::PairId,
-	changes::{FullPassReason, PairChanges},
+	changes::{FullPassReason, PairChanges, WatchId},
 	engine::SyncEngine,
 	scan::{PairRoot, QUARANTINE_DIR, is_account_data, is_legacy_trash},
 };
@@ -322,49 +323,18 @@ impl SyncEngine {
 		// given, so it is given the very root it filters against: canonical, and simplified as
 		// `add_pair` stores it, whichever spelling the baseline holds.
 		let watch_root = dunce::canonicalize(&local_root).unwrap_or_else(|_| local_root.clone());
-		let handler = local_event_handler(
+		// No `.await` from here to the spawn below: the pair's local coverage is this watch's from
+		// the moment `start_local_watch` begins it, and the guard it returns hands it to the loop
+		// in the same poll, so a caller that gives up on this future never holds it. Were the guard
+		// dropped anyway, it gives the coverage up (see [`LocalWatch`]).
+		let local = start_local_watch::<notify::RecommendedWatcher>(
 			pair,
-			watch_root.clone(),
+			watch_root,
 			self.pair_root(record.remote_root),
 			Arc::clone(&dirty),
-			status_tx.clone(),
+			&status_tx,
 			Arc::clone(&changes),
 		);
-		let watcher = start_local_watcher::<notify::RecommendedWatcher>(
-			pair,
-			&watch_root,
-			handler,
-			&status_tx,
-		);
-		if status_tx.borrow().local_events_degraded.is_some() {
-			// The watcher could not be created, or could not cover the whole tree: what it misses
-			// is unknown, so no pass of this pair may narrow its local half down.
-			changes.degrade(FullPassReason::LocalEventsDegraded);
-		}
-		// `notify`'s ReadDirectoryChangesW backend (8.2.0 `windows.rs`) sets no `Flag::Rescan` and
-		// no info string on any event, so a dropped event there is indistinguishable from a quiet
-		// tree and a local changelist can never be known to be complete. Treat the watch as
-		// degraded from its start rather than narrow a pass down on it. A pair no watch covers
-		// reads its local side whole anyway, and says so with its own reason.
-		#[cfg(target_os = "windows")]
-		changes.degrade(FullPassReason::LocalEventsDegraded);
-		// From here on something IS recording local changes, so a pass may narrow its local half
-		// down to what the list holds, from the second pass on: the first reads the stretch before
-		// this, which nothing recorded. Before this — and after the loop below ends — an empty
-		// list means "nobody was looking", which is not evidence of a quiet tree.
-		changes.cover_local();
-		// A platform whose watcher cannot report a dropped event (see above) has its
-		// events permanently distrusted; say so on the status, or a caller sees a healthy watch
-		// whose passes are all full and has nothing to point at.
-		if let Some(reason) = changes.degraded() {
-			status_tx.send_if_modified(|status| {
-				if status.local_events_degraded.is_some() {
-					return false;
-				}
-				status.local_events_degraded = Some(reason.to_string());
-				true
-			});
-		}
 
 		let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 		let stop = Stop {
@@ -391,7 +361,7 @@ impl SyncEngine {
 				status: status_tx,
 				remote_root: record.remote_root,
 				remote,
-				watcher,
+				local,
 			})
 			.in_current_span(),
 		);
@@ -459,11 +429,9 @@ struct WatchLoop {
 	remote_root: Uuid,
 	/// The watch's own cache subscription for remote changes, which rings `dirty`.
 	remote: RemoteDoorbell<SyncRootHandle>,
-	/// The FS watcher, held for as long as the loop runs and dropped only after the loop has given
-	/// up the pair's local coverage: while the pair counts as covered, a pass narrows its local read
-	/// to what this watcher recorded. `None` when it could not be set up, and the status says so
-	/// (see [`WatchStatus`]).
-	watcher: Option<notify::RecommendedWatcher>,
+	/// The FS watcher and the pair's local coverage it gives, held for as long as the loop runs (see
+	/// [`LocalWatch`]).
+	local: LocalWatch<notify::RecommendedWatcher>,
 }
 
 /// The background loop: an initial pass, then debounced passes on `dirty`, plus a periodic pass,
@@ -484,7 +452,7 @@ async fn run_loop(watch: WatchLoop) {
 		status,
 		remote_root,
 		mut remote,
-		watcher,
+		local,
 	} = watch;
 	let mut failures: u32 = 0;
 	// Held from the first pass of a run of failures that could not reach the server until a pass
@@ -626,18 +594,12 @@ async fn run_loop(watch: WatchLoop) {
 		}
 	}
 
+	// The watcher goes away with this loop, so nothing records this pair's local changes any more:
+	// until another watch starts, every pass reads the local side whole (see [`LocalWatch`]).
+	drop(local);
 	// The terminal state, and which of the two it is: a caller watching the health is otherwise
 	// left waiting on a report that will never come, unable to tell a stopped loop from a quiet one
 	// — or a watch it stopped itself from a pair that was taken out from under it.
-	// The watcher goes away with this loop, so nothing records this pair's local changes any more:
-	// until another watch starts, every pass reads the local side whole. Looked up without
-	// creating one — the pair may be exactly what ended the loop.
-	if let Some(changes) = engine.existing_pair_changes(pair).await {
-		changes.uncover_local();
-	}
-	// Only now: a pass that starts while the pair still counts as covered reads the list this
-	// watcher fills.
-	drop(watcher);
 	let ended = if stop.pair_removed() {
 		WatchState::PairRemoved
 	} else {
@@ -1205,6 +1167,79 @@ async fn settle_pass<H, F, Fut>(
 	}
 }
 
+/// The local half of a running watch: the filesystem watcher, and the pair's local coverage it
+/// gives. Dropping it gives the coverage up first and drops the watcher after, whether the loop
+/// ended, panicked or was cancelled: a pass that starts while the pair still counts as covered
+/// reads the list this watcher fills, so the watcher must outlive the coverage.
+///
+/// Holds the pair's changelists itself rather than looking them up when it ends: the pair may be
+/// exactly what ended the loop, and a removed pair's changelists are no one else's.
+struct LocalWatch<W> {
+	changes: Arc<PairChanges>,
+	/// The watch this coverage belongs to: giving it up leaves a newer watch's alone.
+	id: WatchId,
+	/// `None` when the watcher could not be set up, and the status says so (see [`WatchStatus`]).
+	watcher: Option<W>,
+}
+
+impl<W> Drop for LocalWatch<W> {
+	fn drop(&mut self) {
+		self.changes.uncover_local(self.id);
+		drop(self.watcher.take());
+	}
+}
+
+/// Start the local half of a watch on `root`: the filesystem watcher, recording into `changes`,
+/// and the pair's local coverage, published on `status`.
+///
+/// Generic over the watcher so a test can drive the watch's own start with a fake one; the watch
+/// always uses [`notify::RecommendedWatcher`].
+fn start_local_watch<W: Watcher>(
+	pair: PairId,
+	root: PathBuf,
+	pair_root: PairRoot,
+	dirty: Arc<Notify>,
+	status: &tokio::sync::watch::Sender<WatchStatus>,
+	changes: Arc<PairChanges>,
+) -> LocalWatch<W> {
+	// Begun before the handler exists, so an error the watcher reports while it is still being set
+	// up is already this watch's.
+	let id = changes.begin_watch();
+	let handler = local_event_handler(
+		pair,
+		root.clone(),
+		pair_root,
+		dirty,
+		status.clone(),
+		Arc::clone(&changes),
+		id,
+	);
+	let watcher = start_local_watcher::<W>(pair, &root, handler, status);
+	// `notify`'s ReadDirectoryChangesW backend (8.2.0 `windows.rs`) sets no `Flag::Rescan` and no
+	// info string on any event, so a dropped event there is indistinguishable from a quiet tree
+	// and a local changelist can never be known to be complete. Treat the watch as degraded from
+	// its start rather than narrow a pass down on it, and say so on its status, or a caller sees a
+	// healthy watch whose passes are all full and has nothing to point at.
+	#[cfg(target_os = "windows")]
+	degrade_local(pair, status, &FullPassReason::LocalEventsDegraded);
+	if status.borrow().local_events_degraded.is_some() {
+		// The watcher could not be created, could not cover the whole tree, or (on Windows)
+		// cannot report what it drops: what it misses is unknown, so no pass of this watch may
+		// narrow its local half down.
+		changes.mark_local_degraded(id);
+	}
+	// From here on something IS recording local changes, so a pass may narrow its local half down
+	// to what the list holds, from the second pass on: the first reads the stretch before this,
+	// which nothing recorded. Before this — and after the watch ends — an empty list means "nobody
+	// was looking", which is not evidence of a quiet tree.
+	changes.cover_local(id);
+	LocalWatch {
+		changes,
+		id,
+		watcher,
+	}
+}
+
 /// Start the filesystem watcher on `root`. Never fails the watch: a watcher that cannot be created
 /// is recorded (see [`degrade_local`]) and `None` leaves local changes to the safety net. One that
 /// starts but cannot watch the whole tree — on Linux, a tree with more directories than
@@ -1235,7 +1270,9 @@ fn start_local_watcher<W: Watcher>(
 /// An error wakes the loop too, and is recorded twice: on the watch's status for a caller to see,
 /// and on the changelist, because it means the watcher may have missed something it cannot name —
 /// a directory created past the OS watch limit goes unwatched, a failed read loses the events it
-/// held — so no later pass may narrow its local half down.
+/// held — so no later pass of `watch` may narrow its local half down. An error that arrives after
+/// `watch` ended reaches only that watch's status: the pair's coverage is a newer watch's by then,
+/// or nobody's.
 ///
 /// `notify` delivers on its own thread, so everything here is a lock, a compare and a push.
 fn local_event_handler(
@@ -1245,6 +1282,7 @@ fn local_event_handler(
 	dirty: Arc<Notify>,
 	status: tokio::sync::watch::Sender<WatchStatus>,
 	changes: Arc<PairChanges>,
+	watch: WatchId,
 ) -> impl FnMut(notify::Result<notify::Event>) + Send + 'static {
 	move |res| match res {
 		Ok(event) => {
@@ -1256,20 +1294,23 @@ fn local_event_handler(
 			}
 		}
 		Err(error) => {
-			changes.degrade(FullPassReason::LocalEventsDegraded);
+			// The status first, so a pass that sees the watch degraded also finds why on its
+			// status.
 			degrade_local(pair, &status, &error);
+			changes.mark_local_degraded(watch);
 			dirty.notify_one();
 		}
 	}
 }
 
-/// Record on the status that the watch no longer hears about every local change. Keeps the FIRST
-/// error, the one that cost the coverage (a later one is usually the same limit hit again), and
-/// warns for that one only, so a watcher reporting a stream of errors cannot flood the log.
+/// Record on the status that the watch no longer hears about every local change, and why: the
+/// watcher's error, or the reason it lost coverage without one. Keeps the FIRST, the one that cost
+/// the coverage (a later error is usually the same limit hit again), and warns for that one only,
+/// so a watcher reporting a stream of errors cannot flood the log.
 fn degrade_local(
 	pair: PairId,
 	status: &tokio::sync::watch::Sender<WatchStatus>,
-	error: &notify::Error,
+	error: &impl Display,
 ) {
 	let first = status.send_if_modified(|status| {
 		if status.local_events_degraded.is_some() {
