@@ -354,9 +354,7 @@ async fn listed_link<I: LinkableItem + HasUUID>(
 	item_type: NonRootItemType<'_, Normal>,
 ) -> Result<ListedPublicLink> {
 	let path = item_path(client, &item_type).await;
-	let link = item
-		.link_status(client)
-		.await
+	let link = removed_link_as_none(item.link_status(client).await, &path)
 		.with_context(|| format!("Failed to get the public link of {path}"))?;
 	Ok(ListedPublicLink {
 		path,
@@ -368,6 +366,31 @@ async fn listed_link<I: LinkableItem + HasUUID>(
 			url: item.link_url(&link),
 		}),
 	})
+}
+
+/// A link's status as the listing reads it: a link removed while it is read is no link, not an
+/// error. Reading a link's status takes two requests, its status and then its settings, and when
+/// the link is removed in between (or the status was read stale just after a removal), the second
+/// answers `public_link_not_found`. Only the listing maps it: there the item was linked a moment
+/// ago and is listed as having no link, while `public-link` acting on a link it cannot read must
+/// still fail. The error is logged, since the listing cannot tell a removal from a server that
+/// wrongly answers that a link it has is gone.
+fn removed_link_as_none<L>(
+	status: Result<Option<L>, Error>,
+	path: &str,
+) -> Result<Option<L>, Error> {
+	match status {
+		Err(e)
+			if e.kind() == ErrorKind::Server
+				&& e.server_code().as_deref() == Some("public_link_not_found") =>
+		{
+			log::warn!(
+				"Listing {path} without a link, as its link was removed while it was read: {e}"
+			);
+			Ok(None)
+		}
+		status => status,
+	}
 }
 
 /// [`full_path`], falling back to the uuid, as the other listings do, so that one unresolvable
@@ -1984,5 +2007,36 @@ mod tests {
 				true
 			)
 		);
+	}
+
+	fn server_error(code: &str) -> Error {
+		filen_types::error::ResponseError::ApiError {
+			message: None,
+			code: Some(code.to_owned()),
+		}
+		.into()
+	}
+
+	#[test]
+	fn a_link_removed_while_it_is_listed_is_listed_without_a_link() {
+		let status = removed_link_as_none::<()>(Err(server_error("public_link_not_found")), "/a");
+		assert!(matches!(status, Ok(None)), "{status:?}");
+	}
+
+	#[test]
+	fn a_listed_link_that_is_found_is_kept() {
+		assert!(matches!(
+			removed_link_as_none(Ok(Some(7)), "/a"),
+			Ok(Some(7))
+		));
+	}
+
+	#[test]
+	fn other_server_errors_still_fail_the_listing() {
+		let status = removed_link_as_none::<()>(Err(server_error("subscription_needed")), "/a");
+		let Err(e) = status else {
+			panic!("{status:?}");
+		};
+		assert_eq!(e.server_code().as_deref(), Some("subscription_needed"));
 	}
 }
