@@ -521,7 +521,7 @@ impl FakePlatform {
 		}
 	}
 
-	/// Makes every running watcher stop delivering, silently, as `notify` does on Windows.
+	/// Makes every running watcher stop delivering, silently: the watcher the rearm guards against.
 	pub fn deafen_watchers(&self) {
 		for watcher in &mut self.state().watchers {
 			watcher.deaf = true;

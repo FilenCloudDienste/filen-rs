@@ -1,6 +1,6 @@
-//! Keeps the sync root's watcher running. `notify` reports some failures and, on Windows, stops
-//! watching silently on others and ignores a lost-events overflow; so a failed watcher is restarted
-//! after the sync engine's watch backoff, and every [`HelperConfig::watch_rearm`](crate::HelperConfig::watch_rearm) a new
+//! Keeps the sync root's watcher running. A watcher whose failure `notify` reports may have stopped
+//! watching, so a failed watcher is restarted after the sync engine's watch backoff; and, against
+//! one that stops without a word, every [`HelperConfig::watch_rearm`](crate::HelperConfig::watch_rearm) a new
 //! watcher replaces the old one, started before the old one is dropped so no change falls between
 //! them. Each new watcher is followed by a walk of the whole root, which finds what the old one
 //! missed; the engine's own safety-net walk runs besides.

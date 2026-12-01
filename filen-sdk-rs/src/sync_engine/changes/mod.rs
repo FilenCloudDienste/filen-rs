@@ -88,6 +88,8 @@ use std::{
 };
 
 use filen_types::crypto::Blake3Hash;
+#[cfg(target_os = "macos")]
+use notify::event::RemoveKind;
 use notify::{
 	Event, EventKind,
 	event::{AccessKind, AccessMode, ModifyKind},
@@ -123,9 +125,15 @@ pub(super) fn past_cap(count: usize, cap: usize) -> bool {
 	count > cap
 }
 
-/// The FSEvents `info` string marking the watch root itself renamed or removed (`notify` 8.2.0's
+/// The FSEvents `info` string marking the watch root itself renamed or removed (`notify` 9.0.0's
 /// `fsevent.rs`, `StreamFlags::ROOT_CHANGED`). It is part of that backend's interface.
-const ROOT_CHANGED_INFO: &str = "root changed";
+pub(super) const ROOT_CHANGED_INFO: &str = "root changed";
+
+/// The FSEvents `info` string on a mount or an unmount at the event's path (`notify` 9.0.0's
+/// `fsevent.rs`, `StreamFlags::MOUNT` and `StreamFlags::UNMOUNT`); an unmount arrives as a
+/// [`RemoveKind::Other`] carrying it.
+#[cfg(any(target_os = "macos", test))]
+pub(super) const MOUNT_INFO: &str = "mount";
 
 /// How many changes a tree of `last_items` tracked items justifies collecting before a whole-tree
 /// read is the cheaper answer: a quarter of the tree, capped at [`DIRTY_CAP`]. At least one, so a
@@ -361,13 +369,42 @@ pub fn local_event_scope(event: &Event) -> LocalEventScope {
 /// caught by the check of the root's identity before a pass narrows its local half
 /// ([`PairChanges::degrade_if_root_replaced`]).
 pub(super) fn removes_root(root: &Path, event: &Event) -> bool {
+	removes_its_path(event)
+		&& event
+			.paths
+			.iter()
+			.any(|path| relative_key(root, path).is_some_and(|key| key.is_empty()))
+}
+
+/// Whether `event` says its path was removed or renamed away.
+#[cfg(not(target_os = "macos"))]
+fn removes_its_path(event: &Event) -> bool {
 	matches!(
 		event.kind,
 		EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-	) && event
-		.paths
-		.iter()
-		.any(|path| relative_key(root, path).is_some_and(|key| key.is_empty()))
+	)
+}
+
+/// Whether `event` says its path was removed or renamed away, on FSEvents: only a notice that the
+/// watch root changed, or an unmount, does. FSEvents keeps a path's rename and removal flags for a
+/// while after the change and repeats them on that path's later events, so a root renamed into
+/// place shortly before the watch started reports a rename on every change to its own metadata in
+/// that window. A `WatchRoot` stream, which `notify` starts, marks every real rename or removal of
+/// the root, or of one of its ancestors, with `ROOT_CHANGED`. Such a stale flag still names the
+/// root to re-observe.
+#[cfg(target_os = "macos")]
+fn removes_its_path(event: &Event) -> bool {
+	match event.kind {
+		EventKind::Remove(RemoveKind::Other) if event.info() == Some(MOUNT_INFO) => true,
+		EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
+			event.info() == Some(ROOT_CHANGED_INFO)
+		}
+		EventKind::Any
+		| EventKind::Access(_)
+		| EventKind::Create(_)
+		| EventKind::Modify(_)
+		| EventKind::Other => false,
+	}
 }
 
 /// Whether a root-relative key names a rule file — the one file whose own change rewrites what is

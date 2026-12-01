@@ -28,7 +28,7 @@ use crate::{
 	sync_engine::{
 		HaltReason,
 		apply::{LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure},
-		changes::{WatchId, watched},
+		changes::{ROOT_CHANGED_INFO, WatchId, watched},
 	},
 };
 
@@ -248,13 +248,26 @@ fn a_refused_remote_subscription_never_reads_as_a_local_degrade() {
 	ignore = "every Windows watch starts degraded: its watcher cannot report a dropped event"
 )]
 fn a_removed_watch_root_degrades_the_watch() {
-	for (label, event) in [
-		("removed", EventKind::Remove(RemoveKind::Folder)),
-		(
+	// FSEvents marks a real change to the root with `ROOT_CHANGED` (a plain rename or removal on
+	// the root there may be a stale flag, see
+	// `a_stale_rename_or_removal_flag_on_the_root_leaves_the_watch_healthy`); inotify and the
+	// Windows backend report it plainly.
+	let mut removals = vec![(
+		"root changed",
+		notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+			.set_info(ROOT_CHANGED_INFO),
+	)];
+	if cfg!(not(target_os = "macos")) {
+		removals.push((
+			"removed",
+			notify::Event::new(EventKind::Remove(RemoveKind::Folder)),
+		));
+		removals.push((
 			"renamed away",
-			EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-		),
-	] {
+			notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From))),
+		));
+	}
+	for (label, event) in removals {
 		let root = tempfile::tempdir().unwrap();
 		let changes = Arc::new(PairChanges::new());
 		let (mut watching, health) = start_local::<Healthy>(&changes, root.path());
@@ -269,7 +282,7 @@ fn a_removed_watch_root_degrades_the_watch() {
 			.as_mut()
 			.and_then(|watcher| watcher.handler.as_mut())
 			.expect("a watcher that started")
-			.handle_event(Ok(notify::Event::new(event).add_path(root.path().into())));
+			.handle_event(Ok(event.add_path(root.path().into())));
 		for _ in 0..2 {
 			assert_eq!(
 				changes.take().full_pass_reason(10),
@@ -282,6 +295,34 @@ fn a_removed_watch_root_degrades_the_watch() {
 			Some("the watch root itself was renamed or removed"),
 			"{label}"
 		);
+	}
+}
+
+/// FSEvents keeps a path's rename and removal flags for a while after the change and repeats them
+/// on that path's later events, without `ROOT_CHANGED`. On a root renamed into place shortly before
+/// the watch started, such an event (a permission or tag change on the root) is no change to the
+/// root, which a `WatchRoot` stream always reports with `ROOT_CHANGED`: the watch stays healthy,
+/// and the pass after it narrows to the root.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stale_rename_or_removal_flag_on_the_root_leaves_the_watch_healthy() {
+	for (label, kind) in [
+		(
+			"renamed",
+			EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+		),
+		("removed", EventKind::Remove(RemoveKind::Folder)),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		let changes = Arc::new(PairChanges::new());
+		changes.note_tree_size(100);
+		let (mut watching, health) = start_local::<Healthy>(&changes, root.path());
+		changes.take();
+
+		handler_of(&mut watching)
+			.handle_event(Ok(notify::Event::new(kind).add_path(root.path().into())));
+		assert_eq!(changes.take().full_pass_reason(10), None, "{label}");
+		assert_eq!(health.borrow().local_events_degraded, None, "{label}");
 	}
 }
 

@@ -485,25 +485,72 @@ fn a_directory_and_the_root_itself_are_ordinary_keys() {
 	);
 }
 
+/// FSEvents' unmount notice on the root.
+fn root_unmounted() -> Event {
+	let mut event = fs_event(EventKind::Remove(RemoveKind::Other), &[ROOT]);
+	event.attrs.set_info(MOUNT_INFO);
+	event
+}
+
+/// The events that remove or rename the root itself, by label: on every backend FSEvents' notice
+/// that the root changed and its unmount, and off macOS a plain removal or rename of the root,
+/// which is how inotify and the Windows backend report it.
+fn root_removals() -> Vec<(&'static str, Event)> {
+	let mut removals = vec![
+		("root changed", root_changed()),
+		("unmounted", root_unmounted()),
+	];
+	if cfg!(not(target_os = "macos")) {
+		removals.push((
+			"removed",
+			fs_event(EventKind::Remove(RemoveKind::Folder), &[ROOT]),
+		));
+		removals.push((
+			"renamed away",
+			fs_event(
+				EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+				&[ROOT],
+			),
+		));
+	}
+	removals
+}
+
 /// An event that removes or renames the root itself has nothing below the root to narrow to: what
 /// the watcher reports after it no longer describes the tree, so the set collapses.
 #[test]
 fn the_root_removed_or_renamed_away_collapses_the_set() {
-	for (label, kind) in [
-		("removed", EventKind::Remove(RemoveKind::Folder)),
-		(
-			"renamed away",
-			EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-		),
-	] {
+	for (label, removal) in root_removals() {
 		let changes = sized_pair();
 		note(&changes, &create("a.txt"));
-		note(&changes, &fs_event(kind, &[ROOT]));
+		note(&changes, &removal);
 		assert_eq!(
 			taken(&changes),
 			(Vec::new(), Some(R::RootChanged)),
 			"{label}"
 		);
+		assert!(removes_root(Path::new(ROOT), &removal), "{label}");
+	}
+}
+
+/// FSEvents repeats a path's rename and removal flags on its later events for a while after the
+/// change, without `ROOT_CHANGED`, which marks every real change to the root: on the root, such an
+/// event names the root to re-observe and removes nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stale_fsevents_rename_or_removal_flag_on_the_root_is_an_ordinary_key() {
+	for (label, kind) in [
+		(
+			"renamed",
+			EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+		),
+		("removed", EventKind::Remove(RemoveKind::Folder)),
+	] {
+		let changes = sized_pair();
+		let stale = fs_event(kind, &[ROOT]);
+		note(&changes, &stale);
+		assert_eq!(taken(&changes), (vec![String::new()], None), "{label}");
+		assert!(!removes_root(Path::new(ROOT), &stale), "{label}");
 	}
 }
 

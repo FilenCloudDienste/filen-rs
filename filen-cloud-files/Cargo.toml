@@ -35,7 +35,7 @@ futures = "0.3.31"
 # already uses for WebP, at the version the lockfile holds.
 image-webp = "0.2.4"
 # The sync root's watcher: the version the sync engine's watcher locks.
-notify = "8.2.0"
+notify = "9.0.0"
 # The sealing key.
 rand = "0.10.3"
 # The helper's protocol messages, each checked against its schema (unknown and duplicate fields

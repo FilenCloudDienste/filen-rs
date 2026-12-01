@@ -147,9 +147,10 @@ fn below(root: &Path, paths: &[PathBuf]) -> Option<Vec<Option<RootPath>>> {
 /// to the root itself asks for a walk of the whole root, as do a watcher error and a path outside
 /// the root; a read is nothing to look at.
 ///
-/// `notify`'s Windows backend does not report a lost event: it ignores a `ReadDirectoryChangesW`
-/// buffer overflow's empty result and stops watching, silently, on an error it does not know. The
-/// engine's safety-net walk is what finds such changes there.
+/// `notify`'s Windows backend reports a `ReadDirectoryChangesW` buffer overflow as a lost event, a
+/// buffer it cannot decode as an error followed by a lost event (that watcher keeps watching), and
+/// an unknown read error or a failed rearm as an error, after which that watcher has stopped. The
+/// root's own removal arrives as a removal of the root, after which it has stopped too.
 pub(crate) fn local_events(root: &Path, result: notify::Result<Event>) -> Vec<LocalEvent> {
 	let event = match result {
 		Ok(event) => event,

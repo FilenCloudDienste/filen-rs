@@ -336,7 +336,7 @@ ruzstd = { git = "https://github.com/KillingSpark/zstd-rs", rev = "91a3a6eb4cb8a
 	"std",
 	"hash",
 ], optional = true }
-notify = { version = "8.2.0", optional = true }
+notify = { version = "9.0.0", optional = true }
 
 # ios dependencies
 [target.'cfg(target_os="ios")'.dependencies]

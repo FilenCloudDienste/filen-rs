@@ -329,9 +329,9 @@ impl SyncEngine {
 			.await;
 
 		// Local-change trigger: a recursive filesystem watcher on the local root. The watcher
-		// reports canonicalized paths on macOS, and on Linux and Windows paths under the one it was
-		// given, so it is given the very root it filters against: canonical, and simplified as
-		// `add_pair` stores it, whichever spelling the baseline holds.
+		// reports every path under the one it was given, in that path's spelling (on Windows its
+		// separators too), so it is given the very root it filters against: canonical, and
+		// simplified as `add_pair` stores it, whichever spelling the baseline holds.
 		let watch_root = dunce::canonicalize(&local_root).unwrap_or_else(|_| local_root.clone());
 		// No `.await` from here to the spawn below: the pair's local coverage is this watch's from
 		// the moment `start_local_watch` begins it, and the guard it returns hands it to the loop
