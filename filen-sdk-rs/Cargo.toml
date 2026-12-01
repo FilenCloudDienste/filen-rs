@@ -55,8 +55,8 @@ cache = [
 # The folder<->folder sync engine (local <-> remote). Native-only (the module is cfg'd off on
 # wasm); builds on the cache's remote mirror plus the io/ transfer + fs-tree primitives, and the
 # `notify` FS watcher for the continuous engine, `ignore` for gitignore-syntax `.filenignore`
-# matching, `same-file` for the local walk's directory loop check, and `dunce` for local roots
-# without Windows' verbatim prefix.
+# matching, `same-file` for the local walk's directory loop check and the watch root's identity
+# on Windows, and `dunce` for local roots without Windows' verbatim prefix.
 sync-engine = [
 	"cache",
 	"dep:notify",

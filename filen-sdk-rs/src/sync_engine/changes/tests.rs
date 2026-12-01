@@ -17,6 +17,7 @@ use crate::{
 		dir::{DecryptedDirectoryMeta, cache::CacheableDir},
 		file::{cache::CacheableFile, meta::DecryptedFileMeta},
 	},
+	sync_engine::watch::WatchStatus,
 };
 
 const ROOT: &str = "/sync/root";
@@ -482,6 +483,28 @@ fn a_directory_and_the_root_itself_are_ordinary_keys() {
 		taken(&changes),
 		(vec![String::new(), "sub".to_string()], None)
 	);
+}
+
+/// An event that removes or renames the root itself has nothing below the root to narrow to: what
+/// the watcher reports after it no longer describes the tree, so the set collapses.
+#[test]
+fn the_root_removed_or_renamed_away_collapses_the_set() {
+	for (label, kind) in [
+		("removed", EventKind::Remove(RemoveKind::Folder)),
+		(
+			"renamed away",
+			EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+		),
+	] {
+		let changes = sized_pair();
+		note(&changes, &create("a.txt"));
+		note(&changes, &fs_event(kind, &[ROOT]));
+		assert_eq!(
+			taken(&changes),
+			(Vec::new(), Some(R::RootChanged)),
+			"{label}"
+		);
+	}
 }
 
 /// The collapse rows of the local table: a kernel drop, the root changing, and a path that
@@ -1116,4 +1139,51 @@ fn a_watch_started_after_an_open_keeps_its_first_pass_reason() {
 		None,
 		"the first pass read the gap too, so nothing is left over for the next"
 	);
+}
+
+/// A pass that narrowed under a watch which has since stopped covering the pair reads whole, and
+/// says why as a pass taking its lists now would: the watch degraded, or no watch, or a newer one
+/// that has not read its first pass yet, covering it.
+#[test]
+fn a_pass_whose_watch_stopped_covering_reads_whole_for_the_pairs_current_reason() {
+	let ended = PairChanges::new();
+	let watch = watched(&ended);
+	ended.uncover_local(watch);
+
+	let superseded = PairChanges::new();
+	let older = watched(&superseded);
+	let newer = superseded.begin_watch();
+	superseded.cover_local(newer);
+
+	let degraded = PairChanges::new();
+	let lost = watched(&degraded);
+	degraded.mark_local_degraded(lost);
+
+	for (label, changes, watch, reason) in [
+		("ended", &ended, watch, R::LocalEventsUnwatched),
+		("superseded", &superseded, older, R::LocalEventsUnwatched),
+		("degraded", &degraded, lost, R::LocalEventsDegraded),
+	] {
+		assert_eq!(
+			changes.degrade_if_root_replaced(watch),
+			Some(reason),
+			"{label}"
+		);
+	}
+}
+
+/// A degraded watch never compares its root again, so it lets go of it: on Windows the handle it
+/// holds would keep a deleted root delete-pending until the watch ends.
+#[test]
+fn a_degraded_watch_lets_go_of_its_root() {
+	let dir = tempfile::tempdir().unwrap();
+	let changes = PairChanges::new();
+	let watch = changes.begin_watch();
+	let (status, _health) = tokio::sync::watch::channel(WatchStatus::default());
+	changes.watch_root(WatchedRoot::open(1, watch, dir.path().to_path_buf(), status).unwrap());
+	changes.cover_local(watch);
+	assert!(changes.state().watched_root.is_some());
+
+	changes.mark_local_degraded(watch);
+	assert!(changes.state().watched_root.is_none());
 }

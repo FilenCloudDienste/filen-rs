@@ -3,7 +3,7 @@
 
 use filen_sdk_rs::{
 	ErrorKind,
-	sync_engine::{WatchState, WatchStatus},
+	sync_engine::{FullPassReason, WatchState, WatchStatus},
 };
 
 /// A line about a change of a watch's health.
@@ -31,7 +31,8 @@ impl Notice {
 }
 
 /// What changed from `last` to `current`, the status of one watch. `on_linux` adds the hint that
-/// applies to Linux's file watcher.
+/// applies to Linux's file watcher, to every lost local watcher but one whose root was renamed or
+/// removed, which no watch limit explains.
 ///
 /// A single failed pass is not named: its own event already says so. From the second in a row on,
 /// each further one is, and the first already when the server no longer accepts the session,
@@ -60,7 +61,7 @@ pub(super) fn notices(last: &WatchStatus, current: &WatchStatus, on_linux: bool)
 	if let Some(reason) = &current.local_events_degraded
 		&& last.local_events_degraded.is_none()
 	{
-		let hint = if on_linux {
+		let hint = if on_linux && *reason != FullPassReason::RootChanged.to_string() {
 			". If the tree has many directories, raising fs.inotify.max_user_watches (sysctl) lets \
 			 the watcher cover them"
 		} else {
@@ -95,7 +96,7 @@ pub(super) fn notices(last: &WatchStatus, current: &WatchStatus, on_linux: bool)
 mod tests {
 	use filen_sdk_rs::{
 		ErrorKind,
-		sync_engine::{WatchState, WatchStatus},
+		sync_engine::{FullPassReason, WatchState, WatchStatus},
 	};
 
 	use super::{Notice, notices};
@@ -201,6 +202,24 @@ mod tests {
 			)]
 		);
 		assert!(notices(&degraded, &degraded, true).is_empty());
+	}
+
+	#[test]
+	fn a_lost_watch_root_is_named_without_the_linux_hint() {
+		let degraded = WatchStatus {
+			local_events_degraded: Some(FullPassReason::RootChanged.to_string()),
+			..WatchStatus::default()
+		};
+
+		assert_eq!(
+			texts(notices(&WatchStatus::default(), &degraded, true)),
+			[(
+				true,
+				"Not watching local changes as they happen (the watch root itself was renamed or \
+				 removed): they are synced by the periodic full pass instead"
+					.to_owned()
+			)]
+		);
 	}
 
 	#[test]

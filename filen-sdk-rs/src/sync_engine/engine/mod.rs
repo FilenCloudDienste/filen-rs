@@ -34,7 +34,9 @@ use super::{
 		PairRecord, PathFailure, PendingRow, SyncedPaths,
 	},
 	bin,
-	changes::{DIRTY_CAP, FullPassReason, PairChanges, PassScope, RemoteDeltaEntry, past_cap},
+	changes::{
+		DIRTY_CAP, FullPassReason, PairChanges, PassScope, RemoteDeltaEntry, WatchId, past_cap,
+	},
 	derive,
 	facts::{self, PairFacts},
 	guard::{self, DeleteGuard, GuardReason},
@@ -5302,6 +5304,18 @@ impl SyncEngine {
 		if forced.is_none()
 			&& let Some(read) = scope
 		{
+			// The watcher reports a root renamed or moved away under its old paths, without saying
+			// it moved (see `changes::removes_root`), so before narrowing to them the pass checks
+			// that the root is still the directory the watch started on. One that is not degrades
+			// the watch, and this pass already reads the local side whole.
+			if let Some(reason) = self
+				.watch_root_replaced(pair, read.scope.narrowed_under())
+				.await?
+			{
+				return self
+					.prepare_whole(inputs, PassRead::Whole(Some(reason)), seeding, progress)
+					.await;
+			}
 			match self.prepare_scoped(inputs, read, seeding).await? {
 				Scoped::Prepared(prepared) => return Ok(*prepared),
 				// The derivation could not answer for something it was handed.
@@ -5314,6 +5328,28 @@ impl SyncEngine {
 		}
 		self.prepare_whole(inputs, PassRead::Whole(forced), seeding, progress)
 			.await
+	}
+
+	/// Why a pass of `pair` that narrowed its local half under `watch` can no longer trust it, if it
+	/// cannot: the watch lost its root, which degrades it, or stopped covering the pair (see
+	/// [`PairChanges::degrade_if_root_replaced`]). `None` for a pass that took its lists with no
+	/// watch covering the pair, which reads the local side whole anyway. Off the runtime: it opens
+	/// the root, which a network share can hold up.
+	async fn watch_root_replaced(
+		&self,
+		pair: PairId,
+		watch: Option<WatchId>,
+	) -> Result<Option<FullPassReason>, Error> {
+		let Some(watch) = watch else {
+			return Ok(None);
+		};
+		let Some(changes) = self.existing_pair_changes(pair).await else {
+			return Ok(None);
+		};
+		off_runtime("checking the watch root", move || {
+			changes.degrade_if_root_replaced(watch)
+		})
+		.await
 	}
 
 	/// The change-scoped half of [`prepare`](Self::prepare): re-observe the paths the changelists
@@ -5680,6 +5716,17 @@ impl SyncEngine {
 			));
 		}
 		super::step("decided_check");
+		// The root again, now that the local half has been read under it: a root replaced after the
+		// check before this pass narrowed, while the observation ran, leaves it holding absences
+		// read in a directory that is not the tree its paths were reported in, and those plan
+		// deletions. So the pass gives up its narrowed maps for a whole read, which is what every
+		// pass of the watch makes from here on (the check degrades it), as the fallback above does.
+		if let Some(reason) = self
+			.watch_root_replaced(pair, scope.narrowed_under())
+			.await?
+		{
+			return Ok(Scoped::Whole(Box::new(inputs), reason));
+		}
 		// Past the last fallback to a whole read, which starts from the rows as the store holds them
 		// and confirms on them itself: nothing before here reads a row's agreed content.
 		inputs.baseline.confirm(&confirmed);

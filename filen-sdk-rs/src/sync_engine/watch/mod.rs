@@ -33,10 +33,13 @@
 //! subscription are left registered throughout — tearing either down would cost a full relist to
 //! rebuild.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
 	borrow::Cow,
 	ffi::OsStr,
 	fmt::Display,
+	io,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
@@ -44,6 +47,8 @@ use std::{
 
 use filen_macros::js_type;
 use notify::{EventHandler, RecursiveMode, Watcher};
+#[cfg(windows)]
+use same_file::Handle;
 use tokio::{sync::Notify, time::Instant};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -51,7 +56,7 @@ use uuid::Uuid;
 use super::{
 	SyncEvent, SyncObserver, SyncReport,
 	baseline::PairId,
-	changes::{FullPassReason, PairChanges, WatchId},
+	changes::{FullPassReason, PairChanges, WatchId, removes_root},
 	engine::SyncEngine,
 	scan::{PairRoot, QUARANTINE_DIR, is_account_data, is_legacy_trash},
 };
@@ -232,9 +237,14 @@ pub struct WatchStatus {
 	/// Why the watch no longer hears about every LOCAL change as it happens, or `None` while the
 	/// filesystem watcher covers the whole tree. Set when the watcher could not start or could not
 	/// watch the whole tree, or reported an error while running (a directory created past the OS
-	/// watch limit goes unwatched). Local changes it misses are picked up by the safety-net pass.
-	/// Holds the first error, and stays set for the life of the watch: the watcher does not recover
-	/// the coverage it lost.
+	/// watch limit goes unwatched). Set too once the watch root is renamed, removed or replaced:
+	/// seen by the watcher where it reports a change to the root itself, and otherwise by the check,
+	/// before a pass narrows its read to what the watcher reported, that the directory at the
+	/// root's path is still the one the watch started on, which also covers a root renamed or moved
+	/// on Windows and an ancestor of it renamed on Linux; either way it says so with
+	/// `FullPassReason::RootChanged`'s text. Local changes it misses are picked up by the
+	/// safety-net pass. Holds the first error (or, for the root, why it lost coverage without one),
+	/// and stays set for the life of the watch: the watcher does not recover the coverage it lost.
 	pub local_events_degraded: Option<String>,
 	/// Why the watch hears about no REMOTE changes as they happen, or `None` while its cache
 	/// subscription is registered and the cache's socket is connected. Set when the cache refused
@@ -330,6 +340,7 @@ impl SyncEngine {
 		let local = start_local_watch::<notify::RecommendedWatcher>(
 			pair,
 			watch_root,
+			local_root,
 			self.pair_root(record.remote_root),
 			Arc::clone(&dirty),
 			&status_tx,
@@ -1192,11 +1203,18 @@ impl<W> Drop for LocalWatch<W> {
 /// Start the local half of a watch on `root`: the filesystem watcher, recording into `changes`,
 /// and the pair's local coverage, published on `status`.
 ///
+/// `read_root` is the root as the pair's passes read it, whose identity the watch checks (see
+/// [`WatchedRoot`]). `root` is the same directory as the OS resolves it at the start, which the
+/// watcher reports its paths under. The two part when the stored root is a link: one retargeted
+/// later leaves the watcher on its old target while the passes read the new one, so the identity
+/// follows the link as the passes do.
+///
 /// Generic over the watcher so a test can drive the watch's own start with a fake one; the watch
 /// always uses [`notify::RecommendedWatcher`].
 fn start_local_watch<W: Watcher>(
 	pair: PairId,
 	root: PathBuf,
+	read_root: PathBuf,
 	pair_root: PairRoot,
 	dirty: Arc<Notify>,
 	status: &tokio::sync::watch::Sender<WatchStatus>,
@@ -1205,6 +1223,14 @@ fn start_local_watch<W: Watcher>(
 	// Begun before the handler exists, so an error the watcher reports while it is still being set
 	// up is already this watch's.
 	let id = changes.begin_watch();
+	// The root's identity, taken before the watcher starts on it: a root replaced while the watcher
+	// starts then differs from it at the first check, instead of being the directory the check
+	// trusts. A root whose identity cannot be read leaves nothing to check against, so the watch is
+	// degraded below, as for a watcher that could not cover the tree.
+	match WatchedRoot::open(pair, id, read_root, status.clone()) {
+		Ok(watched) => changes.watch_root(watched),
+		Err(error) => degrade_local(pair, status, &error),
+	}
 	let handler = local_event_handler(
 		pair,
 		root.clone(),
@@ -1223,9 +1249,9 @@ fn start_local_watch<W: Watcher>(
 	#[cfg(target_os = "windows")]
 	degrade_local(pair, status, &FullPassReason::LocalEventsDegraded);
 	if status.borrow().local_events_degraded.is_some() {
-		// The watcher could not be created, could not cover the whole tree, or (on Windows)
-		// cannot report what it drops: what it misses is unknown, so no pass of this watch may
-		// narrow its local half down.
+		// The root's identity could not be read, or the watcher could not be created, could not
+		// cover the whole tree, or (on Windows) cannot report what it drops: what it misses is
+		// unknown, so no pass of this watch may narrow its local half down.
 		changes.mark_local_degraded(id);
 	}
 	// From here on something IS recording local changes, so a pass may narrow its local half down
@@ -1237,6 +1263,114 @@ fn start_local_watch<W: Watcher>(
 		changes,
 		id,
 		watcher,
+	}
+}
+
+/// The root of one watch, as the watch started on it: what a pass compares the directory now at
+/// the root's path with before it narrows its local half to what the watcher reported (see
+/// [`PairChanges::degrade_if_root_replaced`]).
+///
+/// The identity is the file system's own (see [`RootIdentity`]). It is compared only while the
+/// watch covers the pair: a degraded watch lets go of its root (see
+/// [`PairChanges::mark_local_degraded`]), and so does a watch that ends.
+#[derive(Debug)]
+pub(super) struct WatchedRoot {
+	pair: PairId,
+	watch: WatchId,
+	path: PathBuf,
+	identity: RootIdentity,
+	/// The watch's status, which says why the watch lost coverage when the root changed.
+	status: tokio::sync::watch::Sender<WatchStatus>,
+}
+
+impl WatchedRoot {
+	/// Take `path`'s identity as the root of `watch`, whose status is `status`.
+	pub(super) fn open(
+		pair: PairId,
+		watch: WatchId,
+		path: PathBuf,
+		status: tokio::sync::watch::Sender<WatchStatus>,
+	) -> io::Result<Self> {
+		Ok(Self {
+			pair,
+			watch,
+			identity: RootIdentity::of(&path)?,
+			path,
+			status,
+		})
+	}
+
+	/// The watch this is the root of.
+	pub(super) fn watch(&self) -> WatchId {
+		self.watch
+	}
+
+	/// Whether the directory at the root's path is no longer the one the watch started on: another
+	/// one, or none that can be read (removed, renamed away, unreadable). One stat on Unix, one open
+	/// and one stat on Windows.
+	pub(super) fn replaced(&self) -> bool {
+		match RootIdentity::of(&self.path) {
+			Ok(now) => now != self.identity,
+			Err(error) => {
+				tracing::debug!(
+					"sync pair {}: the watch root {} cannot be read ({error})",
+					self.pair,
+					self.path.display()
+				);
+				true
+			}
+		}
+	}
+
+	/// Say on the watch's status that it lost its root (see [`degrade_local`]).
+	pub(super) fn degrade(&self) {
+		degrade_local(self.pair, &self.status, &FullPassReason::RootChanged);
+	}
+}
+
+/// The identity of a watch root: its device and inode on Unix, read from its metadata.
+///
+/// Nothing is held open, so a volume holding the root can still be unmounted or ejected while the
+/// watch runs, as it could before the watch compared anything. Only a removed directory's inode is
+/// given to another, and inotify and FSEvents report the root's removal as an event on the root,
+/// which degrades the watch before any later check (see [`removes_root`]) unless the kernel drops
+/// it among others: the overflow makes the next pass read whole
+/// ([`FullPassReason::KernelDropped`]), but a directory made at the root's path that got the
+/// removed one's inode back then passes every check. A file system that
+/// renumbers a directory nothing holds, such as CIFS mounted with `noserverino`, makes the root
+/// look replaced, which degrades the watch: it fails closed.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct RootIdentity {
+	device: u64,
+	inode: u64,
+}
+
+#[cfg(unix)]
+impl RootIdentity {
+	fn of(path: &Path) -> io::Result<Self> {
+		let metadata = std::fs::metadata(path)?;
+		Ok(Self {
+			device: metadata.dev(),
+			inode: metadata.ino(),
+		})
+	}
+}
+
+/// The identity of a watch root: its volume serial number and file index on Windows, held open
+/// until the watch lets go of it, which keeps the system from giving that index to a directory
+/// created after the root was removed. `notify` holds a handle on the root as well, with the same
+/// sharing, so while both are open this one keeps nothing from being renamed or deleted that the
+/// watcher would not. `notify` closes its own once it reports the root deleted, and the watch,
+/// degraded by that report, closes this one too.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct RootIdentity(Handle);
+
+#[cfg(windows)]
+impl RootIdentity {
+	fn of(path: &Path) -> io::Result<Self> {
+		Handle::from_path(path).map(Self)
 	}
 }
 
@@ -1270,9 +1404,14 @@ fn start_local_watcher<W: Watcher>(
 /// An error wakes the loop too, and is recorded twice: on the watch's status for a caller to see,
 /// and on the changelist, because it means the watcher may have missed something it cannot name —
 /// a directory created past the OS watch limit goes unwatched, a failed read loses the events it
-/// held — so no later pass of `watch` may narrow its local half down. An error that arrives after
-/// `watch` ended reaches only that watch's status: the pair's coverage is a newer watch's by then,
-/// or nobody's.
+/// held — so no later pass of `watch` may narrow its local half down. An event that removes or
+/// renames the watch root itself is recorded the same way: the watcher stops covering the tree
+/// without an error of its own (see [`removes_root`], which also says which root changes arrive
+/// as no event at all). The changelist collapses with
+/// [`FullPassReason::RootChanged`], but the watch is degraded in the same call, so the passes after
+/// it report [`FullPassReason::LocalEventsDegraded`], and the status holds `RootChanged`'s text.
+/// An error that arrives after `watch` ended reaches only that watch's status: the pair's coverage
+/// is a newer watch's by then, or nobody's.
 ///
 /// `notify` delivers on its own thread, so everything here is a lock, a compare and a push.
 fn local_event_handler(
@@ -1289,7 +1428,11 @@ fn local_event_handler(
 			changes.note_local_event(&root, &event, |path| {
 				is_engine_staging(&root, pair_root, path)
 			});
-			if triggers_pass(&root, pair_root, &event) {
+			if removes_root(&root, &event) {
+				degrade_local(pair, &status, &FullPassReason::RootChanged);
+				changes.mark_local_degraded(watch);
+				dirty.notify_one();
+			} else if triggers_pass(&root, pair_root, &event) {
 				dirty.notify_one();
 			}
 		}

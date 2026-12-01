@@ -90,12 +90,12 @@ use std::{
 use filen_types::crypto::Blake3Hash;
 use notify::{
 	Event, EventKind,
-	event::{AccessKind, AccessMode},
+	event::{AccessKind, AccessMode, ModifyKind},
 };
 use tokio::sync::{Notify, futures::Notified};
 use uuid::Uuid;
 
-use super::{ignore::FILENIGNORE, scan::normalize_rel_path};
+use super::{ignore::FILENIGNORE, scan::normalize_rel_path, watch::WatchedRoot};
 use crate::cache::{
 	CacheEvent, CacheEventType, CatchUp, DirEvent, FileEvent, GlobalEvent, RemoteItem,
 };
@@ -151,7 +151,10 @@ pub enum FullPassReason {
 	/// The kernel dropped events (FSEvents `MustScanSubDirs`, inotify `IN_Q_OVERFLOW`): what the
 	/// watcher missed is unknown, so nothing may be narrowed.
 	KernelDropped,
-	/// The watch root itself was renamed or removed under the watcher.
+	/// The watch root itself was renamed or removed under the watcher, or the directory at its path
+	/// is no longer the one the watch started on. That also degrades a running watch, so the passes
+	/// after it report [`LocalEventsDegraded`](Self::LocalEventsDegraded) instead, with this
+	/// reason's text on the watch's status.
 	RootChanged,
 	/// A local event named a path that cannot be keyed against the scan — outside the watch root,
 	/// or not a plain UTF-8 path.
@@ -176,8 +179,9 @@ pub enum FullPassReason {
 	/// on this side ends in a deletion.
 	RemoteUnplaceable,
 	/// The filesystem watcher does not see every local change: it could not start, could not cover
-	/// the whole tree, or reported an error. For the life of the watch, so every pass it runs stays
-	/// full; a watch started on the pair afterwards starts with its own coverage.
+	/// the whole tree, or reported an error, or the watch root was removed, renamed or replaced
+	/// (see [`RootChanged`](Self::RootChanged)). For the life of the watch, so every pass it runs
+	/// stays full; a watch started on the pair afterwards starts with its own coverage.
 	LocalEventsDegraded,
 	/// No remote change is announced for this pair. Either the cache refused its sync-root
 	/// subscription, which is permanent; or the cache's socket is not connected (a firewall or
@@ -341,6 +345,26 @@ pub fn local_event_scope(event: &Event) -> LocalEventScope {
 		| EventKind::Remove(_)
 		| EventKind::Other => LocalEventScope::Paths,
 	}
+}
+
+/// Whether `event` removes or renames the watch root itself, the directory the watcher was started
+/// on. No watcher keeps covering the tree at the root's path after that, and none of them says so
+/// with an error: inotify drops the watch with the directory (or follows it to where it was
+/// moved), and FSEvents reports the change on the root. So what the watcher reports from here on,
+/// if anything, no longer describes the tree at the root's path.
+///
+/// Not every such change arrives as an event. On Linux a rename of one of the root's ancestors
+/// reports nothing: the watcher goes on reporting the moved tree under the old paths. That is
+/// caught by the check of the root's identity before a pass narrows its local half
+/// ([`PairChanges::degrade_if_root_replaced`]).
+pub(super) fn removes_root(root: &Path, event: &Event) -> bool {
+	matches!(
+		event.kind,
+		EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+	) && event
+		.paths
+		.iter()
+		.any(|path| relative_key(root, path).is_some_and(|key| key.is_empty()))
 }
 
 /// Whether a root-relative key names a rule file — the one file whose own change rewrites what is
@@ -622,6 +646,13 @@ struct ChangeState {
 	/// reason a quiet tree does, and nothing in the list itself tells the two apart. So the answer
 	/// is the watcher's presence, not the list's contents.
 	coverage: LocalCoverage,
+	/// The root of the watch [`coverage`](Self::coverage) names, as that watch started on it: what
+	/// [`PairChanges::degrade_if_root_replaced`] compares the directory at the root's path with.
+	/// Set while that watch starts and cleared when it is degraded, ends or a newer one begins, so
+	/// it never outlives its coverage or answers for another watch. `Arc`: the check takes it out
+	/// of the lock to read the root, which is no work for a lock the watcher's thread takes on
+	/// every event.
+	watched_root: Option<Arc<WatchedRoot>>,
 	/// The id the next watch to start gets (see [`PairChanges::begin_watch`]).
 	next_watch: u64,
 	/// Items the last full pass tracked — what [`dirty_cap`] scales with.
@@ -702,6 +733,10 @@ impl PairChanges {
 				if state.local.full.is_some() {
 					return;
 				}
+				if removes_root(root, event) {
+					state.local.collapse(FullPassReason::RootChanged);
+					return;
+				}
 				let cap = dirty_cap(state.last_items);
 				for path in event.paths.iter().filter(|path| !is_staging(path)) {
 					// A path the scan could not key either: there is nothing to narrow to.
@@ -766,23 +801,108 @@ impl PairChanges {
 		// do not happen.
 		state.next_watch = state.next_watch.saturating_add(1);
 		state.coverage = LocalCoverage::Starting(id);
+		state.watched_root = None;
 		id
 	}
 
-	/// Record that `watch`'s filesystem watcher does not see every local change, for the rest of
-	/// that watch's life: it could not start, could not cover the whole tree, or reported an error.
-	/// A call for a watch that has since ended or been superseded changes nothing.
-	pub(super) fn mark_local_degraded(&self, watch: WatchId) {
+	/// Record the root a starting watch was started on, for
+	/// [`degrade_if_root_replaced`](Self::degrade_if_root_replaced) to compare with what is at its
+	/// path later. Kept only while that watch is still starting: a watch superseded before it got
+	/// here, or one that already lost coverage, has no root to answer for.
+	pub(super) fn watch_root(&self, root: WatchedRoot) {
 		let mut state = self.state();
 		match state.coverage {
-			LocalCoverage::Starting(id) | LocalCoverage::Covered(id) if id == watch => {
-				state.coverage = LocalCoverage::Degraded(watch);
+			LocalCoverage::Starting(id) if id == root.watch() => {
+				state.watched_root = Some(Arc::new(root));
 			}
 			LocalCoverage::Unwatched
 			| LocalCoverage::Starting(_)
 			| LocalCoverage::Covered(_)
 			| LocalCoverage::Degraded(_) => {}
 		}
+	}
+
+	/// Why a pass that narrowed its local half under `watch` (see [`PassScope::narrowed_under`]) can
+	/// no longer trust what it narrowed to, if it cannot: `watch` lost its root, or no longer covers
+	/// the pair at all.
+	///
+	/// Lost its root: the directory at the root's path is no longer the one the watch started on,
+	/// or there is none. Such a watch is degraded here, exactly as a root event degrades it (see
+	/// [`removes_root`]): its status gets [`FullPassReason::RootChanged`]'s text first, then the
+	/// watch is marked degraded, so every pass from here on reads the local side whole.
+	///
+	/// No longer covering: degraded, ended or superseded since the pass took its lists, the
+	/// root's own event included, which degrades the watch on the watcher's thread while the pass
+	/// reads. The list the pass narrowed to then has nothing vouching for it, so the pass reads
+	/// whole, without a stat, for the reason a pass taking its lists now would read whole:
+	/// [`FullPassReason::LocalEventsDegraded`] while the pair's watch is degraded,
+	/// [`FullPassReason::LocalEventsUnwatched`] while no watch, or a newer one, covers it.
+	///
+	/// `None` while the pass can trust what it narrowed to, and otherwise the reason it reads its
+	/// local side whole: [`FullPassReason::LocalEventsDegraded`] for a lost root.
+	///
+	/// Asked by a pass that would narrow its local half, before it reads and again once it has
+	/// read: a watcher keeps reporting a tree renamed or moved away under its old paths without
+	/// saying it moved (see [`removes_root`]), and a pass narrowed to those paths would find them
+	/// absent in whatever now sits at the root's path.
+	///
+	/// One stat of the root on Unix, one open and one stat on Windows, outside the lock. A watch
+	/// superseded while the check runs is not degraded by it (see
+	/// [`mark_local_degraded`](Self::mark_local_degraded)).
+	pub(super) fn degrade_if_root_replaced(&self, watch: WatchId) -> Option<FullPassReason> {
+		let root = {
+			let state = self.state();
+			match state.coverage {
+				LocalCoverage::Covered(id) if id == watch => {}
+				LocalCoverage::Degraded(_) => return Some(FullPassReason::LocalEventsDegraded),
+				// A newer watch reads its first pass whole for the stretch before it began, under
+				// this reason (see `cover_local`).
+				LocalCoverage::Unwatched
+				| LocalCoverage::Starting(_)
+				| LocalCoverage::Covered(_) => {
+					return Some(FullPassReason::LocalEventsUnwatched);
+				}
+			}
+			match &state.watched_root {
+				Some(root) if root.watch() == watch => Arc::clone(root),
+				// Covered with no root to compare: only a test covers a pair without starting a
+				// watch on a directory.
+				Some(_) | None => return None,
+			}
+		};
+		if !root.replaced() {
+			return None;
+		}
+		// The status first, so a pass that sees the watch degraded also finds why on its status.
+		root.degrade();
+		self.mark_local_degraded(root.watch());
+		Some(FullPassReason::LocalEventsDegraded)
+	}
+
+	/// Record that `watch`'s filesystem watcher does not see every local change, for the rest of
+	/// that watch's life: it could not start, could not cover the whole tree, or reported an error,
+	/// or the watch root was removed, renamed or replaced. A call for a watch that has since ended or
+	/// been superseded changes nothing.
+	///
+	/// The watch also lets go of its root: no check compares it again. On Windows that closes the
+	/// handle it holds, which would otherwise keep a deleted root delete-pending until the watch
+	/// ends once `notify` has closed its own. Closed after the lock is released, as file system
+	/// work; a check still holding the root closes it when it returns.
+	pub(super) fn mark_local_degraded(&self, watch: WatchId) {
+		let released = {
+			let mut state = self.state();
+			match state.coverage {
+				LocalCoverage::Starting(id) | LocalCoverage::Covered(id) if id == watch => {
+					state.coverage = LocalCoverage::Degraded(watch);
+					state.watched_root.take()
+				}
+				LocalCoverage::Unwatched
+				| LocalCoverage::Starting(_)
+				| LocalCoverage::Covered(_)
+				| LocalCoverage::Degraded(_) => None,
+			}
+		};
+		drop(released);
 	}
 
 	/// Record that `watch`'s filesystem watcher is now recording local changes here, so a pass
@@ -826,6 +946,7 @@ impl PairChanges {
 				if id == watch =>
 			{
 				state.coverage = LocalCoverage::Unwatched;
+				state.watched_root = None;
 			}
 			LocalCoverage::Unwatched
 			| LocalCoverage::Starting(_)
@@ -1008,6 +1129,12 @@ impl PairChanges {
 			}
 			LocalCoverage::Covered(_) => (None, None),
 		};
+		let narrowed_under = match state.coverage {
+			LocalCoverage::Covered(id) => Some(id),
+			LocalCoverage::Unwatched | LocalCoverage::Starting(_) | LocalCoverage::Degraded(_) => {
+				None
+			}
+		};
 		let full = lost
 			.or(state.degraded)
 			.or(unwatched)
@@ -1031,6 +1158,7 @@ impl PairChanges {
 			remote: entries,
 			full,
 			current_remote,
+			narrowed_under,
 		}
 	}
 
@@ -1057,9 +1185,19 @@ pub(super) struct PassScope {
 	remote: Vec<RemoteDeltaEntry>,
 	full: Option<FullPassReason>,
 	current_remote: Option<CatchUp>,
+	/// The watch covering the pair when the lists were taken, whose list this pass narrows to.
+	narrowed_under: Option<WatchId>,
 }
 
 impl PassScope {
+	/// The watch that covered the pair when this pass took its lists: the one whose root a
+	/// narrowed pass checks (see [`PairChanges::degrade_if_root_replaced`]). `None` when no watch
+	/// covered it, and then the pass reads the local side whole
+	/// ([`full_pass_reason`](Self::full_pass_reason) gives the reason).
+	pub(super) fn narrowed_under(&self) -> Option<WatchId> {
+		self.narrowed_under
+	}
+
 	/// Why this pass must read both sides whole, or `None` when what it took describes every change
 	/// since the last pass.
 	///

@@ -42,6 +42,7 @@ use crate::{
 		},
 		scan::{LocalNode, QUARANTINE_DIR},
 		side::test_support::copied,
+		watch::{WatchStatus, WatchedRoot},
 	},
 };
 
@@ -14676,4 +14677,190 @@ async fn only_a_pass_after_a_full_local_disk_measures_the_volume() {
 	engine.note_local_full(pair, true).await;
 	engine.remove_pair(pair).await.unwrap();
 	assert!(engine.local_full.lock().await.is_empty());
+}
+
+/// A pair of two files, `a.txt` and `keep.txt`, synced on both sides in `dir`, whose watch covers
+/// its local root and has had its first pass, and which owes `a.txt` a look: the next take narrows
+/// its local half to that one path. Returns the engine, the pair, its local root and the receiving
+/// end of the watch's status.
+async fn watched_pair_owing_a_look(
+	dir: &Path,
+) -> (
+	SyncEngine,
+	PairId,
+	PathBuf,
+	tokio::sync::watch::Receiver<WatchStatus>,
+) {
+	let synced = b"synced";
+	let local = dir.join("local");
+	std::fs::create_dir(&local).unwrap();
+	std::fs::write(local.join("a.txt"), synced).unwrap();
+	std::fs::write(local.join("keep.txt"), synced).unwrap();
+	let (account, remote_root) = (Uuid::from_u128(1), Uuid::from_u128(2));
+	let (a, keep) = (Uuid::from_u128(3), Uuid::from_u128(4));
+	let cache = dir.join("cache.db");
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_dirs([&cacheable_dir(remote_root, account, "pair")].into_iter())
+		.unwrap();
+	let synced_hash = Blake3Hash::from(*blake3::hash(synced).as_bytes());
+	for (uuid, name) in [(a, "a.txt"), (keep, "keep.txt")] {
+		let file = CacheableFile {
+			hash: Some(synced_hash),
+			..cacheable_file(uuid, remote_root, name)
+		};
+		state.upsert_files([&file].into_iter()).unwrap();
+	}
+	state.add_converged_roots(&[remote_root]).unwrap();
+	let client = Arc::new(offline_client());
+	client.configure_cache(cache, |_| {}).await.unwrap();
+	let engine = SyncEngine::open(client, dir.join("sync.db")).await.unwrap();
+	let (pair, _) = locked(&engine.control)
+		.create_pair(local.to_str().unwrap(), remote_root, SyncMode::TwoWay)
+		.unwrap();
+	let store = engine.pair_store(pair).await.unwrap();
+	for (rel, uuid) in [("a.txt", a), ("keep.txt", keep)] {
+		locked(&store)
+			.upsert_entry(
+				pair,
+				&BaselineEntry {
+					remote_modified: Some(0),
+					size: Some(6),
+					..file_row(rel, uuid, synced_hash)
+				},
+			)
+			.unwrap();
+	}
+	engine.carried.lock().await.insert(
+		pair,
+		PairCarry {
+			facts: PairFacts::default(),
+			remote_converged: true,
+			scan_complete: true,
+			scan_gaps: ScanGaps::default(),
+		},
+	);
+	let changes = engine.pair_changes(pair).await;
+	changes.note_tree_size(2);
+	// A watch started as `watch` starts one, its root's identity taken first.
+	let watch = changes.begin_watch();
+	let (status, health) = tokio::sync::watch::channel(WatchStatus::default());
+	changes.watch_root(WatchedRoot::open(pair, watch, local.clone(), status).unwrap());
+	changes.cover_local(watch);
+	let _gap = changes.take();
+	changes.note_owed(["a.txt"]);
+	(engine, pair, local, health)
+}
+
+/// Rename the local root away and put a directory holding only `keep.txt` at its path: the
+/// narrowed read would find `a.txt` absent there.
+fn replace_local_root(local: &Path) {
+	std::fs::rename(local, local.with_file_name("moved")).unwrap();
+	std::fs::create_dir(local).unwrap();
+	std::fs::write(local.join("keep.txt"), b"synced").unwrap();
+}
+
+/// The read a pass makes of `pair` with what it takes from its changelists.
+async fn read_with_taken_scope(engine: &SyncEngine, pair: PairId) -> Prepared {
+	let mut scope = engine.pair_changes(pair).await.take();
+	let remote_root = engine.registered_pair(pair).unwrap().remote_root;
+	let converged = engine
+		.client
+		.sync_root_converged(remote_root)
+		.await
+		.unwrap()
+		.unwrap();
+	engine
+		.read_pass(
+			pair,
+			Some(ScopedRead {
+				scope: &mut scope,
+				converged,
+			}),
+			Seeding::Write,
+			&Arc::new(WalkProgress::default()),
+		)
+		.await
+		.unwrap()
+}
+
+/// A watched pair whose local root was replaced by another directory at its path, which no event
+/// of the watcher announces (a Windows rename or move of the root), does not narrow its next pass
+/// to what the watcher reported: that pass reads the local side whole, as degraded, and the watch
+/// is degraded for the passes after it, with the root change on its status. Narrowed, it would read
+/// `a.txt` as absent in the new directory and trash it on the server.
+#[tokio::test]
+async fn a_replaced_watch_root_makes_the_next_pass_read_the_local_side_whole() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, health) = watched_pair_owing_a_look(dir.path()).await;
+	replace_local_root(&local);
+
+	let prep = read_with_taken_scope(&engine, pair).await;
+	assert!(
+		matches!(
+			prep.read,
+			PassRead::Whole(Some(FullPassReason::LocalEventsDegraded))
+		),
+		"{:?}",
+		prep.read
+	);
+	assert_eq!(
+		engine.pair_changes(pair).await.take().full_pass_reason(2),
+		Some(FullPassReason::LocalEventsDegraded)
+	);
+	assert_eq!(
+		health.borrow().local_events_degraded.as_deref(),
+		Some("the watch root itself was renamed or removed")
+	);
+}
+
+/// The same pair with its root left alone still narrows its pass to the path it owes.
+#[tokio::test]
+async fn an_unchanged_watch_root_leaves_the_pass_narrowed() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _local, health) = watched_pair_owing_a_look(dir.path()).await;
+
+	let prep = read_with_taken_scope(&engine, pair).await;
+	assert!(prep.read.is_scoped(), "{:?}", prep.read);
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A root replaced after the pass checked it, while it observed the local side, is caught by the
+/// check after the observation: the pass gives up its narrowed maps, which hold `a.txt` as absent
+/// in the new directory, for a whole read, before anything is planned from them.
+#[tokio::test]
+async fn a_root_replaced_during_the_observation_abandons_the_narrowed_read() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, health) = watched_pair_owing_a_look(dir.path()).await;
+	let mut scope = engine.pair_changes(pair).await.take();
+	let remote_root = engine.registered_pair(pair).unwrap().remote_root;
+	let converged = engine
+		.client
+		.sync_root_converged(remote_root)
+		.await
+		.unwrap()
+		.unwrap();
+	// Past the check before the pass narrows: what `read_pass` hands `prepare_scoped` after it.
+	let inputs = engine.pass_inputs(pair).await.unwrap();
+	replace_local_root(&local);
+
+	let scoped = engine
+		.prepare_scoped(
+			inputs,
+			ScopedRead {
+				scope: &mut scope,
+				converged,
+			},
+			Seeding::Write,
+		)
+		.await
+		.unwrap();
+	match scoped {
+		Scoped::Whole(_, reason) => assert_eq!(reason, FullPassReason::LocalEventsDegraded),
+		Scoped::Prepared(prep) => panic!("planned from a narrowed read: {:?}", prep.read),
+	}
+	assert_eq!(
+		health.borrow().local_events_degraded.as_deref(),
+		Some("the watch root itself was renamed or removed")
+	);
 }
