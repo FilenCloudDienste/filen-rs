@@ -230,7 +230,7 @@ fn an_ended_watch_does_not_uncover_the_one_started_after_it() {
 fn a_refused_remote_subscription_never_reads_as_a_local_degrade() {
 	let root = tempfile::tempdir().unwrap();
 	let changes = Arc::new(PairChanges::new());
-	changes.degrade(FullPassReason::RemoteEventsDegraded);
+	changes.refuse_remote();
 	let (_watching, health) = start_local::<Healthy>(&changes, root.path());
 	assert_eq!(health.borrow().local_events_degraded, None);
 	assert_eq!(

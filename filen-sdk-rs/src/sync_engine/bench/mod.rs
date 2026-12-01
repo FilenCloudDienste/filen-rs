@@ -2538,9 +2538,9 @@ async fn measure_in_child(floor: u64, handover: &Handover) -> MemAnswer {
 		.await
 		.expect("opening an engine on the baseline DB its parent wrote");
 	// Opening on a registry that ALREADY holds the pair tries to subscribe it to the cache, and a
-	// fixture's synthetic remote root is refused — which marks the pair degraded for good and makes
-	// every pass a whole read. The parent has no subscription either; it simply never asked for
-	// one. See `bench_reset_changes`.
+	// fixture's synthetic remote root is refused — which marks the pair degraded until a
+	// subscription is granted, never for that root, and makes every pass a whole read. The parent
+	// has no subscription either; it simply never asked for one. See `bench_reset_changes`.
 	engine.bench_reset_changes(handover.pair).await;
 	// The engine open and no pair loaded: the store's connection, the cache worker and the second
 	// DB connection this child starts. What separates it from `pair_loaded_rss` below is the tree

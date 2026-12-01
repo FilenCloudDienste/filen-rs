@@ -184,12 +184,15 @@ pub enum FullPassReason {
 	/// stays full; a watch started on the pair afterwards starts with its own coverage.
 	LocalEventsDegraded,
 	/// No remote change is announced for this pair. Either the cache refused its sync-root
-	/// subscription, which is permanent; or the cache's socket is not connected (a firewall or
-	/// proxy that blocks it, a server outage, a reconnect under way), so the cache is only as
-	/// current as its last listing. A [`SafetyNet`](Self::SafetyNet) or
-	/// [`Requested`](Self::Requested) pass then asks the cache to catch up with the server before
-	/// it reads the remote, and reports this reason instead; passes in between stay change-scoped,
-	/// and the cache relists on its own once the socket is back.
+	/// subscription, until a later attempt has it granted; or it ended one (the remote root was
+	/// deleted, or the cache shut down) and granted it again. Nothing announced the stretch before
+	/// such a grant, so the pass after it reads the remote whole and reports this reason, unless
+	/// that pass is already forced whole for another reason, which it then reports instead. Or the
+	/// cache's socket is not connected (a firewall or proxy that blocks it, a server outage, a
+	/// reconnect under way), so the cache is only as current as its last listing. A
+	/// [`SafetyNet`](Self::SafetyNet) or [`Requested`](Self::Requested) pass then asks the cache to
+	/// catch up with the server before it reads the remote, and reports this reason instead; passes
+	/// in between stay change-scoped, and the cache relists on its own once the socket is back.
 	RemoteEventsDegraded,
 	/// No filesystem watcher was attached to this pair for some stretch the pass must cover, so
 	/// nothing recorded what changed locally then: a pair only ever passed over by
@@ -626,9 +629,8 @@ struct ChangeState {
 	/// `forced` keeps the FIRST reason recorded, so a hold parked there would swallow the reason
 	/// that actually made the next pass due.
 	held: bool,
-	/// Set when the cache refused the pair's remote subscription, so no remote change is announced.
-	/// Never cleared.
-	degraded: Option<FullPassReason>,
+	/// Whether the cache announces this pair's remote changes, or refused its subscription.
+	remote_coverage: RemoteCoverage,
 	/// Set with a [`SafetyNet`](FullPassReason::SafetyNet) or
 	/// [`Requested`](FullPassReason::Requested) reason, and taken with the lists like
 	/// [`forced`](Self::forced): the next pass is one that reads the remote whole AS IT STANDS, so
@@ -699,10 +701,25 @@ enum LocalCoverage {
 	Degraded(WatchId),
 }
 
+/// Whether the cache announces a pair's remote changes onto its list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RemoteCoverage {
+	/// The cache took the pair's subscription, or nobody has asked it yet, or the cache ended it and
+	/// no pass has asked again: the remote list narrows a pass. A pass resubscribes before it takes
+	/// the list (see `SyncEngine::await_remote_view`), and a regrant collapses the list (see
+	/// [`PairChanges::announce_remote`]), so the stretch after the cache ended it is never narrowed
+	/// over.
+	#[default]
+	Announced,
+	/// The cache refused the pair's subscription, so nothing is announced and every pass reads the
+	/// remote whole ([`FullPassReason::RemoteEventsDegraded`]) until a later attempt is granted.
+	Refused,
+}
+
 impl ChangeState {
 	/// See [`PairChanges::full_pending`].
 	fn full_pending(&self) -> bool {
-		self.degraded.is_some()
+		self.remote_coverage == RemoteCoverage::Refused
 			|| !matches!(self.coverage, LocalCoverage::Covered(_))
 			|| self.local.full.is_some()
 			|| self.remote.full.is_some()
@@ -956,11 +973,25 @@ impl PairChanges {
 	}
 
 	/// Record that the cache refused the pair's remote subscription, so no remote change is
-	/// announced.
-	pub(super) fn degrade(&self, reason: FullPassReason) {
+	/// announced: every pass reads the remote whole until [`announce_remote`](Self::announce_remote).
+	pub(super) fn refuse_remote(&self) {
+		self.state().remote_coverage = RemoteCoverage::Refused;
+	}
+
+	/// Record that the cache granted the pair's remote subscription, so its remote changes are
+	/// announced onto the list from here on. Ends a [`refuse_remote`](Self::refuse_remote).
+	///
+	/// The list is evidence only from the grant on: nothing announced the stretch before it, a
+	/// refusal or a subscription the cache ended. So the next pass reads the remote whole
+	/// ([`FullPassReason::RemoteEventsDegraded`]), collapsed in the same lock hold as the grant, so
+	/// no pass can take the list between the two and narrow over that stretch. Unless the next pass
+	/// is already forced whole: it reads that stretch anyway, and keeps the reason it was forced for
+	/// (a [`FullPassReason::FirstPass`] for the subscription an open or an add asks for).
+	pub(super) fn announce_remote(&self) {
 		let mut state = self.state();
-		if state.degraded.is_none() {
-			state.degraded = Some(reason);
+		state.remote_coverage = RemoteCoverage::Announced;
+		if state.forced.is_none() {
+			state.remote.collapse(FullPassReason::RemoteEventsDegraded);
 		}
 	}
 
@@ -1135,8 +1166,12 @@ impl PairChanges {
 				None
 			}
 		};
+		let refused = match state.remote_coverage {
+			RemoteCoverage::Refused => Some(FullPassReason::RemoteEventsDegraded),
+			RemoteCoverage::Announced => None,
+		};
 		let full = lost
-			.or(state.degraded)
+			.or(refused)
 			.or(unwatched)
 			.or(local.full)
 			.or(remote.full)

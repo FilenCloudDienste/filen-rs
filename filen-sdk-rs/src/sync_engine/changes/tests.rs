@@ -866,7 +866,7 @@ fn a_rule_file_change_collapses_its_side() {
 #[test]
 fn a_degraded_source_keeps_every_pass_full() {
 	let changes = sized_pair();
-	changes.degrade(R::RemoteEventsDegraded);
+	changes.refuse_remote();
 	changes.force(R::SafetyNet);
 	assert_eq!(changes.take().full, Some(R::RemoteEventsDegraded));
 	changes.note_tree_size(4_000);
@@ -877,6 +877,57 @@ fn a_degraded_source_keeps_every_pass_full() {
 	);
 }
 
+/// A refusal lasts only until the cache grants the subscription: the pass after the grant reads the
+/// remote whole for the stretch nothing announced, and the passes after it narrow again.
+#[test]
+fn a_granted_subscription_ends_the_remote_degrade() {
+	let changes = sized_pair();
+	changes.refuse_remote();
+	assert_eq!(changes.take().full, Some(R::RemoteEventsDegraded));
+
+	changes.announce_remote();
+	assert!(changes.full_pending(), "the unannounced stretch is owed");
+	assert_eq!(
+		changes.take().full,
+		Some(R::RemoteEventsDegraded),
+		"the pass after the grant reads what nothing announced"
+	);
+	changes.note_remote_batch(&mut [removed(7)].iter());
+	let scope = changes.take();
+	assert_eq!(scope.full, None, "announced again, the remote narrows");
+	assert_eq!(scope.sizes().1, 1);
+}
+
+/// What the remote list held before a grant is not evidence of the stretch before it: a
+/// subscription the cache ended and granted again announced nothing in between, so the grant
+/// collapses the list, and what is announced after it is the next list.
+#[test]
+fn a_remote_list_is_evidence_only_from_the_grant_on() {
+	let changes = sized_pair();
+	changes.note_remote_batch(&mut [removed(7)].iter());
+	changes.announce_remote();
+	changes.note_remote_batch(&mut [removed(8)].iter());
+	let scope = changes.take();
+	assert_eq!(scope.full, Some(R::RemoteEventsDegraded));
+	assert_eq!(scope.sizes().1, 0, "the collapsed list holds nothing");
+
+	changes.note_remote_batch(&mut [removed(9)].iter());
+	let scope = changes.take();
+	assert_eq!(scope.full, None);
+	assert_eq!(scope.sizes().1, 1);
+}
+
+/// A grant on a pair whose next pass is already forced whole, as the subscription an open or an
+/// add asks for is, leaves that pass its own reason: it reads the unannounced stretch anyway.
+#[test]
+fn a_grant_keeps_the_reason_a_pass_was_already_forced_for() {
+	let changes = sized_pair();
+	changes.force(R::FirstPass);
+	changes.announce_remote();
+	assert_eq!(changes.take().full, Some(R::FirstPass));
+	assert_eq!(changes.take().full, None, "and the one after it narrows");
+}
+
 /// Regression guard: a watcher that lost coverage while its watch runs keeps every pass of that
 /// watch full, whatever else is recorded, and its reason outranks every other.
 #[test]
@@ -885,7 +936,7 @@ fn a_watch_that_lost_coverage_stays_degraded_for_its_life() {
 	let watch = watched(&changes);
 	changes.note_tree_size(4_000);
 	changes.mark_local_degraded(watch);
-	changes.degrade(R::RemoteEventsDegraded);
+	changes.refuse_remote();
 	changes.force(R::SafetyNet);
 	assert_eq!(changes.take().full, Some(R::LocalEventsDegraded));
 	note(&changes, &create("a.txt"));

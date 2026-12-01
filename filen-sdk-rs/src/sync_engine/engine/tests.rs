@@ -14007,7 +14007,8 @@ fn a_subscription_ends_with_its_callback() {
 }
 
 /// A pair the cache refused to subscribe is asked for again by the next pass rather than left
-/// unsubscribed for the engine's life, and a refusal that repeats is answered each time.
+/// unsubscribed for the engine's life, and a refusal that repeats is answered each time; the pair
+/// reads the remote whole for as long as it is refused.
 #[tokio::test]
 async fn a_refused_subscription_is_asked_for_again() {
 	let dir = tempfile::tempdir().unwrap();
@@ -14035,6 +14036,52 @@ async fn a_refused_subscription_is_asked_for_again() {
 		engine.pair_changes(pair).await.take().full_pass_reason(10),
 		Some(FullPassReason::RemoteEventsDegraded),
 		"a pass reads the remote whole while nothing announces it"
+	);
+}
+
+/// A subscription the cache refused and later granted ends the remote degrade: the pass after the
+/// grant reads the remote whole for the stretch nothing announced, and the passes after it no
+/// longer read it whole for want of announcements.
+#[tokio::test]
+async fn a_subscription_granted_after_a_refusal_ends_the_remote_degrade() {
+	let dir = tempfile::tempdir().unwrap();
+	let client = Arc::new(offline_client());
+	// Rooted at the drive, which the cache takes without asking a server.
+	let drive = client.root().uuid();
+	let engine = SyncEngine::open(Arc::clone(&client), dir.path().join("sync.db"))
+		.await
+		.unwrap();
+	let (pair, _) = locked(&engine.control)
+		.create_pair("/root", drive, SyncMode::TwoWay)
+		.unwrap();
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+	let refused = engine
+		.resubscribe(pair)
+		.await
+		.expect_err("no cache is configured yet");
+	assert_eq!(refused.kind(), ErrorKind::InvalidState, "{refused}");
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::RemoteEventsDegraded)
+	);
+
+	let cache = dir.path().join("cache.db");
+	CacheState::new_on_path(&cache, drive)
+		.add_converged_roots(&[drive])
+		.unwrap();
+	client.configure_cache(cache, |_| {}).await.unwrap();
+	engine.resubscribe(pair).await.unwrap();
+	assert!(engine.roots.lock().await.contains_key(&pair));
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::RemoteEventsDegraded),
+		"the pass after the grant reads the stretch nothing announced"
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the remote is announced again"
 	);
 }
 

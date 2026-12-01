@@ -2062,8 +2062,8 @@ impl SyncEngine {
 	/// [`Self::open`] subscribes every registered pair to the cache's notifications
 	/// ([`Self::observe_pair`]). A benchmark fixture's remote root is synthetic, so that
 	/// subscription is refused and the pair is marked
-	/// [`FullPassReason::RemoteEventsDegraded`] — permanently, by design: a degraded source forces
-	/// every later pass to read both sides whole.
+	/// [`FullPassReason::RemoteEventsDegraded`] until a subscription is granted, which for a
+	/// synthetic root is never: a refused source forces every later pass to read both sides whole.
 	///
 	/// The parent process never reaches that state, and not because it has a subscription: its
 	/// engine opened on an EMPTY registry and registered the pair afterwards through
@@ -3978,13 +3978,15 @@ impl SyncEngine {
 						registered: subscription,
 					},
 				);
+				// Remote changes are announced from here on, and the stretch before is read whole.
+				changes.announce_remote();
 				Ok(())
 			}
 			Err(error) => {
 				// Without the subscription no remote change is announced at all, so no pass can
-				// narrow its remote half down: every one reads the whole subtree, as they all do
-				// today.
-				changes.degrade(FullPassReason::RemoteEventsDegraded);
+				// narrow its remote half down: every one reads the whole subtree until a later
+				// attempt is granted.
+				changes.refuse_remote();
 				Err(error)
 			}
 		}
