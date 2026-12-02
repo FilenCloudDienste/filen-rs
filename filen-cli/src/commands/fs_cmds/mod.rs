@@ -60,7 +60,7 @@ use std::{
 	path::{Path, PathBuf},
 	pin::pin,
 	str::Chars,
-	sync::{Arc, Mutex, MutexGuard, PoisonError},
+	sync::Arc,
 	task::{Poll, ready},
 	thread,
 };
@@ -74,13 +74,13 @@ use crate::{
 	docs::DocElement,
 	error::{CliError, find_cli_error},
 	interrupt,
-	ui::{self, UI, name_or_uuid},
+	ui::{self, StderrProgress, UI, name_or_uuid},
 	util::RemotePath,
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
-use console::{Term, style};
+use console::style;
 use filen_sdk_rs::{
 	Error, ErrorKind,
 	auth::Client,
@@ -3130,72 +3130,6 @@ fn copied_amount(report: &CopyReport) -> String {
 	)
 }
 
-/// Draws a long-running command's progress on one line of stderr, redrawn in place, such as a
-/// copy's listing of the source and the destination and then the bytes it copied. The work calls
-/// it from its own tasks or callbacks, so it writes to the terminal itself instead of through
-/// [`UI`], which the command holds.
-struct StderrProgress {
-	term: Term,
-	/// Only for a person at a terminal: not with `--quiet` or `--json`, not when stdout or stderr
-	/// is redirected, where the redraws would end up in the captured output, and not while replay
-	/// testing.
-	enabled: bool,
-	line: Mutex<ProgressLine>,
-}
-
-/// Where the progress line stands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProgressLine {
-	NotShown,
-	Shown,
-	/// The command prints its own output from now on, so the line is never drawn again.
-	Ended,
-}
-
-impl StderrProgress {
-	fn new(ui: &UI) -> Self {
-		let term = Term::stderr();
-		let enabled = ui.output_is_read_by_a_person() && ui.may_draw_progress() && term.is_term();
-		Self {
-			term,
-			enabled,
-			line: Mutex::new(ProgressLine::NotShown),
-		}
-	}
-
-	fn lock_line(&self) -> MutexGuard<'_, ProgressLine> {
-		// the line state is a plain value, which a panicking holder cannot leave half-written
-		self.line.lock().unwrap_or_else(PoisonError::into_inner)
-	}
-
-	/// Erases the progress line, and draws no other one, so that a REPL prompt or the command's
-	/// own output starts on a clean row.
-	fn end(&self) {
-		let mut line = self.lock_line();
-		if *line == ProgressLine::Shown {
-			let _ = self.term.clear_line();
-			let _ = self.term.flush();
-		}
-		*line = ProgressLine::Ended;
-	}
-
-	/// Draws `text` over the line drawn before, if the progress is shown at all.
-	fn draw(&self, text: &str) {
-		if !self.enabled {
-			return;
-		}
-		let mut line = self.lock_line();
-		if *line == ProgressLine::Ended {
-			return;
-		}
-		let text = ui::truncate_to_width(text, usize::from(self.term.size().1));
-		let _ = self.term.clear_line();
-		let _ = self.term.write_str(&style(text).dim().to_string());
-		let _ = self.term.flush();
-		*line = ProgressLine::Shown;
-	}
-}
-
 impl CopyCallback for StderrProgress {
 	fn on_top_level_planned(&self, _items: Vec<PlannedTopLevelItem>) {}
 
@@ -4700,11 +4634,6 @@ mod tests {
 				None
 			);
 		}
-	}
-
-	#[test]
-	fn no_progress_is_drawn_when_stdout_is_not_a_terminal() {
-		assert!(!StderrProgress::new(&Printed::default().ui()).enabled);
 	}
 
 	/// A trashed file named `name` with the UUID `uuid`.
