@@ -22,12 +22,12 @@ use tower::{Layer, Service};
 use std::time::Instant;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use crate::auth::http::fetch_timeout::next_body_chunk;
+use crate::auth::http::fetch_timeout::TimedBody;
 
 use crate::{
 	Error, ErrorKind,
 	auth::http::{
-		ProgressCallback, Request,
+		AttemptResponse, ProgressCallback, Request,
 		deserialize::{Msgpack, WireFormat},
 		download_body::callback::real_content_length,
 		retry::RetryError,
@@ -127,7 +127,7 @@ where
 
 impl<'a, Inner, Body, Url, S> Service<Request<Body, Url>> for StreamDecodeService<'a, Inner, S>
 where
-	Inner: Service<Request<Body, Url>, Response = reqwest::Response, Error = RetryError<Error>>,
+	Inner: Service<Request<Body, Url>, Response = AttemptResponse, Error = RetryError<Error>>,
 	Inner::Future: MaybeSend + 'a,
 	S: ListingSink,
 {
@@ -167,7 +167,7 @@ fn body_read_error(e: reqwest::Error, _url: &reqwest::Url) -> RetryError<Error> 
 /// One attempt: resets the sink, then decodes the body a chunk at a time, awaiting the sink on
 /// each batch before it reads on.
 async fn stream_decode<S: ListingSink>(
-	response: impl Future<Output = Result<reqwest::Response, RetryError<Error>>>,
+	response: impl Future<Output = Result<AttemptResponse, RetryError<Error>>>,
 	layer: StreamDecodeLayer<'_, S>,
 ) -> Result<(), RetryError<Error>> {
 	let StreamDecodeLayer {
@@ -231,9 +231,9 @@ async fn next_chunk<B: futures::Stream + Unpin>(
 /// on the other targets.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 async fn next_chunk<B: futures::Stream + Unpin>(
-	body: &mut B,
+	body: &mut TimedBody<B>,
 ) -> Result<Option<B::Item>, RetryError<Error>> {
-	next_body_chunk(body)
+	body.next_chunk()
 		.await
 		.map_err(|timeout| RetryError::NoRetry(timeout.into()))
 }

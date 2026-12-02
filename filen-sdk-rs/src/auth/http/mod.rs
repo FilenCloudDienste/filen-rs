@@ -1043,6 +1043,13 @@ impl PartialEq for AuthClient {
 
 impl Eq for AuthClient {}
 
+/// What one attempt of a request returns to the layer that reads its body: on the web, with the
+/// timer that bounds the reads (see `fetch_timeout`).
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) type AttemptResponse = reqwest::Response;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) type AttemptResponse = fetch_timeout::TimedResponse;
+
 /// The `on_failed_attempt` hook of a request whose attempts nobody watches.
 fn ignore_failed_attempt(_: &Error) {}
 
@@ -1053,7 +1060,7 @@ fn ignore_failed_attempt(_: &Error) {}
 async fn execute_request(
 	request: RequestBuilder,
 	answers: Arc<ServerAnswers>,
-) -> Result<reqwest::Response, retry::RetryError<Error>> {
+) -> Result<AttemptResponse, retry::RetryError<Error>> {
 	let (client, request) = request.build_split();
 	let request = request
 		.map_err(Error::from)
@@ -1065,12 +1072,12 @@ async fn execute_request(
 		.map_or(0, |body| u64::try_from(body.len()).unwrap_or(u64::MAX));
 	let response = client.execute(request);
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	let response = fetch_timeout::within_response_deadline(body_len, response)
+	let (response, timer) = fetch_timeout::FetchTimer::await_response(body_len, response)
 		.await
 		.map_err(|timeout| retry::RetryError::NoRetry(Error::from(timeout)))?;
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	let response = response.await;
-	response
+	let response = response
 		.inspect(|resp| answers.note(resp.url(), resp.status()))
 		.and_then(|resp| resp.error_for_status())
 		.map_err(|e| {
@@ -1102,7 +1109,10 @@ async fn execute_request(
 				is_connection_lost(&e),
 			);
 			retry::RetryError::from_retryable(retryable, Error::from(e))
-		})
+		})?;
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	let response = fetch_timeout::TimedResponse::new(response, timer);
+	Ok(response)
 }
 
 /// Decide whether a failed HTTP attempt should be retried.

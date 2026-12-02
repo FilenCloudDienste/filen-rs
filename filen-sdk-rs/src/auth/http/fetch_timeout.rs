@@ -6,21 +6,39 @@
 //! sign of life before the response starts, so the wait for the response is bounded as a whole
 //! ([`response_deadline`]), as the other targets' read timeout bounds the time to its first byte,
 //! with time on top for the request body to go out. The response body arrives a read at a time, so
-//! it is bounded by the gap between two reads ([`next_body_chunk`]), as the other targets' read
-//! timeout bounds it once the body streams: a body that keeps arriving, however slowly, and however
-//! long it takes in all, never times out.
+//! it is bounded by the gap between two reads ([`TimedBody::next_chunk`]), as the other targets'
+//! read timeout bounds it once the body streams: a body that keeps arriving, however slowly, and
+//! however long it takes in all, never times out.
+//!
+//! Both deadlines are kept on one timer, [`FetchTimer`]: a read pushes its deadline back, which
+//! keeps the `setTimeout` already set (see the web `Sleep::reset`), where a timeout per read would
+//! set and clear one each, a JS call and a closure apiece, for every read of every body. A kept
+//! timeout sets another for the rest when it fires, so a request answered and read within the read
+//! timeout of its start sets one in all, and a longer one one more per read timeout at most.
+//!
+//! A deadline moved earlier sets another at once, so none is: the wait for the response is armed
+//! first at the read timeout, which no response deadline is shorter than and no first read's
+//! deadline is earlier than, and pushed back to the rest of the response deadline only once that
+//! passes with no response. A response that comes after the read timeout, which only a request
+//! with a body waits for, can set one more for a first read due before the response deadline.
 //!
 //! Either timeout fails the request without a retry, as a timeout does on the other targets
 //! (see `is_attempt_retryable`): another attempt would wait out another timeout on what is most
 //! likely the same dead path. Dropping the request's future aborts its fetch, so an abort of the
 //! call works as before.
 
-use std::time::Duration;
+use std::{
+	pin::{Pin, pin},
+	time::Duration,
+};
 
 use futures::{Stream, StreamExt};
 
 use super::DEFAULT_READ_TIMEOUT;
-use crate::{Error, ErrorKind, clock::timeout};
+use crate::{
+	Error, ErrorKind,
+	clock::{Instant, Sleep, sleep_until},
+};
 
 /// The slowest a request body is assumed to go out, bytes per second: 16 chunk transfers, a full
 /// request pool by default, sharing a 256 kbit/s link. A 1 MiB chunk upload waits up to about 13.5
@@ -41,25 +59,96 @@ pub(crate) fn response_deadline(body_len: u64) -> Duration {
 	))
 }
 
-/// Awaits `response`, a request whose body is `body_len` bytes, for up to its
-/// [`response_deadline`].
-pub(crate) async fn within_response_deadline<T>(
-	body_len: u64,
-	response: impl Future<Output = T>,
-) -> Result<T, FetchTimeout> {
-	let deadline = response_deadline(body_len);
-	timeout(deadline, response)
-		.await
-		.map_err(|_| FetchTimeout::NoResponse(deadline))
+/// The one timer of a request over fetch: first the deadline of its response, then that of each
+/// read of its body.
+pub(crate) struct FetchTimer {
+	// Boxed so that the timer moves with the response through the request's stack: tokio's
+	// `Sleep`, which the native unit tests run on, is not `Unpin`.
+	sleep: Pin<Box<Sleep>>,
 }
 
-/// The next read of a response body, which fails once [`DEFAULT_READ_TIMEOUT`] passes without one.
-pub(crate) async fn next_body_chunk<S: Stream + Unpin>(
-	body: &mut S,
-) -> Result<Option<S::Item>, FetchTimeout> {
-	timeout(DEFAULT_READ_TIMEOUT, body.next())
-		.await
-		.map_err(|_| FetchTimeout::BodyStalled(DEFAULT_READ_TIMEOUT))
+impl FetchTimer {
+	/// Awaits `response`, a request whose body is `body_len` bytes, for up to its
+	/// [`response_deadline`], and returns it with the timer that goes on to bound its body.
+	pub(crate) async fn await_response<T>(
+		body_len: u64,
+		response: impl Future<Output = T>,
+	) -> Result<(T, Self), FetchTimeout> {
+		let start = Instant::now();
+		let deadline = response_deadline(body_len);
+		let mut timer = Self {
+			sleep: Box::pin(sleep_until(start + DEFAULT_READ_TIMEOUT)),
+		};
+		let mut response = pin!(response);
+		// The read timeout first, then the rest of the response deadline: each wait's deadline is
+		// no earlier than the last, so the timer set for the first is kept, and a response within
+		// it leaves the timer at a deadline no later than its first read's.
+		for until in [start + DEFAULT_READ_TIMEOUT, start + deadline] {
+			timer.sleep.as_mut().reset(until);
+			let response = tokio::select! {
+				biased;
+				response = response.as_mut() => Some(response),
+				() = timer.sleep.as_mut() => None,
+			};
+			if let Some(response) = response {
+				return Ok((response, timer));
+			}
+		}
+		Err(FetchTimeout::NoResponse(deadline))
+	}
+
+	/// Bounds the reads of `body`, the body of the response this timer was returned with.
+	pub(crate) fn bound<S>(self, body: S) -> TimedBody<S> {
+		TimedBody { body, timer: self }
+	}
+}
+
+/// A response body whose reads are bounded by its request's [`FetchTimer`].
+pub(crate) struct TimedBody<S> {
+	body: S,
+	timer: FetchTimer,
+}
+
+impl<S: Stream + Unpin> TimedBody<S> {
+	/// The next read of the body, which fails once [`DEFAULT_READ_TIMEOUT`] passes without one.
+	pub(crate) async fn next_chunk(&mut self) -> Result<Option<S::Item>, FetchTimeout> {
+		let sleep = &mut self.timer.sleep;
+		sleep.as_mut().reset(Instant::now() + DEFAULT_READ_TIMEOUT);
+		tokio::select! {
+			biased;
+			read = self.body.next() => Ok(read),
+			() = sleep.as_mut() => Err(FetchTimeout::BodyStalled(DEFAULT_READ_TIMEOUT)),
+		}
+	}
+}
+
+/// A response over fetch, with the timer that bounds the reads of its body.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) struct TimedResponse {
+	response: reqwest::Response,
+	timer: FetchTimer,
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+impl TimedResponse {
+	pub(crate) fn new(response: reqwest::Response, timer: FetchTimer) -> Self {
+		Self { response, timer }
+	}
+
+	pub(crate) fn headers(&self) -> &reqwest::header::HeaderMap {
+		self.response.headers()
+	}
+
+	pub(crate) fn url(&self) -> &reqwest::Url {
+		self.response.url()
+	}
+
+	/// The response's body, a read at a time, each bounded by the request's timer.
+	pub(crate) fn bytes_stream(
+		self,
+	) -> TimedBody<impl Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin> {
+		self.timer.bound(self.response.bytes_stream())
+	}
 }
 
 /// A request over fetch that timed out.
@@ -107,35 +196,58 @@ mod tests {
 		);
 	}
 
+	/// A body of `reads` that come `gap` apart, then end.
+	fn body_arriving_every(gap: Duration, reads: u8) -> impl Stream<Item = u8> + Unpin {
+		Box::pin(stream::unfold(0u8, move |sent| async move {
+			(sent < reads).then_some(())?;
+			tokio::time::sleep(gap).await;
+			Some((sent, sent + 1))
+		}))
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn a_response_that_starts_within_its_deadline_is_awaited() {
-		let started = within_response_deadline(0, async {
+		let started = FetchTimer::await_response(0, async {
 			tokio::time::sleep(Duration::from_secs(299)).await;
 			7
 		})
-		.await;
+		.await
+		.map(|(response, _)| response);
 		assert_eq!(started, Ok(7));
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn a_response_that_does_not_start_within_its_deadline_times_out() {
-		let started = within_response_deadline(0, std::future::pending::<()>()).await;
+		let begin = Instant::now();
+		let started = FetchTimer::await_response(0, std::future::pending::<()>())
+			.await
+			.map(|(response, _)| response);
 		assert_eq!(
 			started,
 			Err(FetchTimeout::NoResponse(Duration::from_secs(300)))
 		);
+		assert_eq!(begin.elapsed(), Duration::from_secs(300));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_chunk_upload_waits_for_its_response_past_the_read_timeout() {
+		let chunk = u64::try_from(FULL_CHUNK_BYTES).unwrap();
+		let started = FetchTimer::await_response(chunk, async {
+			tokio::time::sleep(Duration::from_secs(812)).await;
+			7
+		})
+		.await
+		.map(|(response, _)| response);
+		assert_eq!(started, Ok(7));
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn a_body_that_keeps_arriving_never_times_out_however_long_it_takes() {
+		let ((), timer) = FetchTimer::await_response(0, async {}).await.unwrap();
 		// a read every 299 s, 1495 s in all: five times the read timeout
-		let mut body = Box::pin(stream::unfold(0u8, |sent| async move {
-			(sent < 5).then_some(())?;
-			tokio::time::sleep(Duration::from_secs(299)).await;
-			Some((sent, sent + 1))
-		}));
+		let mut body = timer.bound(body_arriving_every(Duration::from_secs(299), 5));
 		let mut reads = Vec::new();
-		while let Some(read) = next_body_chunk(&mut body).await.unwrap() {
+		while let Some(read) = body.next_chunk().await.unwrap() {
 			reads.push(read);
 		}
 		assert_eq!(reads, [0, 1, 2, 3, 4]);
@@ -143,12 +255,149 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_body_that_sends_nothing_for_the_read_timeout_times_out() {
-		let mut body = Box::pin(stream::iter([1u8]).chain(stream::pending()));
-		assert_eq!(next_body_chunk(&mut body).await, Ok(Some(1)));
+		let ((), timer) = FetchTimer::await_response(0, async {}).await.unwrap();
+		let mut body = timer.bound(stream::iter([1u8]).chain(stream::pending()));
+		assert_eq!(body.next_chunk().await, Ok(Some(1)));
+		let stalled = Instant::now();
 		assert_eq!(
-			next_body_chunk(&mut body).await,
+			body.next_chunk().await,
 			Err(FetchTimeout::BodyStalled(Duration::from_secs(300)))
 		);
+		assert_eq!(stalled.elapsed(), Duration::from_secs(300));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_first_read_of_a_late_response_gets_the_whole_read_timeout() {
+		// The response comes a second before its deadline, and the first read a second before
+		// the read timeout after that, past what was left of the response's deadline.
+		let ((), timer) = FetchTimer::await_response(0, async {
+			tokio::time::sleep(Duration::from_secs(299)).await;
+		})
+		.await
+		.unwrap();
+		let mut body = timer.bound(body_arriving_every(Duration::from_secs(299), 1));
+		assert_eq!(body.next_chunk().await, Ok(Some(0)));
+		assert_eq!(body.next_chunk().await, Ok(None));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_body_stalled_after_an_upload_times_out_at_the_read_timeout_not_the_upload_deadline()
+	{
+		// The response deadline of a chunk upload is 813 s; its body's first read gets 300 s.
+		let chunk = u64::try_from(FULL_CHUNK_BYTES).unwrap();
+		let ((), timer) = FetchTimer::await_response(chunk, async {}).await.unwrap();
+		let mut body = timer.bound(stream::pending::<u8>());
+		let begin = Instant::now();
+		assert_eq!(
+			body.next_chunk().await,
+			Err(FetchTimeout::BodyStalled(Duration::from_secs(300)))
+		);
+		assert_eq!(begin.elapsed(), Duration::from_secs(300));
+	}
+
+	/// How long a request whose body is `body_len` bytes waits, from its start, for a response
+	/// that never comes.
+	async fn no_response_after(body_len: u64) -> Duration {
+		let begin = Instant::now();
+		let started = FetchTimer::await_response(body_len, std::future::pending::<()>())
+			.await
+			.map(|(response, _)| response);
+		assert_eq!(
+			started,
+			Err(FetchTimeout::NoResponse(response_deadline(body_len)))
+		);
+		begin.elapsed()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_request_with_a_byte_of_body_gets_no_response_a_second_after_the_read_timeout() {
+		assert_eq!(no_response_after(1).await, Duration::from_secs(301));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_body_a_byte_past_a_floor_second_waits_another_second_for_its_response() {
+		assert_eq!(no_response_after(2048).await, Duration::from_secs(301));
+		assert_eq!(no_response_after(2049).await, Duration::from_secs(302));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_chunk_upload_gets_no_response_after_its_whole_deadline() {
+		let chunk = u64::try_from(FULL_CHUNK_BYTES).unwrap();
+		assert_eq!(no_response_after(chunk).await, Duration::from_secs(813));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_response_past_the_read_timeout_within_its_deadline_is_awaited() {
+		let started = FetchTimer::await_response(1, async {
+			tokio::time::sleep(Duration::from_millis(300_999)).await;
+			7
+		})
+		.await
+		.map(|(response, _)| response);
+		assert_eq!(started, Ok(7));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_prompt_response_leaves_the_timer_at_the_read_timeout_from_the_start() {
+		// Not at the 301 s the body's response deadline gives: its first read's deadline, a read
+		// timeout after the response, would then come earlier and set a second timer.
+		let begin = Instant::now();
+		let ((), timer) = FetchTimer::await_response(1, async {
+			tokio::time::sleep(Duration::from_millis(500)).await;
+		})
+		.await
+		.unwrap();
+		assert_eq!(timer.sleep.deadline(), begin + Duration::from_secs(300));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_first_read_after_a_prompt_response_to_a_body_gets_the_read_timeout() {
+		// Response deadline 301 s, response at 0.5 s: the first read is due at 300.5 s.
+		let begin = Instant::now();
+		let ((), timer) = FetchTimer::await_response(1, async {
+			tokio::time::sleep(Duration::from_millis(500)).await;
+		})
+		.await
+		.unwrap();
+		let mut body = timer.bound(stream::pending::<u8>());
+		assert_eq!(
+			body.next_chunk().await,
+			Err(FetchTimeout::BodyStalled(Duration::from_secs(300)))
+		);
+		assert_eq!(begin.elapsed(), Duration::from_millis(300_500));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_first_read_after_a_late_upload_response_is_due_before_the_response_deadline() {
+		// Response deadline 813 s, response at 500 s: the first read is due at 800 s.
+		let chunk = u64::try_from(FULL_CHUNK_BYTES).unwrap();
+		let begin = Instant::now();
+		let ((), timer) = FetchTimer::await_response(chunk, async {
+			tokio::time::sleep(Duration::from_secs(500)).await;
+		})
+		.await
+		.unwrap();
+		let mut body = timer.bound(stream::pending::<u8>());
+		assert_eq!(
+			body.next_chunk().await,
+			Err(FetchTimeout::BodyStalled(Duration::from_secs(300)))
+		);
+		assert_eq!(begin.elapsed(), Duration::from_secs(800));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_body_that_stalls_after_a_late_read_times_out_a_read_timeout_after_it() {
+		// A read at 299 s after a response at 0 s, then nothing: due at 599 s, not at 300 s.
+		let begin = Instant::now();
+		let ((), timer) = FetchTimer::await_response(1, async {}).await.unwrap();
+		let mut body =
+			timer.bound(body_arriving_every(Duration::from_secs(299), 1).chain(stream::pending()));
+		assert_eq!(body.next_chunk().await, Ok(Some(0)));
+		assert_eq!(
+			body.next_chunk().await,
+			Err(FetchTimeout::BodyStalled(Duration::from_secs(300)))
+		);
+		assert_eq!(begin.elapsed(), Duration::from_secs(599));
 	}
 
 	#[test]

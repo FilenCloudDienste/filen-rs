@@ -9,9 +9,7 @@ use tower::{Layer, Service};
 
 use crate::Error;
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use super::super::fetch_timeout::next_body_chunk;
-use super::super::retry::RetryError;
+use super::super::{AttemptResponse, retry::RetryError};
 
 #[derive(Clone, Default)]
 pub(crate) struct DownloadLayer<'a>(PhantomData<&'a ()>);
@@ -41,7 +39,7 @@ pub(crate) struct DownloadService<'a, S> {
 
 impl<'a, S, Req> Service<Req> for DownloadService<'a, S>
 where
-	S: Service<Req, Response = reqwest::Response, Error = RetryError<Error>>,
+	S: Service<Req, Response = AttemptResponse, Error = RetryError<Error>>,
 	S::Future: 'a,
 {
 	type Response = Vec<u8>;
@@ -69,7 +67,7 @@ where
 				let mut body = fut.await?.bytes_stream();
 				let mut collected = Vec::new();
 				loop {
-					match next_body_chunk(&mut body).await {
+					match body.next_chunk().await {
 						Ok(Some(Ok(chunk))) => collected.extend_from_slice(&chunk),
 						Ok(None) => return Ok(collected),
 						// NOTE: opposite polarity from the native pipeline (which fails fast on

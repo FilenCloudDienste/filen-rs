@@ -5,7 +5,7 @@ use std::{
 
 use crate::{Error, ErrorKind};
 
-use super::super::retry::RetryError;
+use super::super::{AttemptResponse, retry::RetryError};
 
 pub(crate) struct DownloadWithCallbackLayer<'a, F: ?Sized> {
 	callback: Option<&'a F>,
@@ -76,7 +76,7 @@ where
 
 impl<'a, S, Req, F> Service<Req> for DownloadWithCallbackService<'a, S, F>
 where
-	S: Service<Req, Response = reqwest::Response, Error = RetryError<Error>>,
+	S: Service<Req, Response = AttemptResponse, Error = RetryError<Error>>,
 	S::Future: 'a,
 	F: Fn(u64, Option<u64>) + ?Sized,
 {
@@ -151,7 +151,7 @@ mod boxed {
 	use super::{append_chunk, body_alloc_error, real_content_length};
 	use crate::{
 		Error, ErrorKind,
-		auth::http::{fetch_timeout::next_body_chunk, retry::RetryError},
+		auth::http::{fetch_timeout::TimedResponse, retry::RetryError},
 	};
 
 	use crate::consts::CALLBACK_INTERVAL;
@@ -169,7 +169,7 @@ mod boxed {
 			max_body_len: Option<usize>,
 		) -> Self
 		where
-			SFut: Future<Output = Result<reqwest::Response, RetryError<Error>>> + 'a,
+			SFut: Future<Output = Result<TimedResponse, RetryError<Error>>> + 'a,
 			F: Fn(u64, Option<u64>) + ?Sized + 'a,
 		{
 			let fut = Box::pin(async move {
@@ -193,7 +193,8 @@ mod boxed {
 				let mut last_update_time = Instant::now();
 				// fails fast once the body stops arriving, as a read timeout does on the other
 				// targets
-				while let Some(chunk_res) = next_body_chunk(&mut stream)
+				while let Some(chunk_res) = stream
+					.next_chunk()
 					.await
 					.map_err(|timeout| RetryError::NoRetry(timeout.into()))?
 				{

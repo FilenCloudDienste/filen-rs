@@ -159,12 +159,11 @@ impl Sleep {
 	/// Waits until `deadline` instead, whether the old one has elapsed or not. A task waiting on
 	/// the sleep is woken when the deadline moves earlier, so that it waits for the new one, as
 	/// with tokio's `reset`.
-	// Only the threaded build's tasks move a deadline: the service worker's never do.
-	#[cfg(feature = "wasm-full")]
 	pub(crate) fn reset(self: Pin<&mut Self>, deadline: Instant) {
 		let this = self.get_mut();
 		// A later deadline keeps the timeout already set, and `poll` sets another for the rest
-		// once it fires: the socket pushes its liveness deadline back on every frame it receives.
+		// once it fires: the socket pushes its liveness deadline back on every frame it receives,
+		// and a fetch its body's on every read.
 		if deadline < this.deadline
 			&& this.delay.take().is_some()
 			&& let Some(waker) = this.waker.take()
