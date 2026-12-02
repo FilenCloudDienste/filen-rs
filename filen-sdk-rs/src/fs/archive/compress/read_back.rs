@@ -22,6 +22,7 @@ use std::{
 
 use crate::{
 	Error,
+	clock::LoopTimer,
 	consts::CALLBACK_INTERVAL,
 	fs::{
 		HasName, HasUUID,
@@ -36,7 +37,7 @@ use crate::{
 		file::{RemoteFile, enums::RemoteFileType, traits::HasFileInfo},
 	},
 	job::{JobControl, Stopped},
-	util::{MaybeArc, sleep},
+	util::MaybeArc,
 };
 
 use super::{
@@ -259,6 +260,8 @@ async fn read<B: DriveBackend>(
 		reporter.archive_verified(read - verified);
 		verified = read;
 	};
+	// Restarted every turn: it ticks once nothing else happened for an interval.
+	let mut tick = LoopTimer::default();
 	loop {
 		let pause_requested = control.is_pause_requested();
 		reporter.set_pause_requested(pause_requested);
@@ -293,7 +296,7 @@ async fn read<B: DriveBackend>(
 				Fed::Finished(Ok(end)) => return Ok(check.complete(&end).map_err(Unread::from)),
 				Fed::Finished(Err(error)) => return Ok(Err(Unread::Failed(error))),
 			},
-			() = sleep(CALLBACK_INTERVAL) => {
+			() = tick.after(CALLBACK_INTERVAL) => {
 				reporter.tick();
 				if feed.give_up_if_stalled(pause_requested) {
 					return Ok(Err(Unread::Failed(worker_died())));

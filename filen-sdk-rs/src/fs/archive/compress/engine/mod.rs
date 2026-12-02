@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::{
 	Error, ErrorKind,
+	clock::LoopTimer,
 	connect::ConnectedTargets,
 	consts::{CALLBACK_INTERVAL, CHUNK_SIZE_U64},
 	error::ContentHashMismatchError,
@@ -67,7 +68,7 @@ use crate::{
 		JobControl, Stopped,
 		report::{JobReport, OpGuard},
 	},
-	util::{MaybeArc, MaybeParallelHasher, MaybeSendBoxFuture, sleep},
+	util::{MaybeArc, MaybeParallelHasher, MaybeSendBoxFuture},
 };
 
 use super::{
@@ -464,6 +465,8 @@ impl<B: DisposalBackend> Driver<B> {
 
 	/// Runs the codec to its end with every archive chunk uploaded; `Err` when stopped.
 	async fn compress(&mut self) -> Result<(), Stopped> {
+		// Restarted every turn: it ticks once nothing else happened for an interval.
+		let mut tick = LoopTimer::default();
 		loop {
 			let pause_requested = self.control.is_pause_requested();
 			self.reporter.set_pause_requested(pause_requested);
@@ -506,7 +509,7 @@ impl<B: DisposalBackend> Driver<B> {
 				result = &mut self.link.done, if await_result => {
 					self.codec_finished(result.unwrap_or_else(|_| Err(worker_died())));
 				}
-				() = sleep(CALLBACK_INTERVAL) => self.tick(pause_requested),
+				() = tick.after(CALLBACK_INTERVAL) => self.tick(pause_requested),
 			}
 		}
 	}

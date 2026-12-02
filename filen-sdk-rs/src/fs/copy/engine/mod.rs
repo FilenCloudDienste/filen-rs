@@ -39,6 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
 	Error, ErrorKind,
+	clock::LoopTimer,
 	connect::ConnectedTargets,
 	consts::{
 		CALLBACK_INTERVAL, CHUNK_SIZE_U64, FILE_CHUNK_SIZE_EXTRA, MAX_SMALL_PARALLEL_REQUESTS,
@@ -70,7 +71,7 @@ use crate::{
 		JobControl, JobTasks, Stopped,
 		report::{JobReport, OpGuard},
 	},
-	util::{MaybeArc, MaybeParallelHasher, MaybeSendBoxFuture, MaybeSendSync, sleep},
+	util::{MaybeArc, MaybeParallelHasher, MaybeSendBoxFuture, MaybeSendSync},
 };
 
 use super::report::{
@@ -347,6 +348,8 @@ where
 		let mut keep_warm: Option<HeldLock<B::DriveLock>> = None;
 		let mut in_flight = FuturesUnordered::new();
 
+		// Restarted every turn: it ticks once nothing else happened for an interval.
+		let mut tick = LoopTimer::default();
 		loop {
 			let pause_requested = self.control.is_pause_requested();
 			self.reporter.set_pause_requested(pause_requested);
@@ -391,7 +394,7 @@ where
 				}
 				() = self.control.pause_changed(pause_requested) => {},
 				() = self.control.stopping(), if !stopping => {},
-				() = sleep(CALLBACK_INTERVAL) => self.reporter.tick(),
+				() = tick.after(CALLBACK_INTERVAL) => self.reporter.tick(),
 			}
 		}
 	}
@@ -520,6 +523,8 @@ where
 		let mut tasks = JobTasks::<FileOutcome>::new();
 		let mut next = 0;
 
+		// Restarted every turn: it ticks once nothing else happened for an interval.
+		let mut tick = LoopTimer::default();
 		loop {
 			let pause_requested = self.control.is_pause_requested();
 			self.reporter.set_pause_requested(pause_requested);
@@ -568,7 +573,7 @@ where
 				Some(outcome) = tasks.next() => self.file_finished(outcome),
 				() = self.control.pause_changed(pause_requested) => {},
 				() = self.control.stopping(), if !stopping => {},
-				() = sleep(CALLBACK_INTERVAL) => self.reporter.tick(),
+				() = tick.after(CALLBACK_INTERVAL) => self.reporter.tick(),
 			}
 		}
 	}

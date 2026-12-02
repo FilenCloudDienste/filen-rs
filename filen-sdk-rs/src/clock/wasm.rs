@@ -156,6 +156,11 @@ pub(crate) fn sleep_until(deadline: Instant) -> Sleep {
 }
 
 impl Sleep {
+	/// When it is due, as tokio's `deadline`.
+	pub(crate) fn deadline(&self) -> Instant {
+		self.deadline
+	}
+
 	/// Waits until `deadline` instead, whether the old one has elapsed or not. A task waiting on
 	/// the sleep is woken when the deadline moves earlier, so that it waits for the new one, as
 	/// with tokio's `reset`.
@@ -354,6 +359,17 @@ mod tests {
 			.expect("the task slept until the old deadline")
 			.expect("the task waiting on the sleep was dropped");
 		assert_took_at_least(begin, Duration::from_millis(50));
+	}
+
+	#[wasm_bindgen_test]
+	fn a_sleep_reports_the_deadline_it_was_last_reset_to() {
+		let begin = Instant::now();
+		let mut sleep = pin!(sleep_until(begin + Duration::from_secs(10)));
+		assert_eq!(sleep.deadline(), begin + Duration::from_secs(10));
+		sleep.as_mut().reset(begin + Duration::from_secs(20));
+		assert_eq!(sleep.deadline(), begin + Duration::from_secs(20));
+		sleep.as_mut().reset(begin + Duration::from_secs(5));
+		assert_eq!(sleep.deadline(), begin + Duration::from_secs(5));
 	}
 
 	#[wasm_bindgen_test]

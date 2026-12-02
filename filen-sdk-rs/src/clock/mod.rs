@@ -15,6 +15,8 @@
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod wasm;
 
+mod loop_timer;
+
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub(crate) use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use tokio::time::{Interval, MissedTickBehavior};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) use wasm::{Instant, Sleep, sleep, sleep_until, timeout};
+
+pub(crate) use loop_timer::LoopTimer;
 
 // The socket's ping timer: the service-worker build has no socket.
 #[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wasm-full"))]

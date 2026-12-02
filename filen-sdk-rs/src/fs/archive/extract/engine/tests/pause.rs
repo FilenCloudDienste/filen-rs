@@ -2,6 +2,7 @@
 //! and changes nothing until resumed; a cancelled one drops its transfers and tells what exists.
 
 use super::*;
+use crate::util::sleep;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_drops_the_transfers_and_reports_what_exists() {

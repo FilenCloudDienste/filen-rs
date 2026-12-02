@@ -40,6 +40,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
 	Error, ErrorKind,
+	clock::LoopTimer,
 	connect::ConnectedTargets,
 	consts::{CALLBACK_INTERVAL, MAX_SMALL_PARALLEL_REQUESTS},
 	fs::{
@@ -66,7 +67,7 @@ use crate::{
 		name::ValidatedName,
 	},
 	job::{JobControl, Stopped, report::JobReport},
-	util::{MaybeArc, MaybeSendBoxFuture, sleep},
+	util::{MaybeArc, MaybeSendBoxFuture},
 };
 
 use super::{
@@ -524,6 +525,8 @@ impl<B: DisposalBackend> Driver<B> {
 	}
 
 	async fn extract(&mut self) -> Result<(), Stopped> {
+		// Restarted every turn: it ticks once nothing else happened for an interval.
+		let mut tick = LoopTimer::default();
 		loop {
 			let pause_requested = self.control.is_pause_requested();
 			self.reporter.set_pause_requested(pause_requested);
@@ -576,7 +579,7 @@ impl<B: DisposalBackend> Driver<B> {
 					Fed::EventsClosed => {}
 					Fed::Finished(result) => self.codec_finished(result),
 				},
-				() = sleep(CALLBACK_INTERVAL) => self.tick(pause_requested),
+				() = tick.after(CALLBACK_INTERVAL) => self.tick(pause_requested),
 			}
 		}
 	}

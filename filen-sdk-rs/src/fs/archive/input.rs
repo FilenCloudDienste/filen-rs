@@ -13,6 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::{
 	Error, ErrorKind,
 	auth::unauth::UnauthClient,
+	clock::LoopTimer,
 	consts::{CALLBACK_INTERVAL, CHUNK_SIZE_U64, FULL_CHUNK_BYTES},
 	error::ContentHashMismatchError,
 	fs::{
@@ -34,7 +35,7 @@ use crate::{
 		JobControl, Stopped,
 		report::{JobPhase, JobState, OpGuard, Ops, Reporter},
 	},
-	util::{MaybeArc, MaybeParallelHasher, MaybeSend, MaybeSendBoxFuture, sleep},
+	util::{MaybeArc, MaybeParallelHasher, MaybeSend, MaybeSendBoxFuture},
 };
 
 /// Longest a job that only reads its archive waits on where its entries go before it fails and
@@ -55,10 +56,13 @@ pub(crate) async fn write_unstalled<W: AsyncWrite + Unpin>(
 	writer: &mut W,
 	data: &[u8],
 ) -> Result<(), Error> {
+	// One timer for every slice, where a timer per slice would set a timer for each 64 KiB the
+	// writer does not take at once.
+	let mut stall = LoopTimer::default();
 	let mut at = 0;
 	while at < data.len() {
 		let slice = &data[at..data.len().min(at + PROGRESS_SLICE)];
-		let taken = unstalled(writer.write(slice)).await??;
+		let taken = unstalled_on(&mut stall, writer.write(slice)).await??;
 		if taken == 0 {
 			return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
 		}
@@ -70,10 +74,15 @@ pub(crate) async fn write_unstalled<W: AsyncWrite + Unpin>(
 /// `work` on where a job's entries go, failed once it made no progress for
 /// [`SINK_STALL_TIMEOUT`].
 pub(crate) async fn unstalled<T>(work: impl Future<Output = T>) -> Result<T, Error> {
+	unstalled_on(&mut LoopTimer::default(), work).await
+}
+
+/// [`unstalled`], waiting on `stall`.
+async fn unstalled_on<T>(stall: &mut LoopTimer, work: impl Future<Output = T>) -> Result<T, Error> {
 	tokio::select! {
 		biased;
 		done = work => Ok(done),
-		() = sleep(SINK_STALL_TIMEOUT) => Err(Error::custom(
+		() = stall.after(SINK_STALL_TIMEOUT) => Err(Error::custom(
 			ErrorKind::IO,
 			format!("where the entry goes took nothing for {SINK_STALL_TIMEOUT:?}"),
 		)),
@@ -703,6 +712,8 @@ impl<'j, S: ReadsArchive, T> ReadingDriver<'j, S, T> {
 
 	/// Serves the codec until it has returned, handing its events to `sink`; `Err` when stopped.
 	pub(crate) async fn run(&mut self, sink: &mut impl FeedSink) -> Result<(), Stopped> {
+		// Restarted every turn: it ticks once nothing else happened for an interval.
+		let mut tick = LoopTimer::default();
 		loop {
 			let pause_requested = self.control.is_pause_requested();
 			self.reporter.set_pause_requested(pause_requested);
@@ -747,7 +758,7 @@ impl<'j, S: ReadsArchive, T> ReadingDriver<'j, S, T> {
 					Fed::EventsClosed => {}
 					Fed::Finished(result) => self.codec_finished(result),
 				},
-				() = sleep(CALLBACK_INTERVAL) => self.tick(pause_requested),
+				() = tick.after(CALLBACK_INTERVAL) => self.tick(pause_requested),
 			}
 		}
 	}
