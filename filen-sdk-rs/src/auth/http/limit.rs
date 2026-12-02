@@ -1,11 +1,156 @@
-use std::{num::NonZeroU32, sync::Arc, task::Poll};
+use std::{
+	num::NonZeroU32,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	task::Poll,
+	time::Duration,
+};
 
 use futures::{FutureExt, future::BoxFuture};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use governor::InsufficientCapacity;
 use tokio::sync::RwLock;
 use tower::{Layer, Service};
 
+use crate::clock::{Instant, sleep_until};
+
+/// One rate, as the generic cell rate algorithm (GCRA) with the semantics of governor's
+/// `Quota::per_second`: a cell every `interval`, at most `burst` cells at once.
+///
+/// Every acquire reserves its own admission instant from the shared theoretical arrival time
+/// (`tat`) and sleeps once, on its own timer, until then. Nothing it waits on depends on another
+/// waiter being polled, and no waiter wakes another: one waiting on its timer while another
+/// thread is busy, or while a paused transfer holds an earlier reservation unpolled, is admitted
+/// on time. Admissions are served in reservation order, whatever their amount, so a large
+/// amount reserved first goes ahead of small ones reserved after it.
+///
+/// The reservation is a compare-exchange loop on one atomic, which never blocks: on the web it
+/// can run on the page's main thread, where a blocking wait is not allowed. Times are nanoseconds
+/// since `origin`, on [`crate::clock`], so the reservations and the timers that wait them out read
+/// the same clock: tokio's natively (paused in tests), and on the web the time since the Unix
+/// epoch, on which threads agree up to the gap between their `timeOrigin` snapshots (see
+/// [`crate::clock`]).
+struct Limiter {
+	origin: Instant,
+	/// The time one cell takes to replenish, in nanoseconds: a second divided by the rate, as
+	/// governor's `Quota::per_second` divides it.
+	interval: u64,
+	/// The most cells one acquire can take, and the most the limiter banks while idle.
+	burst: NonZeroU32,
+	/// The theoretical arrival time, in nanoseconds since `origin`: when the limiter would be
+	/// empty again had no time passed. Each reservation moves it on by `interval` per cell.
+	tat: AtomicU64,
+}
+
+impl Limiter {
+	fn new(per_second: NonZeroU32) -> Self {
+		let interval = Duration::from_secs(1) / per_second.get();
+		let interval = u64::try_from(interval.as_nanos())
+			.unwrap_or(u64::MAX)
+			.max(1);
+		Self {
+			origin: Instant::now(),
+			interval,
+			burst: per_second,
+			// Start empty, as though a full burst was taken at `origin`, so a limiter cannot admit
+			// a full burst on top of the traffic already sent this second.
+			tat: AtomicU64::new(interval.saturating_mul(u64::from(per_second.get()))),
+		}
+	}
+
+	fn now(&self) -> u64 {
+		u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+	}
+
+	/// Reserves `cells` (at most `burst`) at the earliest instant the limiter admits them after
+	/// the reservations already made.
+	fn reserve(&self, cells: NonZeroU32) -> Reservation<'_> {
+		let now = self.now();
+		let weight = self.interval.saturating_mul(u64::from(cells.get()));
+		// How far the arrival time may run ahead of the admission: the cells the limiter holds
+		// besides these.
+		let tolerance = self
+			.interval
+			.saturating_mul(u64::from(self.burst.get().saturating_sub(cells.get())));
+		// Only this atomic is shared, so its own modification order is all the ordering needed.
+		let mut tat = self.tat.load(Ordering::Relaxed);
+		loop {
+			let admission = now.max(tat.saturating_sub(tolerance));
+			let next = tat.max(now).saturating_add(weight);
+			match self
+				.tat
+				.compare_exchange_weak(tat, next, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => {
+					return Reservation {
+						limiter: Some(self),
+						before: tat,
+						after: next,
+						admission: (admission > now).then_some(admission),
+					};
+				}
+				Err(current) => tat = current,
+			}
+		}
+	}
+
+	/// Waits until the limiter admits `cells` (at most `burst`).
+	///
+	/// Cancellation safe: dropping the future gives the reservation back if no later one was made
+	/// since. Otherwise its cells stay reserved and go unused, rather than move every later
+	/// reservation, whose waiter may already be asleep until its own instant.
+	async fn wait_turn(&self, cells: NonZeroU32) {
+		let reservation = self.reserve(cells);
+		// Each reservation moves the arrival time on by at most about a second (`burst` cells of
+		// `interval`), so the instant is centuries short of overflowing the clock.
+		if let Some(admission) = reservation
+			.admission
+			.and_then(|admission| self.origin.checked_add(Duration::from_nanos(admission)))
+		{
+			sleep_until(admission).await;
+		}
+		reservation.admit();
+	}
+}
+
+/// Cells reserved on a [`Limiter`], given back on drop unless admitted.
+struct Reservation<'a> {
+	/// The limiter to give the cells back to, until they are admitted.
+	limiter: Option<&'a Limiter>,
+	/// The arrival time before the reservation and after it.
+	before: u64,
+	after: u64,
+	/// When the cells are admitted, in nanoseconds since the limiter's origin, if not at once.
+	admission: Option<u64>,
+}
+
+impl Reservation<'_> {
+	fn admit(mut self) {
+		self.limiter = None;
+	}
+}
+
+impl Drop for Reservation<'_> {
+	fn drop(&mut self) {
+		if let Some(limiter) = self.limiter {
+			// Only while this is the latest reservation: the arrival time only grows but for these
+			// give-backs, which each restore the value before their own reservation, so it equals
+			// `after` only while this reservation is the latest one standing. A failure leaves the
+			// cells reserved and unused.
+			let _ = limiter.tat.compare_exchange(
+				self.after,
+				self.before,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			);
+		}
+	}
+}
+
 #[derive(Clone)]
-pub struct RateLimiter(Arc<RwLock<Option<Arc<governor::DefaultDirectRateLimiter>>>>);
+pub struct RateLimiter(Arc<RwLock<Option<Arc<Limiter>>>>);
 
 impl Default for RateLimiter {
 	fn default() -> Self {
@@ -15,10 +160,9 @@ impl Default for RateLimiter {
 
 impl RateLimiter {
 	pub(crate) fn new(per_second: NonZeroU32) -> Self {
-		let quota = governor::Quota::per_second(per_second);
-		let limiter = governor::DefaultDirectRateLimiter::direct(quota);
-		let _ = limiter.check_n(per_second); // make sure we start empty and don't go over the limit in the first second
-		Self(Arc::new(RwLock::new(Some(Arc::new(limiter)))))
+		Self(Arc::new(RwLock::new(Some(Arc::new(Limiter::new(
+			per_second,
+		))))))
 	}
 
 	pub(crate) async fn acquire(&self) {
@@ -26,8 +170,8 @@ impl RateLimiter {
 		// (which queues a writer on the fair RwLock) is not blocked behind in-flight acquires that
 		// are still waiting out the old rate.
 		let limiter = self.0.read().await.clone();
-		if let Some(rate_limiter) = limiter {
-			rate_limiter.until_ready().await;
+		if let Some(limiter) = limiter {
+			limiter.wait_turn(NonZeroU32::MIN).await;
 		}
 	}
 
@@ -35,27 +179,24 @@ impl RateLimiter {
 	pub(crate) async fn acquire_amount(
 		&self,
 		amount: NonZeroU32,
-	) -> Result<(), governor::InsufficientCapacity> {
+	) -> Result<(), InsufficientCapacity> {
 		let limiter = self.0.read().await.clone();
-		if let Some(rate_limiter) = limiter {
-			rate_limiter.until_n_ready(amount).await
-		} else {
-			Ok(())
+		if let Some(limiter) = limiter {
+			// An amount the limiter can never hold fails at once, as governor's `check_n` refuses
+			// it, and reserves nothing.
+			if amount > limiter.burst {
+				return Err(InsufficientCapacity(limiter.burst.get()));
+			}
+			limiter.wait_turn(amount).await;
 		}
+		Ok(())
 	}
 
+	/// Replaces the rate. Requests already waiting finish on the old rate and its reservations;
+	/// requests from here on reserve on the new one.
 	pub(crate) async fn change_rate_per_sec(&self, per_second: Option<NonZeroU32>) {
 		let mut lock = self.0.write().await;
-		if let Some(per_second) = per_second {
-			let quota = governor::Quota::per_second(per_second);
-			let limiter = governor::DefaultDirectRateLimiter::direct(quota);
-			// Drain the initial burst like `new` does, so a fresh mid-run limiter cannot admit a
-			// full extra burst on top of traffic already sent this second.
-			let _ = limiter.check_n(per_second);
-			*lock = Some(Arc::new(limiter));
-		} else {
-			*lock = None;
-		}
+		*lock = per_second.map(|per_second| Arc::new(Limiter::new(per_second)));
 	}
 }
 
@@ -180,10 +321,244 @@ where
 mod tests {
 	use std::{
 		num::NonZeroU32,
+		pin::Pin,
+		sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		},
+		task::{Context, Poll},
 		time::{Duration, Instant},
 	};
 
+	use futures::{FutureExt, future::join_all, poll};
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	use governor::InsufficientCapacity;
+
 	use super::RateLimiter;
+	use crate::clock;
+
+	type Waiter = Pin<Box<dyn Future<Output = clock::Instant> + Send>>;
+
+	/// `count` acquires on `limiter`, each resolving to when it was admitted, polled once in order
+	/// so they reserve their cells in that order.
+	async fn queued_waiters(limiter: &RateLimiter, count: usize) -> Vec<Waiter> {
+		let mut waiters = Vec::with_capacity(count);
+		for _ in 0..count {
+			let limiter = limiter.clone();
+			let mut waiter: Waiter = Box::pin(async move {
+				limiter.acquire().await;
+				clock::Instant::now()
+			});
+			assert!(poll!(waiter.as_mut()).is_pending());
+			waiters.push(waiter);
+		}
+		waiters
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn waiters_at_saturation_are_admitted_at_the_rate_in_arrival_order() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let waiters = queued_waiters(&limiter, 5).await;
+
+		// Polled last to first, so a waiter that took whichever cell it found free would go first.
+		let mut admitted = join_all(waiters.into_iter().rev()).await;
+		admitted.reverse();
+
+		let step = Duration::from_millis(100);
+		assert_eq!(admitted, [1, 2, 3, 4, 5].map(|n| start + step * n).to_vec());
+	}
+
+	/// Counts the polls of a waiter.
+	struct Counted {
+		waiter: Waiter,
+		polls: Arc<AtomicUsize>,
+	}
+
+	impl Future for Counted {
+		type Output = clock::Instant;
+
+		fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<clock::Instant> {
+			self.polls.fetch_add(1, Ordering::Relaxed);
+			self.waiter.as_mut().poll(cx)
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_waiter_wakes_only_for_its_own_turn() {
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let waiters = queued_waiters(&limiter, 5).await;
+
+		let mut tasks = Vec::with_capacity(waiters.len());
+		let mut polls = Vec::with_capacity(waiters.len());
+		for waiter in waiters {
+			let count = Arc::new(AtomicUsize::new(0));
+			tasks.push(tokio::spawn(Counted {
+				waiter,
+				polls: Arc::clone(&count),
+			}));
+			polls.push(count);
+		}
+		for task in tasks {
+			task.await.unwrap();
+		}
+
+		// At most the first poll on spawning and one when the waiter's own timer fires. A waiter
+		// that slept until every cell, to find another waiter had taken it, would be polled once
+		// per cell before its own.
+		let polls: Vec<_> = polls
+			.iter()
+			.map(|count| count.load(Ordering::Relaxed))
+			.collect();
+		assert!(polls.iter().all(|&count| count <= 2), "polls: {polls:?}");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_unpolled_first_waiter_does_not_hold_back_a_later_one() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		// Polled once, then never again, as a paused transfer's request.
+		let _unpolled = queued_waiters(&limiter, 1).await;
+
+		let admitted = clock::timeout(Duration::from_secs(1), async {
+			limiter.acquire().await;
+			clock::Instant::now()
+		})
+		.await;
+
+		assert_eq!(admitted, Ok(start + Duration::from_millis(200)));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_unpolled_waiter_in_between_does_not_hold_back_later_ones() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let mut waiters = queued_waiters(&limiter, 3).await;
+
+		let _unpolled = waiters.remove(1);
+		let admitted = clock::timeout(Duration::from_secs(1), join_all(waiters)).await;
+
+		let step = Duration::from_millis(100);
+		assert_eq!(admitted, Ok(vec![start + step, start + step * 3]));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn dropping_the_first_waiter_does_not_stall_the_others() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let mut waiters = queued_waiters(&limiter, 3).await;
+
+		// Halfway through the first waiter's wait.
+		clock::sleep(Duration::from_millis(50)).await;
+		drop(waiters.remove(0));
+		let admitted = join_all(waiters).await;
+
+		// The others keep their own instants; the dropped cell goes unused, as later reservations
+		// were made after it.
+		let step = Duration::from_millis(100);
+		assert_eq!(admitted, [start + step * 2, start + step * 3]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn dropping_a_waiter_in_between_does_not_stall_the_others() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let mut waiters = queued_waiters(&limiter, 3).await;
+
+		drop(waiters.remove(1));
+		let admitted = join_all(waiters).await;
+
+		let step = Duration::from_millis(100);
+		assert_eq!(admitted, [start + step, start + step * 3]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn dropping_the_latest_waiter_gives_its_cell_back() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let mut waiters = queued_waiters(&limiter, 3).await;
+
+		drop(waiters.pop());
+		waiters.extend(queued_waiters(&limiter, 1).await);
+		let admitted = join_all(waiters).await;
+
+		let step = Duration::from_millis(100);
+		assert_eq!(admitted, [start + step, start + step * 2, start + step * 3]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn waiters_past_the_burst_are_admitted_at_the_rate() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(64).unwrap());
+		let waiters = queued_waiters(&limiter, 128).await;
+
+		let admitted = join_all(waiters).await;
+
+		// Tokio's timers fire on whole milliseconds, so each waiter wakes up to a millisecond after
+		// its instant.
+		let step = Duration::from_micros(15_625);
+		for (n, admitted) in (1..=128).zip(admitted) {
+			let due = start + step * n;
+			assert!(
+				(due..due + Duration::from_millis(1)).contains(&admitted),
+				"waiter {n} admitted {:?} after the start, due {:?}",
+				admitted - start,
+				due - start,
+			);
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_new_limiter_starts_empty_and_banks_one_burst_while_idle() {
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let first = queued_waiters(&limiter, 1).await;
+		let start = clock::Instant::now();
+		assert_eq!(join_all(first).await, [start + Duration::from_millis(100)]);
+
+		// Idle for well over a second banks the burst, and no more.
+		clock::sleep(Duration::from_secs(5)).await;
+		let idle_end = clock::Instant::now();
+		for _ in 0..10 {
+			assert_eq!(limiter.acquire().now_or_never(), Some(()));
+		}
+		let eleventh = queued_waiters(&limiter, 1).await;
+
+		assert_eq!(
+			join_all(eleventh).await,
+			[idle_end + Duration::from_millis(100)]
+		);
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	#[tokio::test(start_paused = true)]
+	async fn an_amount_over_the_burst_fails_without_waiting_behind_the_queue() {
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let _head = queued_waiters(&limiter, 1).await;
+
+		let oversized = limiter.acquire_amount(NonZeroU32::new(11).unwrap());
+		assert_eq!(
+			poll!(Box::pin(oversized)),
+			Poll::Ready(Err(InsufficientCapacity(10)))
+		);
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	#[tokio::test(start_paused = true)]
+	async fn an_amount_of_the_burst_waits_its_turn() {
+		let start = clock::Instant::now();
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		let head = queued_waiters(&limiter, 1).await;
+
+		let whole_burst = limiter.acquire_amount(NonZeroU32::new(10).unwrap());
+		let (head_admitted, whole_burst) = futures::join!(join_all(head), async {
+			whole_burst.await.map(|()| clock::Instant::now())
+		});
+
+		let step = Duration::from_millis(100);
+		assert_eq!(head_admitted, [start + step]);
+		assert_eq!(whole_burst, Ok(start + step * 11));
+	}
 
 	/// Changing the rate must not be blocked by an in-flight `acquire` that is waiting out the old
 	/// rate: the read guard has to be dropped before awaiting the limiter, or a `set_*` writer
