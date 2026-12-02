@@ -11,12 +11,12 @@
 
 use std::task::{Context, Poll};
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::clock::Instant;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use tower::{Layer, Service};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Instant;

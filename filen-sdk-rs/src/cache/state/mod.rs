@@ -830,8 +830,7 @@ async fn resync_retry_sleep(deadline: Option<TimerInstant>) {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 async fn yield_once() {
 	// One `setTimeout` on this worker. Not `clock::sleep`, which is ready at once when nothing is
-	// left to wait, nor `util::sleep`, whose wasmtimer callback may run on another thread, late
-	// for as long as that one is busy.
+	// left to wait.
 	futures_timer::Delay::new(Duration::ZERO).await;
 }
 

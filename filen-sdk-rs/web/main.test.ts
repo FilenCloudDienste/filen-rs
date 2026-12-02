@@ -1945,8 +1945,8 @@ test("lock acquire and release are announced on the socket", async () => {
 })
 
 /// JS drops a lock on the page's thread (`drop()`, or the `free()` a `using` scope calls), and
-/// its release must not run there: the release's timers would run wasmtimer's callback on the
-/// page, which locks a mutex every worker shares, an `Atomics.wait` the page forbids. Every
+/// its release must not run there: it takes locks a worker may hold, and waiting for one is an
+/// `Atomics.wait` the page forbids. Every
 /// timer the SDK arms on the page goes through `setTimeout` from its glue, so none may from the
 /// drop until the release is answered. The release still precedes the next call: a single
 /// poll then gets the lock again.

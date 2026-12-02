@@ -1086,8 +1086,7 @@ mod commander_thread {
 	///
 	/// JS frees a wasm object on the thread that holds it, the page's as a rule. There, a drop that
 	/// takes a lock a worker may hold waits for it with `Atomics.wait`, which the page forbids, and
-	/// one that spawns work spawns it on the page, whose wasmtimer timers then run their callback,
-	/// which locks a mutex every worker shares, on the page too.
+	/// one that spawns work spawns it on the page.
 	///
 	/// Only for values the page drops: handing the value over takes the commander handle's mutex,
 	/// which the page takes on every call to the commander, so a worker dropping one could hold
@@ -1303,10 +1302,10 @@ mod wasm_threading {
 	/// The `performance.timeOrigin` of the spawning PAGE, in epoch milliseconds. Every worker this
 	/// SDK spawns rebases its `performance.now()` onto this origin (see
 	/// `filen-sdk-worker-thread.js`): raw `performance.now()` is relative to each context's OWN
-	/// creation time, but timer and rate-limiter state (`wasmtimer`'s global wheel, `governor`'s
-	/// limiter) lives in shared wasm memory and is read from every thread — mixing per-context
-	/// clock domains there skews readings by the page-to-worker startup gap and stalls timers and
-	/// rate limits for exactly that long.
+	/// creation time, but rate-limiter state (`governor`'s limiter) lives in shared wasm memory
+	/// and is read from every thread — mixing per-context clock domains there skews readings by
+	/// the page-to-worker startup gap and stalls rate limits for exactly that long. The SDK's own
+	/// `clock::Instant` adds this origin back, so it reads the same on every thread.
 	fn reference_time_origin() -> f64 {
 		use web_sys::js_sys;
 
@@ -1701,9 +1700,7 @@ where
 		);
 		match spawned {
 			Ok(()) => spawn_local_on_worker(async move {
-				// Not `util::sleep`: this runs on the spawning thread, the page's main thread for
-				// the commander, and wasmtimer's timer callback locks a mutex every worker shares,
-				// which is an `Atomics.wait` the page forbids. This is one `setTimeout`.
+				// One `setTimeout` on the spawning thread, the page's main thread for the commander.
 				futures_timer::Delay::new(WORKER_START_TIMEOUT).await;
 				give_up(
 					name,

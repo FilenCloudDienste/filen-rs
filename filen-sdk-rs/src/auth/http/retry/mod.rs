@@ -6,16 +6,13 @@ use std::{
 };
 
 use futures::future::{self, Either, Map};
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Sleep, sleep};
 use tower::{
 	Layer, Service,
 	retry::{Policy, Retry, RetryLayer},
 };
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::{Sleep, sleep};
 
 use super::tower_wasm_time::tps_budget::TpsBudget;
+use crate::clock::{Sleep, sleep};
 
 /// Hard per-request ceiling on retries, independent of the [`TpsBudget`].
 ///

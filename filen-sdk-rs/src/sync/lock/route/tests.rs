@@ -3,10 +3,7 @@ use std::{borrow::Cow, cell::Cell, time::Duration};
 use filen_types::{api::v3::user::lock::LockType, fs::Uuid};
 use tokio::sync::{mpsc, oneshot};
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
+use crate::clock::Instant;
 
 use super::*;
 use crate::{

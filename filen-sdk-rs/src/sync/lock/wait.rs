@@ -6,10 +6,7 @@ use std::{cmp::max, convert::Infallible, future::pending, time::Duration};
 
 use tokio::sync::{Notify, watch};
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant, sleep_until};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{std::Instant, tokio::sleep_until};
+use crate::clock::{Instant, sleep_until};
 
 #[cfg(any(
 	not(all(target_family = "wasm", target_os = "unknown")),

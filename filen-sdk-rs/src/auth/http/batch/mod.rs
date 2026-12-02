@@ -18,14 +18,11 @@ use std::{
 	time::Duration,
 };
 
+use crate::clock::Instant;
 use filen_types::api::v3::bulk::Response;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, value::RawValue};
 use tokio::sync::OnceCell;
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
 
 use crate::{
 	api::v3::bulk::{self, Answer, Body, BulkError, ItemData, Sent, answered},

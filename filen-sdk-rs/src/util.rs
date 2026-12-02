@@ -68,15 +68,9 @@ impl PathIteratorExt for str {
 	}
 }
 
+/// Waits `until`: on the web, one `setTimeout` on the calling thread (see `clock`).
 pub async fn sleep(until: std::time::Duration) {
-	#[cfg(not(target_family = "wasm"))]
-	{
-		tokio::time::sleep(until).await;
-	}
-	#[cfg(target_family = "wasm")]
-	{
-		wasmtimer::tokio::sleep(until).await;
-	}
+	crate::clock::sleep(until).await;
 }
 
 #[cfg(not(target_family = "wasm"))]

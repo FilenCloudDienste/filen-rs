@@ -30,10 +30,7 @@ use filen_types::{
 };
 use tokio::sync::watch;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
+use crate::clock::Instant;
 
 use super::{Confirmed, LOCK_SERVER_TTL, LeaseConfirmed, OwedRelease, SharedLease, lock_url};
 use crate::auth::http::AuthClient;

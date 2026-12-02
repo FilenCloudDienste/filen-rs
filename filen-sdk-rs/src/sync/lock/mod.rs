@@ -21,15 +21,9 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 // The keep-alive schedule must use the same clock as the async timers so that the
-// paused-clock unit tests (and wasm) stay coherent: tokio's Instant on native,
-// wasmtimer's on wasm.
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant, sleep, timeout};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{
-	std::Instant,
-	tokio::{sleep, timeout},
-};
+// paused-clock unit tests (and wasm) stay coherent: tokio's Instant on native, the clock every
+// thread shares on wasm.
+use crate::clock::{Instant, sleep, timeout};
 
 use crate::{
 	ErrorKind, api,

@@ -11,10 +11,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::clock::Instant;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
 
 use crate::{
 	consts::CALLBACK_INTERVAL,

@@ -11,10 +11,8 @@ use std::{
 };
 
 use num_traits::ToPrimitive;
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
+
+use crate::clock::Instant;
 
 /// A Transactions Per Minute config for managing retry tokens.
 ///

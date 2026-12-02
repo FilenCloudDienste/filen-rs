@@ -18,13 +18,9 @@
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::timeout;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::timeout;
 
 use super::DEFAULT_READ_TIMEOUT;
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, clock::timeout};
 
 /// The slowest a request body is assumed to go out, bytes per second: 16 chunk transfers, a full
 /// request pool by default, sharing a 256 kbit/s link. A 1 MiB chunk upload waits up to about 13.5

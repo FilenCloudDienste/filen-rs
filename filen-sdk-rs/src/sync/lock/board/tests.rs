@@ -9,10 +9,7 @@ use super::super::test_support::{offline_client, test_lock_on};
 use super::super::{Confirmed, LeaseConfirmed, OwedRelease, lock_url};
 use super::*;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::sleep;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::sleep;
+use crate::clock::sleep;
 
 const DRIVE: &str = "drive-write";
 

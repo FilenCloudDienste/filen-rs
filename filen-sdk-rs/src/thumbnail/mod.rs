@@ -553,6 +553,8 @@ mod remote_chunks {
 	};
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	use crate::auth::Client;
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	use crate::clock::{Instant as TimerInstant, sleep_until};
 	#[cfg(any(feature = "wasm-full", feature = "uniffi"))]
 	use crate::fs::file::enums::RemoteFileType;
 	use crate::{
@@ -565,8 +567,6 @@ mod remote_chunks {
 	};
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	use std::time::Duration;
-	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	use wasmtimer::{std::Instant as TimerInstant, tokio::sleep_until};
 
 	/// Reads one plaintext byte range of a remote file.
 	///

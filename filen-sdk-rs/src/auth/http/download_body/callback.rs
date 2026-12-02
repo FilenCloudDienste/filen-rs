@@ -144,9 +144,9 @@ fn append_chunk(
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod boxed {
-	use futures::future::LocalBoxFuture;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	use wasmtimer::std::Instant;
+	use crate::clock::Instant;
+	use futures::future::LocalBoxFuture;
 
 	use super::{append_chunk, body_alloc_error, real_content_length};
 	use crate::{

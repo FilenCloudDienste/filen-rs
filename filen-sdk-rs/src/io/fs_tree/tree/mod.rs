@@ -6,10 +6,10 @@ use std::{
 
 use string_interner::{DefaultBackend, StringInterner};
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::clock::Instant;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::io::CanonicalPath;
