@@ -1,6 +1,7 @@
 //! [cli-doc] search-queries
 //! `search <query>` prints every file and directory under the working directory (or
-//! `--working-path`), at any depth, whose name contains the query, ignoring case. Names and the
+//! `--working-path`), at any depth, or with `--no-recursive` only those directly in it, whose name
+//! contains the query, ignoring case. Names and the
 //! query are compared in Unicode NFC, and spaces around the query are ignored. It prints one full
 //! path per line, directories first, or with `--json`
 //! `{"results": [{"path", "type", "size", "uuid"}], "total", "complete"}`, where only files have a
@@ -59,6 +60,10 @@ pub(crate) enum SearchCommands {
 		/// Only list files, or only directories
 		#[arg(long = "type", value_name = "TYPE")]
 		item_type: Option<ItemKind>,
+		/// Only search the items directly in the working directory, not those in its
+		/// subdirectories
+		#[arg(long)]
+		no_recursive: bool,
 		/// Print at most this many results
 		#[arg(long, default_value_t = DEFAULT_LIMIT, requires = "query")]
 		limit: NonZeroUsize,
@@ -87,12 +92,11 @@ impl SearchCommands {
 			Self::Search {
 				query: Some(query),
 				item_type,
+				no_recursive,
 				limit,
 				timeout,
 			} => {
-				let config = SearchConfig::new()
-					.with_name(query)
-					.with_item_type(search_item_type(item_type));
+				let config = search_filter(item_type, no_recursive).with_name(query);
 				let timeout = timeout.map(Duration::from_secs);
 				search_cmd_non_interactive(ui, client, working_path, config, limit, timeout)
 					.await?;
@@ -101,12 +105,16 @@ impl SearchCommands {
 			Self::Search {
 				query: None,
 				item_type,
+				no_recursive,
 				..
-			} => Ok(
-				search_cmd(ui, client, working_path, search_item_type(item_type))
-					.await?
-					.unwrap_or_default(),
-			),
+			} => Ok(search_cmd(
+				ui,
+				client,
+				working_path,
+				search_filter(item_type, no_recursive),
+			)
+			.await?
+			.unwrap_or_default()),
 		}
 	}
 }
@@ -125,7 +133,7 @@ pub(crate) async fn search_cmd(
 	ui: &mut UI,
 	client: &mut LazyClient,
 	working_path: &RemotePath,
-	item_type: SearchItemType,
+	filter: SearchConfig,
 ) -> Result<Option<CommandResult>> {
 	let client = client.get(ui).await?;
 	let working_dir_uuid = find_working_dir_uuid(client, working_path).await?;
@@ -142,10 +150,8 @@ pub(crate) async fn search_cmd(
 	};
 	let search = client
 		.clone()
-		.create_search(
-			working_dir_uuid,
-			SearchConfig::new().with_item_type(item_type),
-		)
+		// a copy, as each query typed takes the filter again: a few bytes, without a name
+		.create_search(working_dir_uuid, filter.clone())
 		.await
 		.context("Failed to create search")?;
 	let callback = Box::new(move |snapshot: SearchSnapshot| {
@@ -186,7 +192,7 @@ pub(crate) async fn search_cmd(
 			set_search_query_rx = set_search_query_rx.recv() => {
 				if let Some(query) = set_search_query_rx {
 					search
-							.set_config(SearchConfig::new().with_name(query).with_item_type(item_type))
+							.set_config(filter.clone().with_name(query))
 							.await?;
 				}
 			}
@@ -405,6 +411,14 @@ pub(crate) enum ItemKind {
 	File,
 	#[value(alias = "directory")]
 	Dir,
+}
+
+/// What a search with `--type item_type` and `--no-recursive` (or without them) matches, but for
+/// the name.
+fn search_filter(item_type: Option<ItemKind>, no_recursive: bool) -> SearchConfig {
+	SearchConfig::new()
+		.with_item_type(search_item_type(item_type))
+		.with_recursive(!no_recursive)
 }
 
 /// What a search with `--type item_type` (or without it) matches.
@@ -1830,6 +1844,48 @@ mod tests {
 
 			assert_eq!(search_item_type(item_type), expected, "--type {arg}");
 		}
+	}
+
+	#[test]
+	fn a_search_is_recursive_by_default() {
+		let Args {
+			command: SearchCommands::Search {
+				item_type,
+				no_recursive,
+				..
+			},
+		} = Args::try_parse_from(["filen", "search", "a"]).unwrap();
+
+		assert!(search_filter(item_type, no_recursive).recursive);
+	}
+
+	#[test]
+	fn no_recursive_searches_only_the_working_directorys_own_items() {
+		let Args {
+			command: SearchCommands::Search {
+				item_type,
+				no_recursive,
+				..
+			},
+		} = Args::try_parse_from(["filen", "search", "a", "--no-recursive"]).unwrap();
+
+		assert_eq!(
+			search_filter(item_type, no_recursive),
+			SearchConfig::new().with_recursive(false)
+		);
+	}
+
+	#[test]
+	fn no_recursive_applies_to_an_interactive_search_too() {
+		let Args {
+			command: SearchCommands::Search {
+				query,
+				no_recursive,
+				..
+			},
+		} = Args::try_parse_from(["filen", "search", "--no-recursive"]).unwrap();
+
+		assert_eq!((query, no_recursive), (None, true));
 	}
 
 	#[test]

@@ -1546,6 +1546,25 @@ async fn search_of_type_dir_leaves_files_out() {
 		.stdout(format!("{test_dir}/needle-dir\n"));
 }
 
+#[shared_test_runtime]
+async fn search_with_no_recursive_leaves_out_items_in_subdirectories() {
+	let resources = test_utils::RESOURCES.get_resources().await;
+	let client = &resources.client;
+	let test_dir = format!("/{}", resources.dir.name().unwrap());
+	test_utils::create_remote_file_structure_outline(
+		client,
+		resources.dir.clone(),
+		&["needle-dir/", "needle.txt", "sub/needle-deep.txt"],
+	)
+	.await
+	.unwrap();
+
+	search_in(&test_dir, &["needle", "--no-recursive"])
+		.await
+		.success()
+		.stdout(format!("{test_dir}/needle-dir\n{test_dir}/needle.txt\n"));
+}
+
 /// A command that took the drive lock releases it before the CLI exits, so a search right after
 /// it does not wait for the lock to expire on the server, which outlasts the syncs that did not
 /// converge a search waits for.
