@@ -4,7 +4,7 @@
 use std::{
 	ops::{Add, AddAssign, Sub, SubAssign},
 	pin::Pin,
-	task::{Context, Poll, ready},
+	task::{Context, Poll, Waker},
 	time::Duration,
 };
 
@@ -136,6 +136,11 @@ pub(crate) struct Sleep {
 	// Set on the first poll, so the timeout belongs to the thread that waits on it, and a sleep
 	// that is never polled (a disabled `select!` branch's) sets none.
 	delay: Option<Delay>,
+	// The waker of the last poll that returned `Pending`, which `reset` wakes when it drops the
+	// timeout for an earlier deadline. Dropping the timeout wakes the task as well, but only as a
+	// side effect of how gloo-timers builds it: the timeout's callback owns the sender of the
+	// channel its future waits on, and dropping a sender wakes the receiver's task.
+	waker: Option<Waker>,
 }
 
 pub(crate) fn sleep(duration: Duration) -> Sleep {
@@ -146,19 +151,26 @@ pub(crate) fn sleep_until(deadline: Instant) -> Sleep {
 	Sleep {
 		deadline,
 		delay: None,
+		waker: None,
 	}
 }
 
 impl Sleep {
-	/// Waits until `deadline` instead, whether the old one has elapsed or not.
+	/// Waits until `deadline` instead, whether the old one has elapsed or not. A task waiting on
+	/// the sleep is woken when the deadline moves earlier, so that it waits for the new one, as
+	/// with tokio's `reset`.
 	// Only the threaded build's tasks move a deadline: the service worker's never do.
 	#[cfg(feature = "wasm-full")]
 	pub(crate) fn reset(self: Pin<&mut Self>, deadline: Instant) {
 		let this = self.get_mut();
 		// A later deadline keeps the timeout already set, and `poll` sets another for the rest
 		// once it fires: the socket pushes its liveness deadline back on every frame it receives.
-		if deadline < this.deadline {
-			this.delay = None;
+		if deadline < this.deadline
+			&& this.delay.take().is_some()
+			&& let Some(waker) = this.waker.take()
+		{
+			// The task polls again and sets a timeout for the new deadline.
+			waker.wake();
 		}
 		this.deadline = deadline;
 	}
@@ -171,7 +183,13 @@ impl Future for Sleep {
 		let this = self.get_mut();
 		loop {
 			if let Some(delay) = &mut this.delay {
-				ready!(Pin::new(delay).poll(cx));
+				if Pin::new(delay).poll(cx).is_pending() {
+					match &mut this.waker {
+						Some(waker) if waker.will_wake(cx.waker()) => {}
+						waker => *waker = Some(cx.waker().clone()),
+					}
+					return Poll::Pending;
+				}
 				this.delay = None;
 			}
 			// A timeout fires before the deadline when the deadline was pushed back after it was
@@ -248,8 +266,17 @@ impl Interval {
 // the tests bound a wait from below only: a loaded runner must not fail correct code.
 #[cfg(all(test, feature = "wasm-full"))]
 mod tests {
-	use std::{future::pending, pin::pin, task::Poll, time::Duration};
+	use std::{
+		cell::RefCell,
+		future::{pending, poll_fn},
+		pin::{Pin, pin},
+		rc::Rc,
+		task::Poll,
+		time::Duration,
+	};
 
+	use futures::channel::oneshot;
+	use wasm_bindgen_futures::spawn_local;
 	use wasm_bindgen_test::wasm_bindgen_test;
 	use web_sys::js_sys::Date;
 
@@ -304,6 +331,30 @@ mod tests {
 			.await
 			.expect("the sleep waited for its old deadline");
 		assert_took_at_least(begin, Duration::from_millis(30));
+	}
+
+	#[wasm_bindgen_test]
+	async fn a_task_waiting_on_a_sleep_reset_to_an_earlier_deadline_wakes_at_it() {
+		let begin = Instant::now();
+		let shared = Rc::new(RefCell::new(sleep(Duration::from_secs(10))));
+		let (done, finished) = oneshot::channel();
+		spawn_local({
+			let shared = Rc::clone(&shared);
+			async move {
+				poll_fn(|cx| Pin::new(&mut *shared.borrow_mut()).poll(cx)).await;
+				// The receiver is gone only once the test has failed.
+				let _ = done.send(());
+			}
+		});
+		// The other task has polled the sleep and waits on its 10 s timeout by now.
+		sleep(Duration::from_millis(20)).await;
+		Pin::new(&mut *shared.borrow_mut()).reset(begin + Duration::from_millis(50));
+		// Under the 10 s the timeout set by the other task's first poll would take.
+		timeout(Duration::from_secs(5), finished)
+			.await
+			.expect("the task slept until the old deadline")
+			.expect("the task waiting on the sleep was dropped");
+		assert_took_at_least(begin, Duration::from_millis(50));
 	}
 
 	#[wasm_bindgen_test]
