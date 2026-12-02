@@ -1,6 +1,7 @@
 use std::{borrow::Cow, iter::once};
 
 use crate::{
+	cache::open_sqlite,
 	crypto::file::FileKey,
 	fs::{dir::cache::CacheableDir, file::cache::CacheableFile},
 };
@@ -14,7 +15,7 @@ use crate::cache::sql::columns::{
 	CACHE_META_VALUE, COUNT, DIR_FAVORITE, DIR_NAME, DIRS_COLOR, FILE_FAVORITE, FILE_NAME,
 	FILES_BUCKET, FILES_CHUNKS, FILES_KEY, FILES_KEY_VERSION, FILES_MIME, FILES_REGION, FILES_SIZE,
 	ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_ID, ITEMS_PARENT, ITEMS_TYPE, ITEMS_UUID,
-	PRAGMA_USER_VERSION, SQLITE_MASTER_NAME,
+	PRAGMA_JOURNAL_MODE, PRAGMA_PAGE_SIZE, PRAGMA_USER_VERSION, SQLITE_MASTER_NAME,
 };
 
 fn test_cache_state() -> CacheState {
@@ -1324,6 +1325,61 @@ fn init_bumps_user_version_to_current() {
 		})
 		.unwrap();
 	assert_eq!(version, statements::SQL_USER_VERSION);
+}
+
+fn temp_db_path() -> std::path::PathBuf {
+	std::env::temp_dir().join(format!("filen_cache_sql_test_{}.db", Uuid::new_v4()))
+}
+
+fn page_size_of(conn: &rusqlite::Connection) -> u32 {
+	conn.query_row("PRAGMA page_size", [], |row| row.get(PRAGMA_PAGE_SIZE))
+		.unwrap()
+}
+
+#[test]
+fn a_new_cache_db_has_pages_of_the_cache_page_size() {
+	let state = CacheState::new_on_path(&temp_db_path(), Uuid::new_v4());
+	assert_eq!(page_size_of(&state.db), PAGE_SIZE);
+}
+
+/// A DB of the previous version, written in WAL mode with pages of another size, is rebuilt with
+/// the cache's page size, which a `VACUUM` in WAL mode would leave as it was.
+#[test]
+fn a_cache_db_of_an_older_version_is_rebuilt_with_the_cache_page_size() {
+	let path = temp_db_path();
+	let old_page_size = PAGE_SIZE * 2;
+	{
+		let old = open_sqlite(&path).unwrap();
+		old.execute_batch(&format!(
+			"PRAGMA page_size = {old_page_size}; PRAGMA journal_mode = WAL; \
+			 CREATE TABLE old_items (uuid BLOB); INSERT INTO old_items VALUES (x'01'); \
+			 PRAGMA user_version = {};",
+			statements::SQL_USER_VERSION - 1
+		))
+		.unwrap();
+		assert_eq!(page_size_of(&old), old_page_size);
+	}
+
+	let state = CacheState::new_on_path(&path, Uuid::new_v4());
+
+	assert_eq!(page_size_of(&state.db), PAGE_SIZE);
+	let old_table: Option<String> = state
+		.db
+		.query_row(
+			"SELECT name FROM sqlite_master WHERE name = 'old_items'",
+			[],
+			|row| row.get(SQLITE_MASTER_NAME),
+		)
+		.optional()
+		.unwrap();
+	assert_eq!(old_table, None);
+	let journal_mode: String = state
+		.db
+		.query_row("PRAGMA journal_mode", [], |row| {
+			row.get(PRAGMA_JOURNAL_MODE)
+		})
+		.unwrap();
+	assert_eq!(journal_mode, "wal");
 }
 
 /// The drain's batch read and a file root's lookup are not RE-PREPARED when they run again with

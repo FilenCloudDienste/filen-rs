@@ -43,11 +43,28 @@ const ITEM_PARAMS_PER_ROW: usize = 5; // uuid, parent, type, root_id, content_ha
 const FILE_PARAMS_PER_ROW: usize = 16; // id + 15 metadata columns
 const DIR_PARAMS_PER_ROW: usize = 6; // id + 5 metadata columns
 
-/// Rows per multi-row statement. Sized so the widest table (`files`, 16 params/row) stays under
-/// `SQLITE_MAX_VARIABLE_NUMBER` (32766 in the bundled SQLite): 2000 × 16 = 32000. Divides
+/// Rows per multi-row statement. The widest table (`files`, 16 params/row) stays under
+/// `SQLITE_MAX_VARIABLE_NUMBER` (32766 in the bundled SQLite): 1000 × 16 = 16000. Divides
 /// `CHUNK_SIZE` evenly so every sub-batch within a transaction is full-size (max held-statement
-/// reuse); only the dataset's final sub-batch is partial. Benchmarked sweet spot (≈1024–2048).
-pub(super) const MULTI_ROW_CHUNK: usize = 2_000;
+/// reuse); only the dataset's final sub-batch is partial. Benchmarked sweet spot (≈1024–2048) with
+/// 4 KiB pages; with [`PAGE_SIZE`](super::PAGE_SIZE) ones, an 847k-item first resync took
+/// 22.9-23.3 s with 1000 rows and 23.4-26.8 s with 500.
+///
+/// Inside a transaction a statement keeps the original of every page it changes in a statement
+/// journal, which is TEMP, so in memory on the web and on Android (`TEMP_STORE` in `sql/mod.rs`).
+/// Once the indexes outgrow the page cache, nearly every row of a statement changes a page of its
+/// own in `idx_items_parent` and `idx_files_stable_uuid`, so the journal grows to about the rows
+/// times the page size.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(super) const MULTI_ROW_CHUNK: usize = 1_000;
+/// On the web the heap the statement journal grows to is never given back, so a statement takes
+/// half the rows. In Chromium, over six 800k-item first resyncs each, what SQLite held above its
+/// page cache peaked during the upserts at 26.5-27.1 MiB with 2000 rows of 8 KiB pages, at
+/// 19.0-20.2 MiB with 1000 rows of `PAGE_SIZE` pages and at 10.4-11.6 MiB with 500, which took
+/// the resync about 3% longer than 1000, with the listing keyed in smaller sorts as well
+/// (`STAGE_KEY_CHUNK_ROWS` in `sql/diff`).
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(super) const MULTI_ROW_CHUNK: usize = 500;
 
 const _: () = assert!(
 	CHUNK_SIZE.is_multiple_of(MULTI_ROW_CHUNK),

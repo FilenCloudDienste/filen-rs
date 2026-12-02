@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::cache::{
 	CacheState, keep_plans_across_bindings,
 	sql::{
-		columns::{FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_USER_VERSION},
+		columns::{
+			FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_JOURNAL_MODE, PRAGMA_USER_VERSION,
+		},
 		statements::VACUUM,
 	},
 };
@@ -51,13 +53,30 @@ pub(crate) const CHUNK_SIZE: usize = 50_000;
 /// fills: a million-item cache DB is ~450 MiB, so the 32 MiB this used to be was 32 MiB of heap
 /// per connection, the transient ones a sync pass opens included. What a statement revisits is
 /// the interior pages of the b-trees it walks, under a hundredth of the file by a 4 KiB page's
-/// fan-out; the leaves under them are read through the OS page cache, which is the kernel's to
-/// evict and not this process's. Twice SQLite's stock default. At a million items a warm
-/// whole-subtree read took 7.5-7.8 s with it, 7.1 s with 8 MiB and 6.4-8.9 s with 32: 8 MiB buys
-/// that read 5-9%, at twice the ceiling on every connection that fills it. The worker's connection
-/// lives as long as the client, so it gives its cache back once each resync, which pages the whole
-/// listing through it, is over.
+/// fan-out, and less by a [`PAGE_SIZE`] one's; the leaves under them are read through the OS page
+/// cache, which is the kernel's to evict and not this process's. Twice SQLite's stock default. At
+/// a million items, with 4 KiB pages, a warm whole-subtree read took 7.5-7.8 s with it, 7.1 s with
+/// 8 MiB and 6.4-8.9 s with 32: 8 MiB bought that read 5-9%, at twice the ceiling on every
+/// connection that fills it. The worker's connection lives as long as the client, so it gives its
+/// cache back once each resync, which pages the whole listing through it, is over.
 const PAGE_CACHE_KIB: i64 = 4 * 1024;
+
+/// The cache DB's page size, in bytes: 16 KiB, four times SQLite's native default (4 KiB) and twice
+/// the bundled wasm SQLite's (8 KiB). [`PAGE_CACHE_KIB`] sizes the page cache in KiB, not in pages,
+/// so it holds fewer, larger pages in the same memory.
+///
+/// On the web every read or write of the DB is a call on an OPFS access handle, at a fixed cost
+/// whatever its size (`cache/opfs.rs`), so larger pages do the same work in fewer calls. In
+/// Chromium, a first resync of 800k items took 515-545 s, against 566-575 s with 8 KiB pages,
+/// 2000-row upserts and keying sorts of 65,536 rows (`MULTI_ROW_CHUNK` in `sql/bulk.rs`,
+/// `STAGE_KEY_CHUNK_ROWS` in `sql/diff`).
+/// On native it is no slower: in one session, with 500-row upserts, a first resync of 847k items
+/// took 23.4-26.8 s against 24.7-26.4 s with 4 KiB pages, and 200k point lookups by uuid in the
+/// result 0.36-0.40 s against 0.37-0.41 s.
+///
+/// The page size is the file's own, so a DB of another size takes this one only when `init_db`
+/// rebuilds it on a version change.
+const PAGE_SIZE: u32 = 16 * 1024;
 
 /// Where SQLite keeps TEMP tables (an eviction's protected roots), transient indexes (the
 /// recursive walks' de-duplication) and the spill of a large sort. In a file, so that they page
@@ -389,11 +408,37 @@ impl CacheState {
 		})?;
 
 		if version != statements::SQL_USER_VERSION {
+			// The page size is the file's, and a DB that has pages keeps it until a `VACUUM`
+			// rebuilds it, which it does not do in WAL mode. Leaving WAL first (the WAL is
+			// checkpointed into the file as it goes) lets the `VACUUM` below rebuild a DB of an
+			// older version with `PAGE_SIZE` pages; a new, empty file takes it as it is created.
+			let journal_mode: String =
+				self.db
+					.query_one("PRAGMA journal_mode = DELETE;", (), |row| {
+						row.get(PRAGMA_JOURNAL_MODE)
+					})?;
+			// SQLite keeps WAL, and says so, while another connection has the DB open. The DB
+			// then works as before but keeps its page size, and once stamped with this version it
+			// is not rebuilt again.
+			if journal_mode == "wal" {
+				tracing::warn!(
+					"cache: could not leave WAL before rebuilding the DB, so it keeps its page size \
+					 instead of {PAGE_SIZE} bytes"
+				);
+			}
+			self.db
+				.execute_batch(&format!("PRAGMA page_size = {PAGE_SIZE};"))?;
 			self.db
 				.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)?;
 			self.db.execute(VACUUM, [])?;
 			self.db
 				.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, false)?;
+			// SQLite turns a negative `cache_size` into a number of pages by the page size of the
+			// moment, and keeps that number when the page size changes, so after the `VACUUM` this
+			// connection's cache held `PAGE_CACHE_KIB` worth of the old, smaller pages, each now
+			// `PAGE_SIZE` bytes: twice the bound on the web and four times on native, for as long as
+			// the connection lives. Setting it again counts in `PAGE_SIZE` pages.
+			bound_memory(&self.db)?;
 
 			self.db.execute_batch(statements::INIT)?;
 
@@ -405,9 +450,10 @@ impl CacheState {
 			root::insert_root(self.root_uuid, &mut self.db)?;
 		}
 		// WAL on native. It persists in the file header, so setting it again on a reopen does
-		// nothing; setting it on every open, after the reset above, rather than in `INIT` is what
-		// lets it depend on the target. The web's OPFS pool has no shared memory, so WAL cannot
-		// work there and the DB keeps SQLite's default rollback journal, a second file in the pool.
+		// nothing; setting it on every open, after the reset above (which leaves it), rather than in
+		// `INIT` is what lets it depend on the target. The web's OPFS pool has no shared memory, so
+		// WAL cannot work there and the DB keeps SQLite's default rollback journal, a second file in
+		// the pool.
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		self.db.execute_batch("PRAGMA journal_mode = WAL;")?;
 

@@ -124,3 +124,6 @@ pub(in crate::cache) const PRAGMA_CACHE_SIZE: &str = "cache_size";
 pub(in crate::cache) const PRAGMA_MMAP_SIZE: &str = "mmap_size";
 #[cfg(test)]
 pub(in crate::cache) const PRAGMA_TEMP_STORE: &str = "temp_store";
+#[cfg(test)]
+pub(in crate::cache) const PRAGMA_PAGE_SIZE: &str = "page_size";
+pub(in crate::cache) const PRAGMA_JOURNAL_MODE: &str = "journal_mode";

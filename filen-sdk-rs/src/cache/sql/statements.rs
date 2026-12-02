@@ -12,7 +12,8 @@ macro_rules! def_sql_user_version {
 // 4: file sync roots — idx_files_stable_uuid and files.superseded, plus the `FileEvent::Trashed`
 //    variant (and the reshaped `Archived`), which again change the CacheEvent rkyv payload layout.
 // 5: undecodable_items — the listed records whose metadata did not decode.
-def_sql_user_version!(5);
+// 6: 16 KiB pages (`PAGE_SIZE` in `sql/mod.rs`), which only a rebuild gives a DB.
+def_sql_user_version!(6);
 
 pub(crate) const VACUUM: &str = "VACUUM;";
 pub(crate) const GET_USER_VERSION: &str = "PRAGMA user_version;";
