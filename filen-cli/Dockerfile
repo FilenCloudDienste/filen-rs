@@ -2,8 +2,10 @@
 # cd .. && docker build -f filen-cli/Dockerfile . -t filen/cli && cd filen-cli
 
 FROM rust:1.91.0-slim AS build
+# git: cargo fetches the git dependencies with the git CLI (.cargo/config.toml)
 RUN apt-get update \
     && apt-get install -y cmake clang libc++-dev libc++abi-dev \
+    && apt-get install -y git \
     && apt-get install -y musl-tools musl-dev
 WORKDIR /usr/src/filen-rs
 COPY . .

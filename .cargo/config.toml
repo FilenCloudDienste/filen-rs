@@ -1,6 +1,12 @@
 [build]
 rustflags = ["-Zhigher-ranked-assumptions"]
 
+# The git dependencies are fetched with the git CLI: cargo's built-in libgit2 fails a fetch from
+# GitHub that answers with 103 Early Hints ("unexpected http status code: 103"), and its retries
+# get the same answer.
+[net]
+git-fetch-with-cli = true
+
 [target.wasm32-unknown-unknown]
 rustflags = [
 	"-C",

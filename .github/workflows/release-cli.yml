@@ -150,6 +150,9 @@ jobs:
           fi
           # The Apple legs take their unwind flags from .cargo/config.toml's Apple tables, so
           # RUSTFLAGS stays unset there.
+          # Fetched on the runner first: .cargo/config.toml fetches git dependencies with the git
+          # CLI, which the `cross` images may not have, and they reuse the runner's CARGO_HOME.
+          cargo fetch --locked
           ${{ matrix.command }} build --profile cli-release --verbose --locked --target $target
         working-directory: ./filen-cli
         env:
