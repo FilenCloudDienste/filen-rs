@@ -8,7 +8,7 @@ use yoke::Yoke;
 use crate::{
 	Error, ErrorKind,
 	auth::{Client, http::AuthClient},
-	clock::{Instant, sleep, sleep_until, timeout},
+	clock::{Instant, LoopTimer, sleep, timeout},
 	crypto::shared::MetaCrypter,
 	error::ResultExt,
 	runtime::WorkerStart,
@@ -465,6 +465,8 @@ where
 	// declared dead and the reconnect loop takes over.
 	let liveness_timeout = liveness_timeout_from(config.ping_interval);
 	let mut liveness = std::pin::pin!(sleep(liveness_timeout));
+	// For the earliest deadline of the acks this connection waits for.
+	let mut ack_timer = LoopTimer::default();
 
 	loop {
 		let ack_deadline = locks.next_deadline();
@@ -575,8 +577,7 @@ where
 					}
 				}
 			},
-			// Re-armed on every turn, from the earliest deadline of the acks this connection waits for.
-			() = sleep_until(ack_deadline.unwrap_or_else(Instant::now)), if ack_deadline.is_some() => {
+			() = ack_timer.until(ack_deadline), if ack_deadline.is_some() => {
 				locks.expire(Instant::now());
 			},
 			_ = liveness.as_mut() => {
