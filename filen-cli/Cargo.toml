@@ -106,6 +106,17 @@ insta = "1.44.3"
 regex = "1.12.2"
 manuel = { git = "https://github.com/JupiterPi/manuel", rev = "cf09d23fabdd7ef64567b751210292b2bf7b16da" }
 
+# The keyring's Secret Service backend on these targets, and its error types: a failure that
+# KWallet 6.24 and older cause now and then is recognized by them (see src/util.rs). Both must be
+# the versions `keyring` resolves, or the errors no longer downcast.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+dbus-secret-service = "4.1.0"
+block-padding = "0.3.3"
+
+# The tests build the D-Bus error KWallet answers with
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dev-dependencies]
+dbus = "0.9.9"
+
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 # glibc's malloc tuning, see src/memory.rs
 libc = "0.2.188"

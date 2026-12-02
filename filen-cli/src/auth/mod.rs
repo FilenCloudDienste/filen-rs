@@ -62,7 +62,7 @@ use crate::{
 	private_file::replace_private,
 	serialize_auth_config,
 	ui::UI,
-	util::{ChunkStore as _, KeyringChunkStore, LongKeyringEntry},
+	util::{ChunkStore as _, KeyringChunkStore, KwalletSessionFailure, LongKeyringEntry},
 };
 
 /// A lazily authenticated client.
@@ -1441,12 +1441,14 @@ enum KeyringRead {
 }
 
 /// Whether `error`, from reading the keyring, says that the keyring cannot be reached, as on a host
-/// with no keyring service, rather than that an entry it holds cannot be read.
+/// with no keyring service, rather than that an entry it holds cannot be read. A
+/// [`KwalletSessionFailure`] wraps a [`keyring::Error::PlatformFailure`], and counts as one.
 fn keyring_unreachable(error: &anyhow::Error) -> bool {
-	matches!(
-		error.downcast_ref::<keyring::Error>(),
-		Some(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_))
-	)
+	error.downcast_ref::<KwalletSessionFailure>().is_some()
+		|| matches!(
+			error.downcast_ref::<keyring::Error>(),
+			Some(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_))
+		)
 }
 
 /// The credentials part of [`logout_from`]. A keyring entry that cannot be read is still offered
@@ -1636,7 +1638,10 @@ mod tests {
 	use crate::{
 		error::exit_code,
 		ui::test_support::Printed,
-		util::{ChunkStore, test_support::MemoryChunkStore},
+		util::{
+			ChunkStore,
+			test_support::{MemoryChunkStore, kwallet_session_failure},
+		},
 	};
 
 	/// A config in a fresh config dir.
@@ -2353,6 +2358,11 @@ mod tests {
 		fn delete(&self, _key: &str) -> Result<bool> {
 			Err(no_keyring_service())
 		}
+	}
+
+	#[test]
+	fn a_kwallet_session_failure_counts_as_an_unreachable_keyring() {
+		assert!(keyring_unreachable(&kwallet_session_failure()));
 	}
 
 	/// The error the keyring fails with to read an entry that is not UTF-8.

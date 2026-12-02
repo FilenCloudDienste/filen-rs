@@ -98,26 +98,207 @@ impl KeyringChunkStore {
 
 impl ChunkStore for KeyringChunkStore {
 	fn get(&self, key: &str) -> Result<Option<String>> {
-		match self.entry(key)?.get_password() {
+		let entry = self.entry(key)?;
+		match retry_kwallet_session_failures(|| entry.get_password()) {
 			Ok(value) => Ok(Some(value)),
 			Err(keyring::Error::NoEntry) => Ok(None),
-			Err(e) => Err(anyhow!(e)).context("Failed to read keyring entry"),
+			Err(e) => Err(keyring_failure(e)).context("Failed to read keyring entry"),
 		}
 	}
 
 	fn set(&self, key: &str, value: &str) -> Result<()> {
-		self.entry(key)?
-			.set_password(value)
+		let entry = self.entry(key)?;
+		retry_kwallet_session_failures(|| entry.set_password(value))
+			.map_err(keyring_failure)
 			.context("Failed to save chunk to keyring")
 	}
 
 	fn delete(&self, key: &str) -> Result<bool> {
-		match self.entry(key)?.delete_credential() {
+		let entry = self.entry(key)?;
+		match retry_kwallet_session_failures(|| entry.delete_credential()) {
 			Ok(()) => Ok(true),
 			Err(keyring::Error::NoEntry) => Ok(false),
-			Err(e) => Err(anyhow!(e)).context("Failed to delete keyring entry"),
+			Err(e) => Err(keyring_failure(e)).context("Failed to delete keyring entry"),
 		}
 	}
+}
+
+/// How many times in all a keyring call is tried while it fails with a
+/// [`KwalletSessionFailure`]. Each try opens a new session, and a read fails about once in 128.
+const KEYRING_ATTEMPTS: usize = 3;
+
+/// `operation`, tried again while it fails with a [`KwalletSessionFailure`], up to
+/// [`KEYRING_ATTEMPTS`] tries in all. Such a failure leaves the keyring as it was, so a keyring
+/// call can be tried again.
+fn retry_kwallet_session_failures<T>(
+	mut operation: impl FnMut() -> keyring::Result<T>,
+) -> keyring::Result<T> {
+	let mut attempt = 1;
+	loop {
+		match operation() {
+			Err(e) if attempt < KEYRING_ATTEMPTS && is_kwallet_session_failure(&e) => {
+				log::warn!("Trying again a keyring call that failed to open a session: {e}");
+				attempt += 1;
+			}
+			result => return result,
+		}
+	}
+}
+
+/// `error` as an [`anyhow::Error`], as a [`KwalletSessionFailure`] if it is one.
+fn keyring_failure(error: keyring::Error) -> anyhow::Error {
+	if is_kwallet_session_failure(&error) {
+		anyhow!(KwalletSessionFailure(error))
+	} else {
+		anyhow!(error)
+	}
+}
+
+/// A keyring call that failed because KWallet 6.24 and older open some Secret Service sessions
+/// wrongly (<https://bugs.kde.org/show_bug.cgi?id=514194>, fixed in KWallet 6.25): KWallet
+/// refuses our public key when it is shorter than 128 bytes, about once in 256, and derives a
+/// different session key from ours when the shared secret starts with a zero byte, again about
+/// once in 256, so that our side cannot decrypt the secret it sends. Its message names the bug
+/// and the fix.
+#[derive(Debug)]
+pub(crate) struct KwalletSessionFailure(keyring::Error);
+
+impl Display for KwalletSessionFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			f,
+			"{}. KWallet 6.24 and older fail like this now and then, and KWallet 6.25 fixes it \
+			 (https://bugs.kde.org/show_bug.cgi?id=514194)",
+			self.0
+		)
+	}
+}
+
+// The keyring error is part of the message and not a source, which `{:#}` would print again.
+impl std::error::Error for KwalletSessionFailure {}
+
+/// The Secret Service backend, which `keyring` uses on these targets.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+mod secret_service {
+	/// The message KWallet 6.24 and older refuse a public key shorter than 128 bytes with, an
+	/// `org.freedesktop.DBus.Error.InvalidArgs`.
+	const KWALLET_SHORT_KEY_MESSAGE: &str = "Client public key size is invalid";
+
+	/// Whether `error` is a [`KwalletSessionFailure`](super::KwalletSessionFailure): KWallet
+	/// refused our public key, or the secret it sent could not be decrypted, which a session key
+	/// different from ours causes.
+	pub(super) fn is_kwallet_session_failure(error: &keyring::Error) -> bool {
+		let keyring::Error::PlatformFailure(source) = error else {
+			return false;
+		};
+		match source.downcast_ref::<dbus_secret_service::Error>() {
+			Some(dbus_secret_service::Error::Dbus(e)) => {
+				e.name() == Some("org.freedesktop.DBus.Error.InvalidArgs")
+					&& e.message() == Some(KWALLET_SHORT_KEY_MESSAGE)
+			}
+			Some(dbus_secret_service::Error::Crypto(e)) => {
+				e.downcast_ref::<block_padding::UnpadError>().is_some()
+			}
+			// every other failure of the backend, whose error enum is non-exhaustive
+			_ => false,
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use crate::util::{keyring_failure, retry_kwallet_session_failures};
+
+		/// The failure `keyring` reports for `error` from its Secret Service backend.
+		fn secret_service_failure(error: dbus_secret_service::Error) -> keyring::Error {
+			keyring::Error::PlatformFailure(Box::new(error))
+		}
+
+		/// The failure KWallet 6.24 and older refuse a public key shorter than 128 bytes with.
+		fn short_key_refused() -> keyring::Error {
+			secret_service_failure(dbus_secret_service::Error::Dbus(dbus::Error::new_custom(
+				"org.freedesktop.DBus.Error.InvalidArgs",
+				"Client public key size is invalid",
+			)))
+		}
+
+		/// The failure to decrypt a secret sent with a session key different from ours.
+		fn secret_undecryptable() -> keyring::Error {
+			secret_service_failure(dbus_secret_service::Error::Crypto(Box::new(
+				block_padding::UnpadError,
+			)))
+		}
+
+		#[test]
+		fn kwallet_refusing_a_short_public_key_is_a_kwallet_session_failure() {
+			assert!(is_kwallet_session_failure(&short_key_refused()));
+		}
+
+		#[test]
+		fn a_secret_that_cannot_be_decrypted_is_a_kwallet_session_failure() {
+			assert!(is_kwallet_session_failure(&secret_undecryptable()));
+		}
+
+		#[test]
+		fn other_keyring_failures_are_not_kwallet_session_failures() {
+			let other_invalid_args = secret_service_failure(dbus_secret_service::Error::Dbus(
+				dbus::Error::new_custom("org.freedesktop.DBus.Error.InvalidArgs", "Invalid path"),
+			));
+			assert!(!is_kwallet_session_failure(&other_invalid_args));
+			assert!(!is_kwallet_session_failure(&secret_service_failure(
+				dbus_secret_service::Error::Locked
+			)));
+			assert!(!is_kwallet_session_failure(&keyring::Error::NoEntry));
+		}
+
+		#[test]
+		fn a_call_that_kwallet_fails_twice_succeeds_on_the_third_try() {
+			let mut tries = 0;
+			let result = retry_kwallet_session_failures(|| {
+				tries += 1;
+				match tries {
+					1 => Err(short_key_refused()),
+					2 => Err(secret_undecryptable()),
+					_ => Ok("value"),
+				}
+			});
+			assert_eq!(result.unwrap(), "value");
+			assert_eq!(tries, 3);
+		}
+
+		#[test]
+		fn a_call_that_kwallet_keeps_failing_is_tried_three_times() {
+			let mut tries = 0;
+			let result = retry_kwallet_session_failures(|| -> keyring::Result<()> {
+				tries += 1;
+				Err(short_key_refused())
+			});
+			assert!(is_kwallet_session_failure(&result.unwrap_err()));
+			assert_eq!(tries, 3);
+		}
+
+		#[test]
+		fn a_kwallet_session_failure_names_the_bug_and_the_fix() {
+			let error =
+				keyring_failure(secret_undecryptable()).context("Failed to read keyring entry");
+			assert_eq!(
+				format!("{error:#}"),
+				"Failed to read keyring entry: Platform secure storage failure: Crypto error: Unpad \
+				 Error. KWallet 6.24 and older fail like this now and then, and KWallet 6.25 fixes it \
+				 (https://bugs.kde.org/show_bug.cgi?id=514194)"
+			);
+		}
+	}
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use secret_service::is_kwallet_session_failure;
+
+/// Whether `error` is a [`KwalletSessionFailure`], which only the Secret Service backend fails
+/// with.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+fn is_kwallet_session_failure(_error: &keyring::Error) -> bool {
+	false
 }
 
 /// Provides an interface for reading and writing keyring entries that exceed the character limit.
@@ -241,6 +422,13 @@ pub(crate) mod test_support {
 
 	use super::*;
 
+	/// A [`KwalletSessionFailure`] as the keyring store reports it.
+	pub(crate) fn kwallet_session_failure() -> anyhow::Error {
+		anyhow!(KwalletSessionFailure(keyring::Error::PlatformFailure(
+			"session refused".into()
+		)))
+	}
+
 	/// A [`ChunkStore`] in memory, in place of the system keyring.
 	#[derive(Default)]
 	pub(crate) struct MemoryChunkStore(RefCell<HashMap<String, String>>);
@@ -273,6 +461,25 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
 	use super::{test_support::MemoryChunkStore, *};
+
+	#[test]
+	fn a_call_that_fails_otherwise_is_not_tried_again() {
+		let mut tries = 0;
+		let result = retry_kwallet_session_failures(|| -> keyring::Result<()> {
+			tries += 1;
+			Err(keyring::Error::NoEntry)
+		});
+		assert!(matches!(result, Err(keyring::Error::NoEntry)));
+		assert_eq!(tries, 1);
+	}
+
+	#[test]
+	fn other_keyring_failures_keep_their_message() {
+		let error = keyring_failure(keyring::Error::NoEntry);
+		assert_eq!(format!("{error:#}"), keyring::Error::NoEntry.to_string());
+		assert!(error.downcast_ref::<keyring::Error>().is_some());
+		assert!(error.downcast_ref::<KwalletSessionFailure>().is_none());
+	}
 
 	#[test]
 	fn a_shorter_value_replaces_a_longer_one_and_its_extra_chunks() {
