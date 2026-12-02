@@ -6,9 +6,11 @@
 //! `{"results": [{"path", "type", "size", "uuid"}], "total", "complete"}`, where only files have a
 //! `size`.
 //!
-//! The search reads a local cache of your drive, which it brings up to date first. If that takes
-//! longer than 30 seconds, it prints what the cache holds and warns that the results may be
-//! incomplete (`"complete": false` with `--json`).
+//! The search reads a local cache of your drive, which it brings up to date first. It waits for
+//! that as long as the cache makes progress, however large the directory is, and prints what the
+//! cache holds with a warning that the results may be incomplete (`"complete": false` with
+//! `--json`) when no sync of the directory started within 30 seconds, when the sync failed 5 times
+//! in a row, or when `--timeout` ran out first.
 //!
 //! Without a query, `search` is interactive in a terminal: results appear as you type, and
 //! choosing one goes to that directory, or to the directory of that file.
@@ -51,6 +53,10 @@ pub(crate) enum SearchCommands {
 		/// Print at most this many results
 		#[arg(long, default_value_t = DEFAULT_LIMIT, requires = "query")]
 		limit: NonZeroUsize,
+		/// Wait at most this many seconds for the search index to sync, then print what it holds
+		/// (by default, wait as long as the sync makes progress)
+		#[arg(long, value_name = "SECONDS", requires = "query")]
+		timeout: Option<u64>,
 	},
 }
 
@@ -73,11 +79,14 @@ impl SearchCommands {
 				query: Some(query),
 				item_type,
 				limit,
+				timeout,
 			} => {
 				let config = SearchConfig::new()
 					.with_name(query)
 					.with_item_type(search_item_type(item_type));
-				search_cmd_non_interactive(ui, client, working_path, config, limit).await?;
+				let timeout = timeout.map(Duration::from_secs);
+				search_cmd_non_interactive(ui, client, working_path, config, limit, timeout)
+					.await?;
 				Ok(CommandResult::default())
 			}
 			Self::Search {
@@ -276,6 +285,7 @@ pub(crate) async fn search_cmd_non_interactive(
 	working_path: &RemotePath,
 	config: SearchConfig,
 	limit: NonZeroUsize,
+	timeout: Option<Duration>,
 ) -> Result<()> {
 	// An owned handle, so that the cache's status channel can be borrowed from the lazy client
 	let client = Arc::clone(lazy_client.get(ui).await?);
@@ -291,12 +301,7 @@ pub(crate) async fn search_cmd_non_interactive(
 		.await
 		.context("Failed to create search")?;
 
-	let synced = wait_for_resync(
-		cache_status,
-		search.root_uuid(),
-		Instant::now() + RESYNC_TIMEOUT,
-	)
-	.await;
+	let synced = wait_for_resync(cache_status, search.root_uuid(), timeout).await;
 	// Queried after the resync, so the snapshot holds everything it committed. The window
 	// stays open until the results are printed. It holds one result past the limit, which tells
 	// whether more match than are printed once the count is past the cap (see `reported_total`).
@@ -361,9 +366,13 @@ fn reported_total(
 	}
 }
 
-/// How long a search waits for the cache to sync the searched directory before it prints what
-/// the cache holds.
-const RESYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a search waits for a sync of the searched directory to start, when the cache is not
+/// syncing other directories, before it prints what the cache holds.
+const START_WINDOW: Duration = Duration::from_secs(30);
+
+/// After this many syncs of the searched directory in a row that did not converge, a search stops
+/// waiting for the cache's next retry.
+const MAX_UNCONVERGED_SYNCS: u32 = 5;
 
 /// How many results a search prints unless `--limit` says otherwise.
 const DEFAULT_LIMIT: NonZeroUsize = NonZeroUsize::new(100_000).expect("is not zero");
@@ -469,47 +478,189 @@ fn print_found_items(
 	Ok(())
 }
 
-/// Whether the cache finished syncing the searched directory before the search printed it.
+/// How the wait for the cache to sync the searched directory ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resync {
+	/// A sync of the directory converged: the results are complete.
 	Converged,
-	Unfinished,
+	/// No sync of the directory started within [`START_WINDOW`].
+	NotStarted,
+	/// [`MAX_UNCONVERGED_SYNCS`] syncs of the directory in a row did not converge.
+	GaveUp,
+	/// `--timeout`, here `after`, ran out first.
+	TimedOut { after: Duration },
+	/// The cache's status channel closed, so no sync can be reported any more.
+	StatusClosed,
 }
 
-/// Waits until the cache reports a resync of `root` that converged, or until `deadline`. A
-/// resync that did not converge (another device held the drive lock, say) is retried by the
-/// cache, so the wait goes on for the retry.
+/// Where the cache's syncs stand for a search, read from its status messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncState {
+	/// No sync is running: the search waits for one of its directory to start.
+	AwaitingStart,
+	/// A sync of other directories is running. A sync of the searched one cannot start before it
+	/// ends, since the cache runs one at a time.
+	OthersSyncing,
+	/// A sync of the searched directory is running.
+	Syncing,
+}
+
+/// Follows the cache's syncs of the directory a search looks under.
+#[derive(Debug)]
+struct SyncWatch {
+	root: Uuid,
+	state: SyncState,
+	/// The syncs of `root` in a row that ended without converging.
+	unconverged: u32,
+	/// The syncs of other directories that started.
+	others_started: u32,
+}
+
+impl SyncWatch {
+	fn new(root: Uuid) -> Self {
+		Self {
+			root,
+			state: SyncState::AwaitingStart,
+			unconverged: 0,
+			others_started: 0,
+		}
+	}
+
+	/// Whether the search waits for a sync of `root` to start within [`START_WINDOW`].
+	///
+	/// A sync relists every directory the cache syncs (see [`ResyncProgress`]), so only one that
+	/// was already running when the search registered `root` can leave it out while a sync of it
+	/// is still due: the window waits for that one to end. A sync of other directories after it
+	/// means that `root` needed none (see [`wait_for_resync`]), so the window runs on through it,
+	/// and a cache that keeps syncing other directories cannot hold the search forever.
+	fn start_window_runs(&self) -> bool {
+		match self.state {
+			SyncState::AwaitingStart => true,
+			SyncState::OthersSyncing => self.others_started > 1,
+			SyncState::Syncing => false,
+		}
+	}
+
+	/// Takes in `message`, and tells how the wait ended if it did.
+	fn observe(&mut self, message: &CacheMessage) -> Option<Resync> {
+		let CacheMessage::ResyncProgress(progress) = message else {
+			// errors (which the cache retries) and deleted roots
+			log::debug!("Cache status during a search: {message:?}");
+			return None;
+		};
+		match progress {
+			ResyncProgress::Started { roots } => {
+				self.state = if roots.contains(&self.root) {
+					SyncState::Syncing
+				} else {
+					self.others_started = self.others_started.saturating_add(1);
+					SyncState::OthersSyncing
+				};
+			}
+			ResyncProgress::Finished { converged } => {
+				let ours = self.state == SyncState::Syncing;
+				self.state = SyncState::AwaitingStart;
+				if ours && *converged {
+					return Some(Resync::Converged);
+				}
+				if ours {
+					// The cache retries a sync that did not converge, as when another device held
+					// the drive lock.
+					self.unconverged += 1;
+					if self.unconverged >= MAX_UNCONVERGED_SYNCS {
+						return Some(Resync::GaveUp);
+					}
+				}
+			}
+			ResyncProgress::Listing { .. } | ResyncProgress::Applying => {}
+		}
+		None
+	}
+}
+
+/// Waits until the cache reports a sync of `root` that converged. Once one has started, the wait
+/// has no deadline of its own, as a large drive takes as long as it takes to list, but it ends
+/// when no sync of `root` starts within [`START_WINDOW`] of the cache going idle (at the start,
+/// after a sync of other directories that was running then, or after one of `root` that did not
+/// converge and that the cache retries; later syncs of other directories do not stop the window,
+/// see [`SyncWatch::start_window_runs`]), when [`MAX_UNCONVERGED_SYNCS`] syncs of `root` in a row did not converge, and
+/// after `timeout`, if given.
 ///
 /// A root that is already an active sync root of the cache, or lies below one, is registered
-/// without a resync, so no progress arrives and the wait runs to `deadline`, then reports the
+/// without a sync, so no progress arrives and the wait runs out the start window, then reports the
 /// results as possibly incomplete although they are not: the cache does not say that a
-/// registration needed no resync. A one-off search is the only registration in its process, but
-/// in the REPL one an earlier command left, if still active, has this effect. Ctrl-C cancels the
+/// registration needed no sync. A one-off search is the only registration in its process, but in
+/// the REPL one an earlier command left, if still active, has this effect. Ctrl-C cancels the
 /// wait, as it cancels every command ([`crate::interrupt::cancellable`]).
+///
+/// The cache's status messages are lossy. If the end of a running sync of `root` is lost, the wait
+/// goes on until the cache's next sync, `timeout` or Ctrl-C, as no message says that the sync
+/// ended.
 async fn wait_for_resync(
 	cache_status: &mut UnboundedReceiver<CacheMessage>,
 	root: Uuid,
-	deadline: Instant,
+	timeout: Option<Duration>,
 ) -> Resync {
-	let mut syncing_root = false;
+	let now = Instant::now();
+	// a timeout too long to reach is none
+	let deadline =
+		timeout.and_then(|after| Some((now.checked_add(after)?, Resync::TimedOut { after })));
+	let mut start_by = Some(now + START_WINDOW);
+	let mut watch = SyncWatch::new(root);
 	loop {
-		match tokio::time::timeout_at(deadline, cache_status.recv()).await {
-			Err(_elapsed) => return Resync::Unfinished,
-			Ok(None) => {
-				log::warn!("The cache's status channel closed during a search");
-				return Resync::Unfinished;
-			}
-			Ok(Some(CacheMessage::ResyncProgress(ResyncProgress::Started { roots }))) => {
-				syncing_root = roots.contains(&root);
-			}
-			Ok(Some(CacheMessage::ResyncProgress(ResyncProgress::Finished { converged }))) => {
-				if syncing_root && converged {
-					return Resync::Converged;
+		tokio::select! {
+			// messages already queued count before a deadline that passed meanwhile
+			biased;
+			message = cache_status.recv() => {
+				let Some(message) = message else {
+					log::warn!("The cache's status channel closed during a search");
+					return Resync::StatusClosed;
+				};
+				let window_ran = watch.start_window_runs();
+				if let Some(resync) = watch.observe(&message) {
+					return resync;
 				}
-				syncing_root = false;
+				start_by = match (window_ran, watch.start_window_runs()) {
+					(_, false) => None,
+					(false, true) => Some(Instant::now() + START_WINDOW),
+					(true, true) => start_by,
+				};
 			}
-			// listing progress, errors (which the cache retries) and deleted roots
-			Ok(Some(message)) => log::debug!("Cache status during a search: {message:?}"),
+			resync = alarm(deadline) => return resync,
+			resync = alarm(start_by.map(|at| (at, Resync::NotStarted))) => return resync,
+		}
+	}
+}
+
+/// Sleeps until the alarm's instant and returns its value, or sleeps forever without an alarm.
+async fn alarm<T>(alarm: Option<(Instant, T)>) -> T {
+	match alarm {
+		Some((at, value)) => {
+			tokio::time::sleep_until(at).await;
+			value
+		}
+		None => std::future::pending().await,
+	}
+}
+
+/// Why the results of a search whose wait for the cache ended as `resync` may be incomplete, if
+/// they may be.
+fn incomplete_because(resync: Resync) -> Option<String> {
+	match resync {
+		Resync::Converged => None,
+		Resync::NotStarted => Some(format!(
+			"The search index did not start syncing within {} seconds",
+			START_WINDOW.as_secs()
+		)),
+		Resync::GaveUp => Some(format!(
+			"The search index failed to sync {MAX_UNCONVERGED_SYNCS} times in a row"
+		)),
+		Resync::TimedOut { after } => Some(format!(
+			"The search index did not finish syncing within the --timeout of {} seconds",
+			after.as_secs()
+		)),
+		Resync::StatusClosed => {
+			Some("The search index stopped reporting how its sync goes".to_owned())
 		}
 	}
 }
@@ -517,12 +668,8 @@ async fn wait_for_resync(
 /// What a search says on stderr about the results it printed: `shown` of `total` matches.
 fn search_warnings(resync: Resync, shown: usize, total: ReportedTotal) -> Vec<String> {
 	let mut warnings = Vec::new();
-	if resync == Resync::Unfinished {
-		warnings.push(format!(
-			"The search index did not finish syncing within {} seconds, so results may be \
-			 incomplete",
-			RESYNC_TIMEOUT.as_secs()
-		));
+	if let Some(why) = incomplete_because(resync) {
+		warnings.push(format!("{why}, so results may be incomplete"));
 	}
 	let ReportedTotal {
 		matches,
@@ -562,68 +709,266 @@ mod tests {
 		CacheMessage::ResyncProgress(ResyncProgress::Finished { converged })
 	}
 
-	/// What [`wait_for_resync`] makes of `messages` with a deadline that has passed, so it
-	/// returns once it has read them all.
-	async fn resync_after(messages: Vec<CacheMessage>) -> Resync {
+	fn listing(downloaded: u64) -> CacheMessage {
+		CacheMessage::ResyncProgress(ResyncProgress::Listing {
+			root: ROOT,
+			root_index: 0,
+			root_count: 1,
+			bytes_downloaded: downloaded,
+			total_bytes: None,
+		})
+	}
+
+	/// How [`wait_for_resync`] with `timeout` ends, and after how long, when the cache sends each
+	/// of `messages` after its delay (counted from the message before). Those without a delay at
+	/// the start are queued before the wait starts. The status channel stays open after the last
+	/// one.
+	async fn wait_with(
+		messages: Vec<(Duration, CacheMessage)>,
+		timeout: Option<Duration>,
+	) -> (Resync, Duration) {
 		let (sender, mut receiver) = unbounded_channel();
-		for message in messages {
+		let mut messages = messages.into_iter().peekable();
+		while let Some((_, message)) = messages.next_if(|(delay, _)| delay.is_zero()) {
 			sender.send(message).unwrap();
 		}
-		wait_for_resync(&mut receiver, ROOT, Instant::now()).await
+		let cache = tokio::spawn(async move {
+			for (delay, message) in messages {
+				tokio::time::sleep(delay).await;
+				sender.send(message).unwrap();
+			}
+			// keeps the channel open while the wait goes on
+			std::future::pending::<()>().await;
+		});
+		let start = Instant::now();
+		let resync = wait_for_resync(&mut receiver, ROOT, timeout).await;
+		cache.abort();
+		(resync, start.elapsed())
 	}
 
-	#[tokio::test]
+	/// `messages` sent at once.
+	fn at_once(messages: impl IntoIterator<Item = CacheMessage>) -> Vec<(Duration, CacheMessage)> {
+		messages
+			.into_iter()
+			.map(|message| (Duration::ZERO, message))
+			.collect()
+	}
+
+	const HOUR: Duration = Duration::from_secs(3600);
+
+	#[tokio::test(start_paused = true)]
 	async fn a_converged_resync_of_the_searched_directory_ends_the_wait() {
 		assert_eq!(
-			resync_after(vec![started(&[OTHER_ROOT, ROOT]), finished(true)]).await,
-			Resync::Converged
+			wait_with(
+				at_once([started(&[OTHER_ROOT, ROOT]), finished(true)]),
+				None
+			)
+			.await,
+			(Resync::Converged, Duration::ZERO)
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
+	async fn a_resync_of_the_searched_directory_is_waited_for_however_long_it_takes() {
+		assert_eq!(
+			wait_with(
+				vec![
+					(Duration::ZERO, started(&[ROOT])),
+					(HOUR, listing(1)),
+					(HOUR, finished(true)),
+				],
+				None
+			)
+			.await,
+			(Resync::Converged, 2 * HOUR)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn no_resync_starting_within_the_start_window_ends_the_wait() {
+		assert_eq!(
+			wait_with(Vec::new(), None).await,
+			(Resync::NotStarted, Duration::from_secs(30))
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_resync_starting_within_the_start_window_is_waited_for() {
+		assert_eq!(
+			wait_with(
+				vec![
+					(Duration::from_secs(29), started(&[ROOT])),
+					(HOUR, finished(true)),
+				],
+				None
+			)
+			.await,
+			(Resync::Converged, Duration::from_secs(29) + HOUR)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_resync_of_other_directories_does_not_end_the_wait() {
 		assert_eq!(
-			resync_after(vec![started(&[OTHER_ROOT]), finished(true)]).await,
-			Resync::Unfinished
+			wait_with(at_once([started(&[OTHER_ROOT]), finished(true)]), None).await,
+			(Resync::NotStarted, Duration::from_secs(30))
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
+	async fn the_start_window_waits_for_a_resync_of_other_directories_to_end() {
+		assert_eq!(
+			wait_with(
+				vec![
+					(Duration::ZERO, started(&[OTHER_ROOT])),
+					(HOUR, finished(true)),
+					(Duration::from_secs(29), started(&[ROOT])),
+					(Duration::ZERO, finished(true)),
+				],
+				None
+			)
+			.await,
+			(Resync::Converged, HOUR + Duration::from_secs(29))
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn later_resyncs_of_other_directories_do_not_hold_the_start_window() {
+		let thirty = Duration::from_secs(30);
+		let eight = Duration::from_secs(8);
+
+		assert_eq!(
+			wait_with(
+				vec![
+					(Duration::ZERO, started(&[OTHER_ROOT])),
+					(HOUR, finished(true)),
+					(eight, started(&[OTHER_ROOT])),
+					(eight, finished(false)),
+					(eight, started(&[OTHER_ROOT])),
+					(eight, finished(false)),
+					(eight, started(&[OTHER_ROOT])),
+				],
+				Some(2 * HOUR)
+			)
+			.await,
+			(Resync::NotStarted, HOUR + thirty)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_resync_that_did_not_converge_is_waited_out_for_its_retry() {
 		assert_eq!(
-			resync_after(vec![
-				started(&[ROOT]),
-				finished(false),
-				started(&[ROOT]),
-				finished(true)
-			])
+			wait_with(
+				vec![
+					(Duration::ZERO, started(&[ROOT])),
+					(Duration::from_secs(20), finished(false)),
+					(Duration::from_secs(29), started(&[ROOT])),
+					(Duration::ZERO, finished(true)),
+				],
+				None
+			)
 			.await,
-			Resync::Converged
+			(Resync::Converged, Duration::from_secs(49))
 		);
 	}
 
-	#[tokio::test]
-	async fn a_resync_that_did_not_converge_leaves_the_results_unfinished() {
+	#[tokio::test(start_paused = true)]
+	async fn a_retry_that_does_not_start_within_the_start_window_ends_the_wait() {
 		assert_eq!(
-			resync_after(vec![started(&[ROOT]), finished(false)]).await,
-			Resync::Unfinished
+			wait_with(
+				vec![
+					(Duration::ZERO, started(&[ROOT])),
+					(Duration::from_secs(20), finished(false)),
+				],
+				None
+			)
+			.await,
+			(Resync::NotStarted, Duration::from_secs(50))
 		);
 	}
 
-	#[tokio::test]
-	async fn a_resync_finishing_without_its_start_is_not_the_searched_directorys() {
-		assert_eq!(resync_after(vec![finished(true)]).await, Resync::Unfinished);
+	#[tokio::test(start_paused = true)]
+	async fn five_resyncs_in_a_row_that_did_not_converge_end_the_wait() {
+		let failures = (0..5).flat_map(|_| [started(&[ROOT]), finished(false)]);
+
+		assert_eq!(
+			wait_with(at_once(failures), None).await,
+			(Resync::GaveUp, Duration::ZERO)
+		);
 	}
 
-	#[tokio::test]
-	async fn a_closed_status_channel_leaves_the_results_unfinished() {
+	#[tokio::test(start_paused = true)]
+	async fn a_resync_converging_after_four_that_did_not_ends_the_wait_complete() {
+		let messages = (0..4)
+			.flat_map(|_| [started(&[ROOT]), finished(false)])
+			.chain([started(&[ROOT]), finished(true)]);
+
+		assert_eq!(
+			wait_with(at_once(messages), None).await,
+			(Resync::Converged, Duration::ZERO)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_timeout_ends_a_running_resync() {
+		let timeout = Duration::from_secs(10);
+
+		assert_eq!(
+			wait_with(at_once([started(&[ROOT])]), Some(timeout)).await,
+			(Resync::TimedOut { after: timeout }, timeout)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_timeout_ends_the_wait_before_the_start_window() {
+		let timeout = Duration::from_secs(5);
+
+		assert_eq!(
+			wait_with(Vec::new(), Some(timeout)).await,
+			(Resync::TimedOut { after: timeout }, timeout)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_timeout_too_long_to_reach_sets_no_deadline() {
+		assert_eq!(
+			wait_with(
+				vec![(Duration::ZERO, started(&[ROOT])), (HOUR, finished(true)),],
+				Some(Duration::from_secs(u64::MAX))
+			)
+			.await,
+			(Resync::Converged, HOUR)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_converged_resync_already_reported_wins_over_a_zero_timeout() {
+		assert_eq!(
+			wait_with(
+				at_once([started(&[ROOT]), finished(true)]),
+				Some(Duration::ZERO)
+			)
+			.await,
+			(Resync::Converged, Duration::ZERO)
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_resync_finishing_without_its_start_is_not_the_searched_directorys() {
+		assert_eq!(
+			wait_with(at_once([finished(true)]), None).await,
+			(Resync::NotStarted, Duration::from_secs(30))
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_status_channel_ends_the_wait() {
 		let (sender, mut receiver) = unbounded_channel();
 		drop(sender);
-		let far_away = Instant::now() + Duration::from_secs(3600);
 
 		assert_eq!(
-			wait_for_resync(&mut receiver, ROOT, far_away).await,
-			Resync::Unfinished
+			wait_for_resync(&mut receiver, ROOT, None).await,
+			Resync::StatusClosed
 		);
 	}
 
@@ -718,14 +1063,47 @@ mod tests {
 	}
 
 	#[test]
-	fn an_unfinished_resync_is_warned_about() {
+	fn a_resync_that_did_not_start_is_warned_about() {
 		assert_eq!(
-			search_warnings(Resync::Unfinished, 1, exact(2)),
+			search_warnings(Resync::NotStarted, 1, exact(2)),
 			[
-				"The search index did not finish syncing within 30 seconds, so results may be \
+				"The search index did not start syncing within 30 seconds, so results may be \
 				 incomplete",
 				"Showing 1 of 2 results. Use --limit to show more"
 			]
+		);
+	}
+
+	#[test]
+	fn a_resync_given_up_on_is_warned_about() {
+		assert_eq!(
+			search_warnings(Resync::GaveUp, 0, exact(0)),
+			["The search index failed to sync 5 times in a row, so results may be incomplete"]
+		);
+	}
+
+	#[test]
+	fn a_resync_cut_short_by_the_timeout_is_warned_about() {
+		assert_eq!(
+			search_warnings(
+				Resync::TimedOut {
+					after: Duration::from_secs(10)
+				},
+				0,
+				exact(0)
+			),
+			[
+				"The search index did not finish syncing within the --timeout of 10 seconds, so \
+				 results may be incomplete"
+			]
+		);
+	}
+
+	#[test]
+	fn a_closed_status_channel_is_warned_about() {
+		assert_eq!(
+			search_warnings(Resync::StatusClosed, 0, exact(0)),
+			["The search index stopped reporting how its sync goes, so results may be incomplete"]
 		);
 	}
 
@@ -747,6 +1125,34 @@ mod tests {
 	#[test]
 	fn a_limit_of_zero_is_refused() {
 		assert!(Args::try_parse_from(["filen", "search", "a", "--limit", "0"]).is_err());
+	}
+
+	#[test]
+	fn the_timeout_defaults_to_none() {
+		let Args {
+			command: SearchCommands::Search { timeout, .. },
+		} = Args::try_parse_from(["filen", "search", "a"]).unwrap();
+
+		assert_eq!(timeout, None);
+	}
+
+	#[test]
+	fn the_timeout_takes_seconds() {
+		let Args {
+			command: SearchCommands::Search { timeout, .. },
+		} = Args::try_parse_from(["filen", "search", "a", "--timeout", "90"]).unwrap();
+
+		assert_eq!(timeout, Some(90));
+	}
+
+	#[test]
+	fn a_timeout_without_a_query_is_refused() {
+		assert_eq!(
+			Args::try_parse_from(["filen", "search", "--timeout", "5"])
+				.unwrap_err()
+				.kind(),
+			clap::error::ErrorKind::MissingRequiredArgument
+		);
 	}
 
 	#[test]
@@ -811,7 +1217,7 @@ mod tests {
 			found("/needle.txt", FoundKind::File { size: 7 }, 2),
 		];
 
-		let (out, err) = printed_results(&results, exact(3), Resync::Unfinished, true);
+		let (out, err) = printed_results(&results, exact(3), Resync::NotStarted, true);
 
 		assert_eq!(
 			serde_json::from_str::<serde_json::Value>(&out).unwrap(),
@@ -835,7 +1241,7 @@ mod tests {
 		);
 		assert_eq!(
 			err,
-			"⚠ The search index did not finish syncing within 30 seconds, so results may be \
+			"⚠ The search index did not start syncing within 30 seconds, so results may be \
 			 incomplete\n⚠ Showing 2 of 3 results. Use --limit to show more"
 		);
 	}

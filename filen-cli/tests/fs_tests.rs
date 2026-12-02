@@ -1547,7 +1547,8 @@ async fn search_of_type_dir_leaves_files_out() {
 }
 
 /// A command that took the drive lock releases it before the CLI exits, so a search right after
-/// it does not wait for the lock to expire on the server, which takes longer than a search waits.
+/// it does not wait for the lock to expire on the server, which outlasts the syncs that did not
+/// converge a search waits for.
 #[shared_test_runtime]
 async fn search_right_after_a_command_that_took_the_drive_lock_is_complete() {
 	let resources = test_utils::RESOURCES.get_resources().await;
