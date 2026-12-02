@@ -164,8 +164,9 @@ pub(crate) struct ResyncDeps {
 	pub(crate) client: Arc<Client>,
 }
 
-/// One sync root's lock-held listing, staged in `resync_stage` under the root's uuid (see
-/// `sql/diff`): what the listing left beside the staged rows.
+/// One sync root's lock-held listing, appended to `resync_listing` under the root's uuid and keyed
+/// into `resync_stage` once every root is listed (see `sql/diff`): what the listing left beside the
+/// listed rows.
 struct ListedRoot {
 	root: Uuid,
 	/// The node to materialize as the diff anchor; `None` for the account root.
@@ -3791,10 +3792,27 @@ impl CacheState {
 		};
 
 		Self::announce_applying(&self.msg_sender).await;
+		// A root the finalize drops is cleared from the keyed stage then.
+		if let Err(e) = self.key_resync_listing() {
+			return self.abort_resync_stage_failed(e);
+		}
 		let finalized = self.apply_resync_listing(listing).await;
 		// A finalize that returned before its commit, or failed, left the stage in place.
 		self.discard_resync_stage();
 		self.settle_resync(finalized, transport, since)
+	}
+
+	/// Key the listing once every root is listed (see [`Self::key_resync_stage`]). Keying is part of
+	/// staging it, and the part that needs the most room: the listing and the keyed stage both
+	/// exist until it commits. So it fails as a batch's write does, and is abandoned the same way
+	/// ([`Self::abort_resync_stage_failed`]).
+	fn key_resync_listing(&self) -> Result<(), Box<CacheError>> {
+		self.key_resync_stage().map_err(|e| {
+			Box::new(CacheError::stage_write(
+				e,
+				"keying the resync stage".to_string(),
+			))
+		})
 	}
 
 	/// Report how a finalized resync ended and schedule what brings the next attempt.

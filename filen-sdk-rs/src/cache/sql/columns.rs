@@ -80,6 +80,10 @@ pub(in crate::cache) const RESYNC_PLAN_DEPTH: &str = "depth";
 pub(in crate::cache) const RESYNC_PLAN_KIND: &str = "kind";
 /// The rowid of a staged item's record in `resync_record`, NULL when it was staged without one.
 pub(in crate::cache) const RESYNC_STAGE_RECORD: &str = "record";
+/// The sync root a listing run belongs to (`resync_listing`).
+pub(in crate::cache) const RESYNC_LISTING_ANCHOR: &str = "anchor";
+/// A listing run's bucket (`resync_listing.bucket`, aliased: `files.bucket` has the name).
+pub(in crate::cache) const RESYNC_LISTING_RUN: &str = "run";
 
 // -- `cache_meta` ------------------------------------------------------------------------------
 

@@ -29,16 +29,28 @@ pub(crate) const CACHE_META_SET: &str = include_str!("raw/cache_meta_set.sql");
 // DROP TABLE IF EXISTS).
 pub(crate) const RESYNC_STAGE_RESET: &str = include_str!("raw/resync_stage_reset.sql");
 pub(crate) const RESYNC_STAGE_DROP: &str = include_str!("raw/resync_stage_drop.sql");
-pub(crate) const RESYNC_STAGE_INSERT: &str = include_str!("raw/resync_stage_insert.sql");
+pub(crate) const RESYNC_LISTING_INSERT: &str = include_str!("raw/resync_listing_insert.sql");
+pub(crate) const RESYNC_STAGE_KEY: &str = include_str!("raw/resync_stage_key.sql");
+pub(crate) const RESYNC_STAGE_KEY_BOUND: &str = include_str!("raw/resync_stage_key_bound.sql");
 pub(crate) const RESYNC_STAGE_CACHED: &str = include_str!("raw/resync_stage_cached.sql");
 pub(crate) const RESYNC_DEPTH: &str = include_str!("raw/resync_depth.sql");
 pub(crate) const RESYNC_PLAN_CHUNK: &str = include_str!("raw/resync_plan_chunk.sql");
 pub(crate) const RESYNC_PLAN_UNSTAGED: &str = include_str!("raw/resync_plan_unstaged.sql");
 // Single trivial clauses, inlined like the protected-roots ones below.
 pub(crate) const RESYNC_STAGE_CLEAR_ROOT: &str = "DELETE FROM resync_stage WHERE anchor = ?1";
-// Run before RESYNC_STAGE_CLEAR_ROOT, while the stage still names the root's records.
-pub(crate) const RESYNC_RECORD_CLEAR_ROOT: &str =
-	"DELETE FROM resync_record WHERE id IN (SELECT record FROM resync_stage WHERE anchor = ?1)";
+pub(crate) const RESYNC_LISTING_CLEAR_ROOT: &str = "DELETE FROM resync_listing WHERE anchor = ?1";
+// Run before RESYNC_STAGE_CLEAR_ROOT and RESYNC_LISTING_CLEAR_ROOT, while they still name the
+// root's records.
+pub(crate) const RESYNC_RECORD_CLEAR_ROOT: &str = "DELETE FROM resync_record WHERE id IN (SELECT \
+	 record FROM resync_listing WHERE anchor = ?1 UNION ALL SELECT record FROM resync_stage WHERE \
+	 anchor = ?1)";
+// The first listing run after (`?1`, `?2`), as (anchor, bucket): one seek per run.
+pub(crate) const RESYNC_LISTING_NEXT_RUN: &str = "SELECT anchor, bucket AS run FROM resync_listing \
+	 WHERE (anchor, bucket) > (?1, ?2) ORDER BY anchor, bucket LIMIT 1";
+// The last `seq` of a listing run, at least its row count.
+pub(crate) const RESYNC_LISTING_RUN_END: &str =
+	"SELECT max(seq) AS seq FROM resync_listing WHERE anchor = ?1 AND bucket = ?2";
+pub(crate) const RESYNC_LISTING_CLEAR: &str = "DELETE FROM resync_listing";
 pub(crate) const RESYNC_RECORD_INSERT: &str = "INSERT INTO resync_record (payload) VALUES (?1)";
 pub(crate) const RESYNC_RECORD_DELETE: &str = "DELETE FROM resync_record WHERE id = ?1";
 pub(crate) const RESYNC_STAGE_DELETE: &str =

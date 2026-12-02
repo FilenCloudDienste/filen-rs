@@ -90,7 +90,7 @@ fn put_items(
 }
 
 /// Stage the given dirs+files as `anchor`'s fresh listing (the "after" state), with `sync_roots`
-/// registered.
+/// registered, and key it as a resync does once every root is listed.
 fn stage_under(
 	state: &CacheState,
 	anchor: Uuid,
@@ -104,6 +104,60 @@ fn stage_under(
 		.chain(files.iter().map(|file| StagedItem::file(file).unwrap()))
 		.collect();
 	write_stage(&state.db, anchor, true, &items, sync_roots).unwrap();
+	state.key_resync_stage().unwrap();
+}
+
+/// Append the given dirs+files to `anchor`'s listing as one batch, without keying it: a listing
+/// still in progress.
+fn list_batch(
+	state: &CacheState,
+	anchor: Uuid,
+	replace: bool,
+	dirs: &[CacheableDir<'static>],
+	files: &[CacheableFile<'static>],
+) {
+	let items: Vec<StagedItem> = dirs
+		.iter()
+		.map(|dir| StagedItem::dir(dir).unwrap())
+		.chain(files.iter().map(|file| StagedItem::file(file).unwrap()))
+		.collect();
+	write_stage(&state.db, anchor, replace, &items, &[]).unwrap();
+}
+
+/// How many listed rows wait to be keyed, across every root.
+fn unkeyed_rows(state: &CacheState) -> i64 {
+	state
+		.db
+		.query_row("SELECT COUNT(*) AS count FROM resync_listing", [], |r| {
+			r.get(COUNT)
+		})
+		.unwrap()
+}
+
+/// What is staged for `anchor`, in key order: each uuid with its parent and whether it has a
+/// record.
+fn stage_contents(state: &CacheState, anchor: Uuid) -> Vec<(Uuid, Uuid, bool)> {
+	state
+		.db
+		.prepare(
+			"SELECT uuid, parent, record FROM resync_stage WHERE anchor = ?1 ORDER BY anchor, uuid",
+		)
+		.unwrap()
+		.query_map(params![anchor], |r| {
+			Ok((
+				r.get(ITEMS_UUID)?,
+				r.get(ITEMS_PARENT)?,
+				r.get::<_, Option<i64>>(RESYNC_STAGE_RECORD)?.is_some(),
+			))
+		})
+		.unwrap()
+		.collect::<Result<_, _>>()
+		.unwrap()
+}
+
+/// A uuid in listing run `run` (its top four bits), `n` apart from the others in it.
+fn uuid_in_run(run: u128, n: u128) -> Uuid {
+	Uuid::from_u128((run << 124) | n)
 }
 
 /// Stage the given dirs+files as the account root's fresh listing, in a fresh stage.
@@ -770,4 +824,190 @@ fn opening_the_db_drops_a_leftover_stage() {
 	stage_diff(&mut state, &[make_dir(1, root)], &[]);
 	state.init_db().unwrap();
 	assert!(!stage_table_exists(&state));
+}
+
+#[test]
+fn a_listing_waits_unkeyed_until_it_is_keyed() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	state.reset_resync_stage().unwrap();
+	list_batch(
+		&state,
+		root,
+		true,
+		&[make_dir(1, root)],
+		&[make_file(2, root)],
+	);
+	assert_eq!(unkeyed_rows(&state), 2);
+	assert_eq!(staged_rows(&state, root), (0, 0));
+
+	state.key_resync_stage().unwrap();
+	assert_eq!(unkeyed_rows(&state), 0, "keying empties the listing");
+	assert_eq!(staged_rows(&state, root), (2, 2));
+}
+
+/// A listing that names one uuid twice, in one batch or in two, keeps its last row, as a stage keyed
+/// by uuid as it was written did.
+#[test]
+fn a_uuid_listed_twice_keeps_its_last_row() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let first = make_dir(10, root);
+	let second = make_dir(20, root);
+	state.reset_resync_stage().unwrap();
+	list_batch(
+		&state,
+		root,
+		true,
+		&[make_dir(1, first.uuid), make_dir(1, second.uuid)],
+		&[make_file(2, first.uuid)],
+	);
+	list_batch(&state, root, false, &[], &[make_file(2, second.uuid)]);
+	state.key_resync_stage().unwrap();
+
+	assert_eq!(
+		stage_contents(&state, root),
+		vec![
+			(Uuid::from_u128(1), second.uuid, true),
+			(Uuid::from_u128(2), second.uuid, true)
+		]
+	);
+	assert_eq!(
+		staged_records(&state),
+		4,
+		"the replaced rows' records stay until the stage is emptied"
+	);
+}
+
+/// Keying a run larger than a chunk, in sorts of a few rows each, stages what keying it whole
+/// stages, though a uuid's rows straddle the chunks.
+#[test]
+fn keying_a_run_in_chunks_stages_what_keying_it_whole_does() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let parents: Vec<Uuid> = (100..103).map(Uuid::from_u128).collect();
+	let list = |state: &CacheState| {
+		state.reset_resync_stage().unwrap();
+		// Each uuid three times, each time under the next parent, in batches that interleave them.
+		for (batch, parent) in parents.iter().enumerate() {
+			let files: Vec<_> = (1..=7)
+				.map(|n| make_file(uuid_in_run(3, n).as_u128(), *parent))
+				.collect();
+			list_batch(state, root, batch == 0, &[], &files);
+		}
+	};
+	let mut whole = Vec::new();
+	for chunk in [1, 2, 3, 5, 64] {
+		list(&state);
+		key_stage(&state.db, NonZeroU32::new(chunk).unwrap()).unwrap();
+		let staged = stage_contents(&state, root);
+		assert_eq!(staged.len(), 7, "chunks of {chunk}");
+		assert!(
+			staged.iter().all(|(_, parent, _)| *parent == parents[2]),
+			"chunks of {chunk} keep each uuid's last row"
+		);
+		assert_eq!(unkeyed_rows(&state), 0);
+		if whole.is_empty() {
+			whole = staged;
+		} else {
+			assert_eq!(staged, whole, "chunks of {chunk}");
+		}
+	}
+}
+
+/// A listing restarted mid-way (its request retried) drops what its earlier attempt staged, keyed or
+/// not, and the next resync's reset drops a listing that was never keyed.
+#[test]
+fn a_restarted_listing_stages_only_its_last_attempt() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	state.reset_resync_stage().unwrap();
+	list_batch(&state, root, true, &[make_dir(1, root)], &[]);
+	list_batch(&state, root, false, &[make_dir(2, root)], &[]);
+	list_batch(&state, root, true, &[make_dir(3, root)], &[]);
+	assert_eq!(unkeyed_rows(&state), 1);
+	assert_eq!(staged_records(&state), 1, "and the records it staged");
+	state.key_resync_stage().unwrap();
+	assert_eq!(
+		stage_contents(&state, root),
+		vec![(Uuid::from_u128(3), root, true)]
+	);
+
+	// A resync stopped mid-listing leaves rows that were never keyed; the next one starts clean.
+	list_batch(&state, root, true, &[make_dir(4, root)], &[]);
+	state.reset_resync_stage().unwrap();
+	assert_eq!(unkeyed_rows(&state), 0);
+	assert_eq!(staged_rows(&state, root), (0, 0));
+	assert_eq!(staged_records(&state), 0);
+}
+
+/// A root dropped after it was listed (failed, or skipped) leaves nothing to key, and the other
+/// roots' listings stay.
+#[test]
+fn clearing_a_listed_root_before_keying_drops_its_rows_and_records() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let other = Uuid::from_u128(0x0A);
+	state.reset_resync_stage().unwrap();
+	list_batch(&state, root, true, &[make_dir(1, root)], &[]);
+	list_batch(&state, other, true, &[make_dir(2, other)], &[]);
+	state.clear_resync_stage(other).unwrap();
+	assert_eq!(staged_records(&state), 1);
+	state.key_resync_stage().unwrap();
+	assert_eq!(staged_rows(&state, root), (1, 1));
+	assert_eq!(staged_rows(&state, other), (0, 0));
+}
+
+/// An empty listing keys into nothing, and its root's diff deletes what is cached under it.
+#[test]
+fn an_empty_listing_keys_into_nothing() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let dir = make_dir(1, root);
+	put_items(&mut state, &[dir.clone()], &[]);
+	state.reset_resync_stage().unwrap();
+	list_batch(&state, root, true, &[], &[]);
+	state.key_resync_stage().unwrap();
+	assert_eq!(staged_rows(&state, root), (0, 0));
+	assert_eq!(state.plan_resync(root).unwrap(), 1);
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![("dir_removed", dir.uuid)]
+	);
+}
+
+/// Several roots' listings, spread over every run and sharing uuids, key into each root's own rows.
+#[test]
+fn every_roots_listing_keys_into_its_own_rows() {
+	let state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let sub = Uuid::from_u128(0x0B);
+	let shared: Vec<_> = (0..16)
+		.map(|run| make_file(uuid_in_run(run, 1).as_u128(), sub))
+		.collect();
+	let only_root: Vec<_> = (0..16)
+		.rev()
+		.map(|run| make_file(uuid_in_run(run, 2).as_u128(), root))
+		.collect();
+	state.reset_resync_stage().unwrap();
+	list_batch(&state, sub, true, &[], &shared);
+	list_batch(&state, root, true, &[], &only_root);
+	list_batch(&state, root, false, &[], &shared);
+	state.key_resync_stage().unwrap();
+
+	let mut expected_root: Vec<_> = only_root
+		.iter()
+		.map(|f| (f.uuid, root, true))
+		.chain(shared.iter().map(|f| (f.uuid, sub, true)))
+		.collect();
+	expected_root.sort();
+	assert_eq!(stage_contents(&state, root), expected_root);
+	assert_eq!(
+		stage_contents(&state, sub),
+		shared
+			.iter()
+			.map(|f| (f.uuid, sub, true))
+			.collect::<Vec<_>>()
+	);
+	assert_eq!(unkeyed_rows(&state), 0);
 }

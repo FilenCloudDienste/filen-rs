@@ -868,11 +868,12 @@ type RawListing = (
 );
 
 /// Stage every raw listing in a fresh stage the way the island's sinks do, converting each record
-/// as they do, and return what finalizing them takes.
+/// as they do, key it as a resync does once every root is listed, and return what finalizing them
+/// takes.
 fn staged(state: &CacheState, listings: Vec<RawListing>) -> Vec<ListedRoot> {
 	state.reset_resync_stage().unwrap();
 	let sync_roots: Vec<Uuid> = state.sync_roots.keys().copied().collect();
-	listings
+	let listed = listings
 		.into_iter()
 		.map(|(root, node, dirs, files)| {
 			let dirs = stage::prepare_dirs(dirs);
@@ -892,10 +893,13 @@ fn staged(state: &CacheState, listings: Vec<RawListing>) -> Vec<ListedRoot> {
 				undecodable,
 			}
 		})
-		.collect()
+		.collect();
+	state.key_resync_stage().unwrap();
+	listed
 }
 
-/// Stage one root's listing of cacheables, replacing what was staged for it.
+/// Stage one root's listing of cacheables, replacing what was staged for it, and key it as a resync
+/// does once every root is listed.
 fn stage_cacheables(
 	state: &CacheState,
 	root: Uuid,
@@ -909,6 +913,7 @@ fn stage_cacheables(
 		.chain(files.iter().map(|file| StagedItem::file(file).unwrap()))
 		.collect();
 	write_stage(&state.db, root, true, &items, &sync_roots).unwrap();
+	state.key_resync_stage().unwrap();
 }
 
 /// What the plan of `root` holds, in apply order.
@@ -6509,8 +6514,9 @@ fn a_ping_root_deleted_server_side_closes_its_receiver() {
 	assert_eq!(pings.try_recv(), Err(TryRecvError::Disconnected));
 }
 
-/// The stage's row count for `root`.
+/// The stage's row count for `root`, with what is listed so far keyed.
 fn staged_count(state: &CacheState, root: Uuid) -> i64 {
+	state.key_resync_stage().unwrap();
 	state
 		.db
 		.query_row(
@@ -6521,8 +6527,9 @@ fn staged_count(state: &CacheState, root: Uuid) -> i64 {
 		.unwrap()
 }
 
-/// The uuids staged for `root`, in uuid order.
+/// The uuids staged for `root`, in uuid order, with what is listed so far keyed.
 fn staged_uuids(state: &CacheState, root: Uuid) -> Vec<Uuid> {
+	state.key_resync_stage().unwrap();
 	let mut stmt = state
 		.db
 		.prepare("SELECT uuid FROM resync_stage WHERE anchor = ?1 ORDER BY uuid")
@@ -6997,6 +7004,35 @@ async fn a_resync_that_finds_the_storage_full_arms_no_retry_and_waits_for_the_ne
 		)
 		.unwrap();
 	assert!(!stage_exists, "the stage is dropped");
+}
+
+/// Keying a listing into full storage fails as a stage write does: with the storage-full error, so
+/// the resync arms no retry timer and waits for the next trigger instead of listing again.
+#[tokio::test]
+async fn a_resync_that_finds_the_storage_full_while_keying_arms_no_retry() {
+	let (mut state, a, _) = two_roots_one_listed();
+	state.arm_resync_retry();
+	state.reset_resync_stage().unwrap();
+	let sync_roots: Vec<Uuid> = state.sync_roots.keys().copied().collect();
+	let items: Vec<StagedItem> = (0x100..0x300)
+		.map(|uuid| StagedItem::dir(&cache_dir(uuid, a)).unwrap())
+		.collect();
+	write_stage(&state.db, a, true, &items, &sync_roots).unwrap();
+	fill_storage(&state);
+
+	let failure = state.key_resync_listing().unwrap_err();
+
+	let CacheError::ResyncStorageFull(db) = &*failure else {
+		panic!("expected ResyncStorageFull, got {failure:?}");
+	};
+	assert_eq!(
+		db.error.sqlite_error_code(),
+		Some(rusqlite::ErrorCode::DiskFull)
+	);
+	assert_eq!(db.context, "keying the resync stage");
+	assert!(state.abort_resync_stage_failed(failure).is_err());
+	assert_eq!(state.resync_retry, None, "no retry timer is armed");
+	assert!(state.needs_resync().unwrap(), "needs_resync stays set");
 }
 
 /// A stage write that fails any other way than for room keeps the retry timer.

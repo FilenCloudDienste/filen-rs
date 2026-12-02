@@ -4,12 +4,36 @@
 -- crash mid-resync leaves nothing behind for long. None of them is cache
 -- state: readers never query them, and no FK ties them to `items`.
 --
--- `resync_stage`: each listed item of each sync root (`anchor`), projected to
--- the columns the diff compares against `items`, plus the rowid of its
--- cacheable record in `resync_record` (`record`) for the apply. `record` is
--- NULL when the item matched its cached row when it was staged: the diff
--- should never select it, and a NULL that it does select fails the resync of
--- that root instead of being skipped.
+-- `resync_listing`: each listed item of each sync root (`anchor`) as the
+-- listing delivered it, projected to the columns the diff compares against
+-- `items`, plus the rowid of its cacheable record in `resync_record`
+-- (`record`) for the apply. `record` is NULL when the item matched its cached
+-- row when it was staged: the diff should never select it, and a NULL that it
+-- does select fails the resync of that root instead of being skipped.
+--
+-- A listing arrives in no uuid order, so it is not written in the uuid's
+-- order: keyed by uuid, each batch dirtied as many pages of the key as it held
+-- items, each read, journaled and written back once the stage outgrew the
+-- page cache. Here each row goes to the end of one of 16 runs per root, by
+-- the uuid's top four bits (`bucket`), in the order it was listed (`seq`, one
+-- more than the run's last): a batch dirties the last page of each run, and
+-- the pages after them are new to the file, which SQLite does not journal.
+CREATE TABLE IF NOT EXISTS resync_listing (
+	anchor BLOB NOT NULL,
+	bucket SMALLINT NOT NULL,
+	seq INTEGER NOT NULL,
+	uuid BLOB NOT NULL,
+	parent BLOB NOT NULL,
+	type SMALLINT NOT NULL CHECK (type IN (1, 2)),
+	content_hash BLOB NOT NULL,
+	record INTEGER,
+	PRIMARY KEY (anchor, bucket, seq)
+) WITHOUT ROWID;
+
+-- `resync_stage`: the listing keyed by root and uuid, which the diff and the
+-- apply read. Built from `resync_listing` once every root is listed
+-- (`resync_stage_key.sql`), one run at a time in the key's order, so it too
+-- is written at its end.
 CREATE TABLE IF NOT EXISTS resync_stage (
 	anchor BLOB NOT NULL,
 	uuid BLOB NOT NULL,
@@ -20,11 +44,9 @@ CREATE TABLE IF NOT EXISTS resync_stage (
 	PRIMARY KEY (anchor, uuid)
 ) WITHOUT ROWID;
 
--- The staged records (`payload`, rkyv), apart from the stage: a listing
--- arrives in no uuid order, so each stage insert lands on a random page of
--- its key, and with the records inline those pages were the size of the
--- whole listing. Appended here by rowid, a record is written once at the end
--- of the table, and the stage's pages stay small enough to cache.
+-- The staged records (`payload`, rkyv), apart from the stage: appended here
+-- by rowid, a record is written once at the end of the table, and keying the
+-- stage moves only its projection.
 CREATE TABLE IF NOT EXISTS resync_record (
 	id INTEGER PRIMARY KEY,
 	payload BLOB NOT NULL
@@ -62,6 +84,7 @@ CREATE INDEX IF NOT EXISTS resync_plan_order ON resync_plan (
 	anchor, phase, depth, kind, seq
 );
 
+DELETE FROM resync_listing;
 DELETE FROM resync_stage;
 DELETE FROM resync_record;
 DELETE FROM resync_depth;

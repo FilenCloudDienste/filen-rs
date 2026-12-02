@@ -1,10 +1,12 @@
 //! Resync diff. The worker lists each sync root's remote subtree under the drive lock and stages it
-//! a batch at a time into `resync_stage` (`raw/resync_stage_reset.sql`): each item's
-//! `(uuid, parent, type, content_hash)` projection, keyed by its root (the anchor), plus its
-//! [`CacheableDir`]/[`CacheableFile`] record, appended to `resync_record`. No listing is held in memory whole: the stage lives in
-//! the DB file, and memory per resync grows with a listing batch, not with the drive.
+//! a batch at a time into `resync_listing` (`raw/resync_stage_reset.sql`): each item's
+//! `(uuid, parent, type, content_hash)` projection under its root (the anchor), appended in listing
+//! order, plus its [`CacheableDir`]/[`CacheableFile`] record, appended to `resync_record`. No
+//! listing is held in memory whole: the stage lives in the DB file, and memory per resync grows
+//! with a listing batch, not with the drive.
 //!
-//! Once every root is staged, the diff queries (creates and moves / deletes / content changes) compare
+//! Once every root is listed, the listing is keyed by root and uuid into `resync_stage`
+//! ([`CacheState::key_resync_stage`]), and the diff queries (creates and moves / deletes / content changes) compare
 //! each root's stage against the cached `items` and record what they find in `resync_plan`, without
 //! payloads. Every root's diff runs before any apply, so no root is diffed against a cache another
 //! root's apply already changed, and an item one root no longer lists is deleted only when no root
@@ -16,6 +18,8 @@
 //! The staged `content_hash` is the same `content_fingerprint()` written to `items.content_hash`, so
 //! the content-change query is a direct hash comparison rather than a field-by-field one.
 
+use std::num::NonZeroU32;
+
 use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -24,7 +28,8 @@ use crate::fs::{dir::cache::CacheableDir, file::cache::CacheableFile};
 use super::{
 	columns::{
 		COUNT, EVENTS_PAYLOAD, EVENTS_SEQ, ITEMS_CONTENT_HASH, ITEMS_PARENT, ITEMS_TYPE,
-		ITEMS_UUID, RESYNC_PLAN_DEPTH, RESYNC_PLAN_KIND, RESYNC_PLAN_PHASE, RESYNC_STAGE_RECORD,
+		ITEMS_UUID, RESYNC_LISTING_ANCHOR, RESYNC_LISTING_RUN, RESYNC_PLAN_DEPTH, RESYNC_PLAN_KIND,
+		RESYNC_PLAN_PHASE, RESYNC_STAGE_RECORD,
 	},
 	item::ItemType,
 	statements,
@@ -33,6 +38,21 @@ use crate::cache::{
 	CacheError, CacheState,
 	state::{CacheEvent, CacheEventType, DirEvent, FileEvent},
 };
+
+/// Most rows of one root's listing [`key_stage`] sorts at once. The sort runs in memory on the web
+/// (TEMP is in memory there, `cache/sql/mod.rs`), and wasm memory never shrinks, so this bounds
+/// what keying can add to the heap, at about 100 bytes a row. A run holds about a sixteenth of its
+/// root's listing ([`listing_run`]), so a listing of up to about 250k items keys each run in one
+/// sort, and a larger one in a few. In Chromium, keying an 800k-item listing (runs of about 50k
+/// rows) took the heap's live bytes 8.8-9.0 MiB above what they were before in 2.1-2.7 s with
+/// 65,536 rows a sort, and 5.1-5.2 MiB above in 5.9-6.2 s with 16,384.
+const STAGE_KEY_CHUNK_ROWS: NonZeroU32 = NonZeroU32::new(16_384).unwrap();
+
+/// The run of its root's listing an item is appended to: its uuid's top four bits, so that a batch
+/// appends to 16 places in `resync_listing` and each run covers one slice of the stage's key.
+fn listing_run(uuid: Uuid) -> u8 {
+	uuid.as_bytes()[0] >> 4
+}
 
 /// The depth the plan gives an item on no path from its root (see `diff_creates_and_moves.sql`):
 /// past any real depth, so it applies last.
@@ -192,7 +212,9 @@ impl StagedItem {
 }
 
 /// Stage `items` under `anchor` in one transaction, after dropping what was staged for `anchor`
-/// before when `replace` is set (a listing attempt that starts over, or one that failed).
+/// before when `replace` is set (a listing attempt that starts over, or one that failed). They are
+/// appended to the listing in their order; [`CacheState::key_resync_stage`] keys it for the diff
+/// once every root is listed.
 ///
 /// An item whose `(parent, type, content_hash)` equals its cached row is staged without its record:
 /// the diff selects only items that differ from the cache, so it never needs one. That holds only
@@ -217,7 +239,7 @@ pub(crate) fn write_stage(
 	{
 		let mut cached = transaction.prepare_cached(statements::RESYNC_STAGE_CACHED)?;
 		let mut insert_record = transaction.prepare_cached(statements::RESYNC_RECORD_INSERT)?;
-		let mut insert = transaction.prepare_cached(statements::RESYNC_STAGE_INSERT)?;
+		let mut insert = transaction.prepare_cached(statements::RESYNC_LISTING_INSERT)?;
 		for item in items {
 			let unchanged = !sync_roots.contains(&item.uuid) && matches_cached(&mut cached, item)?;
 			let record = if unchanged {
@@ -227,6 +249,7 @@ pub(crate) fn write_stage(
 			};
 			insert.execute(params![
 				anchor,
+				listing_run(item.uuid),
 				item.uuid,
 				item.parent,
 				item.item_type as i8,
@@ -238,11 +261,70 @@ pub(crate) fn write_stage(
 	transaction.commit()
 }
 
-/// Drop what is staged for `anchor`, its records first, while the stage still names them.
+/// Drop what is staged for `anchor`, keyed or not, its records first, while the stage still names
+/// them.
 fn clear_stage(db: &Connection, anchor: Uuid) -> rusqlite::Result<()> {
 	db.execute(statements::RESYNC_RECORD_CLEAR_ROOT, params![anchor])?;
+	db.execute(statements::RESYNC_LISTING_CLEAR_ROOT, params![anchor])?;
 	db.execute(statements::RESYNC_STAGE_CLEAR_ROOT, params![anchor])?;
 	Ok(())
+}
+
+/// Key what is in the listing into the stage, in one transaction, and empty the listing: each run in
+/// key order, so the stage is written at its end, and each in sorts of at most `chunk_rows` rows
+/// (see [`STAGE_KEY_CHUNK_ROWS`]). A uuid listed twice under one root keeps its last row, and a row
+/// already keyed is replaced, as a later stage write replaced it before.
+fn key_stage(db: &Connection, chunk_rows: NonZeroU32) -> rusqlite::Result<()> {
+	// Before every (uuid, seq) of a run: `seq` starts at 1.
+	const RUN_START: (Uuid, i64) = (Uuid::nil(), 0);
+	// After every (uuid, seq) of a run.
+	const RUN_END: (Uuid, i64) = (Uuid::max(), i64::MAX);
+	let chunk_rows = i64::from(chunk_rows.get());
+	let transaction = db.unchecked_transaction()?;
+	{
+		let mut next_run = transaction.prepare_cached(statements::RESYNC_LISTING_NEXT_RUN)?;
+		let mut run_end = transaction.prepare_cached(statements::RESYNC_LISTING_RUN_END)?;
+		let mut bound = transaction.prepare_cached(statements::RESYNC_STAGE_KEY_BOUND)?;
+		let mut key = transaction.prepare_cached(statements::RESYNC_STAGE_KEY)?;
+		// Before every (anchor, bucket): a bucket is at least 0.
+		let mut run: (Uuid, i64) = (Uuid::nil(), -1);
+		while let Some(next) = next_run
+			.query_row(params![run.0, run.1], |row| {
+				Ok((
+					row.get(RESYNC_LISTING_ANCHOR)?,
+					row.get(RESYNC_LISTING_RUN)?,
+				))
+			})
+			.optional()?
+		{
+			run = next;
+			let (anchor, bucket) = run;
+			let rows: Option<i64> =
+				run_end.query_row(params![anchor, bucket], |row| row.get(EVENTS_SEQ))?;
+			let mut after = RUN_START;
+			loop {
+				// A run no longer than a chunk sorts whole, without the scan that finds the bound.
+				let upto = if rows.is_none_or(|rows| rows <= chunk_rows) {
+					None
+				} else {
+					bound
+						.query_row(
+							params![anchor, bucket, after.0, after.1, chunk_rows],
+							|row| Ok((row.get(ITEMS_UUID)?, row.get(EVENTS_SEQ)?)),
+						)
+						.optional()?
+				};
+				let (end_uuid, end_seq) = upto.unwrap_or(RUN_END);
+				key.execute(params![anchor, bucket, after.0, after.1, end_uuid, end_seq])?;
+				match upto {
+					Some(upto) => after = upto,
+					None => break,
+				}
+			}
+		}
+	}
+	transaction.execute(statements::RESYNC_LISTING_CLEAR, [])?;
+	transaction.commit()
 }
 
 /// Whether `item`'s projection equals its cached row.
@@ -349,6 +431,13 @@ impl CacheState {
 	/// from a clean stage.
 	pub(crate) fn reset_resync_stage(&self) -> rusqlite::Result<()> {
 		self.db.execute_batch(statements::RESYNC_STAGE_RESET)
+	}
+
+	/// Key every root's listing into the stage, once every root is listed and before any diff: the
+	/// diff and the apply read the stage, which until then holds nothing. A listing staged after
+	/// this needs keying again.
+	pub(crate) fn key_resync_stage(&self) -> rusqlite::Result<()> {
+		key_stage(&self.db, STAGE_KEY_CHUNK_ROWS)
 	}
 
 	/// Drop the resync's staging tables: once a resync committed, and when the DB opens (what a
