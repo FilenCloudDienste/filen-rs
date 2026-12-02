@@ -71,14 +71,21 @@ function rawFixtures(): Plugin {
 // (worker-console-shim.ts): the SDK's filen-sdk-worker-thread.js, spawned from Rust by a plain
 // URL, and wasm-bindgen-rayon's workerHelpers.js, a `?worker_file` module. The service worker
 // comes prebuilt from the public dir, which vite serves untransformed, so sw.ts makes the call.
+// The same scripts start with installWorkerTimerStats (timer-stats-shim.ts), before the SDK's
+// worker bootstrap wraps `performance.now`.
 const WORKER_CONSOLE_SHIM = "virtual:worker-console-shim"
+const TIMER_STATS_SHIM = "virtual:timer-stats-shim"
 const WORKER_SCRIPTS = ["/filen-sdk-worker-thread.js", "/workerHelpers.js"]
 
 function workerConsoleShim(): Plugin {
 	return {
 		name: "worker-console-shim",
 		resolveId(id) {
-			return id === WORKER_CONSOLE_SHIM ? fileURLToPath(new URL("./worker-console-shim.ts", import.meta.url)) : undefined
+			if (id === WORKER_CONSOLE_SHIM) {
+				return fileURLToPath(new URL("./worker-console-shim.ts", import.meta.url))
+			}
+
+			return id === TIMER_STATS_SHIM ? fileURLToPath(new URL("./timer-stats-shim.ts", import.meta.url)) : undefined
 		},
 		transform(code, id) {
 			const path = id.split("?")[0]
@@ -88,7 +95,13 @@ function workerConsoleShim(): Plugin {
 			}
 
 			return {
-				code: `import { forwardWorkerConsole } from ${JSON.stringify(WORKER_CONSOLE_SHIM)};\nforwardWorkerConsole();\n${code}`,
+				code: [
+					`import { forwardWorkerConsole } from ${JSON.stringify(WORKER_CONSOLE_SHIM)};`,
+					`import { installWorkerTimerStats } from ${JSON.stringify(TIMER_STATS_SHIM)};`,
+					"forwardWorkerConsole();",
+					"installWorkerTimerStats();",
+					code
+				].join("\n"),
 				map: null
 			}
 		}

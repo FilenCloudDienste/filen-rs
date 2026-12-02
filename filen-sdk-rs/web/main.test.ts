@@ -45,6 +45,28 @@ import init, {
 import { expect, beforeAll, test, afterAll, afterEach, vi } from "vitest"
 import { server } from "vitest/browser"
 import { ZipReader, Uint8ArrayWriter, type Entry } from "@zip.js/zip.js"
+import { installTimerStats, TIMER_STATS_CHANNEL, type TimerCounters, type TimerStatsReport } from "./timer-stats-shim.ts"
+
+// Before init(): the glue looks `setTimeout` and `performance.now` up on every call.
+installTimerStats("page")
+
+// Every context's last report (timer-stats-shim.ts) since the suite started, from before
+// initThreadPool on, so a window knows the contexts that posted before it: those that answer
+// nothing, being parked or closed, are taken at their last report. A pending request's answers
+// are kept by seq, each context's first.
+const timerStatsLatest = new Map<string, TimerStatsReport>()
+const timerStatsAnswered = new Map<number, Map<string, TimerStatsReport>>()
+const timerStatsChannel = new BroadcastChannel(TIMER_STATS_CHANNEL)
+
+timerStatsChannel.onmessage = ({ data }: MessageEvent<TimerStatsReport>) => {
+	timerStatsLatest.set(data.instance, data)
+	if (data.seq !== null) {
+		const answers = timerStatsAnswered.get(data.seq)
+		if (answers && !answers.has(data.instance)) {
+			answers.set(data.instance, data)
+		}
+	}
+}
 
 console.log("Initializing WASM...")
 const wasm = await init()
@@ -3890,6 +3912,287 @@ test("the archive helpers name formats, their levels, what fits and what a name 
 	expect(archiveFormatOfName("photos.tar")?.type).toBe("tar")
 	expect(archiveFormatOfName("photos.7z")).toStrictEqual({ type: "sevenZ" })
 	expect(archiveFormatOfName("notes.txt")).toBeUndefined()
+})
+
+/// A context script's counters over a window, summed over its instances: how many counted in it,
+/// and how many of those answered the request at its end rather than being taken at their last post.
+type ContextTotals = { instances: number; answered: number; counters: TimerCounters }
+
+const ZERO_COUNTERS: TimerCounters = {
+	setTimeout: 0,
+	clearTimeout: 0,
+	timeoutsCancelled: 0,
+	timeoutsFired: 0,
+	setInterval: 0,
+	clearInterval: 0,
+	intervalsFired: 0,
+	outstanding: 0,
+	peakOutstanding: 0,
+	performanceNow: 0,
+	performanceMark: 0,
+	performanceMeasure: 0,
+	performanceEntries: 0,
+	fetch: 0,
+	workersSpawned: 0,
+	reads: 0,
+	readBytes: 0
+}
+
+// Taken at the end of a window rather than as a difference. A script's peak is the sum of its
+// instances' peaks, an upper bound on the timers it had armed at once.
+const AT_END: (keyof TimerCounters)[] = ["outstanding", "peakOutstanding", "performanceEntries"]
+
+afterAll(() => timerStatsChannel.close())
+
+let timerStatsSeq = 0
+
+async function timerStatsSnapshot(type: "start" | "report") {
+	timerStatsSeq += 1
+	const seq = timerStatsSeq
+	const answered = new Map<string, TimerStatsReport>()
+	timerStatsAnswered.set(seq, answered)
+	timerStatsChannel.postMessage({ type, seq })
+	// A context that answers does so within milliseconds; the rest post on their own.
+	await new Promise(resolve => setTimeout(resolve, 1000))
+	timerStatsAnswered.delete(seq)
+	const reports = new Map(timerStatsLatest)
+	// The end of a window is a context's answer, not whatever it posted in the second after it,
+	// which would count activity past the window. The start keeps the latest post: an answer there
+	// would count the second before the window, spent waiting for the answers, into it.
+	if (type === "report") {
+		for (const [instance, report] of answered) {
+			reports.set(instance, report)
+		}
+	}
+	return { reports, answered }
+}
+
+/// What every context counted while `run` ran: per context script, the difference of its counters
+/// between the start and the end of the window, but for those in `AT_END`. The window opens once
+/// the SDK's workers are quiet (`untilSdkQuiet`), so it counts none of what earlier tests left
+/// running.
+async function measureTimers<T>(run: () => Promise<T>): Promise<{ result: T; seconds: number; contexts: Record<string, ContextTotals> }> {
+	await untilSdkQuiet()
+	return await measureWindow(run)
+}
+
+// An idle SDK fires a timer every few seconds; each keep-alive loop a dropped drive lock leaves
+// running fires one a second for up to 16 s.
+const QUIET_FIRED_PER_SECOND = 0.5
+const QUIET_PROBE_MS = 6_000
+const QUIET_WAIT_MS = 60_000
+
+/// Waits until the SDK's workers fire timers no faster than an idle SDK, probing in windows of
+/// `QUIET_PROBE_MS`, for at most `QUIET_WAIT_MS`. An earlier test's dropped drive locks leave
+/// their keep-alive loops ticking once a second until their next refresh comes due, and the
+/// archive and copy tests drop dozens; a window opened among them counts their ticks as the
+/// scenario's. Past the limit the window opens anyway, and the ceilings report what still fires.
+async function untilSdkQuiet() {
+	const startedAt = Date.now()
+	for (;;) {
+		const probe = await measureWindow(() => new Promise(resolve => setTimeout(resolve, QUIET_PROBE_MS)))
+		const sdk = sdkCounters(probe.contexts)
+		const firedPerSecond = (sdk.timeoutsFired + sdk.intervalsFired) / probe.seconds
+		const quiet = firedPerSecond <= QUIET_FIRED_PER_SECOND
+		const waited = Date.now() - startedAt
+		if (quiet || waited >= QUIET_WAIT_MS) {
+			console.log(`TIMER-STATS-QUIET ${JSON.stringify({ firedPerSecond, waitedSeconds: waited / 1000, quiet })}`)
+			return
+		}
+	}
+}
+
+/// The counters of every context but the page, where the SDK's transfers run, summed.
+function sdkCounters(contexts: Record<string, ContextTotals>): TimerCounters {
+	const sdk = { ...ZERO_COUNTERS }
+	for (const [where, totals] of Object.entries(contexts)) {
+		if (where === "page") {
+			continue
+		}
+		for (const key of Object.keys(ZERO_COUNTERS) as (keyof TimerCounters)[]) {
+			sdk[key] += totals.counters[key]
+		}
+	}
+	return sdk
+}
+
+async function measureWindow<T>(run: () => Promise<T>): Promise<{ result: T; seconds: number; contexts: Record<string, ContextTotals> }> {
+	const start = await timerStatsSnapshot("start")
+	const startedAt = Date.now()
+	const result = await run()
+	const seconds = (Date.now() - startedAt) / 1000
+	const end = await timerStatsSnapshot("report")
+	const contexts: Record<string, ContextTotals> = {}
+	for (const [instance, report] of end.reports) {
+		// a context that neither answered nor posted since the start: closed or parked before it
+		if (!end.answered.has(instance) && start.reports.get(instance) === report) {
+			continue
+		}
+		const before = start.reports.get(instance)?.counters ?? ZERO_COUNTERS
+		const totals = (contexts[report.where] ??= { instances: 0, answered: 0, counters: { ...ZERO_COUNTERS } })
+		totals.instances += 1
+		totals.answered += end.answered.has(instance) ? 1 : 0
+		for (const key of Object.keys(ZERO_COUNTERS) as (keyof TimerCounters)[]) {
+			totals.counters[key] += AT_END.includes(key) ? report.counters[key] : report.counters[key] - before[key]
+		}
+	}
+	return { result, seconds, contexts }
+}
+
+/// Logs one `TIMER-STATS ` JSON line: the totals per context, and rates over every context but the
+/// page, where the SDK's transfers run.
+function logTimerStats(
+	scenario: string,
+	measured: { seconds: number; contexts: Record<string, ContextTotals> },
+	units: { mib?: number; files?: number }
+): TimerCounters {
+	const sdk = sdkCounters(measured.contexts)
+	let maxPeak = 0
+	for (const [where, totals] of Object.entries(measured.contexts)) {
+		if (where !== "page") {
+			maxPeak = Math.max(maxPeak, totals.counters.peakOutstanding)
+		}
+	}
+	const per = (value: number, unit: number | undefined) => (unit ? Math.round((value / unit) * 100) / 100 : undefined)
+	const derived = {
+		setTimeoutPerMiB: per(sdk.setTimeout, units.mib),
+		clearTimeoutPerMiB: per(sdk.clearTimeout, units.mib),
+		setTimeoutPerRequest: per(sdk.setTimeout, sdk.fetch),
+		clearTimeoutPerRequest: per(sdk.clearTimeout, sdk.fetch),
+		setTimeoutPerFile: per(sdk.setTimeout, units.files),
+		requestsPerFile: per(sdk.fetch, units.files),
+		setTimeoutPerSecond: per(sdk.setTimeout, measured.seconds),
+		firedPerSecond: per(sdk.timeoutsFired + sdk.intervalsFired, measured.seconds),
+		performanceNowPerMiB: per(sdk.performanceNow, units.mib),
+		performanceNowPerSecond: per(sdk.performanceNow, measured.seconds),
+		performanceNowPerFile: per(sdk.performanceNow, units.files),
+		marks: sdk.performanceMark,
+		measures: sdk.performanceMeasure,
+		readsPerMiB: per(sdk.reads, units.mib),
+		meanBytesPerRead: per(sdk.readBytes, sdk.reads),
+		peakOutstandingSum: sdk.peakOutstanding,
+		peakOutstandingMaxContext: maxPeak
+	}
+	// every context that ever reported, by script, whether or not it counted anything in this window
+	const seen: Record<string, number> = {}
+	for (const report of timerStatsLatest.values()) {
+		seen[report.where] = (seen[report.where] ?? 0) + 1
+	}
+	console.log(`TIMER-STATS ${JSON.stringify({ scenario, seconds: measured.seconds, ...units, sdk, derived, contexts: measured.contexts, seen })}`)
+	return sdk
+}
+
+/// Ceilings on what the SDK's workers did in a window: `setTimeout` and `clearTimeout` calls per
+/// unit (MiB or file), timer and interval callbacks that fired per second, and the sum of the
+/// contexts' peaks of outstanding timers.
+type TimerBounds = {
+	perUnit?: { unit: number; setTimeouts: number; clearTimeouts: number }
+	firedPerSecond: number
+	peakOutstanding: number
+}
+
+function expectTimersWithin(sdk: TimerCounters, seconds: number, bounds: TimerBounds) {
+	if (bounds.perUnit) {
+		const { unit, setTimeouts, clearTimeouts } = bounds.perUnit
+		expect(sdk.setTimeout / unit, "setTimeout per unit").toBeLessThanOrEqual(setTimeouts)
+		expect(sdk.clearTimeout / unit, "clearTimeout per unit").toBeLessThanOrEqual(clearTimeouts)
+	}
+	expect((sdk.timeoutsFired + sdk.intervalsFired) / seconds, "callbacks fired per second").toBeLessThanOrEqual(bounds.firedPerSecond)
+	expect(sdk.peakOutstanding, "peak outstanding timers").toBeLessThanOrEqual(bounds.peakOutstanding)
+}
+
+const TIMER_STATS_MIB = 64
+
+function randomBytes(length: number): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(length)
+	// getRandomValues fills at most 64 KiB a call
+	for (let offset = 0; offset < length; offset += 65536) {
+		crypto.getRandomValues(bytes.subarray(offset, Math.min(offset + 65536, length)))
+	}
+	return bytes
+}
+
+async function sha256Of(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+	return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("")
+}
+
+/// How many timers, clock reads, performance marks and body reads the SDK's transfers make on the
+/// web, where each timer is a `setTimeout` and each `Instant::now()` a `performance.now()` on the
+/// thread that runs it, logged as `TIMER-STATS` lines. The ceilings sit about 1.5 times above what
+/// chromium, firefox and webkit measure, and the per MiB and per file ones below what the SDK armed
+/// with a timer per body read and per request attempt; the rest catch a loop that starts firing
+/// timers or piling them up.
+test("timer stats: a 64 MiB upload and its download", { timeout: cap(900_000) }, async () => {
+	const bytes = randomBytes(TIMER_STATS_MIB << 20)
+	const upload = await measureTimers(() => state.uploadFile(bytes, { parent: testDir, name: "timer-stats-64mib.bin" }))
+	const file = upload.result
+	try {
+		const uploadSdk = logTimerStats("upload 64 MiB", upload, { mib: TIMER_STATS_MIB, files: 1 })
+		expect(uploadSdk.setTimeout).toBeGreaterThan(0)
+		expect(uploadSdk.performanceNow).toBeGreaterThan(0)
+		expect(uploadSdk.fetch).toBeGreaterThan(0)
+		expectTimersWithin(uploadSdk, upload.seconds, {
+			perUnit: { unit: TIMER_STATS_MIB, setTimeouts: 3, clearTimeouts: 3 },
+			firedPerSecond: 3,
+			peakOutstanding: 32
+		})
+
+		const download = await measureTimers(() =>
+			collectBytes((writer: WritableStream<Uint8Array>) => state.downloadFileToWriter({ file, writer }))
+		)
+		const downloadSdk = logTimerStats("download 64 MiB", download, { mib: TIMER_STATS_MIB, files: 1 })
+		expect(download.result.length).toBe(bytes.length)
+		expect(await sha256Of(download.result as Uint8Array<ArrayBuffer>)).toBe(await sha256Of(bytes))
+		expect(downloadSdk.setTimeout).toBeGreaterThan(0)
+		expect(downloadSdk.performanceNow).toBeGreaterThan(0)
+		expect(downloadSdk.fetch).toBeGreaterThan(0)
+		expect(downloadSdk.reads).toBeGreaterThan(0)
+		expect(downloadSdk.readBytes).toBeGreaterThanOrEqual(bytes.length)
+		// over a download of about a second, the few timers that fire whatever the transfer make a
+		// high and noisy rate, hence the looser ceiling
+		expectTimersWithin(downloadSdk, download.seconds, {
+			perUnit: { unit: TIMER_STATS_MIB, setTimeouts: 1.6, clearTimeouts: 1.6 },
+			firedPerSecond: 10,
+			peakOutstanding: 32
+		})
+	} finally {
+		await state.deleteFilePermanently(file)
+	}
+})
+
+const TIMER_STATS_SMALL_FILES = 200
+
+test("timer stats: 200 small files uploaded at once", { timeout: cap(900_000) }, async () => {
+	const dir = await state.createDir(testDir, "timer-stats-small-files")
+	try {
+		const upload = await measureTimers(() =>
+			Promise.all(
+				Array.from({ length: TIMER_STATS_SMALL_FILES }, (_, i) =>
+					state.uploadFile(new TextEncoder().encode(`small file ${i}`), { parent: dir, name: `small-${i}.txt` })
+				)
+			)
+		)
+		expect(upload.result).toHaveLength(TIMER_STATS_SMALL_FILES)
+		const sdk = logTimerStats("upload 200 small files", upload, { files: TIMER_STATS_SMALL_FILES })
+		expect(sdk.setTimeout).toBeGreaterThan(0)
+		expect(sdk.performanceNow).toBeGreaterThan(0)
+		expect(sdk.fetch).toBeGreaterThanOrEqual(TIMER_STATS_SMALL_FILES)
+		expectTimersWithin(sdk, upload.seconds, {
+			perUnit: { unit: TIMER_STATS_SMALL_FILES, setTimeouts: 6, clearTimeouts: 6 },
+			firedPerSecond: 8,
+			peakOutstanding: 44
+		})
+	} finally {
+		await state.deleteDirPermanently(dir)
+	}
+})
+
+test("timer stats: 20 s idle with the socket connected", { timeout: cap(300_000) }, async () => {
+	expect(await state.isSocketConnected()).toBe(true)
+	const idle = await measureTimers(() => new Promise(resolve => setTimeout(resolve, 20_000)))
+	const sdk = logTimerStats("idle 20 s", idle, {})
+	expect(Object.keys(idle.contexts)).toContain("page")
+	expectTimersWithin(sdk, idle.seconds, { firedPerSecond: 2.2, peakOutstanding: 14 })
 })
 
 afterAll(async () => {
