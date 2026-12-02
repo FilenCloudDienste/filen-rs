@@ -10,19 +10,25 @@
 //! that as long as the cache makes progress, however large the directory is, and prints what the
 //! cache holds with a warning that the results may be incomplete (`"complete": false` with
 //! `--json`) when no sync of the directory started within 30 seconds, when the sync failed 5 times
-//! in a row, or when `--timeout` ran out first.
+//! in a row, or when `--timeout` ran out first. Meanwhile, in a terminal, a line on stderr says
+//! what the sync is at, such as downloading the directory's listing or indexing it.
 //!
 //! Without a query, `search` is interactive in a terminal: results appear as you type, and
 //! choosing one goes to that directory, or to the directory of that file.
 
 use std::{
 	num::NonZeroUsize,
+	pin::pin,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
 
 use crate::{
-	CommandResult, auth::LazyClient, commands::CommandContext, docs::DocElement, ui::UI,
+	CommandResult,
+	auth::LazyClient,
+	commands::CommandContext,
+	docs::DocElement,
+	ui::{self, StderrProgress, UI},
 	util::RemotePath,
 };
 use anyhow::{Context, Result, anyhow};
@@ -38,7 +44,10 @@ use filen_sdk_rs::{
 use filen_types::fs::Uuid;
 use inquire::InquireError;
 use serde_json::json;
-use tokio::{sync::mpsc::UnboundedReceiver, time::Instant};
+use tokio::{
+	sync::mpsc::UnboundedReceiver,
+	time::{Instant, MissedTickBehavior},
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SearchCommands {
@@ -295,13 +304,20 @@ pub(crate) async fn search_cmd_non_interactive(
 	// What an earlier command left in the channel is about other resyncs.
 	while cache_status.try_recv().is_ok() {}
 
-	let working_dir_uuid = find_working_dir_uuid(&client, working_path).await?;
-	let search = client
-		.create_search(working_dir_uuid, config)
-		.await
-		.context("Failed to create search")?;
+	let mut line = StageLine::new(ui, working_path);
+	let working_dir_uuid = redrawing(find_working_dir_uuid(&client, working_path), || {
+		line.redraw()
+	})
+	.await?;
+	line.set(Stage::Sync(SyncState::AwaitingStart));
+	let search = redrawing(client.create_search(working_dir_uuid, config), || {
+		line.redraw()
+	})
+	.await
+	.context("Failed to create search")?;
 
-	let synced = wait_for_resync(cache_status, search.root_uuid(), timeout).await;
+	let synced = wait_for_resync(cache_status, search.root_uuid(), timeout, &mut line).await;
+	line.set(Stage::Searching);
 	// Queried after the resync, so the snapshot holds everything it committed. The window
 	// stays open until the results are printed. It holds one result past the limit, which tells
 	// whether more match than are printed once the count is past the cap (see `reported_total`).
@@ -309,6 +325,8 @@ pub(crate) async fn search_cmd_non_interactive(
 		.get_range(0..limit.get().saturating_add(1), Box::new(|_| {}))
 		.await
 		.context("Failed to get search results")?;
+	// erases the line before the results and warnings are printed
+	drop(line);
 
 	let mut found = snapshot
 		.results
@@ -373,6 +391,10 @@ const START_WINDOW: Duration = Duration::from_secs(30);
 /// After this many syncs of the searched directory in a row that did not converge, a search stops
 /// waiting for the cache's next retry.
 const MAX_UNCONVERGED_SYNCS: u32 = 5;
+
+/// How often a search redraws its stage line, so that the time spent in a stage keeps counting
+/// while the cache reports nothing, as while it decrypts or indexes a large listing.
+const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many results a search prints unless `--limit` says otherwise.
 const DEFAULT_LIMIT: NonZeroUsize = NonZeroUsize::new(100_000).expect("is not zero");
@@ -498,11 +520,70 @@ enum Resync {
 enum SyncState {
 	/// No sync is running: the search waits for one of its directory to start.
 	AwaitingStart,
+	/// A sync of the searched directory did not converge, and the search waits for the cache to
+	/// start the next one, the `attempt`th in a row.
+	AwaitingRetry { attempt: u32 },
 	/// A sync of other directories is running. A sync of the searched one cannot start before it
 	/// ends, since the cache runs one at a time.
 	OthersSyncing,
-	/// A sync of the searched directory is running.
-	Syncing,
+	/// A sync of the searched directory started, and waits for the drive lock and the server.
+	Started,
+	/// The sync downloads a directory's listing: `downloaded` bytes, of `total` when the server
+	/// said how many.
+	Downloading {
+		listing: ListingOf,
+		downloaded: u64,
+		total: Option<u64>,
+	},
+	/// The sync downloaded a directory's listing and decrypts it.
+	Decrypting { listing: ListingOf },
+	/// The sync writes the listings into the cache.
+	Indexing,
+}
+
+/// Which listing a sync downloads, when it lists more than one directory (the searched one and
+/// the cache's other sync roots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingOf {
+	/// The only directory the sync lists.
+	Single,
+	/// The `number`th of `count` directories, from 1.
+	Numbered { number: usize, count: usize },
+}
+
+impl SyncState {
+	/// Whether a sync of the searched directory is running.
+	fn syncs_root(self) -> bool {
+		match self {
+			Self::Started | Self::Downloading { .. } | Self::Decrypting { .. } | Self::Indexing => {
+				true
+			}
+			Self::AwaitingStart | Self::AwaitingRetry { .. } | Self::OthersSyncing => false,
+		}
+	}
+
+	/// The state of a sync that has downloaded `downloaded` bytes of the `root_index`th of
+	/// `root_count` listings, of `total` bytes if the server said: once all are in, it decrypts
+	/// them.
+	fn listing(root_index: usize, root_count: usize, downloaded: u64, total: Option<u64>) -> Self {
+		let listing = if root_count > 1 {
+			ListingOf::Numbered {
+				number: root_index.saturating_add(1),
+				count: root_count,
+			}
+		} else {
+			ListingOf::Single
+		};
+		if total == Some(downloaded) {
+			Self::Decrypting { listing }
+		} else {
+			Self::Downloading {
+				listing,
+				downloaded,
+				total,
+			}
+		}
+	}
 }
 
 /// Follows the cache's syncs of the directory a search looks under.
@@ -535,9 +616,12 @@ impl SyncWatch {
 	/// and a cache that keeps syncing other directories cannot hold the search forever.
 	fn start_window_runs(&self) -> bool {
 		match self.state {
-			SyncState::AwaitingStart => true,
+			SyncState::AwaitingStart | SyncState::AwaitingRetry { .. } => true,
 			SyncState::OthersSyncing => self.others_started > 1,
-			SyncState::Syncing => false,
+			SyncState::Started
+			| SyncState::Downloading { .. }
+			| SyncState::Decrypting { .. }
+			| SyncState::Indexing => false,
 		}
 	}
 
@@ -551,14 +635,37 @@ impl SyncWatch {
 		match progress {
 			ResyncProgress::Started { roots } => {
 				self.state = if roots.contains(&self.root) {
-					SyncState::Syncing
+					SyncState::Started
 				} else {
 					self.others_started = self.others_started.saturating_add(1);
 					SyncState::OthersSyncing
 				};
 			}
+			ResyncProgress::Listing {
+				root,
+				root_index,
+				root_count,
+				bytes_downloaded,
+				total_bytes,
+			} => {
+				// A listing of the searched directory shows that its sync runs even if its `Started`
+				// was lost, as status messages can be under load.
+				if self.state.syncs_root() || *root == self.root {
+					self.state = SyncState::listing(
+						*root_index,
+						*root_count,
+						*bytes_downloaded,
+						*total_bytes,
+					);
+				}
+			}
+			ResyncProgress::Applying => {
+				if self.state.syncs_root() {
+					self.state = SyncState::Indexing;
+				}
+			}
 			ResyncProgress::Finished { converged } => {
-				let ours = self.state == SyncState::Syncing;
+				let ours = self.state.syncs_root();
 				self.state = SyncState::AwaitingStart;
 				if ours && *converged {
 					return Some(Resync::Converged);
@@ -570,9 +677,11 @@ impl SyncWatch {
 					if self.unconverged >= MAX_UNCONVERGED_SYNCS {
 						return Some(Resync::GaveUp);
 					}
+					self.state = SyncState::AwaitingRetry {
+						attempt: self.unconverged + 1,
+					};
 				}
 			}
-			ResyncProgress::Listing { .. } | ResyncProgress::Applying => {}
 		}
 		None
 	}
@@ -596,10 +705,13 @@ impl SyncWatch {
 /// The cache's status messages are lossy. If the end of a running sync of `root` is lost, the wait
 /// goes on until the cache's next sync, `timeout` or Ctrl-C, as no message says that the sync
 /// ended.
+///
+/// `line` shows the sync's stage as it goes.
 async fn wait_for_resync(
 	cache_status: &mut UnboundedReceiver<CacheMessage>,
 	root: Uuid,
 	timeout: Option<Duration>,
+	line: &mut StageLine<'_>,
 ) -> Resync {
 	let now = Instant::now();
 	// a timeout too long to reach is none
@@ -607,6 +719,8 @@ async fn wait_for_resync(
 		timeout.and_then(|after| Some((now.checked_add(after)?, Resync::TimedOut { after })));
 	let mut start_by = Some(now + START_WINDOW);
 	let mut watch = SyncWatch::new(root);
+	let mut redraws = tokio::time::interval(REDRAW_INTERVAL);
+	redraws.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	loop {
 		tokio::select! {
 			// messages already queued count before a deadline that passed meanwhile
@@ -620,6 +734,7 @@ async fn wait_for_resync(
 				if let Some(resync) = watch.observe(&message) {
 					return resync;
 				}
+				line.set(Stage::Sync(watch.state));
 				start_by = match (window_ran, watch.start_window_runs()) {
 					(_, false) => None,
 					(false, true) => Some(Instant::now() + START_WINDOW),
@@ -628,6 +743,23 @@ async fn wait_for_resync(
 			}
 			resync = alarm(deadline) => return resync,
 			resync = alarm(start_by.map(|at| (at, Resync::NotStarted))) => return resync,
+			_ = redraws.tick() => line.redraw(),
+		}
+	}
+}
+
+/// Runs `work`, calling `redraw` every [`REDRAW_INTERVAL`] meanwhile, so that a stage line shows
+/// the time spent in a step the cache reports nothing about, as finding the directory or opening
+/// the search index.
+async fn redrawing<T>(work: impl Future<Output = T>, redraw: impl Fn()) -> T {
+	let mut redraws = tokio::time::interval(REDRAW_INTERVAL);
+	redraws.set_missed_tick_behavior(MissedTickBehavior::Skip);
+	let mut work = pin!(work);
+	loop {
+		tokio::select! {
+			biased;
+			output = &mut work => return output,
+			_ = redraws.tick() => redraw(),
 		}
 	}
 }
@@ -640,6 +772,137 @@ async fn alarm<T>(alarm: Option<(Instant, T)>) -> T {
 			value
 		}
 		None => std::future::pending().await,
+	}
+}
+
+/// What a search is doing, as its stage line shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+	/// Looking up the directory to search in.
+	Finding,
+	/// Waiting for the cache to sync it.
+	Sync(SyncState),
+	/// Querying the cache.
+	Searching,
+}
+
+impl Stage {
+	/// Whether `self` goes on with the step `before` was at, as a download that got further, so
+	/// that the time spent in it keeps counting.
+	fn continues(self, before: Self) -> bool {
+		match (self, before) {
+			(
+				Self::Sync(SyncState::Downloading { listing, .. }),
+				Self::Sync(SyncState::Downloading {
+					listing: listing_before,
+					..
+				}),
+			) => listing == listing_before,
+			_ => self == before,
+		}
+	}
+}
+
+/// The stage line's text for `stage` of a search in `working_path`, which it has been at for
+/// `elapsed`.
+fn stage_text(stage: Stage, working_path: &RemotePath, elapsed: Duration) -> String {
+	let text = match stage {
+		Stage::Finding => format!("Finding {working_path}"),
+		Stage::Sync(state) => sync_text(state),
+		Stage::Searching => "Searching".to_owned(),
+	};
+	let seconds = elapsed.as_secs();
+	match seconds {
+		0 => text,
+		1..60 => format!("{text}, {seconds}s"),
+		_ => format!("{text}, {}m {:02}s", seconds / 60, seconds % 60),
+	}
+}
+
+/// What the stage line says about the cache's sync in `state`.
+fn sync_text(state: SyncState) -> String {
+	match state {
+		SyncState::AwaitingStart => "Opening the search index".to_owned(),
+		SyncState::AwaitingRetry { attempt } => {
+			format!("Sync did not finish, retrying (attempt {attempt} of {MAX_UNCONVERGED_SYNCS})")
+		}
+		SyncState::OthersSyncing => "Waiting for the index to finish other folders".to_owned(),
+		SyncState::Started => "Waiting for the server".to_owned(),
+		SyncState::Downloading {
+			listing,
+			downloaded,
+			total,
+		} => {
+			let amount = match total {
+				Some(total) if total > 0 => format!(
+					"{} of {} ({}%)",
+					ui::format_size(downloaded),
+					ui::format_size(total),
+					(u128::from(downloaded) * 100 / u128::from(total)).min(100)
+				),
+				_ => ui::format_size(downloaded),
+			};
+			format!("Downloading {}: {amount}", listing_name(listing))
+		}
+		SyncState::Decrypting { listing } => format!("Decrypting {}", listing_name(listing)),
+		SyncState::Indexing => "Indexing".to_owned(),
+	}
+}
+
+/// How the stage line names `listing`.
+fn listing_name(listing: ListingOf) -> String {
+	match listing {
+		ListingOf::Single => "the folder listing".to_owned(),
+		ListingOf::Numbered { number, count } => format!("folder listing {number} of {count}"),
+	}
+}
+
+/// The line on stderr that says which [`Stage`] a search is at, and for how long, shown only to a
+/// person at a terminal (see [`StderrProgress`]). Dropping it erases it, so that the results, or
+/// the error of a search that failed or was cancelled, start on a clean row.
+struct StageLine<'a> {
+	progress: StderrProgress,
+	working_path: &'a RemotePath,
+	stage: Stage,
+	/// When the search got to the step `stage` is at.
+	since: Instant,
+}
+
+impl<'a> StageLine<'a> {
+	/// The line of a search in `working_path`, which starts by finding it.
+	fn new(ui: &UI, working_path: &'a RemotePath) -> Self {
+		let line = Self {
+			progress: StderrProgress::new(ui),
+			working_path,
+			stage: Stage::Finding,
+			since: Instant::now(),
+		};
+		line.redraw();
+		line
+	}
+
+	/// Shows `stage`, counting its time from now unless it goes on with the step before.
+	fn set(&mut self, stage: Stage) {
+		if !stage.continues(self.stage) {
+			self.since = Instant::now();
+		}
+		self.stage = stage;
+		self.redraw();
+	}
+
+	/// Draws the line again, with the time spent in the stage so far.
+	fn redraw(&self) {
+		self.progress.draw(&stage_text(
+			self.stage,
+			self.working_path,
+			self.since.elapsed(),
+		));
+	}
+}
+
+impl Drop for StageLine<'_> {
+	fn drop(&mut self) {
+		self.progress.end();
 	}
 }
 
@@ -690,6 +953,8 @@ fn search_warnings(resync: Resync, shown: usize, total: ReportedTotal) -> Vec<St
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
+
 	use clap::Parser;
 	use tokio::sync::mpsc::unbounded_channel;
 
@@ -710,13 +975,304 @@ mod tests {
 	}
 
 	fn listing(downloaded: u64) -> CacheMessage {
+		listing_of(ROOT, (0, 1), downloaded, None)
+	}
+
+	/// The listing progress of `root`, the `index.0`th of `index.1` roots from 0.
+	fn listing_of(
+		root: Uuid,
+		(root_index, root_count): (usize, usize),
+		downloaded: u64,
+		total: Option<u64>,
+	) -> CacheMessage {
 		CacheMessage::ResyncProgress(ResyncProgress::Listing {
-			root: ROOT,
-			root_index: 0,
-			root_count: 1,
+			root,
+			root_index,
+			root_count,
 			bytes_downloaded: downloaded,
-			total_bytes: None,
+			total_bytes: total,
 		})
+	}
+
+	fn applying() -> CacheMessage {
+		CacheMessage::ResyncProgress(ResyncProgress::Applying)
+	}
+
+	/// The sync state a search watching [`ROOT`] is in after each of `messages`.
+	fn states_after(messages: impl IntoIterator<Item = CacheMessage>) -> Vec<SyncState> {
+		let mut watch = SyncWatch::new(ROOT);
+		messages
+			.into_iter()
+			.map(|message| {
+				assert_eq!(watch.observe(&message), None, "{message:?}");
+				watch.state
+			})
+			.collect()
+	}
+
+	#[test]
+	fn a_resync_of_the_searched_directory_goes_through_its_stages() {
+		assert_eq!(
+			states_after([
+				started(&[ROOT]),
+				listing_of(ROOT, (0, 1), 1, Some(4)),
+				listing_of(ROOT, (0, 1), 4, Some(4)),
+				applying(),
+			]),
+			[
+				SyncState::Started,
+				SyncState::Downloading {
+					listing: ListingOf::Single,
+					downloaded: 1,
+					total: Some(4)
+				},
+				SyncState::Decrypting {
+					listing: ListingOf::Single
+				},
+				SyncState::Indexing,
+			]
+		);
+	}
+
+	#[test]
+	fn a_listing_without_a_total_is_still_downloading() {
+		assert_eq!(
+			states_after([started(&[ROOT]), listing_of(ROOT, (0, 1), 5, None)]),
+			[
+				SyncState::Started,
+				SyncState::Downloading {
+					listing: ListingOf::Single,
+					downloaded: 5,
+					total: None
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn a_resync_of_several_directories_numbers_their_listings() {
+		assert_eq!(
+			states_after([
+				started(&[OTHER_ROOT, ROOT]),
+				listing_of(OTHER_ROOT, (0, 2), 1, Some(2)),
+				listing_of(ROOT, (1, 2), 3, Some(3)),
+			]),
+			[
+				SyncState::Started,
+				SyncState::Downloading {
+					listing: ListingOf::Numbered {
+						number: 1,
+						count: 2
+					},
+					downloaded: 1,
+					total: Some(2)
+				},
+				SyncState::Decrypting {
+					listing: ListingOf::Numbered {
+						number: 2,
+						count: 2
+					}
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn a_resync_of_other_directories_is_waited_out() {
+		assert_eq!(
+			states_after([
+				started(&[OTHER_ROOT]),
+				listing_of(OTHER_ROOT, (0, 1), 1, Some(2)),
+				applying(),
+				finished(true),
+			]),
+			[
+				SyncState::OthersSyncing,
+				SyncState::OthersSyncing,
+				SyncState::OthersSyncing,
+				SyncState::AwaitingStart,
+			]
+		);
+	}
+
+	#[test]
+	fn a_resync_that_did_not_converge_awaits_the_next_attempt() {
+		assert_eq!(
+			states_after([
+				started(&[ROOT]),
+				finished(false),
+				started(&[ROOT]),
+				finished(false)
+			]),
+			[
+				SyncState::Started,
+				SyncState::AwaitingRetry { attempt: 2 },
+				SyncState::Started,
+				SyncState::AwaitingRetry { attempt: 3 },
+			]
+		);
+	}
+
+	#[test]
+	fn a_listing_of_the_searched_directory_shows_its_resync_runs_without_its_start() {
+		assert_eq!(
+			states_after([listing(7), applying()]),
+			[
+				SyncState::Downloading {
+					listing: ListingOf::Single,
+					downloaded: 7,
+					total: None
+				},
+				SyncState::Indexing,
+			]
+		);
+	}
+
+	/// The stage line's text for `state` in `/dir`, at a stage just begun.
+	fn sync_line(state: SyncState) -> String {
+		stage_text(Stage::Sync(state), &RemotePath::new("/dir"), Duration::ZERO)
+	}
+
+	#[test]
+	fn the_stage_line_names_each_stage() {
+		let path = RemotePath::new("/dir");
+		assert_eq!(
+			stage_text(Stage::Finding, &path, Duration::ZERO),
+			"Finding /dir"
+		);
+		assert_eq!(
+			sync_line(SyncState::AwaitingStart),
+			"Opening the search index"
+		);
+		assert_eq!(
+			sync_line(SyncState::OthersSyncing),
+			"Waiting for the index to finish other folders"
+		);
+		assert_eq!(sync_line(SyncState::Started), "Waiting for the server");
+		assert_eq!(
+			sync_line(SyncState::Decrypting {
+				listing: ListingOf::Single
+			}),
+			"Decrypting the folder listing"
+		);
+		assert_eq!(sync_line(SyncState::Indexing), "Indexing");
+		assert_eq!(
+			sync_line(SyncState::AwaitingRetry { attempt: 2 }),
+			"Sync did not finish, retrying (attempt 2 of 5)"
+		);
+		assert_eq!(
+			stage_text(Stage::Searching, &path, Duration::ZERO),
+			"Searching"
+		);
+	}
+
+	#[test]
+	fn a_download_shows_how_much_of_its_total_arrived() {
+		assert_eq!(
+			sync_line(SyncState::Downloading {
+				listing: ListingOf::Single,
+				downloaded: 3 * 1024 * 1024,
+				total: Some(10 * 1024 * 1024)
+			}),
+			"Downloading the folder listing: 3 MiB of 10 MiB (30%)"
+		);
+	}
+
+	#[test]
+	fn a_download_without_a_total_shows_how_much_arrived() {
+		assert_eq!(
+			sync_line(SyncState::Downloading {
+				listing: ListingOf::Single,
+				downloaded: 1536,
+				total: None
+			}),
+			"Downloading the folder listing: 1.50 KiB"
+		);
+	}
+
+	#[test]
+	fn a_download_of_one_of_several_listings_says_which() {
+		let listing = ListingOf::Numbered {
+			number: 2,
+			count: 3,
+		};
+
+		assert_eq!(
+			sync_line(SyncState::Downloading {
+				listing,
+				downloaded: 0,
+				total: Some(2048)
+			}),
+			"Downloading folder listing 2 of 3: 0 B of 2 KiB (0%)"
+		);
+		assert_eq!(
+			sync_line(SyncState::Decrypting { listing }),
+			"Decrypting folder listing 2 of 3"
+		);
+	}
+
+	#[test]
+	fn the_stage_line_counts_the_time_in_the_stage() {
+		let path = RemotePath::new("/dir");
+		let at = |elapsed| stage_text(Stage::Searching, &path, Duration::from_secs(elapsed));
+
+		assert_eq!(at(0), "Searching");
+		assert_eq!(at(1), "Searching, 1s");
+		assert_eq!(at(59), "Searching, 59s");
+		assert_eq!(at(60), "Searching, 1m 00s");
+		assert_eq!(at(3725), "Searching, 62m 05s");
+	}
+
+	fn downloading(listing: ListingOf, downloaded: u64) -> Stage {
+		Stage::Sync(SyncState::Downloading {
+			listing,
+			downloaded,
+			total: None,
+		})
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_step_the_cache_reports_nothing_about_is_redrawn_every_second() {
+		let redraws = Cell::new(0);
+		let output = redrawing(
+			async {
+				tokio::time::sleep(Duration::from_millis(3500)).await;
+				7
+			},
+			|| redraws.set(redraws.get() + 1),
+		)
+		.await;
+
+		assert_eq!((output, redraws.get()), (7, 4));
+	}
+
+	#[test]
+	fn a_download_getting_further_goes_on_with_its_stage() {
+		assert!(downloading(ListingOf::Single, 2).continues(downloading(ListingOf::Single, 1)));
+	}
+
+	#[test]
+	fn the_download_of_the_next_listing_is_a_new_stage() {
+		let listing = |number| ListingOf::Numbered { number, count: 2 };
+
+		assert!(!downloading(listing(2), 0).continues(downloading(listing(1), 9)));
+	}
+
+	#[test]
+	fn a_download_after_the_wait_for_the_server_is_a_new_stage() {
+		assert!(!downloading(ListingOf::Single, 0).continues(Stage::Sync(SyncState::Started)));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_time_in_a_stage_counts_from_when_it_began() {
+		let path = RemotePath::new("/dir");
+		let mut line = StageLine::new(&Printed::default().ui(), &path);
+		tokio::time::advance(Duration::from_secs(5)).await;
+		line.set(downloading(ListingOf::Single, 1));
+		tokio::time::advance(Duration::from_secs(3)).await;
+		line.set(downloading(ListingOf::Single, 2));
+
+		assert_eq!(line.since.elapsed(), Duration::from_secs(3));
 	}
 
 	/// How [`wait_for_resync`] with `timeout` ends, and after how long, when the cache sends each
@@ -740,8 +1296,10 @@ mod tests {
 			// keeps the channel open while the wait goes on
 			std::future::pending::<()>().await;
 		});
+		let path = RemotePath::new("/");
+		let mut line = StageLine::new(&Printed::default().ui(), &path);
 		let start = Instant::now();
-		let resync = wait_for_resync(&mut receiver, ROOT, timeout).await;
+		let resync = wait_for_resync(&mut receiver, ROOT, timeout, &mut line).await;
 		cache.abort();
 		(resync, start.elapsed())
 	}
@@ -965,9 +1523,11 @@ mod tests {
 	async fn a_closed_status_channel_ends_the_wait() {
 		let (sender, mut receiver) = unbounded_channel();
 		drop(sender);
+		let path = RemotePath::new("/");
+		let mut line = StageLine::new(&Printed::default().ui(), &path);
 
 		assert_eq!(
-			wait_for_resync(&mut receiver, ROOT, None).await,
+			wait_for_resync(&mut receiver, ROOT, None, &mut line).await,
 			Resync::StatusClosed
 		);
 	}

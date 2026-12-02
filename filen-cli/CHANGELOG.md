@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 - `search` waits for the sync of its directory as long as the sync makes progress, instead of at most 30 seconds, and `--timeout <SECONDS>` bounds that wait
+- `search` shows on stderr, in a terminal, what it waits for: the server, the download of the directory's listing, its decryption or indexing
 
 ## 0.3.1 - 2026-11-24
 
