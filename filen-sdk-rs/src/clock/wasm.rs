@@ -207,8 +207,9 @@ impl Future for Sleep {
 	}
 }
 
-/// A [`timeout`] whose future had not finished by its deadline.
-#[derive(Debug)]
+/// A [`timeout`] whose future had not finished by its deadline. Displayed as tokio's.
+#[derive(Debug, thiserror::Error)]
+#[error("deadline has elapsed")]
 pub(crate) struct Elapsed;
 
 /// Runs `future` until it finishes or `duration` has passed, as tokio's `timeout`: a future that
@@ -284,7 +285,7 @@ mod tests {
 	use wasm_bindgen_test::wasm_bindgen_test;
 	use web_sys::js_sys::Date;
 
-	use super::{Instant, interval, sleep, sleep_until, timeout};
+	use super::{Elapsed, Instant, interval, sleep, sleep_until, timeout};
 
 	/// Blocks the thread for `duration`, as a synchronous task does: no timer's callback runs
 	/// meanwhile.
@@ -405,6 +406,11 @@ mod tests {
 		let output = timeout(Duration::from_millis(30), pending::<()>()).await;
 		assert!(output.is_err());
 		assert_took_at_least(begin, Duration::from_millis(30));
+	}
+
+	#[wasm_bindgen_test]
+	fn an_elapsed_timeout_displays_as_tokios() {
+		assert_eq!(Elapsed.to_string(), "deadline has elapsed");
 	}
 
 	#[wasm_bindgen_test]
