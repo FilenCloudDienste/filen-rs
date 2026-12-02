@@ -155,6 +155,11 @@ required-features = ["sync-engine", "bench-internals"]
 name = "sync_engine_bench"
 required-features = ["sync-engine", "bench-internals"]
 
+# The web clock's unit tests, which run on wasm32 only (the file says how).
+[[test]]
+name = "web_clock_tests"
+required-features = ["wasm-full"]
+
 [[bench]]
 name = "cache_insertion"
 harness = false

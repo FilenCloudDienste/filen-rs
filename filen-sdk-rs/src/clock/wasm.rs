@@ -241,20 +241,19 @@ impl Interval {
 	}
 }
 
-// Runs under `wasm-bindgen-test` on wasm32 (e.g. `wasm-pack test --node`), on the real
-// `setTimeout`, so the waits are real ones, kept to tens of milliseconds.
-#[cfg(test)]
+// Runs under `wasm-bindgen-test` on wasm32, on the real `setTimeout`, so the waits are real ones,
+// kept to tens of milliseconds. The crate's other unit tests do not build for wasm32, so the
+// `web_clock_tests` target compiles this file on its own (see there for the command). A timer
+// fires no earlier than asked, and later by however long the event loop takes to get to it, so
+// the tests bound a wait from below only: a loaded runner must not fail correct code.
+#[cfg(all(test, feature = "wasm-full"))]
 mod tests {
-	use std::{future::pending, pin::pin, time::Duration};
+	use std::{future::pending, pin::pin, task::Poll, time::Duration};
 
 	use wasm_bindgen_test::wasm_bindgen_test;
 	use web_sys::js_sys::Date;
 
 	use super::{Instant, interval, sleep, sleep_until, timeout};
-
-	/// How late a timer may end and still pass: `setTimeout` runs no earlier than asked, and later
-	/// by however long the event loop takes to get to it.
-	const SLACK: Duration = Duration::from_millis(40);
 
 	/// Blocks the thread for `duration`, as a synchronous task does: no timer's callback runs
 	/// meanwhile.
@@ -263,11 +262,11 @@ mod tests {
 		while Instant::now() < end {}
 	}
 
-	fn assert_took(begin: Instant, duration: Duration) {
+	fn assert_took_at_least(begin: Instant, duration: Duration) {
 		let elapsed = begin.elapsed();
 		assert!(
-			elapsed >= duration && elapsed < duration + SLACK,
-			"took {elapsed:?}, expected {duration:?}"
+			elapsed >= duration,
+			"took {elapsed:?}, expected at least {duration:?}"
 		);
 	}
 
@@ -285,7 +284,7 @@ mod tests {
 	async fn a_sleep_ends_once_its_duration_has_passed() {
 		let begin = Instant::now();
 		sleep(Duration::from_millis(50)).await;
-		assert_took(begin, Duration::from_millis(50));
+		assert_took_at_least(begin, Duration::from_millis(50));
 	}
 
 	#[wasm_bindgen_test]
@@ -300,8 +299,11 @@ mod tests {
 		let mut sleep = pin!(sleep(Duration::from_secs(10)));
 		assert!(futures::poll!(sleep.as_mut()).is_pending());
 		sleep.as_mut().reset(begin + Duration::from_millis(30));
-		sleep.await;
-		assert_took(begin, Duration::from_millis(30));
+		// Under the 10 s the timeout set by the first poll would take.
+		timeout(Duration::from_secs(5), sleep)
+			.await
+			.expect("the sleep waited for its old deadline");
+		assert_took_at_least(begin, Duration::from_millis(30));
 	}
 
 	#[wasm_bindgen_test]
@@ -311,7 +313,7 @@ mod tests {
 		assert!(futures::poll!(sleep.as_mut()).is_pending());
 		sleep.as_mut().reset(begin + Duration::from_millis(80));
 		sleep.await;
-		assert_took(begin, Duration::from_millis(80));
+		assert_took_at_least(begin, Duration::from_millis(80));
 	}
 
 	#[wasm_bindgen_test]
@@ -323,7 +325,7 @@ mod tests {
 
 	#[wasm_bindgen_test]
 	async fn timeout_returns_the_output_of_a_future_that_finishes_in_time() {
-		let output = timeout(Duration::from_millis(50), async {
+		let output = timeout(Duration::from_secs(10), async {
 			sleep(Duration::from_millis(10)).await;
 			7
 		})
@@ -336,20 +338,25 @@ mod tests {
 		let begin = Instant::now();
 		let output = timeout(Duration::from_millis(30), pending::<()>()).await;
 		assert!(output.is_err());
-		assert_took(begin, Duration::from_millis(30));
+		assert_took_at_least(begin, Duration::from_millis(30));
 	}
 
 	#[wasm_bindgen_test]
 	async fn an_interval_ticks_at_once_then_every_period() {
 		let period = Duration::from_millis(30);
-		let begin = Instant::now();
 		let mut interval = interval(period);
-		let first = interval.tick().await;
-		assert!(begin.elapsed() < SLACK);
-		for n in 1..=3 {
+		let Poll::Ready(mut previous) = futures::poll!(pin!(interval.tick())) else {
+			panic!("the first tick was not ready at once");
+		};
+		for _ in 0..3 {
 			let due = interval.tick().await;
-			assert_eq!(due, first + period * n);
-			assert!(Instant::now().saturating_duration_since(due) < SLACK);
+			// On the grid, or a period after a late tick.
+			assert!(
+				due >= previous + period,
+				"a tick due at {due:?}, under a period after {previous:?}"
+			);
+			assert!(Instant::now() >= due, "a tick due at {due:?} came early");
+			previous = due;
 		}
 	}
 
@@ -361,12 +368,19 @@ mod tests {
 		// Past the ticks due at 20, 40 and 60 ms.
 		block_for(period * 3 + period / 2);
 		let resumed = Instant::now();
-		// The first of them is ready as soon as the thread is free...
-		assert_eq!(interval.tick().await, first + period);
-		assert!(resumed.elapsed() < SLACK);
+		// The first of them is the one that comes when the thread is free, at once: due a period
+		// after the first tick, or later if that one came late, but before the thread was free...
+		let missed = interval.tick().await;
+		assert!(
+			missed >= first + period && missed <= resumed,
+			"the missed tick was due at {missed:?}, after a first at {first:?}"
+		);
 		// ...and the next is a period after that, not the other two back to back.
 		let next = interval.tick().await;
-		assert!(next >= resumed + period);
-		assert_took(resumed, period);
+		assert!(
+			next >= resumed + period,
+			"the tick after a missed one was due at {next:?}"
+		);
+		assert_took_at_least(resumed, period);
 	}
 }

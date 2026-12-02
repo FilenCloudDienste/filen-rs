@@ -331,6 +331,23 @@ jobs:
         working-directory: ./filen-sdk-rs
         env:
           RUSTFLAGS: -C target-feature=-nontrapping-fptoint,+bulk-memory --cfg getrandom_backend="wasm_js"
+      # The runner of the wasm-bindgen in Cargo.lock, for the web clock's tests below.
+      - name: Install wasm-bindgen-test-runner
+        id: wasm-bindgen
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          curl -sSfL -o "$RUNNER_TEMP/wasm-bindgen.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-aarch64-apple-darwin.tar.gz"
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1
+          echo "runner=$RUNNER_TEMP/wasm-bindgen/wasm-bindgen-test-runner" >> "$GITHUB_OUTPUT"
+      # The crate's other unit tests do not build for wasm32, so the web clock's run as a test
+      # target of their own, under node, with the threaded build's flags and std rebuilt for them.
+      - name: Run the web clock's tests
+        run: cargo test --target wasm32-unknown-unknown -F wasm-full --test web_clock_tests -Z build-std=panic_abort,std
+        working-directory: ./filen-sdk-rs
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: ${{ steps.wasm-bindgen.outputs.runner }}
       - name: Run rustfmt in filen-wasm
         run: cargo fmt -- --check
         working-directory: ./filen-sdk-rs

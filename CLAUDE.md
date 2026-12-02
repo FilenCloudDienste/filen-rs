@@ -91,6 +91,12 @@ cargo test --lib
 cargo test -p filen-sdk-rs --lib -F cache
 cargo test -p filen-sdk-rs --test cache_tests -F cache
 
+# The web clock's tests (src/clock/wasm.rs) on wasm32 under node, from filen-sdk-rs/ (the
+# crate's other unit tests do not build for wasm32); the runner is wasm-bindgen-cli's, at the
+# Cargo.lock version of wasm-bindgen. ci-wasm runs them
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+  cargo test --target wasm32-unknown-unknown -F wasm-full --test web_clock_tests -Z build-std=panic_abort,std
+
 # Lint
 cargo clippy
 
