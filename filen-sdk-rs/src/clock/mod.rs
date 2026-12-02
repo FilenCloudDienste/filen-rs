@@ -7,7 +7,9 @@
 //! as that thread is busy (the cache worker in a synchronous apply) or parked in `Atomics.wait` (a
 //! rayon thread), and off by the gap between the two threads' time origins. The web timers here
 //! are one `setTimeout` on the event loop of the thread that waits on them, which nothing but that
-//! thread being busy delays, and the web [`Instant`] is on the clock every thread shares.
+//! thread being busy delays, and the web [`Instant`] is the time since the Unix epoch, on which
+//! two threads' readings agree up to the difference between the `timeOrigin` snapshots their
+//! contexts took, near zero unless the OS slept or the wall clock stepped between their creation.
 //!
 //! On the web a timer is bound to the thread that first polls it (`futures_timer::Delay` is a
 //! `SendWrapper`): poll and drop it on that thread, as a task's own locals are.

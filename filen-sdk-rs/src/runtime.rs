@@ -1305,7 +1305,8 @@ mod wasm_threading {
 	/// creation time, but rate-limiter state (`governor`'s limiter) lives in shared wasm memory
 	/// and is read from every thread — mixing per-context clock domains there skews readings by
 	/// the page-to-worker startup gap and stalls rate limits for exactly that long. The SDK's own
-	/// `clock::Instant` adds this origin back, so it reads the same on every thread.
+	/// `clock::Instant` adds this origin back, so threads' readings agree up to the difference
+	/// between their contexts' `timeOrigin` snapshots.
 	fn reference_time_origin() -> f64 {
 		use web_sys::js_sys;
 

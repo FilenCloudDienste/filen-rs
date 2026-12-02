@@ -96,9 +96,11 @@ pub(crate) struct OwnLeases {
 /// `at`.
 ///
 /// `at` is on the wall clock only. On wasm the uuid is retired on whichever worker let the lock
-/// go and looked up on the websocket task's worker, and a monotonic `Instant` there counts from
-/// each worker's own time origin, so its age read on another worker is off by the gap between
-/// them. A wall clock set back keeps a retirement longer, which is harmless as a uuid is never
+/// go and looked up on the websocket task's worker, and the web `Instant` agrees across workers
+/// only up to the difference between their contexts' `timeOrigin` snapshots, which an OS sleep or
+/// a wall clock step between their creation makes as large as the sleep or the step, so its age
+/// read on another worker can be off by that much. The wall clock has no such gap between
+/// workers. A wall clock set back keeps a retirement longer, which is harmless as a uuid is never
 /// reused; one set forward forgets it early, an accepted gap.
 struct Retired {
 	resource: Arc<str>,

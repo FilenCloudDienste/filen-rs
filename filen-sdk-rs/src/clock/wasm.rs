@@ -1,5 +1,6 @@
-//! The web clock and timers: tokio's surface, on the clock every thread of the page shares and on
-//! `setTimeout` of the calling thread.
+//! The web clock and timers: tokio's surface, on the time since the Unix epoch, which threads of
+//! the page read alike up to the gap between their `timeOrigin` snapshots (see [`Instant`]), and
+//! on `setTimeout` of the calling thread.
 
 use std::{
 	ops::{Add, AddAssign, Sub, SubAssign},
@@ -27,8 +28,8 @@ extern "C" {
 }
 
 thread_local! {
-	/// Where this thread's `performance.now()` counts from, in ms on the clock every thread of
-	/// the page shares. A worker the SDK spawns counts from the page's origin, which its bootstrap
+	/// Where this thread's `performance.now()` counts from, in ms since the Unix epoch. A worker
+	/// the SDK spawns counts from the page's origin, which its bootstrap
 	/// (`filen-sdk-worker-thread.js`) rebases `performance.now()` onto and leaves in
 	/// `__filenMainTimeOrigin`; any other thread (the page, a rayon worker, the service worker)
 	/// counts from its own `performance.timeOrigin`, its creation.
@@ -38,13 +39,16 @@ thread_local! {
 		.unwrap_or_else(|| PERFORMANCE.with(Performance::time_origin));
 }
 
-/// A measurement of the monotonic clock every thread of the page shares, as tokio's `Instant`:
-/// the time since the Unix epoch on it.
+/// A measurement of a monotonic clock, as tokio's `Instant`: the time since the Unix epoch, as the
+/// calling thread's `timeOrigin` snapshot plus its `performance.now()`.
 ///
 /// `performance.now()` alone counts from the calling thread's origin, which differs between
 /// threads the SDK did not spawn, so a reading taken on one and compared on another would be off
-/// by the gap between their origins. Adding the origin makes a deadline or a lease age read the
-/// same on every thread.
+/// by the gap between their origins. Adding the origin makes a deadline or a lease age agree
+/// across threads up to the difference between the contexts' `timeOrigin` snapshots: each is the
+/// wall clock when its context was created, and `performance.now()` runs on a monotonic clock
+/// from there, so the two differ only by however far the wall clock moved against the monotonic
+/// one between their creation, near zero unless the OS slept or the wall clock stepped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Instant(Duration);
 
@@ -229,8 +233,8 @@ pub(crate) fn timeout<F: Future>(
 }
 
 #[cfg(feature = "wasm-full")]
-/// Ticks every `period`, the first tick at once, as tokio's `Interval`, except that a late tick
-/// is not made up for (see [`Interval::tick`]).
+/// Ticks every `period`, the first tick at once, as tokio's `Interval`, except that missed ticks
+/// do not come back to back (see [`Interval::tick`]).
 pub(crate) struct Interval {
 	period: Duration,
 	next: Sleep,
@@ -251,9 +255,10 @@ pub(crate) fn interval(period: Duration) -> Interval {
 #[cfg(feature = "wasm-full")]
 impl Interval {
 	/// Waits for the next tick and returns when it was due. The tick after it is due a `period`
-	/// later, or a `period` after now when that has passed already: the ticks a busy thread
-	/// missed are skipped, where tokio's default would run them back to back, a burst of pings
-	/// for the socket.
+	/// later, or a `period` after now when that has passed already. A tick late by less than a
+	/// `period` keeps the original schedule, and only a longer delay moves the ticks after it,
+	/// where tokio's `MissedTickBehavior::Delay` moves them after any late tick and tokio's default
+	/// would run the missed ticks back to back, a burst of pings for the socket.
 	pub(crate) async fn tick(&mut self) -> Instant {
 		(&mut self.next).await;
 		let due = self.next.deadline;
@@ -433,7 +438,7 @@ mod tests {
 	}
 
 	#[wasm_bindgen_test]
-	async fn an_interval_skips_the_ticks_a_blocked_thread_missed() {
+	async fn an_interval_delays_the_tick_after_those_a_blocked_thread_missed() {
 		let period = Duration::from_millis(20);
 		let mut interval = interval(period);
 		let first = interval.tick().await;
