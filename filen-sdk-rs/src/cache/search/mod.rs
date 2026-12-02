@@ -203,10 +203,10 @@ impl Client {
 		};
 		// Native: a dedicated thread (current-thread tokio runtime) — the engine's direct SQLite
 		// reads may block. Wasm: the engine never blocks (queries round-trip through
-		// the worker connection, the debounce is wasmtimer), so it runs on the CALLING thread's
-		// local executor instead of a dedicated web worker — a per-search worker is needless
-		// weight. (FFI calls arrive on the commander via `do_on_commander`, so that is where
-		// the engine lands; see the method docs for the hosting contract.)
+		// the worker connection, the debounce is a `setTimeout`), so it runs on the CALLING
+		// thread's local executor instead of a dedicated web worker — a per-search worker is
+		// needless weight. (FFI calls arrive on the commander via `do_on_commander`, so that is
+		// where the engine lands; see the method docs for the hosting contract.)
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		crate::runtime::spawn_async(move || engine::run(init));
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]

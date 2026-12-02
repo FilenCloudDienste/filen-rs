@@ -53,12 +53,9 @@ pub(in crate::cache) use role::{TabWorker, run_tab_worker};
 pub(in crate::cache) use storage::{Root, mark_purge, pool_dir};
 pub(in crate::cache) use wire::StatusWire;
 
-// The cores run in the cache worker: tokio's clock natively (paused in the tests), wasmtimer's in
-// a web worker, which has no tokio runtime.
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant, sleep_until};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{std::Instant, tokio::sleep_until};
+// The cores run in the cache worker: tokio's clock natively (paused in the tests), the worker's
+// own `setTimeout` in a web worker, which has no tokio runtime (see `clock`).
+use crate::clock::{Instant, sleep_until};
 
 /// How long a follower waits for the owner to acknowledge a forwarded registration before failing
 /// it, the same bound the spawner gives a local worker's init.

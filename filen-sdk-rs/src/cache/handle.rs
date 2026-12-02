@@ -8,14 +8,10 @@ use std::{
 	time::Duration,
 };
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::timeout as ack_timeout;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::timeout as ack_timeout;
-
 use crate::{
 	Error, ErrorKind,
 	auth::Client,
+	clock::timeout as ack_timeout,
 	fs::HasUUID,
 	io::{RemoteDirectory, RemoteFile},
 	socket::ListenerHandle,

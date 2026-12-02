@@ -29,15 +29,13 @@ use uuid::Uuid;
 
 use reach::ReachMark;
 
-// The worker is hosted by `runtime::spawn_async`: on native that is a dedicated thread's
-// current-thread tokio runtime (tokio::time available); on wasm it is a web worker with no tokio
-// runtime, so wasmtimer drives the retry timer.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::{future::poll_fn, task::Poll};
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant as TimerInstant, sleep_until};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{std::Instant as TimerInstant, tokio::sleep_until};
+
+// The worker is hosted by `runtime::spawn_async`: on native that is a dedicated thread's
+// current-thread tokio runtime (tokio::time available); on wasm it is a web worker with no tokio
+// runtime, so the worker's own `setTimeout` drives the retry timer (see `clock`).
+use crate::clock::{Instant as TimerInstant, sleep_until};
 
 use crate::cache::{
 	CacheError,
@@ -831,7 +829,10 @@ async fn resync_retry_sleep(deadline: Option<TimerInstant>) {
 /// a timer's callback, a task of that loop, runs after.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 async fn yield_once() {
-	crate::util::sleep(Duration::ZERO).await;
+	// One `setTimeout` on this worker. Not `clock::sleep`, which is ready at once when nothing is
+	// left to wait, nor `util::sleep`, whose wasmtimer callback may run on another thread, late
+	// for as long as that one is busy.
+	futures_timer::Delay::new(Duration::ZERO).await;
 }
 
 /// Return `Pending` once, waking at once, so whatever the caller is polled beside runs before it

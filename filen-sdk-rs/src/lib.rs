@@ -59,6 +59,12 @@ pub(crate) mod blocking;
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod chats;
+// The socket's and the cache's timers, which the service-worker build has neither of.
+#[cfg(any(
+	not(all(target_family = "wasm", target_os = "unknown")),
+	feature = "wasm-full"
+))]
+pub(crate) mod clock;
 pub mod connect;
 pub mod consts;
 pub mod crypto;

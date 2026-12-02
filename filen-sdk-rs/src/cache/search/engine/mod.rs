@@ -11,8 +11,8 @@
 //! `tokio::time` drives the debounce and the engine's blocking SQLite reads are fine: nothing
 //! else runs there); wasm runs the loop on the CALLING thread's local executor via
 //! [`runtime::spawn_local`](crate::runtime::spawn_local) — the wasm engine never blocks (reads
-//! round-trip through the worker connection ([`ReadConn`] on wasm), wasmtimer drives the
-//! debounce), so a dedicated
+//! round-trip through the worker connection ([`ReadConn`] on wasm), a `setTimeout` of that
+//! thread drives the debounce), so a dedicated
 //! per-search worker would be needless weight. FFI entry points call `create_search` on the
 //! commander, so that is where the engine lives in practice.
 //!
@@ -48,10 +48,7 @@ use super::{
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use hydrate::ReadTask;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant as TimerInstant, sleep_until as timer_sleep_until};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{std::Instant as TimerInstant, tokio::sleep_until as timer_sleep_until};
+use crate::clock::{Instant as TimerInstant, sleep_until as timer_sleep_until};
 
 /// Minimum refresh coalescing interval: bursts of pings (a resync flood) collapse into at most
 /// one re-query per interval. A refresh re-runs every window's scan — with a needle that walks

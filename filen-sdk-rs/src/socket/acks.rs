@@ -8,10 +8,7 @@ use std::{
 
 use serde::de::DeserializeOwned;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::std::Instant;
+use crate::clock::Instant;
 
 use super::consts::MESSAGE_ACK_PREFIX;
 

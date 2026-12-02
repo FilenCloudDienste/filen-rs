@@ -34,7 +34,6 @@ use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolCfgBuilder, OpfsSAHPoolU
 use uuid::Uuid;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
-use wasmtimer::{std::Instant, tokio::sleep};
 use web_sys::js_sys::{AsyncIterator, Function, IteratorNext, Object, Promise, Reflect, global};
 
 use crate::{
@@ -43,6 +42,7 @@ use crate::{
 		sqlite::open_sqlite_with_flags_and_vfs,
 		tabs::{Root, pool_dir},
 	},
+	clock::{Instant, sleep},
 };
 
 /// A cache worker's OPFS pool, installed and registered with SQLite under a name of its own.

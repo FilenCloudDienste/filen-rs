@@ -47,7 +47,7 @@ use crate::cache::sql::columns::{
 // Bounds the worker round-trip in `ReadConn::run`; wasm-only (native reads are synchronous, so
 // the worker read path does not exist there).
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::timeout as reply_timeout;
+use crate::clock::timeout as reply_timeout;
 
 /// How long a [`ReadConn`] query waits for its reply. The worker serves reads with
 /// priority (including during a resync's network waits), so the residual queue time is one

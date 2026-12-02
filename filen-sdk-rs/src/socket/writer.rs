@@ -2,10 +2,7 @@ use std::{borrow::Cow, time::Duration};
 
 use tokio::sync::mpsc;
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::interval;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::interval;
+use crate::clock::interval;
 
 use super::{
 	consts::{OUTBOUND_FRAME_CAPACITY, PING_MESSAGE},

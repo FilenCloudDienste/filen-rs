@@ -8,6 +8,7 @@ use yoke::Yoke;
 use crate::{
 	Error, ErrorKind,
 	auth::{Client, http::AuthClient},
+	clock::{Instant, sleep, sleep_until, timeout},
 	crypto::shared::MetaCrypter,
 	error::ResultExt,
 	runtime::WorkerStart,
@@ -24,14 +25,6 @@ use super::{
 	listener_manager::{ConnectedListenerManager, DisconnectedListenerManager, ListenerManagerExt},
 	lock_transport::{CommandOutcome, ConnectionLocks, LockTransport, LockTransportClaim},
 	traits::*,
-};
-
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant, sleep, sleep_until, timeout};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{
-	std::Instant,
-	tokio::{sleep, sleep_until, timeout},
 };
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -1019,11 +1012,10 @@ where
 }
 
 /// The handshake's `pingInterval` is server-controlled and in milliseconds. On a
-/// zero period, `tokio::time::interval` panics, while `wasmtimer::tokio::interval`
-/// yields a permanently-past deadline that resolves on every poll — a busy-loop
-/// ping flood. A huge value is just as hostile in the other direction: it stops
-/// our pings and stretches the liveness deadline toward infinity, resurrecting
-/// the undetectable black-holed connection. Clamp instead of trusting it.
+/// zero period, `clock::interval` panics. A huge value is just as hostile in the
+/// other direction: it stops our pings and stretches the liveness deadline toward
+/// infinity, resurrecting the undetectable black-holed connection. Clamp instead of
+/// trusting it.
 fn ping_interval_from_millis(millis: u64) -> Duration {
 	const MIN_PING_INTERVAL: Duration = Duration::from_secs(1);
 	const MAX_PING_INTERVAL: Duration = Duration::from_secs(60);

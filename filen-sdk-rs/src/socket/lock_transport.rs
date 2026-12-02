@@ -17,12 +17,10 @@ use std::{
 use filen_types::api::v3::socket::LockHello;
 use tokio::sync::{mpsc, oneshot, watch};
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use tokio::time::{Instant, timeout};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{std::Instant, tokio::timeout};
-
-use crate::sync::lock::{LeaseTermsSlot, LockPayload};
+use crate::{
+	clock::{Instant, timeout},
+	sync::lock::{LeaseTermsSlot, LockPayload},
+};
 
 use super::{
 	acks::{Ack, AckArgs, PendingAcks, Settled},
