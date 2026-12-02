@@ -35,7 +35,7 @@ use std::{future::poll_fn, task::Poll};
 // The worker is hosted by `runtime::spawn_async`: on native that is a dedicated thread's
 // current-thread tokio runtime (tokio::time available); on wasm it is a web worker with no tokio
 // runtime, so the worker's own `setTimeout` drives the retry timer (see `clock`).
-use crate::clock::{Instant as TimerInstant, sleep_until};
+use crate::clock::{Instant as TimerInstant, LoopTimer};
 
 use crate::cache::{
 	CacheError,
@@ -815,14 +815,6 @@ fn route_thread_event(
 	}
 }
 
-/// Sleep until `deadline`: the resync retry's, or the short roots' relist. The `None` case is
-/// unreachable: each select arm is guarded by `is_some()`.
-async fn resync_retry_sleep(deadline: Option<TimerInstant>) {
-	if let Some(deadline) = deadline {
-		sleep_until(deadline).await;
-	}
-}
-
 /// Let whatever the caller is polled beside run before it goes on. On the web that takes a timer:
 /// a task that wakes itself runs again in a microtask, before the worker's event loop delivers
 /// what arrived meanwhile (another tab asking who owns the cache, a new follower's hello), which
@@ -1176,6 +1168,9 @@ impl CacheState {
 		// network either, and now connectivity's eventual arrival TRIGGERS the catch-up instead of
 		// silently losing it.
 		self.drain_pending(None);
+		// The resync retry's and the short roots' relist's, each kept across the turns below.
+		let mut retry_timer = LoopTimer::default();
+		let mut short_roots_timer = LoopTimer::default();
 		loop {
 			// Deferred gap-check, released by the subscription after the boot or a disconnect.
 			// Checked at the top of the loop (not in the event arm) so it fires no matter WHICH
@@ -1244,7 +1239,7 @@ impl CacheState {
 						None => self.catch_ups = None,
 					}
 				},
-				_ = resync_retry_sleep(self.resync_retry), if self.resync_retry.is_some() => {
+				() = retry_timer.until(self.resync_retry), if self.resync_retry.is_some() => {
 					// A previous resync attempt did not converge (drive-lock contention or a
 					// transient failure) and scheduled this one-shot re-attempt. The flag-gated
 					// retry makes a stale fire harmless.
@@ -1252,7 +1247,7 @@ impl CacheState {
 					self.resync_retry = None;
 					self.maybe_run_resync().await;
 				},
-				_ = resync_retry_sleep(self.short_roots.as_ref().map(|short| short.due)), if self.short_roots.is_some() => {
+				() = short_roots_timer.until(self.short_roots.as_ref().map(|short| short.due)), if self.short_roots.is_some() => {
 					self.relist_short_roots().await;
 				},
 			}

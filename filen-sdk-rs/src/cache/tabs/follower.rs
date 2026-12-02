@@ -40,7 +40,6 @@ use super::{
 	bus::{Bus, Port},
 	lifecycle::PageState,
 	lock::{Locks, Wanted},
-	sleep_until_some,
 	wire::{
 		DecodeError, ErrorWire, Frame, Msg, ProgressWire, Sender, StatusWire, decode, post, refused,
 	},
@@ -55,6 +54,7 @@ use crate::{
 			WorkerChannels,
 		},
 	},
+	clock::LoopTimer,
 };
 
 const INCOMPATIBLE: &str = "another tab runs a different app version; reload it";
@@ -1035,6 +1035,7 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 	let (mut reads_open, mut events_open, mut inbox_open, mut hello_open, mut page_open) =
 		(true, true, true, true, true);
 	follower.send_to_hello(&hello, Msg::WhoOwns);
+	let mut wakeup_timer = LoopTimer::default();
 	loop {
 		// Its purge answered (or given up on by its asker), it has nothing left to do: granted the
 		// owner lock, it would install the pool for nobody.
@@ -1083,7 +1084,7 @@ pub(super) async fn run_follower<'a, B: Bus, L: Locks>(
 				Some(bytes) => follower.on_hello_frame(&bytes, bus, scope, Instant::now()),
 				None => hello_open = false,
 			},
-			() = sleep_until_some(wakeup) => {
+			() = wakeup_timer.until(wakeup) => {
 				if follower.tick(&hello, Instant::now()) {
 					busy = Some(async { locks.is_held_under(&busy_lock).await }.boxed_local());
 				}

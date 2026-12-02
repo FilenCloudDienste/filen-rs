@@ -64,7 +64,6 @@ use super::{
 	follower::{CarriedEvict, CarriedReg, Carry},
 	lifecycle::PageState,
 	lock::{Locks, Wanted},
-	sleep_until_some,
 	wire::{AddErrorWire, ErrorWire, Frame, Msg, ProgressWire, StatusWire, decode, post},
 };
 use crate::{
@@ -78,6 +77,7 @@ use crate::{
 			YieldedChannels, YieldedRegistration,
 		},
 	},
+	clock::LoopTimer,
 };
 
 /// The capacity of the status channel between the cache state and the owner, the same as the
@@ -962,6 +962,8 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 	// Announced: the followers wait on the owner from here on, and the state's resync takes the
 	// busy lock itself.
 	drop(opening);
+	let mut due_timer = LoopTimer::default();
+	let mut yield_timer = LoopTimer::default();
 	let exit = loop {
 		let next_due = served.due.values().min().copied();
 		let yield_due = (!yielding && taker.is_none() && served.control.is_some())
@@ -1094,7 +1096,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 					}
 				}
 			},
-			() = sleep_until_some(next_due) => served.flush_due(Instant::now()),
+			() = due_timer.until(next_due) => served.flush_due(Instant::now()),
 			Some(guard) = OptionFuture::from(busy.taking()), if busy.is_taking() => busy.granted(guard),
 			changed = page.changed(), if page_open => match changed {
 				Ok(()) => {
@@ -1104,7 +1106,7 @@ pub(super) async fn run_owner<B: Bus, L: Locks>(
 				}
 				Err(_) => page_open = false,
 			},
-			() = sleep_until_some(yield_due) => {
+			() = yield_timer.until(yield_due) => {
 				if handover.needs_a_taker() {
 					let visible = scope.visible_prefix();
 					taker = Some(async move { locks.is_held_under(&visible).await }.boxed_local());

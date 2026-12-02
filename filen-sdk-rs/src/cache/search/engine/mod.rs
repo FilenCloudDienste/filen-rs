@@ -48,7 +48,7 @@ use super::{
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use hydrate::ReadTask;
 
-use crate::clock::{Instant as TimerInstant, sleep_until as timer_sleep_until};
+use crate::clock::{Instant as TimerInstant, LoopTimer};
 
 /// Minimum refresh coalescing interval: bursts of pings (a resync flood) collapse into at most
 /// one re-query per interval. A refresh re-runs every window's scan — with a needle that walks
@@ -205,6 +205,7 @@ pub(super) async fn run(init: EngineInit) {
 	engine.build(read_source).await;
 
 	let mut pending = PendingRefresh::Idle;
+	let mut debounce = LoopTimer::default();
 	loop {
 		tokio::select! {
 			biased;
@@ -270,7 +271,7 @@ pub(super) async fn run(init: EngineInit) {
 					pending = PendingRefresh::Idle;
 				}
 			}
-			() = sleep_until(&pending), if matches!(pending, PendingRefresh::Debouncing(_)) => {
+			() = debounce.until(debounce_deadline(&pending)), if matches!(pending, PendingRefresh::Debouncing(_)) => {
 				pending = if engine.resync_applying() {
 					PendingRefresh::Held
 				} else {
@@ -305,10 +306,12 @@ async fn applying_changed(receiver: &mut Option<tokio::sync::watch::Receiver<boo
 	}
 }
 
-async fn sleep_until(pending: &PendingRefresh) {
-	// The other states are unreachable: the select arm is guarded on `Debouncing`.
-	if let PendingRefresh::Debouncing(deadline) = pending {
-		timer_sleep_until(*deadline).await;
+/// When a debounced refresh is due; `None`, which the select arm's guard rules out, in the other
+/// states.
+fn debounce_deadline(pending: &PendingRefresh) -> Option<TimerInstant> {
+	match pending {
+		PendingRefresh::Debouncing(deadline) => Some(*deadline),
+		PendingRefresh::Idle | PendingRefresh::Held => None,
 	}
 }
 

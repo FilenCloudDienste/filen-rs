@@ -55,7 +55,7 @@ pub(in crate::cache) use wire::StatusWire;
 
 // The cores run in the cache worker: tokio's clock natively (paused in the tests), the worker's
 // own `setTimeout` in a web worker, which has no tokio runtime (see `clock`).
-use crate::clock::{Instant, sleep_until};
+use crate::clock::Instant;
 
 /// How long a follower waits for the owner to acknowledge a forwarded registration before failing
 /// it, the same bound the spawner gives a local worker's init.
@@ -183,12 +183,4 @@ pub(in crate::cache) enum WorkerNotice {
 	/// The owner handed the cache over: drop its socket listener, as its state is gone.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	Demoted,
-}
-
-/// Sleep until `deadline`, or forever without one.
-async fn sleep_until_some(deadline: Option<Instant>) {
-	match deadline {
-		Some(deadline) => sleep_until(deadline).await,
-		None => std::future::pending().await,
-	}
 }
