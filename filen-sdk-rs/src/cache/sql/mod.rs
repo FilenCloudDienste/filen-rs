@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, num::NonZeroU32};
 
 use crate::fs::{
 	dir::{DecryptedDirectoryMeta, cache::CacheableDir},
@@ -13,7 +13,8 @@ use crate::cache::{
 	CacheState, keep_plans_across_bindings,
 	sql::{
 		columns::{
-			FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_JOURNAL_MODE, PRAGMA_USER_VERSION,
+			FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_AUTO_VACUUM, PRAGMA_JOURNAL_MODE,
+			PRAGMA_USER_VERSION,
 		},
 		statements::VACUUM,
 	},
@@ -77,6 +78,41 @@ const PAGE_CACHE_KIB: i64 = 4 * 1024;
 /// The page size is the file's own, so a DB of another size takes this one only when `init_db`
 /// rebuilds it on a version change.
 const PAGE_SIZE: u32 = 16 * 1024;
+
+/// `PRAGMA auto_vacuum`'s value for INCREMENTAL, the mode `init_db` builds the cache DB in: its free
+/// pages stay in the file until `PRAGMA incremental_vacuum` returns them to the file system. Like
+/// [`PAGE_SIZE`], the file's own, which a DB of another mode takes only when `init_db` rebuilds it.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// How many free pages one transaction of [`CacheState::return_free_pages`] returns, 16 MiB of the
+/// file at [`PAGE_SIZE`].
+///
+/// A transaction's rollback journal holds about as many pages as it returns, and on the web it is
+/// a second file in the OPFS pool. In Chromium, an 800k-item resync that skipped the deletes and
+/// returned its free pages in one transaction peaked 149 MiB above one that deleted row by row,
+/// about 17 MiB of it the apply's and the rest that journal's. In pieces, the DB shrinks by
+/// each piece as it commits and its journal is deleted: natively, after an 847k-item resync left
+/// 24.7k free pages, a piece of 1024 pages journaled 16.4 MiB and one of 4096 64.5 MiB, and all of
+/// them went back in 0.44-0.49 s whatever the piece.
+pub(crate) const VACUUM_PIECE_PAGES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
+
+/// How a resync gives back the pages its stage held, by the DB's `auto_vacuum` mode as `init_db`
+/// reads it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageRelease {
+	/// The DB is not incremental, so a free page stays in the file for good: each chunk of the apply
+	/// deletes the staged rows it consumed, and the items the apply writes next reuse their pages.
+	PerRow,
+	/// The DB is [`AUTO_VACUUM_INCREMENTAL`]: the apply leaves the stage whole, the stage is dropped
+	/// once the resync committed, and its pages go back to the file system in pieces of
+	/// [`VACUUM_PIECE_PAGES`]. A stage deleted row by row costs the apply a scattered page read and
+	/// write for each row: in Chromium, 201.3 s of an 800k-item first resync's 547.5. Natively
+	/// an 847k-item first resync took 12.7-13.0 s instead of 20.6-23.1 s, and its DB ended at
+	/// 262 MiB with no free page instead of 487 MiB with 14.4k. The price is room while it runs: the
+	/// stage keeps its pages instead of handing them to the items, and that native resync's DB file
+	/// peaked 161 MiB larger.
+	Vacuum,
+}
 
 /// Where SQLite keeps TEMP tables (an eviction's protected roots), transient indexes (the
 /// recursive walks' de-duplication) and the spill of a large sort. In a file, so that they page
@@ -426,8 +462,10 @@ impl CacheState {
 					 instead of {PAGE_SIZE} bytes"
 				);
 			}
-			self.db
-				.execute_batch(&format!("PRAGMA page_size = {PAGE_SIZE};"))?;
+			// The `auto_vacuum` mode is the file's too, and the same `VACUUM` applies it.
+			self.db.execute_batch(&format!(
+				"PRAGMA page_size = {PAGE_SIZE}; PRAGMA auto_vacuum = {AUTO_VACUUM_INCREMENTAL};"
+			))?;
 			self.db
 				.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)?;
 			self.db.execute(VACUUM, [])?;
@@ -456,6 +494,16 @@ impl CacheState {
 		// the pool.
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		self.db.execute_batch("PRAGMA journal_mode = WAL;")?;
+		// Read back, not assumed from the rebuild: a DB left at another mode would keep for good
+		// every page a resync that skips its stage's deletes added.
+		let auto_vacuum: i64 = self.db.query_one(statements::GET_AUTO_VACUUM, (), |row| {
+			row.get(PRAGMA_AUTO_VACUUM)
+		})?;
+		self.stage_release = if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
+			StageRelease::Vacuum
+		} else {
+			StageRelease::PerRow
+		};
 
 		// Cache the lone account-root rowid (fixed for the DB's lifetime — set once at bootstrap and
 		// never reassigned) so the bulk upsert binds it directly rather than re-deriving it via a
@@ -470,6 +518,26 @@ impl CacheState {
 		// A resync that never committed left its stage behind: nothing reads it again.
 		self.drop_resync_stage()?;
 		Ok(())
+	}
+
+	/// Return up to `pages` of the DB's free pages to the file system, in one transaction, and how
+	/// many it returned: fewer than `pages` once none is left. A no-op on a DB that is not
+	/// [`StageRelease::Vacuum`].
+	pub(crate) fn return_free_pages(&self, pages: NonZeroU32) -> rusqlite::Result<u32> {
+		let transaction = self.db.unchecked_transaction()?;
+		let mut returned = 0_u32;
+		{
+			let mut statement =
+				transaction.prepare_cached(&format!("PRAGMA incremental_vacuum({pages});"))?;
+			// The pragma returns one row for each page it returns, and returns the next only when
+			// stepped again: run once, it returns one.
+			let mut rows = statement.query(())?;
+			while rows.next()?.is_some() {
+				returned = returned.saturating_add(1);
+			}
+		}
+		transaction.commit()?;
+		Ok(returned)
 	}
 }
 

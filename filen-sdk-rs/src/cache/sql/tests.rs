@@ -15,7 +15,8 @@ use crate::cache::sql::columns::{
 	CACHE_META_VALUE, COUNT, DIR_FAVORITE, DIR_NAME, DIRS_COLOR, FILE_FAVORITE, FILE_NAME,
 	FILES_BUCKET, FILES_CHUNKS, FILES_KEY, FILES_KEY_VERSION, FILES_MIME, FILES_REGION, FILES_SIZE,
 	ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_ID, ITEMS_PARENT, ITEMS_TYPE, ITEMS_UUID,
-	PRAGMA_JOURNAL_MODE, PRAGMA_PAGE_SIZE, PRAGMA_USER_VERSION, SQLITE_MASTER_NAME,
+	PRAGMA_FREELIST_COUNT, PRAGMA_JOURNAL_MODE, PRAGMA_PAGE_COUNT, PRAGMA_PAGE_SIZE,
+	PRAGMA_USER_VERSION, SQLITE_MASTER_NAME,
 };
 
 fn test_cache_state() -> CacheState {
@@ -1342,6 +1343,122 @@ fn a_new_cache_db_has_pages_of_the_cache_page_size() {
 	assert_eq!(page_size_of(&state.db), PAGE_SIZE);
 }
 
+fn auto_vacuum_of(conn: &rusqlite::Connection) -> i64 {
+	conn.query_row(statements::GET_AUTO_VACUUM, [], |row| {
+		row.get(PRAGMA_AUTO_VACUUM)
+	})
+	.unwrap()
+}
+
+fn free_pages_of(conn: &rusqlite::Connection) -> i64 {
+	conn.query_row("PRAGMA freelist_count", [], |row| {
+		row.get(PRAGMA_FREELIST_COUNT)
+	})
+	.unwrap()
+}
+
+fn page_count_of(conn: &rusqlite::Connection) -> i64 {
+	conn.query_row("PRAGMA page_count", [], |row| row.get(PRAGMA_PAGE_COUNT))
+		.unwrap()
+}
+
+/// A new cache DB, in a file or in memory, is incremental, so a resync leaves its stage whole and
+/// returns its pages afterwards.
+#[test]
+fn a_new_cache_db_is_incremental_and_releases_its_stage_by_vacuum() {
+	for state in [
+		CacheState::new_on_path(&temp_db_path(), Uuid::new_v4()),
+		test_cache_state(),
+	] {
+		assert_eq!(auto_vacuum_of(&state.db), 2);
+		assert_eq!(state.stage_release, StageRelease::Vacuum);
+	}
+}
+
+/// A cache DB of the current version that is not incremental is not rebuilt for it, and its
+/// resyncs delete their stage row by row: skipping the deletes would leave their pages in its file
+/// for good.
+#[test]
+fn a_cache_db_that_is_not_incremental_releases_its_stage_row_by_row() {
+	let path = temp_db_path();
+	{
+		let state = CacheState::new_on_path(&path, Uuid::new_v4());
+		state
+			.db
+			.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+			.unwrap();
+		assert_eq!(auto_vacuum_of(&state.db), 0);
+	}
+
+	let state = CacheState::new_on_path(&path, Uuid::new_v4());
+
+	assert_eq!(auto_vacuum_of(&state.db), 0, "not rebuilt");
+	assert_eq!(state.stage_release, StageRelease::PerRow);
+}
+
+/// Fill a table of `rows` rows of a page each, and drop it: `rows` pages and more go free.
+fn free_some_pages(state: &CacheState, rows: u32) {
+	state
+		.db
+		.execute_batch(&format!(
+			"CREATE TABLE scratch (payload BLOB); \
+			 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+			 INSERT INTO scratch SELECT zeroblob({PAGE_SIZE}) FROM n; \
+			 DROP TABLE scratch;"
+		))
+		.unwrap();
+}
+
+/// The free pages go back to the file system at most a piece at a time, and a piece that returns
+/// fewer than it may has emptied the freelist.
+#[test]
+fn free_pages_are_returned_a_piece_at_a_time_until_none_is_left() {
+	let state = test_cache_state();
+	free_some_pages(&state, 40);
+	let free = free_pages_of(&state.db);
+	assert!(free >= 40, "the dropped table left its pages free: {free}");
+	let pages = page_count_of(&state.db);
+	let piece = NonZeroU32::new(16).unwrap();
+
+	let mut pieces = Vec::new();
+	loop {
+		let returned = state.return_free_pages(piece).unwrap();
+		pieces.push(returned);
+		if returned < piece.get() {
+			break;
+		}
+	}
+
+	assert!(pieces.iter().all(|&returned| returned <= piece.get()));
+	assert_eq!(
+		i64::from(pieces.iter().sum::<u32>()),
+		free,
+		"each free page returned once: {pieces:?}"
+	);
+	assert_eq!(free_pages_of(&state.db), 0);
+	assert_eq!(page_count_of(&state.db), pages - free);
+}
+
+/// A DB that is not incremental keeps its free pages: the vacuum is a no-op there.
+#[test]
+fn a_db_that_is_not_incremental_returns_no_free_pages() {
+	let state = test_cache_state();
+	state
+		.db
+		.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+		.unwrap();
+	free_some_pages(&state, 8);
+	let free = free_pages_of(&state.db);
+
+	assert_eq!(
+		state
+			.return_free_pages(NonZeroU32::new(1024).unwrap())
+			.unwrap(),
+		0
+	);
+	assert_eq!(free_pages_of(&state.db), free);
+}
+
 /// A DB of the previous version, written in WAL mode with pages of another size, is rebuilt with
 /// the cache's page size, which a `VACUUM` in WAL mode would leave as it was.
 #[test]
@@ -1363,6 +1480,7 @@ fn a_cache_db_of_an_older_version_is_rebuilt_with_the_cache_page_size() {
 	let state = CacheState::new_on_path(&path, Uuid::new_v4());
 
 	assert_eq!(page_size_of(&state.db), PAGE_SIZE);
+	assert_eq!(auto_vacuum_of(&state.db), 2, "rebuilt incremental");
 	let old_table: Option<String> = state
 		.db
 		.query_row(

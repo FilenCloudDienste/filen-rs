@@ -116,6 +116,11 @@ pub(in crate::cache) const ITEM_EXISTS: &str = "item_exists";
 // A value-returning PRAGMA yields a single column named after the pragma itself.
 
 pub(in crate::cache) const PRAGMA_USER_VERSION: &str = "user_version";
+pub(in crate::cache) const PRAGMA_AUTO_VACUUM: &str = "auto_vacuum";
+#[cfg(test)]
+pub(in crate::cache) const PRAGMA_FREELIST_COUNT: &str = "freelist_count";
+#[cfg(test)]
+pub(in crate::cache) const PRAGMA_PAGE_COUNT: &str = "page_count";
 #[cfg(test)]
 pub(in crate::cache) const PRAGMA_SYNCHRONOUS: &str = "synchronous";
 #[cfg(test)]

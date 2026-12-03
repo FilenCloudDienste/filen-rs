@@ -42,7 +42,7 @@ use crate::cache::{
 	handle::{CacheMessage, ResyncProgress},
 	search::ReadTask,
 	sql::{
-		PersistedEvent, UndecodableItem,
+		PersistedEvent, StageRelease, UndecodableItem, VACUUM_PIECE_PAGES,
 		columns::{FILES_STABLE_UUID, ITEMS_PARENT},
 		diff::{PlanPass, unstaged_upsert_error, write_stage},
 	},
@@ -296,6 +296,9 @@ pub(crate) struct CacheState {
 	/// re-derives it via a per-row `roots` subquery. Placeholder `0` until `init_db` sets it (rowids
 	/// start at 1, so `0` is never a valid value that could leak into a write).
 	pub(crate) root_id: i64,
+	/// How a resync gives back its stage's pages, by the DB's `auto_vacuum` mode as `init_db` reads
+	/// it back. [`StageRelease::PerRow`], which needs nothing of the DB, until it has.
+	pub(crate) stage_release: StageRelease,
 	/// Configured sync roots → their live registrations. An item is cached iff it
 	/// descends from one of these roots (the membership gate, in `sql/membership.rs`); EMPTY ⇒
 	/// nothing is cached. The production worker starts EMPTY — registrations arrive via
@@ -423,6 +426,7 @@ impl CacheState {
 			root_uuid,
 			// Placeholder; `init_db` (called below) replaces it with the real account-root rowid.
 			root_id: 0,
+			stage_release: StageRelease::PerRow,
 			sync_roots: whole_account_sync_roots(root_uuid),
 			file_roots: HashMap::new(),
 			head_fetch_failures: HashMap::new(),
@@ -466,6 +470,7 @@ impl CacheState {
 			root_uuid,
 			// Placeholder; `init_db` (called below) replaces it with the real account-root rowid.
 			root_id: 0,
+			stage_release: StageRelease::PerRow,
 			sync_roots: whole_account_sync_roots(root_uuid),
 			file_roots: HashMap::new(),
 			head_fetch_failures: HashMap::new(),
@@ -507,6 +512,7 @@ impl CacheState {
 			root_uuid,
 			// Placeholder; `init_db` (called below) replaces it with the real account-root rowid.
 			root_id: 0,
+			stage_release: StageRelease::PerRow,
 			sync_roots: whole_account_sync_roots(root_uuid),
 			file_roots: HashMap::new(),
 			head_fetch_failures: HashMap::new(),
@@ -1103,6 +1109,7 @@ impl CacheState {
 			root_uuid,
 			// Placeholder; `init_db` (called below) replaces it with the real account-root rowid.
 			root_id: 0,
+			stage_release: StageRelease::PerRow,
 			// Starts EMPTY (nothing cached); registrations arrive via `AddSyncRoot` control messages.
 			sync_roots: HashMap::new(),
 			file_roots: HashMap::new(),
@@ -1720,6 +1727,7 @@ impl CacheState {
 		// `commit_drain_batch` re-sets `needs_resync` atomically — even though the commit above
 		// just cleared it — so the next worker cycle resyncs again.
 		self.drain_persisted()?;
+		self.reclaim_free_pages().await;
 
 		// Best-effort: fold the apply burst's WAL back into the main DB now, while we are idle
 		// anyway. A populate-scale apply leaves a WAL as large as the data it wrote; without an
@@ -1735,6 +1743,39 @@ impl CacheState {
 		Ok(applied)
 	}
 
+	/// Return the DB's free pages to the file system once a resync is applied, on a
+	/// [`StageRelease::Vacuum`] DB: the pages of the stage just dropped, and whatever else was freed
+	/// since the last resync (a resync that stopped before its commit, items deleted in between).
+	/// In transactions of [`VACUUM_PIECE_PAGES`], each reporting `Applying` once it committed, as
+	/// the apply's chunks do, so that a follower tab sees the owner make progress (see
+	/// [`ApplyBeat`]); an 847k-item resync leaves 25.
+	///
+	/// Best-effort, as the resync it follows has committed: a piece that fails (a full disk, whose
+	/// journal has no room) is rolled back and ends the reclaim, which is logged and touches neither
+	/// `needs_resync` nor the retry timer. The pages it left stay free, and the DB's next writes
+	/// reuse them until the next resync's reclaim returns the rest. A crash mid-piece rolls that
+	/// piece back the same way. It stops between pieces once the worker is told to stop. It runs
+	/// after the drive lock is let go, like the rest of the apply: it touches the DB alone.
+	async fn reclaim_free_pages(&mut self) {
+		match self.stage_release {
+			StageRelease::Vacuum => {}
+			StageRelease::PerRow => return,
+		}
+		while !self.stopping() {
+			match self.return_free_pages(VACUUM_PIECE_PAGES) {
+				Ok(returned) if returned < VACUUM_PIECE_PAGES.get() => return,
+				Ok(_) => Self::announce_applying(&self.msg_sender).await,
+				Err(e) => {
+					tracing::warn!(
+						"resync: could not return the cache's free pages (non-fatal, the next \
+						 resync returns them): {e}"
+					);
+					return;
+				}
+			}
+		}
+	}
+
 	/// Apply the root `anchor`'s planned synthetics of `pass` DIRECTLY — no durable events-store
 	/// round-trip. The old path rkyv-serialized every synthetic into `events`, read them back in batches,
 	/// applied, and deleted them again: pure overhead at populate scale, buying only crash-resume
@@ -1746,8 +1787,10 @@ impl CacheState {
 	/// ORDER — the diff's creates/moves → deletes → changes ordering is load-bearing (a descendant
 	/// moving out of a same-resync-deleted dir must re-land before the cascade delete), and the
 	/// caller applies every root's creates and moves before any root's deletes, since the descendant
-	/// can move into another root ([`PlanPass`]). Each chunk drops the staged records it consumed in
-	/// its own transaction, and dispatches to the sync-root callbacks post-commit, like the drain.
+	/// can move into another root ([`PlanPass`]). On a [`StageRelease::PerRow`] DB each chunk drops
+	/// the staged records it consumed in its own transaction; a [`StageRelease::Vacuum`] one leaves
+	/// them to [`reclaim_free_pages`](Self::reclaim_free_pages). Each chunk dispatches to the
+	/// sync-root callbacks post-commit, like the drain.
 	/// The caller commits the watermark AFTER all of it. The per-chunk work is delegated to
 	/// [`apply_synthetic_chunk`](Self::apply_synthetic_chunk), which multi-row-batches the dominant
 	/// simple-upsert case. After a chunk's dispatch, the apply reports `Applying` again if `beat`
@@ -1781,12 +1824,18 @@ impl CacheState {
 					let mut events = chunk.events.into_iter().peekable();
 					let dispatch =
 						self.apply_synthetic_chunk(&mut events, &anchor_owners, all_roots_listed)?;
-					self.drop_staged(anchor, &chunk.staged).map_err(|e| {
-						vec![CacheError::db(
-							e,
-							"dropping applied records from the resync stage".to_string(),
-						)]
-					})?;
+					match self.stage_release {
+						StageRelease::PerRow => {
+							self.drop_staged(anchor, &chunk.staged).map_err(|e| {
+								vec![CacheError::db(
+									e,
+									"dropping applied records from the resync stage".to_string(),
+								)]
+							})?;
+						}
+						// The stage stays whole until the resync is over (see `StageRelease`).
+						StageRelease::Vacuum => {}
+					}
 					Ok((chunk.last, dispatch, count))
 				});
 			match applied {

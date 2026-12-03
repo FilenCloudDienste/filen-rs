@@ -17,6 +17,7 @@ def_sql_user_version!(6);
 
 pub(crate) const VACUUM: &str = "VACUUM;";
 pub(crate) const GET_USER_VERSION: &str = "PRAGMA user_version;";
+pub(crate) const GET_AUTO_VACUUM: &str = "PRAGMA auto_vacuum;";
 
 pub(crate) const EVENT_INSERT: &str = include_str!("raw/event_insert.sql");
 pub(crate) const EVENT_LOAD_BATCH: &str = include_str!("raw/event_load_batch.sql");

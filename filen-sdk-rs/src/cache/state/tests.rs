@@ -3,7 +3,7 @@ use crate::auth::http::msgpack_stream::{ListingBatch, ListingSink};
 use crate::auth::unauth::test_support::offline_client;
 use crate::cache::sql::columns::{
 	COUNT, FILES_SIZE, ITEM_EXISTS, ITEMS_CONTENT_HASH, ITEMS_ID, ITEMS_UUID, PRAGMA_CACHE_SIZE,
-	PRAGMA_MMAP_SIZE, PRAGMA_SYNCHRONOUS, PRAGMA_TEMP_STORE,
+	PRAGMA_FREELIST_COUNT, PRAGMA_MMAP_SIZE, PRAGMA_SYNCHRONOUS, PRAGMA_TEMP_STORE,
 };
 use crate::cache::sql::diff::StagedItem;
 use crate::cache::test_support::rewrite_behind_sqlite;
@@ -7253,4 +7253,168 @@ fn a_resync_s_apply_reports_it_applies_each_time_its_beat_has_counted_enough_eve
 		vec![ResyncProgress::Applying; 4],
 		"one event under each root, two in all: one report beside the phases' three"
 	);
+}
+
+/// The free pages in `state`'s DB.
+fn free_pages(state: &CacheState) -> i64 {
+	state
+		.db
+		.query_row("PRAGMA freelist_count", [], |row| {
+			row.get(PRAGMA_FREELIST_COUNT)
+		})
+		.unwrap()
+}
+
+/// Enough new files under `parent` for their stage to take a few dozen pages.
+fn many_files(parent: Uuid) -> Vec<CacheableFile<'static>> {
+	(0x1000..0x1400)
+		.map(|uuid| cache_file(uuid, parent, 100))
+		.collect()
+}
+
+/// Stage `files` as the account root's listing, plan it, and apply its creates, as a resync's apply
+/// does before its commit.
+fn apply_creates_uncommitted(state: &mut CacheState, files: &[CacheableFile<'static>]) {
+	let account = state.root_uuid;
+	state.reset_resync_stage().unwrap();
+	stage_cacheables(state, account, &[], files);
+	state.plan_resync(account).unwrap();
+	block_on(state.apply_planned(
+		account,
+		PlanPass::CreatesAndMoves,
+		true,
+		&mut ApplyBeat::new(),
+	))
+	.unwrap();
+}
+
+/// On an incremental DB the apply leaves the staged rows it consumed in place: deleting them one
+/// by one is what the vacuum after the resync replaces.
+#[test]
+fn an_apply_on_an_incremental_db_leaves_its_stage_whole() {
+	let mut state = CacheState::new_in_memory();
+	assert_eq!(state.stage_release, StageRelease::Vacuum);
+	let files = many_files(state.root_uuid);
+
+	apply_creates_uncommitted(&mut state, &files);
+
+	assert!(files.iter().all(|file| item_exists(&state, file.uuid)));
+	assert_eq!(staged_count(&state, state.root_uuid), 1024);
+}
+
+/// On a DB that is not incremental each chunk of the apply deletes the staged rows it consumed, so
+/// the items it writes reuse their pages.
+#[test]
+fn an_apply_on_a_db_that_is_not_incremental_deletes_each_staged_row_it_applied() {
+	let mut state = CacheState::new_in_memory();
+	state
+		.db
+		.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+		.unwrap();
+	state.init_db().unwrap();
+	assert_eq!(state.stage_release, StageRelease::PerRow);
+	let files = many_files(state.root_uuid);
+
+	apply_creates_uncommitted(&mut state, &files);
+
+	assert!(files.iter().all(|file| item_exists(&state, file.uuid)));
+	assert_eq!(staged_count(&state, state.root_uuid), 0);
+}
+
+/// Once a resync on an incremental DB committed, its stage is gone and so are the free pages it
+/// left: the file holds no page that is not in use.
+#[test]
+fn a_resync_on_an_incremental_db_ends_with_no_stage_and_no_free_page() {
+	let mut state = CacheState::new_in_memory();
+	let account = state.root_uuid;
+	let files = many_files(account);
+
+	let applied = state
+		.apply_listed(
+			vec![(account, Vec::new(), files.clone())],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+
+	assert_eq!(applied, ResyncApplied::Whole);
+	assert!(files.iter().all(|file| item_exists(&state, file.uuid)));
+	assert!(!state.needs_resync().unwrap());
+	assert!(
+		state.db.prepare("SELECT 1 FROM resync_stage").is_err(),
+		"the stage is dropped once the resync committed"
+	);
+	assert_eq!(free_pages(&state), 0);
+}
+
+/// An apply interrupted before its commit (a crash, a stop) leaves its stage whole on an
+/// incremental DB. The next open drops it, and the next resync starts from an empty stage,
+/// converges, and returns every page the interrupted one left free.
+#[test]
+fn a_resync_after_an_interrupted_apply_starts_from_an_empty_stage() {
+	let path = std::env::temp_dir().join(format!("filen-cache-incvac-{}.db", Uuid::new_v4()));
+	let account = Uuid::from_u128(0xACC);
+	let files = many_files(account);
+	{
+		let mut state = CacheState::new_on_path(&path, account);
+		apply_creates_uncommitted(&mut state, &files);
+		assert_eq!(staged_count(&state, account), 1024);
+	}
+
+	let mut state = CacheState::new_on_path(&path, account);
+	assert!(
+		state.db.prepare("SELECT 1 FROM resync_stage").is_err(),
+		"the open dropped the interrupted resync's stage"
+	);
+	assert!(free_pages(&state) > 0, "its pages are free, not returned");
+	let applied = state
+		.apply_listed(
+			vec![(account, Vec::new(), files.clone())],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+
+	assert_eq!(applied, ResyncApplied::Whole);
+	assert!(files.iter().all(|file| item_exists(&state, file.uuid)));
+	assert!(!state.needs_resync().unwrap());
+	assert_eq!(free_pages(&state), 0);
+	drop(state);
+	let _ = std::fs::remove_file(&path);
+	let _ = std::fs::remove_file(path.with_extension("db-wal"));
+	let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// Returning the free pages after a resync is best-effort: one that fails (here a DB that takes no
+/// write, as a full disk takes none) keeps them free, leaves `needs_resync` clear and arms no retry.
+#[test]
+fn a_failed_return_of_the_free_pages_leaves_the_resync_settled() {
+	let mut state = CacheState::new_in_memory();
+	let account = state.root_uuid;
+	let files = many_files(account);
+	state
+		.apply_listed(
+			vec![(account, Vec::new(), files.clone())],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+	state
+		.delete_items(files.iter().map(|file| file.uuid))
+		.unwrap();
+	let free = free_pages(&state);
+	assert!(free > 0, "the deleted files left their pages free");
+	state.db.execute_batch("PRAGMA query_only = 1;").unwrap();
+
+	block_on(state.reclaim_free_pages());
+
+	assert_eq!(free_pages(&state), free);
+	assert!(!state.needs_resync().unwrap());
+	assert!(state.resync_retry.is_none());
 }
