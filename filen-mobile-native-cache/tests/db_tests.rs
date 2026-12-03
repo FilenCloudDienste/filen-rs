@@ -8164,6 +8164,14 @@ pub async fn test_replaying_a_purge_from_the_trash_retires_the_row() {
 		.await
 		.unwrap();
 
+	// Held from the trash to the end: another leg's account-global empty-trash (serialized on
+	// this lock) would purge the file before the first trash listing, which then never caches
+	// the trashed row the rest of the test is about.
+	let _trash_lock = rss
+		.client
+		.acquire_lock_with_default(test_utils::locks::TRASH)
+		.await
+		.unwrap();
 	// Trash it, and let the cache learn that through the trash listing — so the row we hold is
 	// parented to the trash, which is the state this test is about.
 	rss.client.trash_file(&mut file).await.unwrap();
