@@ -1242,22 +1242,29 @@ impl AuthCacheState {
 		}
 	}
 
-	/// The raw connection mutex, for the helpers ([`crate::io::SlotRescue`], the live applier)
-	/// that need per-statement access without borrowing the whole state.
+	/// The raw connection mutex, for the helpers ([`crate::io::SlotRescue`], the live applier,
+	/// the trash relist's probes) that need per-statement access without borrowing the whole
+	/// state.
 	pub(crate) fn conn_mutex(&self) -> &Mutex<Connection> {
 		&self.conn
 	}
 
 	pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
-		match self.conn.lock() {
-			Ok(conn) => conn,
-			// continue if poisoned
-			Err(poisoned) => {
-				tracing::warn!(
-					"Cache connection is poisoned, continuing with poisoned state: {poisoned:?}"
-				);
-				poisoned.into_inner()
-			}
+		lock_conn(&self.conn)
+	}
+}
+
+/// Locks `conn`, continuing with a warning when a panic poisoned it; what
+/// [`AuthCacheState::conn`] locks with.
+pub(crate) fn lock_conn(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+	match conn.lock() {
+		Ok(conn) => conn,
+		// continue if poisoned
+		Err(poisoned) => {
+			tracing::warn!(
+				"Cache connection is poisoned, continuing with poisoned state: {poisoned:?}"
+			);
+			poisoned.into_inner()
 		}
 	}
 }

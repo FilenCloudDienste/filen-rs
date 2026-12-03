@@ -669,6 +669,52 @@ fn unmark_spared(tx: &rusqlite::Transaction<'_>, spare: &[Uuid]) -> Result<(), r
 	Ok(())
 }
 
+/// Applies a trash relist's answers about cached trashed files its listing no longer contains,
+/// in one transaction: each of `alive` is upserted as the server holds it, and the pending-upload
+/// marker of each row `gone` names is released (on that row itself, see
+/// [`clear_pending_upload_by_uuid`]). Returns the uuids of the rows the upserts wrote, which are
+/// what the sweep must spare: the upsert's stable tier can re-mint a row's uuid, so they can
+/// differ from the uuids the rows were probed by.
+pub(crate) fn apply_trashed_file_probes(
+	conn: &mut Connection,
+	alive: Vec<RemoteFile>,
+	gone: &[Uuid],
+) -> Result<Vec<Uuid>, rusqlite::Error> {
+	let tx = conn.transaction()?;
+	let mut kept = Vec::with_capacity(alive.len());
+	let mut released = 0;
+	{
+		let mut upsert_item_stmt = tx.prepare_cached(UPSERT_ITEM)?;
+		let mut upsert_file = tx.prepare_cached(UPSERT_FILE)?;
+		let mut upsert_file_meta = tx.prepare_cached(UPSERT_FILE_META)?;
+		let mut delete_file_meta = tx.prepare_cached(DELETE_FILE_META)?;
+		let mut select_change_seq = tx.prepare_cached(SELECT_CHANGE_SEQ)?;
+		for file in alive {
+			let file = DBFile::upsert_from_remote_stmts(
+				file,
+				&mut upsert_item_stmt,
+				&mut upsert_file,
+				&mut upsert_file_meta,
+				&mut delete_file_meta,
+				&mut select_change_seq,
+			)?;
+			kept.push(file.uuid);
+		}
+		let mut clear_pending = tx.prepare_cached(CLEAR_PENDING_UPLOAD_BY_UUID)?;
+		for uuid in gone {
+			released += clear_pending.execute([uuid])?;
+		}
+	}
+	tx.commit()?;
+	if released > 0 {
+		debug!(
+			"released {released} pending marker(s) of trashed files permanently gone from the \
+			 server"
+		);
+	}
+	Ok(kept)
+}
+
 /// The non-trashed child `name` names under `parent`, as the cache holds it.
 pub(crate) fn select_child_by_name(
 	conn: &Connection,

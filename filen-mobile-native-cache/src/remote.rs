@@ -1,13 +1,16 @@
 use std::{
+	cmp::Reverse,
 	collections::HashSet,
 	path::{Path, PathBuf},
-	sync::{Arc, RwLock},
+	sync::{Arc, Mutex, RwLock},
 	time::{Duration, Instant},
 };
 
 use chrono::DateTime;
 use filen_sdk_rs::{
 	ErrorKind,
+	auth::Client,
+	error::Error as SdkError,
 	fs::{
 		HasName, HasUUID,
 		categories::{DirType, Normal},
@@ -17,14 +20,42 @@ use filen_sdk_rs::{
 		},
 	},
 };
-use filen_types::fs::{ParentUuid, StableUuid, Uuid};
+use filen_types::{
+	api::v3::bulk::MAX_READ_ITEMS,
+	fs::{ParentUuid, StableUuid, Uuid},
+};
 use futures::StreamExt;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use tracing::debug;
 
 /// How many reconcile probes (`reconcile_missing_subdirs` / `reconcile_missing_trashed`) run
 /// concurrently. Small: these fire on enumeration paths that gate a listing.
 const RECONCILE_PROBE_CONCURRENCY: usize = 8;
+
+/// How many missing trashed files [`probe_missing_trashed_files`] looks up at once: one chunk,
+/// whose lookups all start together and are all answered before the next chunk starts.
+///
+/// The lookups go through the request batcher, which sends the first call for an idle key alone
+/// and the calls that join the window it opens as one `v3/bulk/file/stable` request of up to
+/// [`MAX_READ_ITEMS`] items. A chunk of that many normally costs two requests: its lead call
+/// alone and the rest as one bulk request. The batcher also sends calls alone, though: when the
+/// bulk request is refused with a whole-request code (`rate_limited` among them), when the server
+/// lacks the bulk endpoint or turns its items away, when its answer does not match its items,
+/// when batching is off (a zero window) or the calling task has no lane. Then every lookup in
+/// flight is a `v3/file/stable` request of its own, queued behind the client's request
+/// concurrency limit, and one chunk at a time bounds those to this many per chunk. A bulk request
+/// that fails outright (a transport error, a timeout, a whole-request `internal_error`) is not
+/// sent alone: every lookup that joined it fails with its error, and only the lead call can be
+/// answered. Either way, a chunk whose unanswered lookups outnumber its answered ones ends the
+/// probe (see [`probe_missing_trashed_files`]).
+///
+/// What this costs is time under the listing barrier, which every browse listing and live event
+/// queues on and the relist holds for the whole probe: the chunks run one after another, so an
+/// emptied trash of N files holds it for about N / [`MAX_READ_ITEMS`] bulk round trips, where
+/// chunks in flight side by side would divide that wait and multiply the fallback's requests in
+/// flight alike. One chunk is the trade taken, because trashes of thousands of files are rare;
+/// when dirs are missing too, their probes take several round trips of their own alongside.
+const TRASH_FILE_PROBE_WIDTH: usize = MAX_READ_ITEMS;
 
 /// How recently a parent's listing must have run for `update_and_query_child` to reuse it
 /// instead of relisting. Short on purpose: it exists to coalesce the per-child relists of a
@@ -44,8 +75,15 @@ const LISTING_TTL: Duration = Duration::from_millis(ADOPT_RELIST_TTL_MS as u64);
 /// as-is (the pre-probe behaviour): hundreds of rows vanishing at once is a genuine bulk
 /// delete or emptied trash, and a per-row round-trip storm would gate every presentation of
 /// the container — with a killed run making no durable progress and repeating the storm.
-/// (`reconcile_missing_trashed` instead probes a bounded chunk and SPARES the remainder, so
-/// repeated presentations converge — a bulk restore must never read as an emptied trash.)
+///
+/// `reconcile_missing_trashed` applies it to DIRS only, and differently: it probes the
+/// newest-trashed dirs up to the cap and SPARES the remainder, so repeated presentations
+/// converge — a bulk restore must never read as an emptied trash. Its files have no cap: they
+/// are probed by stable id in chunks of [`TRASH_FILE_PROBE_WIDTH`], one chunk after another,
+/// each normally sent as its lead call alone plus one `v3/bulk/file/stable` request. So an
+/// emptied trash normally resolves in one relist, at about two requests per
+/// [`MAX_READ_ITEMS`] files; a chunk most of whose lookups get no definitive answer ends the
+/// probe, and the files not yet asked about are spared until the next relist.
 const RECONCILE_PROBE_CAP: usize = 64;
 
 /// Whether `stamp` was last set within `ttl`.
@@ -59,7 +97,7 @@ fn stamped_within(stamp: &RwLock<Option<Instant>>, ttl: Duration) -> bool {
 use crate::{
 	CacheError,
 	abort::{FfiAbortSignal, check_not_aborted, with_abort},
-	auth::{AuthCacheState, FilenMobileCacheState},
+	auth::{AuthCacheState, FilenMobileCacheState, lock_conn},
 	ffi::{
 		CreateFileResponse, DirWithPathResponse, DownloadResponse, FfiFile, FfiId, FfiObject,
 		FileWithPathResponse, ItemType, ObjectWithPathResponse, ParsedFfiId, PathFfiId,
@@ -127,8 +165,11 @@ impl FilenMobileCacheState {
 	}
 
 	/// [`Self::update_trash`], skipped when one ran within [`LISTING_TTL`]. See
-	/// [`Self::update_recents_if_stale`]; the trash listing additionally pays up to
-	/// [`RECONCILE_PROBE_CAP`] per-row probes, on every presentation of the trash view.
+	/// [`Self::update_recents_if_stale`]; the trash listing additionally probes the cached
+	/// trashed rows it no longer contains, on every presentation of the trash view: every such
+	/// file, in chunks of [`TRASH_FILE_PROBE_WIDTH`] that the request batcher normally sends as
+	/// about two requests each (one chunk at a time, stopping at a chunk most of whose lookups
+	/// get no definitive answer), and up to [`RECONCILE_PROBE_CAP`] such dirs, one request each.
 	pub async fn update_trash_if_stale(&self) -> Result<(), CacheError> {
 		self.async_execute_authed_owned(async move |auth_state| {
 			if stamped_within(&auth_state.last_trash_update, LISTING_TTL) {
@@ -665,129 +706,15 @@ impl AuthCacheState {
 		// parent. Disambiguate first: an item the server still knows is upserted under its live
 		// parent (the restore lands immediately), a definitive not-found is left for the sweep,
 		// and an unverifiable one is spared this round.
-		let spare = self.reconcile_missing_trashed(&dirs, &files).await?;
+		let spare =
+			reconcile_missing_trashed(self.conn_mutex(), self.client.as_ref(), &dirs, &files)
+				.await?;
 		sql::update_trashed_items(&mut self.conn(), dirs, files, &spare)?;
 		self.last_trash_update
 			.write()
 			.unwrap()
 			.replace(Instant::now());
 		Ok(())
-	}
-
-	/// The trash-listing counterpart of [`Self::reconcile_missing_subdirs`]: cached trashed rows
-	/// missing from the fresh trash listing are asked about by identity — a dir by its uuid, a
-	/// file by its whole-life id (a restore does not re-mint either).
-	async fn reconcile_missing_trashed(
-		&self,
-		listed_dirs: &[RemoteDirectory],
-		listed_files: &[RemoteFile],
-	) -> Result<Vec<Uuid>, CacheError> {
-		let cached = sql::select_trash(&self.conn(), None)?;
-		if cached.is_empty() {
-			return Ok(Vec::new());
-		}
-		let listed: HashSet<Uuid> = listed_dirs
-			.iter()
-			.map(|dir| dir.uuid())
-			.chain(listed_files.iter().map(|file| file.uuid()))
-			.collect();
-		let mut missing: Vec<DBNonRootObject> = cached
-			.into_iter()
-			.filter(|item| !listed.contains(&item.uuid()))
-			.collect();
-		if missing.is_empty() {
-			return Ok(Vec::new());
-		}
-		// Above the cap, probe a BOUNDED chunk and SPARE the remainder rather than trusting the
-		// listing: from here, a bulk restore-from-trash and an emptied trash produce the same
-		// signature, and trusting the listing would tombstone every restored item. Sparing
-		// converges instead — each presentation resolves another chunk.
-		let mut spare: Vec<Uuid> = Vec::new();
-		if missing.len() > RECONCILE_PROBE_CAP {
-			tracing::warn!(
-				"{} cached trashed rows vanished from one trash listing; probing {} of them and \
-				 sparing the rest this round",
-				missing.len(),
-				RECONCILE_PROBE_CAP
-			);
-			spare.extend(
-				missing[RECONCILE_PROBE_CAP..]
-					.iter()
-					.map(|item| item.uuid()),
-			);
-			missing.truncate(RECONCILE_PROBE_CAP);
-		}
-		enum Probe {
-			Dir(Result<RemoteDirectory, filen_sdk_rs::error::Error>),
-			File(Result<RemoteFile, filen_sdk_rs::error::Error>),
-		}
-		let probed: Vec<(Uuid, Probe)> =
-			futures::stream::iter(missing.into_iter().map(|item| async move {
-				let uuid = item.uuid();
-				match item {
-					DBNonRootObject::Dir(_) => (uuid, Probe::Dir(self.client.get_dir(uuid).await)),
-					DBNonRootObject::File(file) => (
-						uuid,
-						Probe::File(self.client.get_file_by_stable_uuid(file.stable_uuid).await),
-					),
-				}
-			}))
-			.buffer_unordered(RECONCILE_PROBE_CONCURRENCY)
-			.collect()
-			.await;
-		for (uuid, probe) in probed {
-			match probe {
-				// Every Ok answer is SPARED as well as applied: the sweep that follows re-marks
-				// everything in its scope and deletes what the fresh listing does not contain —
-				// which is exactly these rows. Without the spare, the probe's own proof of life
-				// was upserted and then swept, tombstoning an item the server just confirmed
-				// exists. A row the upsert moved out of the sweep's scope ignores the unmark.
-				Probe::Dir(Ok(remote_dir)) => {
-					debug!("trashed dir {uuid} is alive on the server; keeping it");
-					DBDir::upsert_from_remote(&mut self.conn(), remote_dir)?;
-					spare.push(uuid);
-				}
-				Probe::File(Ok(head)) => {
-					debug!("trashed file {uuid} is alive on the server; keeping it");
-					// Spare the row the upsert just wrote, not the uuid we probed with: the
-					// upsert's stable tier can re-mint the row's uuid, and the unmark matches
-					// by uuid only — sparing the stale uuid would sweep the row the probe just
-					// proved alive.
-					let file = DBFile::upsert_from_remote(&mut self.conn(), head)?;
-					spare.push(file.uuid);
-				}
-				Probe::Dir(Err(e)) if e.kind() == ErrorKind::FolderNotFound => {
-					// The lineage is permanently gone, and any unsent edit below it has lost
-					// its upload target. The descendant markers are also what spare this dir
-					// from the sweep every round — left in place, the phantom never converges:
-					// re-spared, re-probed, and re-failed on every refresh forever.
-					let released = sql::clear_pending_upload_subtree(&self.conn(), uuid)?;
-					debug!(
-						"trashed dir {uuid} is permanently gone; released {released} pending \
-						 marker(s) below it for the sweep"
-					);
-				}
-				Probe::File(Err(e)) if e.kind() == ErrorKind::FileNotFound => {
-					// The lineage is permanently gone — an unsent edit's upload target no longer
-					// exists, so the marker's promise is undeliverable. Release it, or the
-					// pending guard would spare this row every round forever: a phantom nothing
-					// can drain (the drain skips trashed rows), restore, or delete. The staged
-					// bytes stay in the slot until the budget sweep reclaims them. Released on
-					// the probed row itself: the stable-scoped clear prefers a live duplicate,
-					// which is exactly the row whose marker must survive.
-					let released = sql::clear_pending_upload_by_uuid(&self.conn(), uuid)?;
-					debug!(
-						"trashed file {uuid} is permanently gone; released {released} pending \
-						 marker(s) for the sweep"
-					);
-				}
-				Probe::Dir(Err(e)) | Probe::File(Err(e)) => {
-					debug!("could not verify missing trashed item {uuid} ({e}); sparing it");
-					spare.push(uuid);
-				}
-			}
-		}
-		Ok(spare)
 	}
 
 	pub(crate) async fn update_and_query_dir_children(
@@ -2866,6 +2793,294 @@ impl AuthCacheState {
 	}
 }
 
+/// The server lookups a trash relist makes about the cached trashed rows its listing no longer
+/// contains. [`Client`] answers them in production; the tests answer them without a server.
+trait TrashLookup {
+	/// See [`Client::get_dir`].
+	async fn dir(&self, uuid: Uuid) -> Result<RemoteDirectory, SdkError>;
+	/// See [`Client::get_file_by_stable_uuid`]; batched by the request batcher.
+	async fn file_by_stable_uuid(&self, stable_uuid: StableUuid) -> Result<RemoteFile, SdkError>;
+}
+
+impl TrashLookup for Client {
+	async fn dir(&self, uuid: Uuid) -> Result<RemoteDirectory, SdkError> {
+		self.get_dir(uuid).await
+	}
+
+	async fn file_by_stable_uuid(&self, stable_uuid: StableUuid) -> Result<RemoteFile, SdkError> {
+		self.get_file_by_stable_uuid(stable_uuid).await
+	}
+}
+
+/// The trash-listing counterpart of [`AuthCacheState::reconcile_missing_subdirs`]: cached
+/// trashed rows missing from the fresh trash listing are asked about by identity — a dir by its
+/// uuid, a file by its whole-life id (a restore does not re-mint either). Which of them are
+/// asked about is [`plan_trash_probes`]'s choice: every file, and the newest-trashed dirs up to
+/// [`RECONCILE_PROBE_CAP`]. Returns the uuids the sweep must spare.
+async fn reconcile_missing_trashed(
+	conn: &Mutex<Connection>,
+	lookup: &impl TrashLookup,
+	listed_dirs: &[RemoteDirectory],
+	listed_files: &[RemoteFile],
+) -> Result<Vec<Uuid>, CacheError> {
+	let cached = sql::select_trash(&lock_conn(conn), None)?;
+	if cached.is_empty() {
+		return Ok(Vec::new());
+	}
+	let listed: HashSet<Uuid> = listed_dirs
+		.iter()
+		.map(|dir| dir.uuid())
+		.chain(listed_files.iter().map(|file| file.uuid()))
+		.collect();
+	let TrashProbes {
+		files,
+		dirs,
+		spared_dirs: mut spare,
+	} = plan_trash_probes(
+		cached
+			.into_iter()
+			.filter(|item| !listed.contains(&item.uuid()))
+			.map(MissingTrashed::from),
+	);
+	if files.is_empty() && dirs.is_empty() {
+		return Ok(spare);
+	}
+	if spare.is_empty() {
+		tracing::info!(
+			"{} cached trashed files and {} dirs vanished from one trash listing; probing every \
+			 one",
+			files.len(),
+			dirs.len()
+		);
+	} else {
+		tracing::warn!(
+			"{} cached trashed files and {} dirs vanished from one trash listing; probing every \
+			 file and the {} newest dirs, sparing the other dirs this round",
+			files.len(),
+			dirs.len() + spare.len(),
+			dirs.len()
+		);
+	}
+	// The dir and file probes run side by side, each into its own spare list: the relist holds
+	// the listing barrier throughout, so the dirs' round trips must not delay the first file
+	// chunk.
+	let mut spared_files = Vec::new();
+	futures::try_join!(
+		probe_missing_trashed_dirs(conn, lookup, dirs, &mut spare),
+		probe_missing_trashed_files(conn, lookup, &files, &mut spared_files),
+	)?;
+	spare.append(&mut spared_files);
+	Ok(spare)
+}
+
+/// Asks the server about each of `dirs`, cached trashed dirs the trash listing no longer
+/// contains, and applies the answers; the uuids the sweep must spare go to `spare`.
+async fn probe_missing_trashed_dirs(
+	conn: &Mutex<Connection>,
+	lookup: &impl TrashLookup,
+	dirs: Vec<Uuid>,
+	spare: &mut Vec<Uuid>,
+) -> Result<(), CacheError> {
+	let probed: Vec<(Uuid, Result<RemoteDirectory, SdkError>)> = futures::stream::iter(
+		dirs.into_iter()
+			.map(|uuid| async move { (uuid, lookup.dir(uuid).await) }),
+	)
+	.buffer_unordered(RECONCILE_PROBE_CONCURRENCY)
+	.collect()
+	.await;
+	for (uuid, probe) in probed {
+		match probe {
+			// Every Ok answer is SPARED as well as applied: the sweep that follows re-marks
+			// everything in its scope and deletes what the fresh listing does not contain —
+			// which is exactly these rows. Without the spare, the probe's own proof of life was
+			// upserted and then swept, tombstoning an item the server just confirmed exists. A
+			// row the upsert moved out of the sweep's scope ignores the unmark.
+			Ok(remote_dir) => {
+				debug!("trashed dir {uuid} is alive on the server; keeping it");
+				DBDir::upsert_from_remote(&mut lock_conn(conn), remote_dir)?;
+				spare.push(uuid);
+			}
+			Err(e) if e.kind() == ErrorKind::FolderNotFound => {
+				// The lineage is permanently gone, and any unsent edit below it has lost its
+				// upload target. The descendant markers are also what spare this dir from the
+				// sweep every round — left in place, the phantom never converges: re-spared,
+				// re-probed, and re-failed on every refresh forever.
+				let released = sql::clear_pending_upload_subtree(&lock_conn(conn), uuid)?;
+				debug!(
+					"trashed dir {uuid} is permanently gone; released {released} pending \
+					 marker(s) below it for the sweep"
+				);
+			}
+			Err(e) => {
+				debug!("could not verify missing trashed dir {uuid} ({e}); sparing it");
+				spare.push(uuid);
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Asks the server about each of `files`, cached trashed files the trash listing no longer
+/// contains (their uuid and whole-life id), and applies the answers; the uuids the sweep must
+/// spare go to `spare`.
+///
+/// The files are looked up in chunks of [`TRASH_FILE_PROBE_WIDTH`], one chunk at a time: all of
+/// a chunk's lookups start together, so that the request batcher can send them as one bulk
+/// request, and the chunk's answers are applied in one transaction once all of them are in. A
+/// chunk whose lookups without a definitive answer outnumber those with one (a file found or
+/// reported gone) ends the probe: whatever made most lookups fail — the server refusing them,
+/// the network gone, the bulk request failing — would fail the next chunk's too, so the files
+/// not yet asked about are spared unasked and the next relist asks again. A majority, not a
+/// single answer, is what lets the probe go on: when only the bulk request fails, every lookup
+/// that joined it fails with it but the chunk's lead call, which the batcher sends alone and
+/// the server answers, so one answer per chunk would walk every chunk, each one waiting on a
+/// failing bulk request under the listing barrier (see [`TRASH_FILE_PROBE_WIDTH`]).
+async fn probe_missing_trashed_files(
+	conn: &Mutex<Connection>,
+	lookup: &impl TrashLookup,
+	files: &[(Uuid, StableUuid)],
+	spare: &mut Vec<Uuid>,
+) -> Result<(), CacheError> {
+	let mut chunks = files.chunks(TRASH_FILE_PROBE_WIDTH);
+	while let Some(chunk) = chunks.next() {
+		let probed =
+			futures::future::join_all(chunk.iter().map(|&(uuid, stable_uuid)| async move {
+				(uuid, lookup.file_by_stable_uuid(stable_uuid).await)
+			}))
+			.await;
+		let mut alive = Vec::new();
+		let mut gone = Vec::new();
+		for (uuid, probe) in probed {
+			match probe {
+				// Spared as well as applied, as the dir probe's answers are; the row spared is
+				// the one the upsert writes (see `sql::apply_trashed_file_probes`).
+				Ok(head) => {
+					debug!("trashed file {uuid} is alive on the server; keeping it");
+					alive.push(head);
+				}
+				// The lineage is permanently gone — an unsent edit's upload target no longer
+				// exists, so the marker's promise is undeliverable. Released, or the pending
+				// guard would spare this row every round forever: a phantom nothing can drain
+				// (the drain skips trashed rows), restore, or delete. The staged bytes stay in
+				// the slot until the budget sweep reclaims them. Released on the probed row
+				// itself: the stable-scoped clear prefers a live duplicate, which is exactly the
+				// row whose marker must survive.
+				Err(e) if e.kind() == ErrorKind::FileNotFound => {
+					debug!("trashed file {uuid} is permanently gone; leaving it to the sweep");
+					gone.push(uuid);
+				}
+				Err(e) => {
+					debug!("could not verify missing trashed file {uuid} ({e}); sparing it");
+					spare.push(uuid);
+				}
+			}
+		}
+		let definitive = alive.len() + gone.len();
+		spare.extend(sql::apply_trashed_file_probes(
+			&mut lock_conn(conn),
+			alive,
+			&gone,
+		)?);
+		if chunk_ends_probe(definitive, chunk.len() - definitive) {
+			let spared_before = spare.len();
+			spare.extend(chunks.by_ref().flatten().map(|&(uuid, _)| uuid));
+			let unasked = spare.len() - spared_before;
+			if unasked > 0 {
+				tracing::warn!(
+					"only {definitive} lookups of {} missing trashed files got an answer; sparing \
+					 the other {unasked} unasked until the next trash listing",
+					chunk.len()
+				);
+			}
+			break;
+		}
+	}
+	Ok(())
+}
+
+/// Whether a probed chunk ends [`probe_missing_trashed_files`]: when its lookups without a
+/// definitive answer outnumber those with one.
+fn chunk_ends_probe(definitive: usize, non_definitive: usize) -> bool {
+	non_definitive > definitive
+}
+
+/// A cached trashed row the fresh trash listing no longer contains, reduced to what probing it
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingTrashed {
+	Dir {
+		uuid: Uuid,
+		/// See [`DBDir::change_seq`]; what orders the dirs newest-trashed first.
+		change_seq: i64,
+	},
+	File {
+		uuid: Uuid,
+		stable_uuid: StableUuid,
+	},
+}
+
+impl From<DBNonRootObject> for MissingTrashed {
+	fn from(item: DBNonRootObject) -> Self {
+		match item {
+			DBNonRootObject::Dir(dir) => Self::Dir {
+				uuid: dir.uuid,
+				change_seq: dir.change_seq,
+			},
+			DBNonRootObject::File(file) => Self::File {
+				uuid: file.uuid,
+				stable_uuid: file.stable_uuid,
+			},
+		}
+	}
+}
+
+/// Which of the missing trashed rows [`reconcile_missing_trashed`] asks the
+/// server about.
+#[derive(Debug, PartialEq, Eq)]
+struct TrashProbes {
+	/// Every missing file, by its uuid and whole-life id, in the order they came.
+	files: Vec<(Uuid, StableUuid)>,
+	/// The newest-trashed missing dirs, newest first, at most [`RECONCILE_PROBE_CAP`] of them.
+	dirs: Vec<Uuid>,
+	/// The missing dirs past the cap, spared from the sweep unasked this round.
+	spared_dirs: Vec<Uuid>,
+}
+
+/// Splits the missing trashed rows into the probes to make and the dirs to spare.
+///
+/// Every file is probed: a capped file probe left the newest rows unasked whenever more than the
+/// cap went missing at once — an emptied trash stayed on screen for one presentation per
+/// [`RECONCILE_PROBE_CAP`] rows. A file's lookup by stable id can be batched, so the probe
+/// normally costs about two requests per [`MAX_READ_ITEMS`] files; what bounds it when the
+/// lookups go alone is [`probe_missing_trashed_files`], not the number of files planned here.
+///
+/// Dirs have no bulk lookup, so their cap stays, and it goes to the newest-trashed ones: the
+/// rows a user just acted on are the ones they are looking for. The cache keeps no trash time,
+/// so the order is `change_seq`, highest first: trashing a row flips its `trashed` column,
+/// which always stamps a fresh sequence on it, so the highest sequences are the rows this cache
+/// saw trashed (or otherwise change) last. Equal sequences keep the order they came in.
+fn plan_trash_probes(missing: impl IntoIterator<Item = MissingTrashed>) -> TrashProbes {
+	let mut files = Vec::new();
+	let mut dirs = Vec::new();
+	for item in missing {
+		match item {
+			MissingTrashed::Dir { uuid, change_seq } => dirs.push((uuid, change_seq)),
+			MissingTrashed::File { uuid, stable_uuid } => files.push((uuid, stable_uuid)),
+		}
+	}
+	dirs.sort_by_key(|&(_, change_seq)| Reverse(change_seq));
+	let spared_dirs = dirs
+		.split_off(RECONCILE_PROBE_CAP.min(dirs.len()))
+		.into_iter()
+		.map(|(uuid, _)| uuid)
+		.collect();
+	TrashProbes {
+		files,
+		dirs: dirs.into_iter().map(|(uuid, _)| uuid).collect(),
+		spared_dirs,
+	}
+}
+
 /// What [`AuthCacheState::resolve_file_to_download`] found.
 enum ToDownload {
 	/// The server answered: the file as the cache held it before (if it did), and as it is now.
@@ -3075,5 +3290,474 @@ mod offline_copy_tests {
 
 		assert_eq!(cached_copy(&dir, &reminted).await.unwrap(), None);
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+}
+
+#[cfg(test)]
+mod trash_probe_plan_tests {
+	use filen_types::fs::{StableUuid, Uuid};
+
+	use super::{MissingTrashed, RECONCILE_PROBE_CAP, TrashProbes, plan_trash_probes};
+
+	fn uuid(n: u128) -> Uuid {
+		Uuid::from_u128(n)
+	}
+
+	fn file(n: u128) -> MissingTrashed {
+		MissingTrashed::File {
+			uuid: uuid(n),
+			stable_uuid: StableUuid::new_for_test(uuid(1_000_000 + n)),
+		}
+	}
+
+	fn dir(n: u128, change_seq: i64) -> MissingTrashed {
+		MissingTrashed::Dir {
+			uuid: uuid(n),
+			change_seq,
+		}
+	}
+
+	#[test]
+	fn every_missing_file_is_probed_however_many_went_missing() {
+		// 100 rows in cache order, the newest last — the shape that left the newest unasked
+		let plan = plan_trash_probes((1..=100).map(file));
+		assert_eq!(plan.files.len(), 100);
+		assert_eq!(
+			plan.files.last(),
+			Some(&(uuid(100), StableUuid::new_for_test(uuid(1_000_100))))
+		);
+		assert_eq!(plan.dirs, Vec::<Uuid>::new());
+		assert_eq!(plan.spared_dirs, Vec::<Uuid>::new());
+	}
+
+	#[test]
+	fn missing_dirs_past_the_cap_are_spared_and_the_newest_are_probed_first() {
+		// change_seq rises with n, so dir 100 is the newest; they come oldest first
+		let plan = plan_trash_probes((1..=100).map(|n| dir(n, 10 + i64::try_from(n).unwrap())));
+		assert_eq!(RECONCILE_PROBE_CAP, 64);
+		assert_eq!(plan.dirs, (37..=100).rev().map(uuid).collect::<Vec<_>>());
+		assert_eq!(
+			plan.spared_dirs,
+			(1..=36).rev().map(uuid).collect::<Vec<_>>()
+		);
+	}
+
+	#[test]
+	fn missing_dirs_within_the_cap_are_all_probed_newest_first() {
+		let plan = plan_trash_probes([dir(1, 5), dir(2, 9), dir(3, 7)]);
+		assert_eq!(
+			plan,
+			TrashProbes {
+				files: Vec::new(),
+				dirs: vec![uuid(2), uuid(3), uuid(1)],
+				spared_dirs: Vec::new(),
+			}
+		);
+	}
+
+	#[test]
+	fn the_dir_cap_leaves_the_files_alone() {
+		let plan = plan_trash_probes(
+			(1..=100)
+				.map(|n| dir(n, i64::try_from(n).unwrap()))
+				.chain((101..=200).map(file)),
+		);
+		assert_eq!(plan.files.len(), 100);
+		assert_eq!(plan.dirs.len(), RECONCILE_PROBE_CAP);
+		assert_eq!(plan.dirs.first(), Some(&uuid(100)));
+		assert_eq!(plan.spared_dirs.len(), 36);
+	}
+}
+
+#[cfg(test)]
+mod trash_probe_tests {
+	use std::{
+		borrow::Cow,
+		collections::HashSet,
+		sync::{
+			Mutex,
+			atomic::{AtomicUsize, Ordering},
+		},
+	};
+
+	use chrono::{DateTime, Utc};
+	use filen_sdk_rs::{
+		ErrorKind,
+		cache::open_sqlite_in_memory,
+		error::Error as SdkError,
+		fs::{dir::RemoteDirectory, file::RemoteFile, file::meta::FileMeta},
+	};
+	use filen_types::{
+		api::v3::bulk::MAX_READ_ITEMS,
+		crypto::EncryptedString,
+		fs::{ParentUuid, StableUuid, Uuid},
+	};
+	use rusqlite::Connection;
+
+	use super::{
+		RECONCILE_PROBE_CAP, TrashLookup, probe_missing_trashed_files, reconcile_missing_trashed,
+	};
+	use crate::{
+		auth::lock_conn,
+		sql::{self, file::DBFile},
+	};
+
+	const ROOT: u128 = 9;
+
+	fn uuid(n: u128) -> Uuid {
+		Uuid::from_u128(n)
+	}
+
+	/// The whole-life id of the file [`trashed_file`] numbers `n`.
+	fn stable(n: u128) -> StableUuid {
+		StableUuid::new_for_test(uuid(1_000_000 + n))
+	}
+
+	fn db() -> Mutex<Connection> {
+		let conn = open_sqlite_in_memory().unwrap();
+		crate::auth::configure_conn(&conn).unwrap();
+		conn.execute_batch(sql::statements::INIT).unwrap();
+		conn.execute(
+			"INSERT INTO items (uuid, parent, type) VALUES (?1, NULL, 0);",
+			[uuid(ROOT)],
+		)
+		.unwrap();
+		Mutex::new(conn)
+	}
+
+	fn remote_file(uuid_: Uuid, stable_uuid: StableUuid, parent: ParentUuid) -> RemoteFile {
+		RemoteFile {
+			uuid: uuid_,
+			stable_uuid,
+			meta: FileMeta::Encrypted(EncryptedString(Cow::Borrowed("enc-file"))),
+			parent,
+			size: 3,
+			favorited: false,
+			region: "de-1".into(),
+			bucket: "b".into(),
+			timestamp: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap(),
+			chunks: 1,
+		}
+	}
+
+	/// Caches files `1..=n` as trashed, each with a pending-upload marker, and returns them as
+	/// the probe takes them.
+	fn trashed_files(conn: &Mutex<Connection>, n: u128) -> Vec<(Uuid, StableUuid)> {
+		let mut conn = lock_conn(conn);
+		(1..=n)
+			.map(|i| {
+				DBFile::upsert_from_remote(
+					&mut conn,
+					remote_file(uuid(i), stable(i), ParentUuid::Trash(uuid(ROOT))),
+				)
+				.unwrap();
+				conn.execute(
+					"UPDATE items SET pending_upload_at = 1 WHERE uuid = ?1;",
+					[uuid(i)],
+				)
+				.unwrap();
+				(uuid(i), stable(i))
+			})
+			.collect()
+	}
+
+	fn pending_markers(conn: &Mutex<Connection>) -> i64 {
+		lock_conn(conn)
+			.query_row(
+				"SELECT COUNT(*) FROM items WHERE pending_upload_at IS NOT NULL;",
+				[],
+				|row| row.get(0),
+			)
+			.unwrap()
+	}
+
+	fn gone() -> SdkError {
+		SdkError::custom(ErrorKind::FileNotFound, "gone")
+	}
+
+	fn offline() -> SdkError {
+		SdkError::custom(ErrorKind::Reqwest, "offline")
+	}
+
+	/// Answers each file lookup with `answer`, counting the lookups; asks about no dirs.
+	struct Lookup<F> {
+		answer: F,
+		asked: AtomicUsize,
+	}
+
+	impl<F: Fn(StableUuid) -> Result<RemoteFile, SdkError>> Lookup<F> {
+		fn new(answer: F) -> Self {
+			Self {
+				answer,
+				asked: AtomicUsize::new(0),
+			}
+		}
+
+		fn asked(&self) -> usize {
+			self.asked.load(Ordering::SeqCst)
+		}
+	}
+
+	impl<F: Fn(StableUuid) -> Result<RemoteFile, SdkError>> TrashLookup for Lookup<F> {
+		async fn dir(&self, uuid: Uuid) -> Result<RemoteDirectory, SdkError> {
+			panic!("no dir is missing in these tests, yet {uuid} was looked up");
+		}
+
+		async fn file_by_stable_uuid(
+			&self,
+			stable_uuid: StableUuid,
+		) -> Result<RemoteFile, SdkError> {
+			self.asked.fetch_add(1, Ordering::SeqCst);
+			(self.answer)(stable_uuid)
+		}
+	}
+
+	/// Two full chunks and a partial one.
+	const MANY: u128 = 2 * MAX_READ_ITEMS as u128 + 500;
+
+	/// The number [`trashed_files`] gave the file with `stable_uuid`, out of [`MANY`].
+	fn nth(stable_uuid: StableUuid) -> u128 {
+		(1..=MANY).find(|&i| stable(i) == stable_uuid).unwrap()
+	}
+
+	#[tokio::test]
+	async fn every_chunk_is_asked_about_and_the_gone_files_lose_their_markers() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		let lookup = Lookup::new(|_| Err(gone()));
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), 2500);
+		assert_eq!(spare, Vec::<Uuid>::new());
+		assert_eq!(pending_markers(&conn), 0);
+	}
+
+	#[tokio::test]
+	async fn a_found_file_is_spared_by_its_new_uuid_and_an_unanswered_one_by_its_own() {
+		let conn = db();
+		let files = trashed_files(&conn, 3);
+		// file 1 was restored to the root under a re-minted uuid, file 2 is gone, and the lookup
+		// of file 3 never got an answer
+		let lookup = Lookup::new(|stable_uuid| {
+			if stable_uuid == stable(1) {
+				Ok(remote_file(
+					uuid(101),
+					stable(1),
+					ParentUuid::Uuid(uuid(ROOT)),
+				))
+			} else if stable_uuid == stable(2) {
+				Err(gone())
+			} else {
+				Err(offline())
+			}
+		});
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), 3);
+		assert_eq!(
+			spare.into_iter().collect::<HashSet<_>>(),
+			HashSet::from([uuid(101), uuid(3)])
+		);
+		let conn = lock_conn(&conn);
+		let restored = DBFile::select(&conn, uuid(101)).unwrap();
+		assert_eq!(restored.stable_uuid, stable(1));
+		let pending: Vec<(Uuid, bool)> = conn
+			.prepare(
+				"SELECT uuid, pending_upload_at IS NOT NULL FROM items WHERE type != 0 ORDER BY uuid;",
+			)
+			.unwrap()
+			.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+			.unwrap()
+			.collect::<Result<_, _>>()
+			.unwrap();
+		// file 2's marker is released; file 3's was not touched
+		assert_eq!(
+			pending,
+			vec![(uuid(2), false), (uuid(3), true), (uuid(101), true)]
+		);
+	}
+
+	#[tokio::test]
+	async fn the_answers_of_every_chunk_are_applied_and_spared() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		// in every chunk, the partial last one included, one file in three was restored under a
+		// re-minted uuid, one is gone, and the lookup of one never got an answer
+		let restored = |i: u128| uuid(100_000 + i);
+		let lookup = Lookup::new(|stable_uuid| {
+			let i = nth(stable_uuid);
+			match i % 3 {
+				0 => Ok(remote_file(
+					restored(i),
+					stable_uuid,
+					ParentUuid::Uuid(uuid(ROOT)),
+				)),
+				1 => Err(gone()),
+				_ => Err(offline()),
+			}
+		});
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), 2500);
+		let spare = spare.into_iter().collect::<HashSet<_>>();
+		assert_eq!(spare.len(), 833 + 833);
+		assert_eq!(
+			spare,
+			(1..=MANY)
+				.filter_map(|i| match i % 3 {
+					0 => Some(restored(i)),
+					1 => None,
+					_ => Some(uuid(i)),
+				})
+				.collect::<HashSet<_>>()
+		);
+		// the gone files' markers are released, the restored and unanswered ones' kept
+		assert_eq!(pending_markers(&conn), 833 + 833);
+		let conn = lock_conn(&conn);
+		for i in [3, 1002, 2001, 2499] {
+			let row = DBFile::select(&conn, restored(i)).unwrap();
+			assert_eq!(row.stable_uuid, stable(i));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_chunk_without_a_single_answer_ends_the_probe_and_spares_every_file_after_it() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		let lookup = Lookup::new(|_| Err(offline()));
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), MAX_READ_ITEMS);
+		assert_eq!(
+			spare.into_iter().collect::<HashSet<_>>(),
+			(1..=MANY).map(uuid).collect::<HashSet<_>>()
+		);
+		assert_eq!(pending_markers(&conn), 2500);
+	}
+
+	#[tokio::test]
+	async fn a_chunk_answered_for_half_its_files_lets_the_probe_go_on() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		// every other file is gone, and the lookups of the rest never got an answer: each chunk
+		// has as many answers as failures
+		let lookup = Lookup::new(|stable_uuid| {
+			if nth(stable_uuid).is_multiple_of(2) {
+				Err(gone())
+			} else {
+				Err(offline())
+			}
+		});
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), 2500);
+		assert_eq!(
+			spare.into_iter().collect::<HashSet<_>>(),
+			(1..=MANY)
+				.filter(|i| i % 2 == 1)
+				.map(uuid)
+				.collect::<HashSet<_>>()
+		);
+		assert_eq!(pending_markers(&conn), 1250);
+	}
+
+	#[tokio::test]
+	async fn a_chunk_answered_for_fewer_than_half_its_files_ends_the_probe() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		// the first 499 files of each chunk are gone, and the lookups of the other 501 never got
+		// an answer
+		let lookup = Lookup::new(|stable_uuid| {
+			if (nth(stable_uuid) - 1) % 1000 < 499 {
+				Err(gone())
+			} else {
+				Err(offline())
+			}
+		});
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		// the first chunk's answers are applied, and the other chunks were never asked about
+		assert_eq!(lookup.asked(), MAX_READ_ITEMS);
+		assert_eq!(
+			spare.into_iter().collect::<HashSet<_>>(),
+			(500..=MANY).map(uuid).collect::<HashSet<_>>()
+		);
+		assert_eq!(pending_markers(&conn), 2001);
+	}
+
+	/// When only the bulk request fails, the batcher's lead call of each chunk, sent alone, is
+	/// still answered, and every other lookup of the chunk fails with the bulk request.
+	#[tokio::test]
+	async fn a_chunk_answered_only_for_its_lead_call_ends_the_probe() {
+		let conn = db();
+		let files = trashed_files(&conn, MANY);
+		let lookup = Lookup::new(|stable_uuid| {
+			if (nth(stable_uuid) - 1).is_multiple_of(1000) {
+				Err(gone())
+			} else {
+				Err(offline())
+			}
+		});
+
+		let mut spare = Vec::new();
+		probe_missing_trashed_files(&conn, &lookup, &files, &mut spare)
+			.await
+			.unwrap();
+
+		assert_eq!(lookup.asked(), MAX_READ_ITEMS);
+		assert_eq!(
+			spare.into_iter().collect::<HashSet<_>>(),
+			(2..=MANY).map(uuid).collect::<HashSet<_>>()
+		);
+		assert_eq!(pending_markers(&conn), 2499);
+	}
+
+	/// More files than [`RECONCILE_PROBE_CAP`] gone from the trash at once leave the cache in one
+	/// relist: every one is asked about and none is spared.
+	#[tokio::test]
+	async fn one_relist_asks_about_every_file_gone_from_the_trash() {
+		let conn = db();
+		let count = u128::try_from(RECONCILE_PROBE_CAP).unwrap() + 36;
+		trashed_files(&conn, count);
+		let lookup = Lookup::new(|_| Err(gone()));
+
+		let spare = reconcile_missing_trashed(&conn, &lookup, &[], &[])
+			.await
+			.unwrap();
+		sql::update_trashed_items(
+			&mut lock_conn(&conn),
+			Vec::<RemoteDirectory>::new(),
+			Vec::<RemoteFile>::new(),
+			&spare,
+		)
+		.unwrap();
+
+		assert_eq!(lookup.asked(), 100);
+		assert_eq!(spare, Vec::<Uuid>::new());
+		assert_eq!(sql::select_trash(&lock_conn(&conn), None).unwrap().len(), 0);
 	}
 }
