@@ -7576,6 +7576,14 @@ pub async fn test_relisting_the_trash_drops_a_purged_file() {
 		format!("{}/{}", db.root_uuid().unwrap(), rss.dir.name().unwrap()).into();
 	db.update_dir_children(test_dir_path).await.unwrap();
 
+	// Held from the trash to the end: another leg's account-global empty-trash (serialized on
+	// this lock) would purge the file before the first trash listing, which then never caches
+	// the row the rest of the test is about.
+	let _trash_lock = rss
+		.client
+		.acquire_lock_with_default(test_utils::locks::TRASH)
+		.await
+		.unwrap();
 	rss.client.trash_file(&mut file).await.unwrap();
 	db.update_trash().await.unwrap();
 	assert!(
