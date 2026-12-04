@@ -156,8 +156,9 @@ fn dirty_cap(last_items: usize) -> usize {
 /// and a test — can see why a pass cost what it cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FullPassReason {
-	/// The pair's first pass of this process (after `open`, `add_pair` or `resume_pair`): there is
-	/// no changelist yet, and a paused pair's events may have overflowed while it waited.
+	/// The pair's first pass of this process (after `open`, `confirm_pair`, `add_pair` or
+	/// `resume_pair`): there is no changelist yet, and a paused pair's events may have overflowed
+	/// while it waited.
 	FirstPass,
 	/// The baseline is empty, so this is a first sync: every deletion is held by the guard, and the
 	/// whole tree is the evidence for it.

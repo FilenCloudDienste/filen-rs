@@ -100,8 +100,8 @@ pub use baseline::{PairId, PairRecord};
 pub use changes::{FullPassReason, LocalEventScope, local_event_scope};
 pub use engine::{
 	BaselineInUse, BaselineSchemaMismatch, CONFIRM_TENURE, ConflictResolution, ConflictResolved,
-	PATH_FAILURE_RETRY_INTERVAL, PairOverlap, PairParams, PairRefusal, PairSurvey, RemoteRootCheck,
-	ResolutionRefused, SyncEngine,
+	PATH_FAILURE_RETRY_INTERVAL, PairOverlap, PairParams, PairPreparation, PairRefusal, PairSurvey,
+	PreparationRefused, RemoteRootCheck, ResolutionRefused, SyncEngine,
 };
 pub use events::{LocalScanProgress, SyncEvent, SyncObserver, TransferDirection};
 pub use guard::{DeleteGuard, GuardReason};

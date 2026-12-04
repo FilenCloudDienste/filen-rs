@@ -26,8 +26,10 @@ use futures::FutureExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use self::prepare::resolve_local_root;
-pub use self::prepare::{PairParams, PairRefusal, PairSurvey, RemoteRootCheck};
+pub use self::prepare::{
+	PairParams, PairPreparation, PairRefusal, PairSurvey, PreparationRefused, RemoteRootCheck,
+};
+use self::prepare::{Preparations, resolve_local_root};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, PlannedEntry, SyncReport},
@@ -171,7 +173,8 @@ const CONVERGENCE_WAIT: Duration = Duration::from_secs(15 * 60);
 /// a few dozen levels deep can still outlast the grace.
 pub(super) const SYNC_BULK_CHUNK: usize = 50;
 
-/// How many levels [`SyncEngine::add_pair`]'s remote-ancestry walk climbs before it gives up.
+/// How many levels a registration's remote-ancestry walk ([`SyncEngine::confirm_pair`],
+/// [`SyncEngine::add_pair`]) climbs before it gives up.
 ///
 /// A flat ceiling rather than a chain read in one request, because no such endpoint exists — the
 /// walk is one `get_dir` per level, and a folder nested this deep is not somewhere a sync pair gets
@@ -1817,10 +1820,15 @@ pub struct SyncEngine {
 	/// [`GuardReason::RestoreUnfinished`]): persisted, read once at open, and changed only when a
 	/// restoration starts or ends.
 	restoring: Mutex<HashSet<PairId>>,
-	/// Serializes [`add_pair`](SyncEngine::add_pair): its overlap check reads the registry and then
+	/// Serializes registrations ([`add_pair`](SyncEngine::add_pair),
+	/// [`confirm_pair`](SyncEngine::confirm_pair)): the overlap check reads the registry and then
 	/// inserts into it, with an `await` in between, so two concurrent registrations would otherwise
 	/// both find the roots free and both commit — the exact overlap the check exists to refuse.
 	registrations: Mutex<()>,
+	/// The tokens [`prepare_pair`](SyncEngine::prepare_pair) issued and the prepares still walking.
+	/// In memory only, so a token dies with the engine. A std mutex: every section is a few map
+	/// operations with no `await`. Bounded by its own cap on tokens, and by the prepares running.
+	preparations: std::sync::Mutex<Preparations>,
 	/// The live pause state of every pair the engine has had to look at, one
 	/// [`watch`](tokio::sync::watch) channel each (see [`SyncEngine::pause_pair_with`]). It mirrors
 	/// the persisted `paused` column — which stays the source of truth across restarts — and adds
@@ -2169,7 +2177,8 @@ impl SyncEngine {
 	}
 }
 
-/// Why [`SyncEngine::add_pair`] refused to register a pair: its roots overlap one already
+/// Why a registration ([`SyncEngine::confirm_pair`], [`SyncEngine::add_pair`]) was refused, or a
+/// survey would be ([`SyncEngine::survey_pair`]): the pair's roots overlap one already
 /// registered, so the two pairs would fight over the same items — each reading the other's writes
 /// as foreign changes, re-uploading and re-deleting them without ever converging.
 ///
@@ -2182,7 +2191,7 @@ impl SyncEngine {
 /// it has enumerated — a folder created seconds ago is not in it yet — so what the cache cannot
 /// prove is asked of the SERVER, one [`Client::get_dir`] per level up to the account root. That
 /// makes the nested-remote checks exact rather than best-effort, at the price of
-/// [`SyncEngine::add_pair`] needing the network: a server error refuses the registration instead of
+/// a registration needing the network: a server error refuses the registration instead of
 /// registering a pair whose roots were never actually checked.
 #[derive(Debug, thiserror::Error)]
 pub enum PairOverlap {
@@ -3883,6 +3892,7 @@ impl SyncEngine {
 			approvals: Mutex::new(HashMap::new()),
 			restoring: Mutex::new(restoring),
 			registrations: Mutex::new(()),
+			preparations: std::sync::Mutex::new(Preparations::default()),
 			paused: Mutex::new(paused),
 			removals: Mutex::new(HashMap::new()),
 			lock_budget: LockBudget::default(),
@@ -4172,7 +4182,7 @@ impl SyncEngine {
 				// walk above still refuses a root the server does not have.
 				Err(error) if error.kind() == ErrorKind::FolderNotFound => {
 					tracing::warn!(
-						"add_pair: sync pair {}'s remote root {} is gone from the server ({error}); it relates to nothing",
+						"sync pair registration: sync pair {}'s remote root {} is gone from the server ({error}); it relates to nothing",
 						record.id,
 						record.remote_root
 					);
@@ -4225,7 +4235,7 @@ impl SyncEngine {
 			.await
 			.unwrap_or_else(|error| {
 				tracing::debug!(
-					"add_pair: cannot read the cached ancestry of {uuid} ({error}); asking the server instead"
+					"sync pair registration: cannot read the cached ancestry of {uuid} ({error}); asking the server instead"
 				);
 				Vec::new()
 			})
@@ -4246,7 +4256,7 @@ impl SyncEngine {
 		while current != account_root {
 			if chain.len() >= MAX_REMOTE_ANCESTRY_DEPTH {
 				tracing::warn!(
-					"add_pair: the ancestry of {uuid} is more than {MAX_REMOTE_ANCESTRY_DEPTH} levels deep; a nesting above that is not detected"
+					"sync pair registration: the ancestry of {uuid} is more than {MAX_REMOTE_ANCESTRY_DEPTH} levels deep; a nesting above that is not detected"
 				);
 				break;
 			}
@@ -4255,7 +4265,7 @@ impl SyncEngine {
 				break;
 			};
 			if chain.contains(&parent) {
-				tracing::warn!("add_pair: the ancestry of {uuid} loops at {parent}");
+				tracing::warn!("sync pair registration: the ancestry of {uuid} loops at {parent}");
 				break;
 			}
 			chain.push(parent);
@@ -4294,10 +4304,24 @@ impl SyncEngine {
 		mode: SyncMode,
 	) -> Result<PairId, Error> {
 		let (local_root, local) = resolve_local_root(&local_root)?;
-		// Held across the check AND the insert: concurrent registrations must not both read a
-		// registry neither has written to yet.
-		let _registering = self.registrations.lock().await;
-		self.check_roots_free(&local_root, &local, remote_root)
+		let registering = self.registrations.lock().await;
+		self.register_pair(&registering, &local_root, local, remote_root, mode)
+			.await
+	}
+
+	/// Register the canonical `local_root` (`local`, its text) against `remote_root` in `mode`, and
+	/// return its id: for roots and a mode a pair has already, that pair's. `registrations` is held
+	/// (`_registering` is its guard) across the overlap check AND the insert, so concurrent
+	/// registrations cannot both read a registry neither has written to yet.
+	async fn register_pair(
+		&self,
+		_registering: &tokio::sync::MutexGuard<'_, ()>,
+		local_root: &Path,
+		local: String,
+		remote_root: Uuid,
+		mode: SyncMode,
+	) -> Result<PairId, Error> {
+		self.check_roots_free(local_root, &local, remote_root)
 			.await?;
 		let (pair, stored_mode) = {
 			// The registry lock for the INSERT alone, never for the overlap check above: that check
@@ -4331,11 +4355,11 @@ impl SyncEngine {
 	/// Only its `previousLocalTree` and `previousRemoteTree` are read (see [`LegacyImport`] for
 	/// what is counted).
 	///
-	/// Call it after [`add_pair`](Self::add_pair) and before the pair's first pass. What it imports
-	/// is evidence for the paths this engine has no baseline row for, so it is refused once the
-	/// pair has any row: by then the pair's own rows are the better record. A second import before
-	/// that replaces the first. A state directory without both tree files is the old engine's own
-	/// "nothing saved", and imports nothing.
+	/// Call it after [`confirm_pair`](Self::confirm_pair) (or [`add_pair`](Self::add_pair)) and
+	/// before the pair's first pass. What it imports is evidence for the paths this engine has no
+	/// baseline row for, so it is refused once the pair has any row: by then the pair's own rows are
+	/// the better record. A second import before that replaces the first. A state directory without
+	/// both tree files is the old engine's own "nothing saved", and imports nothing.
 	///
 	/// A pass then records as synced a hashless remote file the import lists, at a path with no row,
 	/// while the remote is still the version the old engine listed there and the local file still
@@ -9193,6 +9217,12 @@ fn remote_unreachable(pair: PairId, remote_root: Uuid, failure: Arc<Error>) -> E
 	)
 }
 
+/// What a [`prepare_pair`](SyncEngine::prepare_pair) stopped by the engine's close fails with:
+/// [`cancel_preparations`](SyncEngine::cancel_preparations), or a binding's close.
+pub(super) fn closing() -> Error {
+	Error::custom(ErrorKind::Cancelled, "the sync engine is closing")
+}
+
 /// The refusal for a pair id the engine has no row for: never registered, or removed since.
 pub(super) fn unknown_pair() -> Error {
 	Error::custom(ErrorKind::InvalidState, "unknown sync pair")
@@ -9311,7 +9341,8 @@ impl LocalWalk {
 	}
 }
 
-// Before a local folder becomes a pair: its refusal checks and its survey.
+// Before a local folder becomes a pair: its refusal checks, its survey, and the tokens that
+// register it.
 mod prepare;
 #[cfg(test)]
 mod test_support;

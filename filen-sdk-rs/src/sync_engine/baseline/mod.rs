@@ -839,7 +839,9 @@ pub struct PairRecord {
 	pub first_pass_completed: bool,
 }
 
-/// A registered pair's id, handed back by [`SyncEngine::add_pair`](super::SyncEngine::add_pair).
+/// A registered pair's id, handed back by
+/// [`SyncEngine::confirm_pair`](super::SyncEngine::confirm_pair) and
+/// [`SyncEngine::add_pair`](super::SyncEngine::add_pair).
 pub type PairId = i64;
 
 /// Where the baseline records each of the remote items a pass is about to ask about.

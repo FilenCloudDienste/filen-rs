@@ -27,10 +27,10 @@ use crate::{Error, ErrorKind};
 /// `max(floor, ratio × tracked_items)`: small deletes are always allowed (the floor), and beyond
 /// that up to a fraction of the tracked set.
 ///
-/// It is per-pair persistent state: [`add_pair`](super::SyncEngine::add_pair) starts a pair on
-/// [`default`](Self::default), and [`set_delete_guard`](super::SyncEngine::set_delete_guard)
-/// changes it for every later pass. A pair's current setting is on its
-/// [`PairRecord`](super::PairRecord).
+/// It is per-pair persistent state: [`confirm_pair`](super::SyncEngine::confirm_pair) and
+/// [`add_pair`](super::SyncEngine::add_pair) start a pair on [`default`](Self::default), and
+/// [`set_delete_guard`](super::SyncEngine::set_delete_guard) changes it for every later pass. A
+/// pair's current setting is on its [`PairRecord`](super::PairRecord).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeleteGuard {
 	floor: usize,

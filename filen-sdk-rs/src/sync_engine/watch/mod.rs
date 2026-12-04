@@ -1611,7 +1611,9 @@ impl WatchedRoot {
 	}
 }
 
-/// The identity of a watch root: its device and inode on Unix, read from its metadata.
+/// The identity of a watch root: its device and inode on Unix, read from its metadata. A
+/// preparation takes its local root's the same way, for its confirmation to compare (see
+/// [`SyncEngine::confirm_pair`](super::SyncEngine::confirm_pair)).
 ///
 /// Nothing is held open, so a volume holding the root can still be unmounted or ejected while the
 /// watch runs, as it could before the watch compared anything. Only a removed directory's inode is
@@ -1624,14 +1626,14 @@ impl WatchedRoot {
 /// look replaced, which degrades the watch: it fails closed.
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
-struct RootIdentity {
+pub(super) struct RootIdentity {
 	device: u64,
 	inode: u64,
 }
 
 #[cfg(unix)]
 impl RootIdentity {
-	fn of(path: &Path) -> io::Result<Self> {
+	pub(super) fn of(path: &Path) -> io::Result<Self> {
 		let metadata = std::fs::metadata(path)?;
 		Ok(Self {
 			device: metadata.dev(),
@@ -1640,19 +1642,20 @@ impl RootIdentity {
 	}
 }
 
-/// The identity of a watch root: its volume serial number and file index on Windows, held open
-/// until the watch lets go of it, which keeps the system from giving that index to a directory
+/// The identity of a watch root (or of a preparation's local root, see
+/// [`SyncEngine::confirm_pair`](super::SyncEngine::confirm_pair)): its volume serial number and file
+/// index on Windows, held open until the watch lets go of it, which keeps the system from giving that index to a directory
 /// created after the root was removed. `notify` holds a handle on the root as well, with the same
 /// sharing, so while both are open this one keeps nothing from being renamed or deleted that the
 /// watcher would not. `notify` closes its own once it reports the root deleted, and the watch,
 /// degraded by that report, closes this one too.
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
-struct RootIdentity(Handle);
+pub(super) struct RootIdentity(Handle);
 
 #[cfg(windows)]
 impl RootIdentity {
-	fn of(path: &Path) -> io::Result<Self> {
+	pub(super) fn of(path: &Path) -> io::Result<Self> {
 		Handle::from_path(path).map(Self)
 	}
 }
