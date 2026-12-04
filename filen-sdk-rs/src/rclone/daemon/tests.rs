@@ -325,3 +325,95 @@ async fn an_rclone_that_exits_before_its_rc_answers_is_started_again() {
 		usize::try_from(SPAWN_ATTEMPTS).unwrap()
 	);
 }
+
+/// A child the supervising task holds, as rclone is held, with its kill and terminate senders and
+/// its exit.
+#[cfg(unix)]
+fn supervised(
+	stopping: bool,
+) -> (
+	tokio::sync::oneshot::Sender<()>,
+	tokio::sync::oneshot::Sender<()>,
+	tokio::sync::watch::Receiver<Option<super::RcloneExit>>,
+) {
+	use std::sync::{Arc, atomic::AtomicBool};
+
+	// A grandchild that outlives the child and holds its stderr open, as a helper rclone starts
+	// may: the stderr wait is then bounded by its timeout, not by EOF.
+	let mut child = tokio::process::Command::new("sh")
+		.args(["-c", "(sleep 5) & exec sleep 30"])
+		.stderr(std::process::Stdio::piped())
+		.kill_on_drop(true)
+		.spawn()
+		.expect("sleep starts");
+	let stderr = child.stderr.take().expect("stderr is piped");
+	// Until the shell has started the grandchild and exec'd, a signal would end it first.
+	std::thread::sleep(std::time::Duration::from_millis(300));
+	let (kill, kill_rx) = tokio::sync::oneshot::channel();
+	let (terminate, terminate_rx) = tokio::sync::oneshot::channel();
+	let (exit_tx, exit) = tokio::sync::watch::channel(None);
+	tokio::spawn(super::supervise(
+		child,
+		stderr,
+		kill_rx,
+		terminate_rx,
+		Arc::new(AtomicBool::new(stopping)),
+		exit_tx,
+	));
+	(kill, terminate, exit)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_ends_the_child_at_once_and_a_stop_is_no_crash() {
+	let (_kill, terminate, mut exit) = supervised(true);
+	let started = std::time::Instant::now();
+	terminate.send(()).expect("the supervisor listens");
+	let ended = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		exit.wait_for(Option::is_some),
+	)
+	.await
+	.expect("the child exits on SIGTERM")
+	.expect("the exit is published")
+	.clone();
+	assert!(matches!(ended, Some(super::RcloneExit::Stopped)));
+	// Neither the 1.5 s of rc's core/quit nor a crash's 1 s stderr wait: the stopped one's 200 ms.
+	assert!(started.elapsed() < std::time::Duration::from_millis(900));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_terminate_sender_neither_signals_nor_ends_the_supervision() {
+	let (kill, terminate, mut exit) = supervised(true);
+	drop(terminate);
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	assert!(exit.borrow().is_none(), "the child still runs");
+	kill.send(()).expect("the supervisor listens");
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		exit.wait_for(Option::is_some),
+	)
+	.await
+	.expect("the child is killed")
+	.expect("the exit is published");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unasked_exit_is_a_crash_with_its_stderr_tail() {
+	let (_kill, terminate, mut exit) = supervised(false);
+	let started = std::time::Instant::now();
+	terminate.send(()).expect("the supervisor listens");
+	let ended = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		exit.wait_for(Option::is_some),
+	)
+	.await
+	.expect("the child exits")
+	.expect("the exit is published")
+	.clone();
+	assert!(matches!(ended, Some(super::RcloneExit::Crashed { .. })));
+	// A crash still waits the full second for its stderr tail.
+	assert!(started.elapsed() >= std::time::Duration::from_millis(1000));
+}

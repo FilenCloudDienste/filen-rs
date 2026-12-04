@@ -90,6 +90,8 @@ const DRAIN_POLL: Duration = Duration::from_millis(500);
 /// How long the end of rclone's stderr is waited for once it has exited. A mount helper it started
 /// may hold the pipe open longer; the tail is then what arrived by this time.
 const STDERR_EOF_WAIT: Duration = Duration::from_secs(1);
+/// The same once rclone was stopped on purpose: its last lines only, not a crash's tail.
+const STOPPED_STDERR_EOF_WAIT: Duration = Duration::from_millis(200);
 const STDERR_TAIL_LINES: usize = 20;
 const STDERR_TAIL_LINE_LEN: usize = 512;
 
@@ -207,10 +209,11 @@ pub struct StopOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[js_type(export, no_deser, no_default, napi)]
 pub struct StopReport {
-	/// Uploads still waiting in the VFS cache when rclone was asked to quit: in progress, queued,
-	/// and written but not queued yet. 0 means every file written was uploaded, unless rclone's
-	/// cache could not be read: its stats not at all (then 0), or its metadata, which shows the
-	/// files not queued yet (then queued and in progress alone); both are logged.
+	/// Uploads still waiting in the VFS cache when rclone was asked to quit. With a drain: in
+	/// progress, queued, and written but not queued yet, from the cache's metadata. Without one:
+	/// in progress and queued only, so files still open for writing or not queued yet are not
+	/// counted (they stay in the cache and are uploaded on the next start all the same). 0 also
+	/// when rclone's stats could not be read, which is logged.
 	pub pending_uploads: u32,
 	/// Whether rclone did not quit within the grace period and was killed.
 	pub forced: bool,
@@ -227,6 +230,10 @@ pub struct RcloneDaemon {
 	exit: watch::Receiver<Option<RcloneExit>>,
 	/// Firing it, or dropping it with the daemon, makes the task supervising rclone kill it.
 	kill: Mutex<Option<oneshot::Sender<()>>>,
+	/// Firing it makes the task supervising rclone send it SIGTERM, while it still holds rclone
+	/// unreaped, so the signal cannot reach another process that took over its pid.
+	#[cfg(unix)]
+	terminate: Mutex<Option<oneshot::Sender<()>>>,
 	/// Set before rclone is stopped or killed on purpose, so its exit is not taken for a crash.
 	stopping: Arc<AtomicBool>,
 	htpasswd: Htpasswd,
@@ -478,11 +485,16 @@ impl RcloneDaemon {
 		})?;
 		let (exit_tx, exit) = watch::channel(None);
 		let (kill, kill_rx) = oneshot::channel();
+		let (terminate, terminate_rx) = oneshot::channel();
+		// Only Unix signals rclone to quit; elsewhere the dropped sender just ends that branch.
+		#[cfg(not(unix))]
+		drop(terminate);
 		let stopping = Arc::new(AtomicBool::new(false));
 		crate::runtime::spawn_erased(supervise(
 			child,
 			stderr,
 			kill_rx,
+			terminate_rx,
 			Arc::clone(&stopping),
 			exit_tx,
 		));
@@ -491,6 +503,8 @@ impl RcloneDaemon {
 			pid,
 			exit,
 			kill: Mutex::new(Some(kill)),
+			#[cfg(unix)]
+			terminate: Mutex::new(Some(terminate)),
 			stopping,
 			htpasswd,
 			guard: tokio::sync::Mutex::new(None),
@@ -695,30 +709,48 @@ impl RcloneDaemon {
 	}
 
 	/// Stops rclone: stops every serve, lets pending uploads finish for up to
-	/// `drain_timeout_ms`, unmounts every mount, asks rclone to quit and kills it if it has not
-	/// within `grace_ms`. A step that fails is logged and the next one runs; the daemon is
+	/// `drain_timeout_ms` (without it counts only those in progress or queued), unmounts every
+	/// mount, asks rclone to quit and kills it if it has not within `grace_ms`. A step that fails is logged and the next one runs; the daemon is
 	/// stopped when this returns.
 	pub async fn stop(&self, options: StopOptions) -> Result<StopReport, Error> {
 		// Waits for a mount or unmount in progress, and keeps new ones out.
+		let started = Instant::now();
+		let mut step = Instant::now();
+		let mut lap = |what: &str| {
+			info!(
+				"stopping rclone: {what} in {} ms",
+				step.elapsed().as_millis()
+			);
+			step = Instant::now();
+		};
 		let mut guard = self.guard.lock().await;
+		lap("waited for mounts and unmounts in progress");
 		self.stopping.store(true, Ordering::Release);
 		if let Err(e) = self.rc.serve_stopall().await {
 			warn!("stopping rclone's serves failed: {e}");
 		}
+		lap("stopped the serves");
+		// Without a drain only uploads rclone has started or queued are counted: the count is
+		// reported, never acted on, and reading every file's cache metadata for it would hold the
+		// stop up on a large cache. What is not uploaded stays in the cache either way.
 		let pending = match options.drain_timeout_ms {
 			Some(timeout_ms) => self.drain(Duration::from_millis(timeout_ms.into())).await,
-			None => self.pending_uploads(true).await,
+			None => self.queued_uploads().await,
 		};
 		let pending = pending.unwrap_or_else(|e| {
 			warn!("reading rclone's pending uploads failed: {e}");
 			0
 		});
-		if let Err(e) = self.rc.mount_unmountall().await {
-			warn!("unmounting rclone's mounts failed: {e}");
-		}
-		if let Err(e) = self.rc.core_quit().await {
-			warn!("asking rclone to quit failed: {e}");
-		}
+		lap("counted the pending uploads");
+		let unmounted = match self.rc.mount_unmountall().await {
+			Ok(()) => true,
+			Err(e) => {
+				warn!("unmounting rclone's mounts failed: {e}");
+				false
+			}
+		};
+		lap("unmounted");
+		self.quit(unmounted).await;
 		let grace = Duration::from_millis(options.grace_ms.into());
 		let forced = tokio::time::timeout(grace, self.exited()).await.is_err();
 		if forced {
@@ -726,6 +758,7 @@ impl RcloneDaemon {
 			self.kill();
 			self.exited().await;
 		}
+		lap(if forced { "killed" } else { "rclone exited" });
 		self.htpasswd.remove();
 		// rclone is gone: the watchdog has nothing left to guard, nor the pidfile to name. A mount
 		// rclone did not take down with it is stale now.
@@ -757,10 +790,51 @@ impl RcloneDaemon {
 		if let Some(instance) = instance {
 			instance.remove();
 		}
+		lap("cleaned up");
+		info!("rclone stopped in {} ms", started.elapsed().as_millis());
 		Ok(StopReport {
 			pending_uploads: pending,
 			forced,
 		})
+	}
+
+	/// Asks rclone to quit, which runs its exit handlers (serves, mounts) and exits. On Unix,
+	/// once every mount is off, by SIGTERM, which runs the same handlers at once where rc's
+	/// `core/quit` waits 1.5 s before it starts them. Otherwise by `core/quit`: after a signal
+	/// rclone's FUSE mount handler leaves the unmount to FUSE, so a mount still there would be
+	/// left to the forced unmount afterwards instead of to rclone.
+	async fn quit(&self, unmounted: bool) {
+		#[cfg(unix)]
+		if unmounted {
+			let terminate = self
+				.terminate
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.take();
+			// The supervising task has ended with rclone: there is nothing left to quit.
+			if let Some(terminate) = terminate {
+				let _ = terminate.send(());
+			}
+			return;
+		}
+		#[cfg(not(unix))]
+		let _ = unmounted;
+		if let Err(e) = self.rc.core_quit().await {
+			warn!("asking rclone to quit failed: {e}");
+		}
+	}
+
+	/// The uploads rclone's VFS caches have in progress or queued.
+	async fn queued_uploads(&self) -> Result<u32, Error> {
+		let mut queued = 0_u32;
+		for fs in self.rc.vfs_list().await?.vfses {
+			if let Some(cache) = self.rc.vfs_stats(&fs).await?.disk_cache {
+				queued = queued
+					.saturating_add(count(cache.uploads_in_progress))
+					.saturating_add(count(cache.uploads_queued));
+			}
+		}
+		Ok(queued)
 	}
 
 	/// Waits up to `timeout` for the VFS caches' pending uploads to finish, returning how many are
@@ -940,23 +1014,47 @@ async fn supervise(
 	mut child: Child,
 	stderr: ChildStderr,
 	mut kill: oneshot::Receiver<()>,
+	mut terminate: oneshot::Receiver<()>,
 	stopping: Arc<AtomicBool>,
 	exit: watch::Sender<Option<RcloneExit>>,
 ) {
 	// Shared with the reader, which may outlive rclone while a process it started holds the pipe.
 	let tail = Arc::new(Mutex::new(StderrTail::default()));
 	let reader = crate::runtime::spawn_erased(read_stderr(stderr, Arc::clone(&tail)));
-	let status = tokio::select! {
-		status = child.wait() => status,
-		_ = &mut kill => {
-			if let Err(e) = child.start_kill() {
-				warn!("killing rclone failed: {e}");
+	let mut terminated = false;
+	let status = loop {
+		tokio::select! {
+			status = child.wait() => break status,
+			_ = &mut kill => {
+				if let Err(e) = child.start_kill() {
+					warn!("killing rclone failed: {e}");
+				}
+				break child.wait().await;
 			}
-			child.wait().await
+			asked = &mut terminate, if !terminated => {
+				terminated = true;
+				if asked.is_ok() {
+					sigterm(&child);
+				}
+			}
 		}
 	};
-	if tokio::time::timeout(STDERR_EOF_WAIT, reader).await.is_err() {
-		warn!("rclone's stderr is still open {STDERR_EOF_WAIT:?} after it exited");
+	// A stop asked for needs no tail, only rclone's last lines logged before the app may exit:
+	// those come at once, unless a process rclone started holds the pipe open.
+	let stopped = stopping.load(Ordering::Acquire);
+	let eof_wait = if stopped {
+		STOPPED_STDERR_EOF_WAIT
+	} else {
+		STDERR_EOF_WAIT
+	};
+	if tokio::time::timeout(eof_wait, reader).await.is_err() {
+		warn!("rclone's stderr is still open {eof_wait:?} after it exited");
+	}
+	if stopped && let Ok(status) = &status {
+		// 0 after core/quit, 143 after SIGTERM, none when it was killed.
+		if let Some(code) = status.code().filter(|code| ![0, 143].contains(code)) {
+			warn!("rclone exited with {code} while stopping");
+		}
 	}
 	let ended = if stopping.load(Ordering::Acquire) {
 		RcloneExit::Stopped
@@ -974,6 +1072,20 @@ async fn supervise(
 		}
 	};
 	exit.send_replace(Some(ended));
+}
+
+/// Sends rclone SIGTERM, while it is unreaped and its pid is its own. Nothing off Unix, where
+/// rclone is asked to quit through rc instead.
+fn sigterm(child: &Child) {
+	#[cfg(unix)]
+	if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok())
+		&& let Err(e) =
+			nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGTERM)
+	{
+		warn!("asking rclone to quit (SIGTERM) failed: {e}");
+	}
+	#[cfg(not(unix))]
+	let _ = child;
 }
 
 /// Logs rclone's stderr line by line and keeps its last lines in `tail`.

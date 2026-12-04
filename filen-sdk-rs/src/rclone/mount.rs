@@ -11,7 +11,7 @@ use std::time::Duration;
 use filen_macros::js_type;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 #[cfg(unix)]
 use crate::rclone::recovery::{MountState, force_unmount, mount_state};
@@ -107,7 +107,7 @@ impl RcloneDaemon {
 	}
 
 	/// Unmounts the drive this daemon mounted at `mount_point`, forcing it off when it does not go
-	/// within 5 s.
+	/// within 5 s, or at once when rclone failed to unmount it (Unix).
 	pub async fn unmount(&self, mount_point: &str) -> Result<(), Error> {
 		let mut guard = self.guard.lock().await;
 		let guard = guard.as_mut().ok_or_else(stopped)?;
@@ -117,10 +117,25 @@ impl RcloneDaemon {
 				format!("{mount_point} is not mounted by this rclone daemon"),
 			));
 		}
-		if let Err(e) = self.rc.mount_unmount(mount_point).await {
-			warn!("rclone could not unmount {mount_point}, forcing it off: {e}");
-		}
-		wait_unmounted(mount_point).await?;
+		let started = Instant::now();
+		// rclone does not try again once it has failed, so a mount still there then is forced
+		// off at once on Unix rather than after the wait. Windows has no forced path and keeps it.
+		let timeout = match self.rc.mount_unmount(mount_point).await {
+			Ok(()) => UNMOUNTED_TIMEOUT,
+			Err(e) => {
+				warn!("rclone could not unmount {mount_point}, forcing it off: {e}");
+				if cfg!(unix) {
+					Duration::ZERO
+				} else {
+					UNMOUNTED_TIMEOUT
+				}
+			}
+		};
+		wait_unmounted(mount_point, timeout).await?;
+		info!(
+			"unmounted {mount_point} in {} ms",
+			started.elapsed().as_millis()
+		);
 		guard.record.mounts.retain(|known| known != mount_point);
 		guard.record_mounts(&self.pidfile)
 	}
@@ -242,8 +257,8 @@ async fn wait_mounted(mount_point: &str) -> Result<(), Error> {
 }
 
 /// Waits until `mount_point` is no longer a mount, forcing it off after [`UNMOUNTED_TIMEOUT`].
-async fn wait_unmounted(mount_point: &str) -> Result<(), Error> {
-	let deadline = Instant::now() + UNMOUNTED_TIMEOUT;
+async fn wait_unmounted(mount_point: &str, timeout: Duration) -> Result<(), Error> {
+	let deadline = Instant::now() + timeout;
 	while is_mounted(mount_point).await? {
 		if Instant::now() >= deadline {
 			#[cfg(unix)]
@@ -254,7 +269,7 @@ async fn wait_unmounted(mount_point: &str) -> Result<(), Error> {
 			#[cfg(not(unix))]
 			return Err(Error::custom(
 				ErrorKind::IO,
-				format!("{mount_point} was not unmounted within {UNMOUNTED_TIMEOUT:?}"),
+				format!("{mount_point} was not unmounted within {timeout:?}"),
 			));
 		}
 		tokio::time::sleep(MOUNT_POLL).await;
