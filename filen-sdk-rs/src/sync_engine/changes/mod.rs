@@ -83,6 +83,7 @@
 use std::{
 	collections::BTreeSet,
 	fmt, mem,
+	ops::ControlFlow,
 	path::Path,
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -453,6 +454,24 @@ impl LocalDirty {
 		// until the pass that ignores them.
 		self.paths.clear();
 	}
+
+	/// Record one root-relative key for the next pass to re-read, with the list at most `cap`
+	/// long. Breaks once the list has collapsed instead, which leaves nothing for a later key to
+	/// add to.
+	fn note(&mut self, rel: String, cap: usize) -> ControlFlow<()> {
+		if is_rule_file(&rel) {
+			// Its contents hide (or stop hiding) everything below its directory, on both sides:
+			// there is no path set that describes that.
+			self.collapse(FullPassReason::RulesChanged);
+			return ControlFlow::Break(());
+		}
+		self.paths.insert(rel);
+		if past_cap(self.paths.len(), cap) {
+			self.collapse(FullPassReason::LocalOverflow);
+			return ControlFlow::Break(());
+		}
+		ControlFlow::Continue(())
+	}
 }
 
 /// The remote changes the cache announced for a pair since its last pass, in dispatch order.
@@ -815,18 +834,26 @@ impl PairChanges {
 						state.local.collapse(FullPassReason::UnmappedLocalPath);
 						return;
 					};
-					if is_rule_file(&rel) {
-						// Its contents hide (or stop hiding) everything below its directory, on
-						// both sides: there is no path set that describes that.
-						state.local.collapse(FullPassReason::RulesChanged);
-						return;
-					}
-					state.local.paths.insert(rel);
-					if past_cap(state.local.paths.len(), cap) {
-						state.local.collapse(FullPassReason::LocalOverflow);
+					if state.local.note(rel, cap).is_break() {
 						return;
 					}
 				}
+			}
+		}
+	}
+
+	/// Record root-relative keys, as the scan keys them, for the next pass to re-read: what the
+	/// watch knows changed without an event saying so (see `LocalWatch::watch_outside`). Counts
+	/// against the same cap as the events do.
+	pub(super) fn note_local_paths<'a>(&self, rels: impl IntoIterator<Item = &'a str>) {
+		let mut state = self.state();
+		if state.local.full.is_some() {
+			return;
+		}
+		let cap = dirty_cap(state.last_items);
+		for rel in rels {
+			if state.local.note(rel.to_owned(), cap).is_break() {
+				return;
 			}
 		}
 	}

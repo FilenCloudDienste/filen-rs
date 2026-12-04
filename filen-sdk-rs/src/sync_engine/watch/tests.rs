@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+	collections::BTreeSet,
 	panic::AssertUnwindSafe,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -8,8 +9,10 @@ use std::{
 };
 
 use futures::FutureExt;
+#[cfg(unix)]
+use notify::RecommendedWatcher;
 use notify::{
-	EventHandler, EventKind, RecursiveMode, Watcher, WatcherKind,
+	EventHandler, EventKind, RecursiveMode, WatchedPath, Watcher, WatcherKind,
 	event::{CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::sync::Notify;
@@ -111,17 +114,34 @@ fn start_local_reading<W: Watcher>(
 	root: &Path,
 	read_root: &Path,
 ) -> (LocalWatch<W>, tokio::sync::watch::Receiver<WatchStatus>) {
+	let (local, _status, health) =
+		start_watching::<W>(changes, root, read_root, Arc::new(Notify::new()));
+	(local, health)
+}
+
+/// [`start_local_reading`] with the doorbell `dirty` the watcher rings, keeping both ends of the
+/// status: the sending end is what the loop hands every later call of the watch.
+fn start_watching<W: Watcher>(
+	changes: &Arc<PairChanges>,
+	root: &Path,
+	read_root: &Path,
+	dirty: Arc<Notify>,
+) -> (
+	LocalWatch<W>,
+	tokio::sync::watch::Sender<WatchStatus>,
+	tokio::sync::watch::Receiver<WatchStatus>,
+) {
 	let (status, health) = tokio::sync::watch::channel(WatchStatus::default());
 	let local = start_local_watch::<W>(
 		1,
 		root.to_path_buf(),
 		read_root.to_path_buf(),
 		PairRoot::Directory,
-		Arc::new(Notify::new()),
+		dirty,
 		&status,
 		Arc::clone(changes),
 	);
-	(local, health)
+	(local, status, health)
 }
 
 /// A watch that lost local coverage costs only that watch: the next one on the same pair starts
@@ -2301,4 +2321,481 @@ fn an_event_path_named_by_an_unlisted_short_name_collapses_the_local_list() {
 		changes.take().full_pass_reason(10),
 		Some(FullPassReason::UnmappedLocalPath)
 	);
+}
+
+/// A watcher that records every watch and unwatch it is asked for, keeps what it watches by the
+/// paths it was given, as inotify and Windows do, and refuses the watch of one path, or every
+/// unwatch, with the error a test gives it.
+struct Recording {
+	/// What it watches now.
+	watching: BTreeSet<PathBuf>,
+	/// Every watch it began, in order.
+	watched: Vec<PathBuf>,
+	/// Every watch it took off, in order.
+	unwatched: Vec<PathBuf>,
+	refused: Option<(PathBuf, fn() -> notify::Error)>,
+	unwatch_fails: Option<fn() -> notify::Error>,
+}
+
+impl Recording {
+	/// Lose the watch on `path` as inotify does when the link there is removed.
+	fn drop_watch(&mut self, path: &Path) {
+		assert!(self.watching.remove(path), "{path:?} was not watched");
+	}
+}
+
+impl Watcher for Recording {
+	fn new<F: EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+		Ok(Self {
+			watching: BTreeSet::new(),
+			watched: Vec::new(),
+			unwatched: Vec::new(),
+			refused: None,
+			unwatch_fails: None,
+		})
+	}
+	fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+		assert_eq!(mode, RecursiveMode::Recursive);
+		if let Some((refused, error)) = &self.refused
+			&& refused == path
+		{
+			return Err(error());
+		}
+		self.watching.insert(path.to_path_buf());
+		self.watched.push(path.to_path_buf());
+		Ok(())
+	}
+	fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+		if let Some(error) = self.unwatch_fails {
+			return Err(error());
+		}
+		if !self.watching.remove(path) {
+			return Err(notify::Error::watch_not_found());
+		}
+		self.unwatched.push(path.to_path_buf());
+		Ok(())
+	}
+	fn watched_paths(&self) -> notify::Result<Vec<WatchedPath>> {
+		Ok(self
+			.watching
+			.iter()
+			.map(|path| WatchedPath::new(path.clone(), RecursiveMode::Recursive))
+			.collect())
+	}
+	fn kind() -> WatcherKind {
+		WatcherKind::NullWatcher
+	}
+}
+
+fn recording(watching: &mut LocalWatch<Recording>) -> &mut Recording {
+	watching.watcher.as_mut().expect("a watcher that started")
+}
+
+/// A tree under a fresh directory with the given directories in it, and that directory's
+/// canonical path, as the watch is given its root.
+fn tree_with(dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dunce::canonicalize(dir.path()).unwrap();
+	for rel in dirs {
+		std::fs::create_dir_all(root.join(rel)).unwrap();
+	}
+	(dir, root)
+}
+
+fn outside(rels: &[&str]) -> BTreeSet<String> {
+	rels.iter().map(|rel| (*rel).to_string()).collect()
+}
+
+/// Whether the pair's doorbell was rung since it was last heard.
+fn rung(changes: &PairChanges) -> bool {
+	changes.doorbell().notified().now_or_never().is_some()
+}
+
+/// A recording watch on `root`, past its first pass.
+fn start_recording(
+	root: &Path,
+) -> (
+	Arc<PairChanges>,
+	LocalWatch<Recording>,
+	tokio::sync::watch::Sender<WatchStatus>,
+	tokio::sync::watch::Receiver<WatchStatus>,
+) {
+	let changes = Arc::new(PairChanges::new());
+	changes.note_tree_size(100);
+	let (watching, status, health) =
+		start_watching::<Recording>(&changes, root, root, Arc::new(Notify::new()));
+	changes.take();
+	(changes, watching, status, health)
+}
+
+/// The watcher follows no link inside the tree (see [`start_local_watcher`]), so each directory
+/// outside the root that the last pass walked gets a watch of its own, at the path of the link that
+/// won it. A directory gets its watch once, and loses it when the passes no longer walk it. A
+/// directory that just got one is re-read by the next pass: what changed in it after the pass that
+/// found it walked it, and before the watch began, no event reported.
+#[test]
+fn the_watch_follows_each_directory_outside_the_root_the_passes_walk() {
+	let (_dir, root) = tree_with(&["a", "b/c"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	assert_eq!(recording(&mut watching).watched, vec![root.clone()]);
+	assert!(!rung(&changes));
+
+	watching.watch_outside(1, &outside(&["a", "b/c"]), &status);
+	assert_eq!(
+		recording(&mut watching).watched,
+		vec![root.clone(), root.join("a"), root.join("b").join("c")]
+	);
+	assert_eq!(changes.take().take_local(), outside(&["a", "b/c"]));
+	assert!(rung(&changes));
+
+	watching.watch_outside(1, &outside(&["b/c"]), &status);
+	watching.watch_outside(1, &outside(&["b/c"]), &status);
+	let watcher = recording(&mut watching);
+	assert_eq!(watcher.watched.len(), 3, "each directory is watched once");
+	assert_eq!(watcher.unwatched, vec![root.join("a")]);
+	assert_eq!(changes.take().take_local(), BTreeSet::new());
+	assert!(!rung(&changes));
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// An outside directory the OS has no watch left for — on Linux out of inotify watches, on macOS
+/// out of the stream roots `notify` allows a process — is left to the safety net: the watch keeps
+/// covering the root, nothing is re-read, and no pass is started for it. The ones after it are not
+/// tried, since they would be refused the same way. None is asked for again after the next pass:
+/// on Linux each attempt would spend the user's watches down to none again.
+#[test]
+fn an_outside_directory_the_os_has_no_watch_left_for_is_left_to_the_safety_net() {
+	let (_dir, root) = tree_with(&["a", "b"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	recording(&mut watching).refused = Some((root.join("a"), watch_limit));
+
+	watching.watch_outside(1, &outside(&["a", "b"]), &status);
+	assert_eq!(recording(&mut watching).watched, vec![root.clone()]);
+	assert_eq!(health.borrow().local_events_degraded, None);
+	assert_eq!(changes.take().take_local(), BTreeSet::new());
+	assert!(!rung(&changes));
+
+	recording(&mut watching).refused = None;
+	watching.watch_outside(1, &outside(&["a", "b"]), &status);
+	assert_eq!(recording(&mut watching).watched, vec![root.clone()]);
+	assert_eq!(changes.take().take_local(), BTreeSet::new());
+	assert!(!rung(&changes));
+}
+
+/// A refused outside directory is asked for again once the watch takes a watch off a directory the
+/// passes no longer walk, which may have left room for it.
+#[test]
+fn a_refused_outside_directory_is_asked_for_again_once_a_watch_comes_off() {
+	let (_dir, root) = tree_with(&["a", "b"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	watching.watch_outside(1, &outside(&["b"]), &status);
+	changes.take();
+	assert!(rung(&changes));
+	recording(&mut watching).refused = Some((root.join("a"), watch_limit));
+	watching.watch_outside(1, &outside(&["a", "b"]), &status);
+	recording(&mut watching).refused = None;
+
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	let watcher = recording(&mut watching);
+	assert_eq!(
+		watcher.watched,
+		vec![root.clone(), root.join("b"), root.join("a")]
+	);
+	assert_eq!(watcher.unwatched, vec![root.join("b")]);
+	assert_eq!(changes.take().take_local(), outside(&["a"]));
+	assert!(rung(&changes));
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// An outside directory the watcher cannot cover for any other reason leaves what it misses
+/// unknown, so the watch is degraded as for a root the watcher cannot cover, and the next pass
+/// reads the local side whole. The directory is not asked for again after that pass: failing the
+/// same way would only start another, after every pass, on a pair nothing changes in.
+#[test]
+fn an_outside_directory_the_watcher_cannot_cover_degrades_the_watch() {
+	let (_dir, root) = tree_with(&["a"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	recording(&mut watching).refused = Some((root.join("a"), || notify::Error::generic("refused")));
+
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	assert_eq!(
+		health.borrow().local_events_degraded.as_deref(),
+		Some(notify::Error::generic("refused").to_string().as_str())
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsDegraded)
+	);
+	assert!(rung(&changes));
+
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	assert_eq!(recording(&mut watching).watched, vec![root.clone()]);
+	assert!(!rung(&changes));
+}
+
+/// A link removed between the pass that walked it and its watch, or one whose target was, is no
+/// directory the watcher failed to cover. Nothing watched the target, so nothing may report its
+/// removal: the next pass re-reads the link, and drops it, or walks and watches a directory made
+/// there since.
+#[test]
+fn an_outside_directory_gone_before_its_watch_is_re_read_by_the_next_pass() {
+	let (_dir, root) = tree_with(&[]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	assert_eq!(health.borrow().local_events_degraded, None);
+	assert_eq!(recording(&mut watching).watched, vec![root.clone()]);
+	assert_eq!(changes.take().take_local(), outside(&["a"]));
+	assert!(rung(&changes));
+
+	std::fs::create_dir(root.join("a")).unwrap();
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	assert_eq!(
+		recording(&mut watching).watched,
+		vec![root.clone(), root.join("a")]
+	);
+	assert_eq!(changes.take().take_local(), outside(&["a"]));
+}
+
+/// A watch the backend gave up on, as inotify does when the link it went through is removed even
+/// if it is put straight back, is begun again after the next pass, and the directory re-read.
+#[test]
+fn an_outside_watch_the_watcher_dropped_is_begun_again() {
+	let (_dir, root) = tree_with(&["a"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	changes.take();
+	assert!(rung(&changes));
+
+	recording(&mut watching).drop_watch(&root.join("a"));
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	let watcher = recording(&mut watching);
+	assert_eq!(
+		watcher.watched,
+		vec![root.clone(), root.join("a"), root.join("a")]
+	);
+	assert_eq!(watcher.unwatched, Vec::<PathBuf>::new());
+	assert_eq!(changes.take().take_local(), outside(&["a"]));
+	assert!(rung(&changes));
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A directory replaced at a watched path — a link retargeted, or its target removed and made
+/// again — is not the one the watch began on, which FSEvents and Windows keep watching and inotify
+/// lost: the watch is taken off and begun again, and the directory re-read.
+#[test]
+fn an_outside_directory_replaced_at_its_path_is_watched_again() {
+	let (_dir, root) = tree_with(&["a", "next"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	changes.take();
+	assert!(rung(&changes));
+
+	std::fs::rename(root.join("a"), root.join("old")).unwrap();
+	std::fs::rename(root.join("next"), root.join("a")).unwrap();
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	let watcher = recording(&mut watching);
+	assert_eq!(
+		watcher.watched,
+		vec![root.clone(), root.join("a"), root.join("a")]
+	);
+	assert_eq!(watcher.unwatched, vec![root.join("a")]);
+	assert_eq!(changes.take().take_local(), outside(&["a"]));
+	assert!(rung(&changes));
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// Taking a watch off can fail in a way that says nothing about the directory: on macOS it
+/// rebuilds the stream that watches the root too. The watch is degraded then.
+#[test]
+fn an_outside_watch_that_cannot_be_taken_off_degrades_the_watch() {
+	let (_dir, root) = tree_with(&["a"]);
+	let (changes, mut watching, status, health) = start_recording(&root);
+	watching.watch_outside(1, &outside(&["a"]), &status);
+	changes.take();
+	assert!(rung(&changes));
+
+	recording(&mut watching).unwatch_fails = Some(|| notify::Error::generic("no stream"));
+	watching.watch_outside(1, &BTreeSet::new(), &status);
+	assert_eq!(
+		health.borrow().local_events_degraded.as_deref(),
+		Some(notify::Error::generic("no stream").to_string().as_str())
+	);
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		Some(FullPassReason::LocalEventsDegraded)
+	);
+}
+
+/// A real watch, past its first pass, with what it records into, the doorbell it rings and both
+/// ends of its status.
+#[cfg(unix)]
+struct RealWatch {
+	changes: Arc<PairChanges>,
+	watching: LocalWatch<RecommendedWatcher>,
+	dirty: Arc<Notify>,
+	status: tokio::sync::watch::Sender<WatchStatus>,
+	health: tokio::sync::watch::Receiver<WatchStatus>,
+}
+
+/// Start a real watch on `root`.
+#[cfg(unix)]
+fn start_real(root: &Path) -> RealWatch {
+	let changes = Arc::new(PairChanges::new());
+	changes.note_tree_size(100);
+	let dirty = Arc::new(Notify::new());
+	let (watching, status, health) =
+		start_watching::<RecommendedWatcher>(&changes, root, root, Arc::clone(&dirty));
+	changes.take();
+	RealWatch {
+		changes,
+		watching,
+		dirty,
+		status,
+		health,
+	}
+}
+
+/// A tree with `root/out`, a link to the directory `elsewhere` beside the root, and the given
+/// directories beside them; the tree's top, and the root.
+#[cfg(unix)]
+fn linked_out(beside: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+	let dirs: Vec<&str> = ["root", "elsewhere"]
+		.iter()
+		.chain(beside)
+		.copied()
+		.collect();
+	let (dir, top) = tree_with(&dirs);
+	let root = top.join("root");
+	std::os::unix::fs::symlink(top.join("elsewhere"), root.join("out")).unwrap();
+	(dir, top, root)
+}
+
+/// Every path the watch records until it records `until`, or a panic after 20 s without it.
+#[cfg(unix)]
+async fn recorded_until(changes: &PairChanges, dirty: &Notify, until: &str) -> BTreeSet<String> {
+	let mut seen = BTreeSet::new();
+	let found = tokio::time::timeout(Duration::from_secs(20), async {
+		loop {
+			seen.extend(changes.take().take_local());
+			if seen.contains(until) {
+				return;
+			}
+			dirty.notified().await;
+		}
+	})
+	.await;
+	assert!(found.is_ok(), "no event for {until}; recorded {seen:?}");
+	seen
+}
+
+/// A link inside the root to a directory above it is a loop to the scan, and the watcher does not
+/// go through it either: on Linux, inotify following it would put a watch on every directory of
+/// the filesystem below that ancestor (a Wine prefix's `dosdevices/z:` leads to `/`), until the
+/// user's watch limit ran out. A change beside the root, under that ancestor, reaches no path of
+/// the pair. The sentinel written after it, inside the root, comes through the same queue.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_watcher_does_not_follow_a_link_to_an_ancestor_of_the_root() {
+	let (_dir, top) = tree_with(&["a/root", "other"]);
+	let root = top.join("a").join("root");
+	std::os::unix::fs::symlink(&top, root.join("up")).unwrap();
+	let RealWatch {
+		changes,
+		watching: _watching,
+		dirty,
+		status: _status,
+		health,
+	} = start_real(&root);
+
+	std::fs::write(top.join("other").join("beside.txt"), b"a").unwrap();
+	std::fs::write(root.join("sentinel.txt"), b"a").unwrap();
+	let seen = recorded_until(&changes, &dirty, "sentinel.txt").await;
+	assert!(
+		seen.iter().all(|path| !path.starts_with("up/")),
+		"the watch went through the link: {seen:?}"
+	);
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A change inside a directory outside the root, made at the directory's own path, is reported at
+/// the path of the link the passes walk it under, where the scan keys it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_change_outside_the_root_is_reported_under_the_link_that_walks_it() {
+	let (_dir, top, root) = linked_out(&[]);
+	let RealWatch {
+		changes,
+		mut watching,
+		dirty,
+		status,
+		health,
+	} = start_real(&root);
+
+	watching.watch_outside(1, &outside(&["out"]), &status);
+	// FSEvents may still report the tree being set up, as a change on the root, beside it.
+	assert!(changes.take().take_local().contains("out"));
+	std::fs::write(top.join("elsewhere").join("new.txt"), b"a").unwrap();
+	recorded_until(&changes, &dirty, "out/new.txt").await;
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A link removed and put straight back to the same directory, as a checkout or `ln -sfn` does,
+/// keeps that directory watched: on Linux, inotify drops the watch with the removed link, and the
+/// pass that its removal starts is followed by a new watch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_put_back_keeps_its_directory_watched() {
+	let (_dir, top, root) = linked_out(&[]);
+	let RealWatch {
+		changes,
+		mut watching,
+		dirty,
+		status,
+		health,
+	} = start_real(&root);
+	watching.watch_outside(1, &outside(&["out"]), &status);
+	changes.take();
+
+	std::fs::remove_file(root.join("out")).unwrap();
+	std::os::unix::fs::symlink(top.join("elsewhere"), root.join("out")).unwrap();
+	recorded_until(&changes, &dirty, "out").await;
+	watching.watch_outside(1, &outside(&["out"]), &status);
+	changes.take();
+	std::fs::write(top.join("elsewhere").join("new.txt"), b"a").unwrap();
+	recorded_until(&changes, &dirty, "out/new.txt").await;
+	assert_eq!(health.borrow().local_events_degraded, None);
+}
+
+/// A link retargeted to another directory outside the root is watched at its new target from the
+/// pass after: a change there is reported under the link, and one in the old target no longer is.
+/// The sentinel written in the new target after the old one's change comes through the same queue.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retargeted_link_is_watched_at_its_new_directory() {
+	let (_dir, top, root) = linked_out(&["other"]);
+	let RealWatch {
+		changes,
+		mut watching,
+		dirty,
+		status,
+		health,
+	} = start_real(&root);
+	watching.watch_outside(1, &outside(&["out"]), &status);
+	changes.take();
+
+	std::fs::remove_file(root.join("out")).unwrap();
+	std::os::unix::fs::symlink(top.join("other"), root.join("out")).unwrap();
+	recorded_until(&changes, &dirty, "out").await;
+	watching.watch_outside(1, &outside(&["out"]), &status);
+	// FSEvents may still report the tree being set up, as a change on the root, beside it.
+	assert!(changes.take().take_local().contains("out"));
+	std::fs::write(top.join("elsewhere").join("old.txt"), b"a").unwrap();
+	std::fs::write(top.join("other").join("new.txt"), b"a").unwrap();
+	let seen = recorded_until(&changes, &dirty, "out/new.txt").await;
+	assert!(
+		!seen.contains("out/old.txt"),
+		"the old target is still watched: {seen:?}"
+	);
+	assert_eq!(health.borrow().local_events_degraded, None);
 }

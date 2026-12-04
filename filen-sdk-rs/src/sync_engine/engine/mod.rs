@@ -4079,6 +4079,19 @@ impl SyncEngine {
 		)
 	}
 
+	/// The symlinked directories outside `pair`'s root that its passes walk, each under the link that
+	/// won its target ([`PairFacts::outside_dirs`]), as the last pass that got as far as a plan left
+	/// them: what a watch of the pair watches besides the root (see `watch::LocalWatch`). Empty
+	/// before that pass. Copied out, so the engine's lock is not held while the watcher walks them.
+	pub(super) async fn outside_dirs(&self, pair: PairId) -> BTreeSet<String> {
+		self.carried
+			.lock()
+			.await
+			.get(&pair)
+			.map(|carried| carried.facts.outside_dirs.clone())
+			.unwrap_or_default()
+	}
+
 	/// `pair`'s changelists if it still HAS any — never creating one, unlike
 	/// [`pair_changes`](Self::pair_changes). For recording something onto a changelist: a pair that
 	/// has none is one `remove_pair` has already dropped (or one that was never registered), and

@@ -15,11 +15,18 @@
 //! watcher error at runtime is recorded the same way, and wakes the loop for a pass. A refused
 //! subscription is asked for again after every pass that succeeds, until the cache takes it.
 //!
-//! A watcher that covers the whole tree still does not see everything the scan reads. On Windows
-//! a change inside the target of a junction below the root (`ReadDirectoryChangesW` does not
-//! follow one, the scan does), and a change made on an SMB share by its server or another client
-//! (reported only as far as the server sends change notifications), produce no event. Nothing
-//! marks the watch degraded for them: such changes are synced by the safety-net pass alone.
+//! The watcher follows no symlink or junction below the root. Each directory outside the root that
+//! the passes walk through one gets a watch of its own once a pass has walked it, at the path of the
+//! link that won it (see `LocalWatch::watch_outside`), so a link the scan treats as a loop or an
+//! alias is never gone through. A change made in such a directory before its watch began produces
+//! no event, so the pass after that re-reads the directory. The watch is begun again after a pass
+//! that finds another directory at the link's path (the link retargeted, or its target replaced),
+//! or the watch gone. One the OS has no watch left for is left to the safety-net pass.
+//!
+//! A watcher that covers the whole tree still does not see everything the scan reads: a change
+//! made on an SMB share by its server or another client is reported only as far as the server
+//! sends change notifications. Nothing marks the watch degraded for it: such changes are synced
+//! by the safety-net pass alone.
 //!
 //! Self-induced changes (the engine's own writes/uploads) re-trigger the watcher and the cache
 //! subscription; that costs at most one extra pass, which the baseline recognizes as already
@@ -43,16 +50,17 @@
 use std::os::unix::fs::MetadataExt;
 use std::{
 	borrow::Cow,
+	collections::{BTreeMap, BTreeSet},
 	ffi::OsStr,
 	fmt::Display,
-	io,
+	io, mem,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
 };
 
 use filen_macros::js_type;
-use notify::{EventHandler, RecursiveMode, Watcher};
+use notify::{EventHandler, PathOp, RecursiveMode, Watcher};
 #[cfg(windows)]
 use same_file::Handle;
 use tokio::{sync::Notify, time::Instant};
@@ -63,6 +71,7 @@ use uuid::Uuid;
 use super::changes::names_unlisted_short_name;
 use super::{
 	SyncEvent, SyncObserver, SyncReport,
+	apply::local_path,
 	baseline::PairId,
 	changes::{FullPassReason, PairChanges, WatchId, removes_root},
 	engine::SyncEngine,
@@ -471,7 +480,7 @@ async fn run_loop(watch: WatchLoop) {
 		status,
 		remote_root,
 		mut remote,
-		local,
+		mut local,
 	} = watch;
 	let mut failures: u32 = 0;
 	// Held from the first pass of a run of failures that could not reach the server until a pass
@@ -576,6 +585,9 @@ async fn run_loop(watch: WatchLoop) {
 			error,
 		)
 		.await;
+		// The directories outside the root as the passes now walk them, whatever this one did: a
+		// pass that did not get as far as a plan leaves the last one's.
+		local.watch_outside(pair, &engine.outside_dirs(pair).await, &status);
 		// The net measures time since the last SUCCESSFUL pass, not since the last tick: a pass
 		// that just succeeded has already done everything the net would do, so a tick that came
 		// due during it buys nothing but a no-op pass right after. A FAILED pass deliberately
@@ -1199,6 +1211,273 @@ struct LocalWatch<W> {
 	id: WatchId,
 	/// `None` when the watcher could not be set up, and the status says so (see [`WatchStatus`]).
 	watcher: Option<W>,
+	/// The root as the watcher reports paths under it.
+	root: PathBuf,
+	/// The directories outside the root the watcher was given a watch of its own on, by the path of
+	/// the link the passes walk each under (see [`watch_outside`](Self::watch_outside)).
+	outside: BTreeMap<String, OutsideWatch>,
+	/// The directories outside the root the passes walk that have no watch, and why: none is asked
+	/// for again while it stays in this map (see [`watch_outside`](Self::watch_outside)).
+	unwatched: BTreeMap<String, NoWatch>,
+}
+
+/// Why a directory outside the root that the passes walk has no watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoWatch {
+	/// The OS has no watch left for it: on Linux the user's inotify watches, on macOS the stream
+	/// roots `notify` allows a process. It is asked for again once this watch takes one off.
+	Refused,
+	/// The watcher failed it otherwise, and the watch is degraded for the rest of its life: the
+	/// passes read the local side whole, which a watch on it would not change.
+	Failed,
+}
+
+/// One directory outside the root that the watcher was given a watch of its own on, as it was just
+/// before that watch began.
+///
+/// Not `scan::outside::TargetId`, which on Windows is only the canonical path:
+/// [`RootIdentity`]'s handle there also tells a directory removed and made again at that path from
+/// the one the watch began on. It costs a handle per watched directory, as `notify`'s own watch
+/// does.
+struct OutsideWatch {
+	/// The directory's identity. A link retargeted since, or a directory replaced at its target,
+	/// no longer has it: the watch is then on what was there before (FSEvents, Windows), or gone
+	/// with it (inotify).
+	identity: RootIdentity,
+	/// The directory as the OS resolved the link. FSEvents registers the watch under this path, and
+	/// once the link leads elsewhere finds it only by it.
+	resolved: PathBuf,
+}
+
+impl OutsideWatch {
+	/// What `path` leads to, resolved once, so that the identity and the path are of one directory
+	/// even if the link is retargeted meanwhile.
+	fn of(path: &Path) -> io::Result<Self> {
+		let resolved = std::fs::canonicalize(path)?;
+		Ok(Self {
+			identity: RootIdentity::of(&resolved)?,
+			resolved,
+		})
+	}
+}
+
+impl<W: Watcher> LocalWatch<W> {
+	/// Give the watcher a watch of its own on each directory outside the root that the passes walk,
+	/// `walked` ([`PairFacts::outside_dirs`](super::facts::PairFacts::outside_dirs)), and take it
+	/// off each one they no longer walk.
+	///
+	/// The watcher follows no link inside the tree (see [`start_local_watcher`]), so these are the
+	/// only links it goes through: each the one that won its target, so a directory several links
+	/// reach is watched once, and never a link the scan treats as a loop or an alias. Each is
+	/// watched at the link's path, which every backend reports the changes under, so they key as
+	/// the scan keys them. Links inside such a directory are not followed either: the ones the scan
+	/// walks are in `walked` themselves.
+	///
+	/// A watch is checked again after every pass, and begun again when the directory at the link's
+	/// path is no longer the one it began on (the link retargeted, or the directory replaced), or
+	/// when the watcher no longer has it: inotify drops the watch on a link that is removed, even
+	/// one put straight back to the same directory, and the event that put it back starts none.
+	///
+	/// A directory that gets its watch here is re-read by the next pass, as if the watcher had
+	/// reported a change on it, and the pair's doorbell rings for that pass: the pass that found it
+	/// walked it before it had a watch, and a change made in between reported nothing. So is one
+	/// with nothing at its path any more, a link removed or one whose target is: the pass drops it,
+	/// or walks a directory made at the target since, which nothing else would report.
+	///
+	/// One the watcher refuses for want of OS watches, or on macOS of the stream roots `notify`
+	/// allows a process (a budget every watch in the process shares), is left to the safety net, as
+	/// every change the watcher cannot report is, and so are the ones after it in the batch, which
+	/// are not tried; the watch's coverage of the root is unaffected. None of them is asked for
+	/// again until this watch takes a watch off a directory the passes no longer walk, or the
+	/// directory leaves the passes' set and comes back. On Linux each attempt walks the directory,
+	/// adding watches until the user's limit runs out, and then removes them: tried after every
+	/// pass, it would leave a directory made meanwhile, in this pair or anywhere else of the
+	/// user's, without its watch. Watches freed elsewhere, by another pair or another program, go
+	/// unnoticed until then: the safety net still reads those directories.
+	///
+	/// Any other failure, of a watch or of taking one off (on macOS that rebuilds the stream that
+	/// watches the root as well), degrades the watch, as a root the watcher cannot cover does. The
+	/// directory is not asked for again while the passes walk it: the degraded watch's passes read
+	/// it whole regardless, and failing again would only start another pass.
+	///
+	/// The watches are begun in one batch, which FSEvents applies with one rebuild of its stream.
+	/// Like the root's, they are begun on the loop's own task: on Linux that walks each directory.
+	fn watch_outside(
+		&mut self,
+		pair: PairId,
+		walked: &BTreeSet<String>,
+		status: &tokio::sync::watch::Sender<WatchStatus>,
+	) {
+		let Some(watcher) = self.watcher.as_mut() else {
+			return;
+		};
+		// What the watcher still has, by the paths it was given. Every backend answers; a watcher
+		// that does not leaves only the identity to go by.
+		let registered: Option<BTreeSet<PathBuf>> = match watcher.watched_paths() {
+			Ok(paths) => Some(paths.into_iter().map(|watched| watched.path).collect()),
+			Err(error) => {
+				tracing::debug!("sync pair {pair}: listing the watched paths: {error}");
+				None
+			}
+		};
+		let mut failed: Option<notify::Error> = None;
+		let mut reread: Vec<&str> = Vec::new();
+		// Whether a watch came off a directory the passes no longer walk, which may leave room for
+		// one the OS refused.
+		let mut freed = false;
+
+		for (rel, held) in mem::take(&mut self.outside) {
+			let path = local_path(&self.root, &rel);
+			let walks = walked.contains(&rel);
+			let current = walks
+				&& registered
+					.as_ref()
+					.is_none_or(|registered| registered.contains(&path))
+				&& RootIdentity::of(&path).is_ok_and(|identity| identity == held.identity);
+			if current {
+				self.outside.insert(rel, held);
+				continue;
+			}
+			match unwatch_outside(watcher, &path, &held.resolved) {
+				Ok(()) => freed |= !walks,
+				// Taking it off would make more stream roots of what it covers than the budget
+				// allows, so it stays as it is until a later pass can.
+				Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+					tracing::debug!("sync pair {pair}: unwatching {rel} outside the root: {error}");
+					self.outside.insert(rel, held);
+				}
+				Err(error) => {
+					failed.get_or_insert(error);
+					if walks {
+						self.unwatched.insert(rel, NoWatch::Failed);
+					}
+				}
+			}
+		}
+		self.unwatched
+			.retain(|rel, why| walked.contains(rel) && !(freed && matches!(why, NoWatch::Refused)));
+
+		// By the path each is watched at. Read before its watch begins: a directory replaced in
+		// between then differs from it at the next check, instead of being the one it trusts.
+		let mut pending: BTreeMap<PathBuf, (&String, OutsideWatch)> = BTreeMap::new();
+		for rel in walked {
+			if self.outside.contains_key(rel) || self.unwatched.contains_key(rel) {
+				continue;
+			}
+			let path = local_path(&self.root, rel);
+			match OutsideWatch::of(&path) {
+				Ok(watch) => {
+					pending.insert(path, (rel, watch));
+				}
+				Err(error) if error.kind() == io::ErrorKind::NotFound => reread.push(rel),
+				Err(error) => {
+					failed.get_or_insert(notify::Error::io(error).add_path(path));
+					// Owned: the map lives as long as the watch, `walked` only for this call.
+					self.unwatched.insert(rel.clone(), NoWatch::Failed);
+				}
+			}
+		}
+		let mut ops: Vec<PathOp> = pending
+			.keys()
+			.cloned()
+			.map(PathOp::watch_recursive)
+			.collect();
+		while !ops.is_empty() {
+			let Err(error) = watcher.update_paths(ops) else {
+				break;
+			};
+			ops = error.remaining;
+			// No operation of its own: the watcher took them all, then could not start again.
+			let Some(op) = error.origin else {
+				failed.get_or_insert(error.source);
+				break;
+			};
+			let Some((rel, _)) = pending.remove(op.as_path()) else {
+				continue;
+			};
+			let error = error.source;
+			if names_nothing(&error) {
+				reread.push(rel);
+			} else if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+				// On Linux the watches it did get are taken off again: they cover a directory the
+				// passes treat as unwatched, and the root needs them more.
+				let path = local_path(&self.root, rel);
+				if let Err(error) = watcher.unwatch(&path)
+					&& !names_nothing(&error)
+				{
+					tracing::warn!(
+						"sync pair {pair}: unwatching what was covered of {rel} outside the root: {error}"
+					);
+				}
+				// The rest would be refused the same way: none is tried, so a pass with many
+				// outside directories over the budget costs one refusal, not one per directory.
+				let refused: Vec<&String> = ops
+					.iter()
+					.filter_map(|op| pending.remove(op.as_path()))
+					.map(|(rel, _)| rel)
+					.chain([rel])
+					.collect();
+				tracing::warn!(
+					"sync pair {pair}: {} directories outside the root get no watch, {rel} among them, so their changes wait for the safety net: {error}",
+					refused.len()
+				);
+				// Owned: the map lives as long as the watch, `walked` only for this call.
+				self.unwatched.extend(
+					refused
+						.into_iter()
+						.map(|rel| (rel.clone(), NoWatch::Refused)),
+				);
+				break;
+			} else {
+				failed.get_or_insert(error);
+				self.unwatched.insert(rel.clone(), NoWatch::Failed);
+			}
+		}
+		for (rel, watch) in pending.into_values() {
+			// Owned: the map lives as long as the watch, `walked` only for this call.
+			self.outside.insert(rel.clone(), watch);
+			reread.push(rel);
+		}
+
+		let ring = failed.is_some() || !reread.is_empty();
+		if let Some(error) = failed {
+			degrade_local(pair, status, &error);
+			self.changes.mark_local_degraded(self.id);
+		}
+		self.changes.note_local_paths(reread);
+		if ring {
+			self.changes.ring();
+		}
+	}
+}
+
+/// Take the watch off one directory outside the root, at `link` and once resolved to `resolved`,
+/// wherever the backend registered it: FSEvents under the directory the link led to when the watch
+/// began, which it may no longer lead to, inotify and Windows under the link's own path. A watch
+/// already gone, dropped by `notify` with its link or its directory, is not an error.
+fn unwatch_outside<W: Watcher>(
+	watcher: &mut W,
+	link: &Path,
+	resolved: &Path,
+) -> notify::Result<()> {
+	match watcher.unwatch(resolved) {
+		Err(error) if names_nothing(&error) => {}
+		done => return done,
+	}
+	match watcher.unwatch(link) {
+		Err(error) if names_nothing(&error) => Ok(()),
+		done => done,
+	}
+}
+
+/// Whether a watch, or taking one off, failed for want of anything at its path or of a watch
+/// there.
+fn names_nothing(error: &notify::Error) -> bool {
+	match &error.kind {
+		notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound => true,
+		notify::ErrorKind::Io(error) => error.kind() == io::ErrorKind::NotFound,
+		_ => false,
+	}
 }
 
 impl<W> Drop for LocalWatch<W> {
@@ -1264,6 +1543,9 @@ fn start_local_watch<W: Watcher>(
 		changes,
 		id,
 		watcher,
+		root,
+		outside: BTreeMap::new(),
+		unwatched: BTreeMap::new(),
 	}
 }
 
@@ -1381,6 +1663,15 @@ impl RootIdentity {
 /// `fs.inotify.max_user_watches` allows — is recorded too, but kept: it still reports changes in
 /// the part of the tree it did cover.
 ///
+/// The watcher follows no symlink below `root`. `notify` follows them by default on Linux, where
+/// inotify's recursive watch checks a followed link only against the directories it is inside
+/// below `root`: a link to an ancestor of the root (a Wine prefix's `dosdevices/z:`, which leads
+/// to `/`) would put a watch on every directory under that ancestor until the watch limit ran out,
+/// and degrade the pair. Neither FSEvents nor `ReadDirectoryChangesW` follows one anyway. The
+/// directories outside the root that the passes do walk get watches of their own (see
+/// [`LocalWatch::watch_outside`]); a link to a directory inside the root needs none, since the
+/// directory is watched where it is.
+///
 /// Generic over the watcher so a test can make it fail; the watch always uses
 /// [`notify::RecommendedWatcher`].
 fn start_local_watcher<W: Watcher>(
@@ -1389,9 +1680,12 @@ fn start_local_watcher<W: Watcher>(
 	handler: impl EventHandler,
 	status: &tokio::sync::watch::Sender<WatchStatus>,
 ) -> Option<W> {
-	let mut watcher = W::new(handler, notify::Config::default())
-		.inspect_err(|error| degrade_local(pair, status, error))
-		.ok()?;
+	let mut watcher = W::new(
+		handler,
+		notify::Config::default().with_follow_symlinks(false),
+	)
+	.inspect_err(|error| degrade_local(pair, status, error))
+	.ok()?;
 	if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
 		degrade_local(pair, status, &error);
 	}

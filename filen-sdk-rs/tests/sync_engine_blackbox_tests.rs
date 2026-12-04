@@ -29,9 +29,12 @@ use filen_sdk_rs::{
 use filen_sdk_rs::fs::file::traits::HasRemoteFileInfo;
 #[cfg(feature = "malformed")]
 use filen_sdk_rs::sync_engine::{
-	ConflictResolution, PlannedAction, PlannedActionKind, SyncEvent, SyncReport, UnsyncablePath,
-	UnsyncableReason,
+	ConflictResolution, PlannedAction, PlannedActionKind, UnsyncablePath, UnsyncableReason,
 };
+// The tests that watch through a report of every pass: the hash-mismatch ones, and on unix the one
+// of a directory outside the root.
+#[cfg(any(unix, feature = "malformed"))]
+use filen_sdk_rs::sync_engine::{SyncEvent, SyncReport, WatchConfig};
 #[cfg(feature = "malformed")]
 use test_utils::with_versioning;
 use uuid::Uuid;
@@ -1687,11 +1690,13 @@ fn skipped_for_hash(unsyncable: &[UnsyncablePath]) -> Vec<String> {
 		.collect()
 }
 
-/// A running watch on `pair`, and every report it completes a pass with, in order.
-#[cfg(feature = "malformed")]
+/// A running watch on `pair` on `config`'s timings, and every report it completes a pass with, in
+/// order.
+#[cfg(any(unix, feature = "malformed"))]
 async fn watch_reporting(
 	engine: &Arc<SyncEngine>,
 	pair: i64,
+	config: WatchConfig,
 ) -> (
 	filen_sdk_rs::sync_engine::WatchHandle,
 	Arc<std::sync::Mutex<Vec<SyncReport>>>,
@@ -1699,7 +1704,7 @@ async fn watch_reporting(
 	let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let handle = engine
 		.clone()
-		.watch_observed(pair, {
+		.watch_with(pair, config, {
 			let reports = Arc::clone(&reports);
 			Box::new(move |event| {
 				if let SyncEvent::PassCompleted { report } = event {
@@ -1800,7 +1805,7 @@ async fn a_watched_pairs_change_scoped_pass_keeps_the_skip_until_the_file_change
 		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
-	let (handle, reports) = watch_reporting(&engine, pair).await;
+	let (handle, reports) = watch_reporting(&engine, pair, WatchConfig::default()).await;
 	assert!(
 		poll_until(CACHE_CONVERGE_TIMEOUT, || {
 			reports
@@ -1853,7 +1858,7 @@ async fn a_watched_pairs_marked_file_deleted_on_the_remote_ends_the_skip() {
 		.await
 		.unwrap();
 	upload_remote(&fx, "bad.txt", b"the synced content").await;
-	let (handle, reports) = watch_reporting(&engine, pair).await;
+	let (handle, reports) = watch_reporting(&engine, pair, WatchConfig::default()).await;
 	assert!(
 		poll_until(CACHE_CONVERGE_TIMEOUT, || {
 			std::fs::read(fx.local.join("bad.txt"))
@@ -1907,7 +1912,7 @@ async fn a_watched_pairs_local_edit_uploads_over_a_marked_version() {
 			.await
 			.unwrap();
 		upload_remote(&fx, "bad.txt", b"the synced content").await;
-		let (handle, reports) = watch_reporting(&engine, pair).await;
+		let (handle, reports) = watch_reporting(&engine, pair, WatchConfig::default()).await;
 		assert!(
 			poll_until(CACHE_CONVERGE_TIMEOUT, || {
 				std::fs::read(fx.local.join("bad.txt"))
@@ -2040,4 +2045,98 @@ async fn watch_propagates_modification() {
 
 	drop(handle);
 	fx.cleanup();
+}
+
+/// A directory outside the root that a symlink in the root leads to gets a watch once a pass has
+/// walked it: a file made in it afterwards is uploaded under the link's path by a pass the watcher
+/// starts, narrowed to what it reported, without waiting for the safety net.
+#[cfg(unix)]
+#[shared_test_runtime]
+async fn watch_uploads_a_change_inside_a_directory_outside_the_root() {
+	let fx = Fixture::new().await;
+	fx.wait_initial_converged().await;
+	let elsewhere = std::env::temp_dir().join(format!("e2e_outside_{}", Uuid::new_v4()));
+	// Enough files that a pass narrows a change or two down instead of reading the tree whole: it
+	// narrows up to a quarter of the tree's items.
+	for index in 0..12 {
+		write_local(
+			&elsewhere,
+			&format!("{index}.txt"),
+			b"in the directory outside",
+		);
+	}
+	std::os::unix::fs::symlink(&elsewhere, fx.local.join("out")).unwrap();
+
+	let engine = Arc::new(fx.open_engine().await);
+	let pair = engine
+		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
+		.await
+		.unwrap();
+	let first = engine.sync_once(pair).await.unwrap();
+	assert_eq!(first.uploaded, 12, "{first:?}");
+	// The cache lists what that pass uploaded before the watch subscribes, so no pass of the watch
+	// is woken by those uploads, which would read whole.
+	let (dirs, _) = fx.list_remote_root().await;
+	let out = find_dir(&dirs, "out").expect("out was not uploaded");
+	let (_, files) = fx.list_remote_dir(out).await;
+	assert_eq!(files.len(), 12);
+	for uuid in files.iter().map(|file| file.uuid()).chain([out.uuid()]) {
+		assert!(
+			poll_for_item(fx.db_path(), uuid, CACHE_CONVERGE_TIMEOUT).await,
+			"cache never observed item {uuid}"
+		);
+	}
+
+	// A safety net no pass of the test reaches, so only the watcher can start the pass that finds
+	// the new file.
+	let config = WatchConfig {
+		safety_net: Duration::from_secs(60 * 60),
+		..WatchConfig::default()
+	};
+	let (handle, reports) = watch_reporting(&engine, pair, config).await;
+	// The watch's first pass reads whole. The one after it re-reads `out`, whose watch began only
+	// after that pass walked it.
+	assert!(
+		poll_until(CACHE_CONVERGE_TIMEOUT, || {
+			reports
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|report| report.full_pass.is_none())
+		})
+		.await,
+		"no narrowed pass followed the first: {:?}",
+		reports.lock().unwrap()
+	);
+	let seen = reports.lock().unwrap().len();
+
+	write_local(&elsewhere, "new.txt", b"made after the watch began");
+	let uploading = |reports: &[SyncReport]| {
+		reports
+			.get(seen..)
+			.into_iter()
+			.flatten()
+			.find(|report| report.uploaded > 0)
+			.cloned()
+	};
+	assert!(
+		poll_until(CACHE_CONVERGE_TIMEOUT, || {
+			uploading(&reports.lock().unwrap()).is_some()
+		})
+		.await,
+		"no pass uploaded out/new.txt: {:?}",
+		reports.lock().unwrap()
+	);
+	let report = uploading(&reports.lock().unwrap()).expect("just found");
+	assert_eq!(report.uploaded, 1, "{report:?}");
+	assert!(report.full_pass.is_none(), "{report:?}");
+	let (_, files) = fx.list_remote_dir(out).await;
+	assert_eq!(
+		find_file(&files, "new.txt").map(rsize),
+		Some(b"made after the watch began".len() as u64)
+	);
+
+	drop(handle);
+	fx.cleanup();
+	std::fs::remove_dir_all(&elsewhere).ok();
 }
