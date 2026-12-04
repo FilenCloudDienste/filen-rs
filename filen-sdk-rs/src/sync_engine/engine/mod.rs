@@ -26,6 +26,8 @@ use futures::FutureExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use self::prepare::resolve_local_root;
+pub use self::prepare::{PairParams, PairRefusal, PairSurvey, RemoteRootCheck};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, PlannedEntry, SyncReport},
@@ -4281,39 +4283,17 @@ impl SyncEngine {
 	/// the root every caller reads back is one it can show and hand to the shell. A path the plain
 	/// form could mean another directory by (a long path, a reserved name) keeps the prefix, and so
 	/// does a UNC share (`\\?\UNC\server\share`), which `dunce` never simplifies.
+	///
+	/// A refusal carries its reason as the error's source: a [`PairRefusal`] for the local root or
+	/// the mode, a [`PairOverlap`] for roots another pair holds. [`survey_pair`](Self::survey_pair)
+	/// runs these checks, and one that the remote root exists, without registering anything.
 	pub async fn add_pair(
 		&self,
 		local_root: PathBuf,
 		remote_root: Uuid,
 		mode: SyncMode,
 	) -> Result<PairId, Error> {
-		let local_root = dunce::canonicalize(&local_root).map_err(|error| {
-			Error::custom_with_source(
-				ErrorKind::IO,
-				error,
-				Some(format!(
-					"sync pair local root {local_root:?} cannot be resolved"
-				)),
-			)
-		})?;
-		if !local_root.is_dir() {
-			return Err(Error::custom(
-				ErrorKind::InvalidState,
-				format!("sync pair local root {local_root:?} is not a directory"),
-			));
-		}
-		// The root is stored as text: a lossy spelling of a non-UTF-8 path would name another,
-		// usually nonexistent, directory.
-		let Some(local) = local_root.to_str() else {
-			return Err(Error::custom(
-				ErrorKind::InvalidState,
-				format!(
-					"sync pair local root {} is not valid UTF-8",
-					local_root.display()
-				),
-			));
-		};
-		let local = local.to_owned();
+		let (local_root, local) = resolve_local_root(&local_root)?;
 		// Held across the check AND the insert: concurrent registrations must not both read a
 		// registry neither has written to yet.
 		let _registering = self.registrations.lock().await;
@@ -4331,13 +4311,12 @@ impl SyncEngine {
 			.await?
 		};
 		if stored_mode != mode {
-			return Err(Error::custom(
-				ErrorKind::InvalidState,
-				format!(
-					"sync pair {pair} is already registered for these roots in {stored_mode:?} \
-					 mode; call reconfigure_pair to change it to {mode:?}"
-				),
-			));
+			return Err(PairRefusal::RegisteredWithMode {
+				pair,
+				mode: stored_mode,
+				requested: mode,
+			}
+			.into());
 		}
 		// A pair nothing has passed over has no changelist to narrow its first pass with.
 		self.pair_changes(pair)
@@ -7731,7 +7710,10 @@ impl SyncEngine {
 			(recording, migration, prepared)
 		}));
 		let Some((recording, migration, prepared)) =
-			report_scan_progress(read, &progress, observer).await
+			report_scan_progress(read, &progress, &mut |progress| {
+				observer(SyncEvent::Scanning { progress });
+			})
+			.await
 		else {
 			return cancelled_reading(&gate, pair);
 		};
@@ -9235,6 +9217,32 @@ fn being_removed(pair: PairId) -> Error {
 	)
 }
 
+/// Sets its flag when dropped: a blocking walk a future started, stopped when that future is
+/// dropped unfinished, so the walk does not go on reading the tree for nobody. A pass's walk
+/// ([`LocalWalk`]) and a survey's ([`SyncEngine::survey_pair`]) share it.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl StopOnDrop {
+	fn new() -> Self {
+		Self(Arc::new(AtomicBool::new(false)))
+	}
+
+	/// The flag, for the walk's thread, which outlives any borrow of this.
+	fn flag(&self) -> Arc<AtomicBool> {
+		Arc::clone(&self.0)
+	}
+
+	fn stop(&self) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+}
+
+impl Drop for StopOnDrop {
+	fn drop(&mut self) {
+		self.stop();
+	}
+}
+
 /// A whole walk of a pair's local tree into a stage of the pass, on a blocking thread (see
 /// [`scan::scan_local_staged`]): a row per entry rather than a node per entry in memory for the rest
 /// of the plan, since a whole walk is the tree. Dropped unfinished — a pass cancelled or failed
@@ -9243,7 +9251,7 @@ fn being_removed(pair: PairId) -> Error {
 struct LocalWalk {
 	handle: tokio::task::JoinHandle<rusqlite::Result<(LocalScan, IgnoreRules)>>,
 	/// Shared with the walk's thread, which outlives any borrow of this.
-	stop: Arc<AtomicBool>,
+	stop: StopOnDrop,
 	/// Where the walk is staged, for the error a stage that cannot be written fails the pass with.
 	at: String,
 }
@@ -9260,8 +9268,8 @@ impl LocalWalk {
 		progress: Arc<WalkProgress>,
 	) -> Self {
 		let at = stage.path().display().to_string();
-		let stop = Arc::new(AtomicBool::new(false));
-		let walking = Arc::clone(&stop);
+		let stop = StopOnDrop::new();
+		let walking = stop.flag();
 		let handle = tokio::task::spawn_blocking(move || {
 			scan::scan_local_staged(
 				ScanRoot {
@@ -9291,7 +9299,7 @@ impl LocalWalk {
 	/// read it has under way has ended (see [`scan::scan_local_staged`]). What it found, or failed to
 	/// write, is no part of the pass: a pass that walks again stages its own.
 	async fn abandon(mut self) {
-		self.stop.store(true, Ordering::Relaxed);
+		self.stop.stop();
 		match (&mut self.handle).await {
 			Ok(Ok(_)) => {}
 			Ok(Err(e)) => tracing::warn!(
@@ -9303,12 +9311,8 @@ impl LocalWalk {
 	}
 }
 
-impl Drop for LocalWalk {
-	fn drop(&mut self) {
-		self.stop.store(true, Ordering::Relaxed);
-	}
-}
-
+// Before a local folder becomes a pair: its refusal checks and its survey.
+mod prepare;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

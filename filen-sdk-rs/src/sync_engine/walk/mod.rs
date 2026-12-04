@@ -207,16 +207,6 @@ impl WalkError {
 			Self::Loop { child, .. } => Some(child),
 		}
 	}
-
-	/// The error as an I/O error, as the scan reports it: a loop is one naming its ancestor.
-	pub(super) fn into_io_error(self) -> io::Error {
-		match self {
-			Self::Io { source, .. } => source,
-			Self::Loop { ancestor, .. } => {
-				io::Error::other(format!("symlink loops back onto {}", ancestor.display()))
-			}
-		}
-	}
 }
 
 type Listing = Result<Entry, WalkError>;

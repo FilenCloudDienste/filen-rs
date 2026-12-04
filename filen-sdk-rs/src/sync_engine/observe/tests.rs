@@ -1315,11 +1315,7 @@ fn loop_paths(out: &LocalObservations) -> Vec<&str> {
 	out.errors
 		.iter()
 		.map(|e| match e {
-			ScanError::Io { rel_path, source }
-				if source.to_string().starts_with("symlink loops back onto ") =>
-			{
-				rel_path.as_str()
-			}
+			ScanError::Loop { rel_path, .. } => rel_path.as_str(),
 			other => panic!("expected a loop, got {other:?}"),
 		})
 		.collect()

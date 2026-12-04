@@ -804,7 +804,7 @@ fn settle_denied_read<'r>(
 ) -> Window<'r, MapSink> {
 	let read = restat_failed_read(
 		reading(listed, |_, _| {
-			Err(std::io::Error::from(ErrorKind::PermissionDenied))
+			Some(Err(std::io::Error::from(ErrorKind::PermissionDenied)))
 		}),
 		|| fs::symlink_metadata(root.join(name)),
 	);
@@ -859,7 +859,7 @@ fn nfc_and_nfd_twins_are_one_collision_and_leave_the_scan_complete() {
 				listed_type: listed.file_type(),
 				blocked_rule_file: false,
 				read: Some(Ok(reading(&listed, |_, _| {
-					Ok(Blake3Hash::from([content; 32]))
+					Some(Ok(Blake3Hash::from([content; 32])))
 				}))),
 			})
 			.unwrap();
@@ -1200,6 +1200,8 @@ fn a_twin_that_vanishes_before_its_hash_is_read_is_no_collision() {
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		MapSink::with_capacity(4),
 	);
@@ -1318,7 +1320,7 @@ fn a_root_that_vanishes_during_the_walk_leaves_the_scan_incomplete() {
 /// per path, as unsyncable.
 #[test]
 fn a_name_collision_is_not_reported_as_an_error_line() {
-	let scan = LocalScan {
+	let scan: LocalScan = LocalScan {
 		nodes: Side::default(),
 		complete: false,
 		gaps: ScanGaps::default(),
@@ -1479,11 +1481,7 @@ fn loop_paths(scan: &LocalScan) -> Vec<&str> {
 		.errors
 		.iter()
 		.map(|e| match e {
-			ScanError::Io { rel_path, source }
-				if source.to_string().starts_with("symlink loops back onto ") =>
-			{
-				rel_path.as_str()
-			}
+			ScanError::Loop { rel_path, .. } => rel_path.as_str(),
 			other => panic!("expected a loop, got {other:?}"),
 		})
 		.collect();
@@ -3422,6 +3420,7 @@ struct Recording<'a> {
 
 impl ScanSink for Recording<'_> {
 	type Error = Infallible;
+	type Nodes = Side<LocalNode>;
 
 	fn put(&mut self, found: Found) -> Result<Option<Collision>, Infallible> {
 		self.put.push(found.clone());
@@ -3526,6 +3525,8 @@ fn a_walk_reading_entries_on_workers_finds_what_one_reading_them_inline_finds() 
 				max_read_workers,
 				progress: &WalkProgress::default(),
 				carried: None,
+				content: Content::Hash,
+				on_admitted: None,
 			},
 			Recording {
 				map: MapSink::with_capacity(1024),
@@ -3693,6 +3694,7 @@ struct StopAt<'a> {
 
 impl ScanSink for StopAt<'_> {
 	type Error = Infallible;
+	type Nodes = Side<LocalNode>;
 
 	fn put(&mut self, found: Found) -> Result<Option<Collision>, Infallible> {
 		self.put += 1;
@@ -3766,6 +3768,8 @@ fn a_walk_cut_short_while_listing_puts_none_of_the_reads_under_way() {
 			max_read_workers: 1,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		Recording {
 			map: MapSink::with_capacity(300),
@@ -3801,6 +3805,8 @@ fn a_walk_stopped_while_it_waits_on_its_reads_waits_for_no_more_of_them() {
 			max_read_workers: 1,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		StopAt {
 			map: MapSink::with_capacity(300),
@@ -3837,6 +3843,8 @@ fn scan_watched(
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		MapSink::with_capacity(1024),
 	);
@@ -3880,6 +3888,8 @@ fn counted_walk(root: &Path, baseline: &Baseline, max_read_workers: usize) -> Lo
 			max_read_workers,
 			progress: &progress,
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		MapSink::with_capacity(16),
 	);
@@ -4182,6 +4192,8 @@ fn a_directory_removed_under_the_walk_is_a_gap_of_the_scan() {
 			max_read_workers: 0,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		MapSink::with_capacity(16),
 	);

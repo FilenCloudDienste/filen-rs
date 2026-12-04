@@ -619,19 +619,16 @@ pub(super) fn observe_local(
 			Ancestors::Loop(at, err) => {
 				// As a whole walk reports a link that loops (`scan::Window::walk_error`): what a
 				// pass synced through it is not read as deleted.
-				let source = err.into_io_error();
 				if rows.get(at).is_some_and(|row| row.kind == NodeKind::Dir) {
 					out.complete = false;
-					out.gaps.unreadable(at, &source);
+					out.gaps.note(
+						at,
+						ScanGapCause::Unreadable {
+							kind: ErrorKind::Other,
+						},
+					);
 				}
-				record(
-					&mut out.errors,
-					root,
-					ScanError::Io {
-						rel_path: at.to_owned(),
-						source,
-					},
-				);
+				record(&mut out.errors, root, ScanError::walk(at.to_owned(), err));
 				continue;
 			}
 		}

@@ -184,6 +184,7 @@ impl StageSink {
 
 impl ScanSink for StageSink {
 	type Error = rusqlite::Error;
+	type Nodes = Side<LocalNode>;
 
 	fn put(&mut self, found: Found) -> rusqlite::Result<Option<Collision>> {
 		let mut taken = None;

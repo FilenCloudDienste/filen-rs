@@ -31,6 +31,7 @@ use {
 use crate::{
 	crypto::file::FileKey,
 	fs::{dir::cache::CacheableDir, file::cache::CacheableFile},
+	util::widen,
 };
 
 use super::{
@@ -156,7 +157,7 @@ impl ReadRequest {
 	/// pairs a total from one DB state with rows from another.
 	pub(super) fn execute(self, conn: &Connection) -> rusqlite::Result<ReadReply> {
 		match self {
-			Self::Count { scope, filter } => Ok(ReadReply::Count(to_wire(count_results(
+			Self::Count { scope, filter } => Ok(ReadReply::Count(widen(count_results(
 				conn, scope, &filter,
 			)?))),
 			Self::Window {
@@ -169,7 +170,7 @@ impl ReadRequest {
 					window_and_count(&tx, scope, &filter, &range_from_wire(&range))?;
 				Ok(ReadReply::Window {
 					hits,
-					total: to_wire(total.matches),
+					total: widen(total.matches),
 					total_is_lower_bound: total.lower_bound,
 				})
 			}
@@ -215,7 +216,7 @@ impl ReadRequest {
 					),
 				};
 				Ok(ReadReply::Refresh {
-					total: to_wire(total.matches),
+					total: widen(total.matches),
 					total_is_lower_bound: total.lower_bound,
 					windows: windows
 						.into_iter()
@@ -225,12 +226,6 @@ impl ReadRequest {
 			}
 		}
 	}
-}
-
-/// A count or offset as it crosses in a [`ReadRequest`] or [`ReadReply`]. `usize` is at most 64
-/// bits on every target, so this never saturates in practice.
-fn to_wire(n: usize) -> u64 {
-	u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The engine-side `usize` for a wire count or offset, saturating on a 32-bit target. The values
@@ -315,7 +310,7 @@ impl ReadConn {
 		let request = ReadRequest::Window {
 			scope,
 			filter,
-			range: to_wire(range.start)..to_wire(range.end),
+			range: widen(range.start)..widen(range.end),
 		};
 		match self.run(request).await? {
 			ReadReply::Window {
@@ -344,7 +339,7 @@ impl ReadConn {
 			scope,
 			filter,
 			windows: windows
-				.map(|(id, range)| (id, to_wire(range.start)..to_wire(range.end)))
+				.map(|(id, range)| (id, widen(range.start)..widen(range.end)))
 				.collect(),
 		};
 		match self.run(request).await? {

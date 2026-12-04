@@ -1,5 +1,6 @@
-//! How far a whole walk has got: counters its threads bump as they go, and the throttled
-//! [`SyncEvent::Scanning`] a pass reports them with while it waits on the walk.
+//! How far a whole walk has got: counters its threads bump as they go, and the throttled reports a
+//! pass ([`SyncEvent::Scanning`](crate::sync_engine::SyncEvent::Scanning)) or a survey makes of
+//! them while it waits on the walk.
 //!
 //! A pair's first pass reads every file it finds before it plans anything, which on a large tree
 //! takes hours with nothing else to show for it. The counters are atomics bumped once per entry and
@@ -14,10 +15,10 @@ use std::{
 
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::sync_engine::events::{LocalScanProgress, SyncEvent};
+use crate::sync_engine::events::LocalScanProgress;
 
-/// How often, at most, a pass reports how far its walk has got: one [`SyncEvent::Scanning`] per
-/// interval per pair, and only when something moved since the last one.
+/// How often, at most, a walk's progress is reported: once per interval per walk, and only when
+/// something moved since the last report.
 pub(crate) const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The counters one walk bumps, shared between its own thread, its read workers and whoever reports
@@ -125,25 +126,24 @@ impl<R: Read> Read for CountingReader<'_, '_, R> {
 	}
 }
 
-/// Drive `work` to its end, reporting `progress` to `observer` while it runs: a
-/// [`SyncEvent::Scanning`] each [`SCAN_PROGRESS_INTERVAL`] in which the counters moved, and, if
-/// any was reported, one with the counters as they stand when `work` ends, unless the last one
-/// already said exactly that. A walk that ends within the first interval, and counters that never
-/// leave zero, report nothing.
+/// Drive `work` to its end, reporting `progress` to `report` while it runs: the counters each
+/// [`SCAN_PROGRESS_INTERVAL`] in which they moved, and, if any were reported, the counters as they
+/// stand when `work` ends, unless the last report already said exactly that. A walk that ends within
+/// the first interval, and counters that never leave zero, report nothing.
 ///
-/// `observer` is called from this task only, between polls of `work`, as every other event of a
+/// `report` is called from this task only, between polls of `work`, as every other event of a
 /// pass is.
 pub(crate) async fn report_scan_progress<F: Future>(
 	work: F,
 	progress: &WalkProgress,
-	observer: &mut (dyn FnMut(SyncEvent) + Send),
+	report: &mut (dyn FnMut(LocalScanProgress) + Send),
 ) -> F::Output {
 	let mut reported: Option<LocalScanProgress> = None;
 	let mut report = |reported: &mut Option<LocalScanProgress>| {
 		let now = progress.snapshot();
 		if now != LocalScanProgress::default() && reported.as_ref() != Some(&now) {
-			observer(SyncEvent::Scanning { progress: now });
 			*reported = Some(now);
+			report(now);
 		}
 	};
 	let mut ticks = tokio::time::interval_at(
@@ -186,15 +186,13 @@ mod tests {
 		}
 	}
 
-	fn scanning(entries: u64, size: u64) -> SyncEvent {
-		SyncEvent::Scanning {
-			progress: LocalScanProgress {
-				entries,
-				files_to_hash: entries,
-				bytes_to_hash: entries * size,
-				files_hashed: entries,
-				bytes_hashed: entries * size,
-			},
+	fn scanning(entries: u64, size: u64) -> LocalScanProgress {
+		LocalScanProgress {
+			entries,
+			files_to_hash: entries,
+			bytes_to_hash: entries * size,
+			files_hashed: entries,
+			bytes_hashed: entries * size,
 		}
 	}
 
@@ -206,7 +204,7 @@ mod tests {
 		report_scan_progress(
 			walk(&progress, 12, 10, Duration::from_millis(100)),
 			&progress,
-			&mut |event| events.push(event),
+			&mut |progress| events.push(progress),
 		)
 		.await;
 
@@ -223,7 +221,7 @@ mod tests {
 		report_scan_progress(
 			walk(&progress, 4, 10, Duration::from_millis(100)),
 			&progress,
-			&mut |event| events.push(event),
+			&mut |progress| events.push(progress),
 		)
 		.await;
 
@@ -242,7 +240,7 @@ mod tests {
 				tokio::time::sleep(Duration::from_millis(2400)).await;
 			},
 			&progress,
-			&mut |event| events.push(event),
+			&mut |progress| events.push(progress),
 		)
 		.await;
 
@@ -256,7 +254,7 @@ mod tests {
 		report_scan_progress(
 			tokio::time::sleep(Duration::from_secs(3)),
 			&progress,
-			&mut |event| events.push(event),
+			&mut |progress| events.push(progress),
 		)
 		.await;
 

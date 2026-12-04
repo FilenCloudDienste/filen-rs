@@ -48,6 +48,9 @@
 //! only the links below its start, decides the links it meets against
 //! the winners the previous pass walked, and stops where only a whole walk could decide (see
 //! [`scan_subtree`]).
+//!
+//! A survey of a root before it becomes a pair is this walk too ([`scan_local_surveyed`]), with a
+//! sink that only counts and no file opened but the rule files (see [`Content::MetadataOnly`]).
 
 // The paths that left a read incomplete.
 mod gaps;
@@ -206,17 +209,21 @@ pub(crate) struct LocalNode {
 /// [`LocalScan::ignore_blocked`]), so nothing was missed, only withheld.
 #[derive(Debug)]
 pub(crate) enum ScanError {
-	/// An entry could not be read (permission, hash failure, a symlink that is dangling or leads to
-	/// an ancestor of the root, an unreadable `.filenignore`), or the root itself was gone when the
-	/// walk finished. An entry gone or replaced since the walk listed it is NOT one of these, nor is
-	/// a directory gone or replaced before the walk read its listing: nothing is wrong with the
-	/// tree, so they are logged at `debug` only. A FILE gone between the walk handing it over and the scan's stat or
-	/// hash read leaves the scan complete, since the walk observed it; any other such change leaves
-	/// it partial.
+	/// An entry could not be read (permission, hash failure, a symlink that is dangling, an
+	/// unreadable `.filenignore`), or the root itself was gone when the walk finished. An entry gone
+	/// or replaced since the walk listed it is NOT one of these, nor is a directory gone or replaced
+	/// before the walk read its listing: nothing is wrong with the tree, so they are logged at
+	/// `debug` only. A FILE gone between the walk handing it over and the scan's stat or hash read
+	/// leaves the scan complete, since the walk observed it; any other such change leaves it
+	/// partial.
 	Io {
 		rel_path: String,
 		source: std::io::Error,
 	},
+	/// A directory reached through a symlink that leads back onto `ancestor`: a directory the walk
+	/// is inside, a real ancestor of the pair root, or the root under another spelling (see the
+	/// module docs). Nothing under it is walked.
+	Loop { rel_path: String, ancestor: PathBuf },
 	/// An entry whose name is not valid UTF-8 — Filen names are UTF-8, so it cannot be synced.
 	NonUtf8Name { lossy_path: String },
 	/// A `.filenignore` line that was skipped, or a whole file that did not compile.
@@ -231,10 +238,27 @@ impl fmt::Display for ScanError {
 				write!(f, "local root: {source}")
 			}
 			Self::Io { rel_path, source } => write!(f, "{rel_path}: {source}"),
+			Self::Loop { rel_path, ancestor } => {
+				write!(
+					f,
+					"{rel_path}: symlink loops back onto {}",
+					ancestor.display()
+				)
+			}
 			Self::NonUtf8Name { lossy_path } => {
 				write!(f, "{lossy_path}: the name is not valid UTF-8")
 			}
 			Self::IgnoreRules(error) => error.fmt(f),
+		}
+	}
+}
+
+impl ScanError {
+	/// What the walk could not read at `rel_path`, as the scan records it: a loop keeps its type.
+	pub(super) fn walk(rel_path: String, err: WalkError) -> Self {
+		match err {
+			WalkError::Loop { ancestor, .. } => Self::Loop { rel_path, ancestor },
+			WalkError::Io { source, .. } => Self::Io { rel_path, source },
 		}
 	}
 }
@@ -275,20 +299,24 @@ pub(super) struct Collision {
 	pub(super) refused: String,
 }
 
-/// Where a scan puts what it finds: a map in memory ([`MapSink`]), or a whole pass's stage
-/// ([`StageSink`]), which holds what a whole tree's walk finds in a file rather than in memory.
+/// Where a scan puts what it finds: a map in memory ([`MapSink`]), a whole pass's stage
+/// ([`StageSink`]), which holds what a whole tree's walk finds in a file rather than in memory, or
+/// a survey's tallies (`survey::SurveySink`), which hold none of it.
 ///
-/// Either one is the walk's collision check: an entry whose path folds to a name another entry
+/// Each one is the walk's collision check: an entry whose path folds to a name another entry
 /// already took is refused, and the walk reports the two.
 pub(super) trait ScanSink {
 	/// What can fail in putting an entry: nothing for a map.
 	type Error;
 
+	/// What the walk built: the side a pass reads, or a survey's tallies.
+	type Nodes;
+
 	/// Take `found`'s folded name for it, or — when another entry has it — refuse it and say which.
 	fn put(&mut self, found: Found) -> Result<Option<Collision>, Self::Error>;
 
-	/// The nodes put, as the side a pass reads.
-	fn finish(self) -> Result<Side<LocalNode>, Self::Error>;
+	/// What the entries put built: for a pass, the nodes as the side it reads.
+	fn finish(self) -> Result<Self::Nodes, Self::Error>;
 }
 
 /// A [`ScanSink`] into a path-keyed map: a subtree walk's, and the tests'.
@@ -315,6 +343,7 @@ impl MapSink {
 
 impl ScanSink for MapSink {
 	type Error = Infallible;
+	type Nodes = Side<LocalNode>;
 
 	fn put(&mut self, found: Found) -> Result<Option<Collision>, Infallible> {
 		let key = collision_key(found.rel_path());
@@ -348,10 +377,11 @@ impl ScanSink for MapSink {
 	}
 }
 
-/// The result of scanning a local root.
+/// The result of scanning a local root: what its [`ScanSink`] built of it, the side a pass reads
+/// unless said otherwise.
 #[derive(Debug)]
-pub(crate) struct LocalScan {
-	pub(crate) nodes: Side<LocalNode>,
+pub(crate) struct LocalScan<N = Side<LocalNode>> {
+	pub(crate) nodes: N,
 	/// `false` if the node set may be INCOMPLETE — a missing/unreadable root, an unreadable
 	/// subtree, a directory that changed under the walk (which has no [`ScanError`]), or a non-UTF-8
 	/// name. A name collision does not make it so: every path of one is in
@@ -427,7 +457,7 @@ pub(crate) struct LocalScan {
 	pub(crate) collisions: BTreeSet<String>,
 }
 
-impl LocalScan {
+impl<N> LocalScan<N> {
 	/// One line per scan error a pass reports in [`SyncReport::errors`](super::SyncReport::errors).
 	pub(crate) fn reported_errors(&self) -> impl Iterator<Item = String> + '_ {
 		self.errors.iter().map(|e| format!("local scan: {e}"))
@@ -747,6 +777,20 @@ impl RuleFiles {
 		}
 	}
 
+	/// What a new pair's first pass reads on disk before the remote's rule files are known:
+	/// [`for_pass`](Self::for_pass) with no row and no remote rule file. Every file for a mode that
+	/// pushes; for a mode that only pulls, the root file alone, as local configuration.
+	pub(super) fn for_new_pair(mode: SyncMode) -> Self {
+		if mode.pushes() {
+			Self::Read
+		} else {
+			Self::Only {
+				synced: BTreeSet::new(),
+				local_root: Some(UnrecordedRoot { remote_copy: None }),
+			}
+		}
+	}
+
 	pub(super) fn reads(&self, dir: &str) -> bool {
 		match self {
 			Self::Read => true,
@@ -910,6 +954,8 @@ pub(crate) fn scan_local(
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		MapSink::with_capacity(baseline.len().max(1024)),
 	);
@@ -967,9 +1013,46 @@ pub(crate) fn scan_local_staged(
 			max_read_workers: MAX_READ_WORKERS,
 			progress,
 			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		StageSink::new(stage, Paging::PASS)?,
 	)
+}
+
+/// A whole walk of `root` into `sink` that stats every entry and opens no file but a `.filenignore`
+/// (see [`Content::MetadataOnly`]): a survey of a root no pair has synced yet, so with no baseline
+/// rows. `on_admitted` is told of every entry the walk admits (see [`Hooks::on_admitted`]). Stops
+/// as [`scan_local_staged`] does once `stop` is set; `progress` counts what it lists, and no hash.
+pub(crate) fn scan_local_surveyed<S: ScanSink<Error = Infallible>>(
+	root: ScanRoot<'_>,
+	rules: IgnoreRules,
+	rule_files: &RuleFiles,
+	sink: S,
+	stop: &AtomicBool,
+	progress: &WalkProgress,
+	on_admitted: &mut dyn FnMut(&walk::Entry, &str),
+) -> (LocalScan<S::Nodes>, IgnoreRules) {
+	let Ok(scanned) = scan_local_watched(
+		root,
+		"",
+		&Baseline::default(),
+		rules,
+		rule_files,
+		Hooks {
+			lister: walk::in_order,
+			on_listed: &mut |_| ControlFlow::Continue(()),
+			stop: Some(stop),
+			moved_hash: None,
+			max_read_workers: MAX_READ_WORKERS,
+			progress,
+			carried: None,
+			content: Content::MetadataOnly,
+			on_admitted: Some(on_admitted),
+		},
+		sink,
+	);
+	scanned
 }
 
 /// The most threads a walk reads entries on, beside its own; fewer on a machine whose available
@@ -1014,7 +1097,28 @@ struct Hooks<'h> {
 	/// [`scan_subtree`]'s: the links outside the root the previous pass walked, to decide the walk's
 	/// own against. `None` for a whole walk, which decides every link itself.
 	carried: Option<Carried<'h>>,
+	/// What the walk reads of a file besides its metadata.
+	content: Content,
+	/// [`scan_local_surveyed`]'s: called for every entry the filter admitted, once its directory (if
+	/// it is one) was entered, with its key (see [`OnAdmitted`]).
+	on_admitted: Option<OnAdmitted<'h>>,
 }
+
+/// What a walk reads of a file besides its metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+	/// Hash every file the fast path does not answer for: what a pass reads.
+	Hash,
+	/// Stat only: no file is opened, so no hash is read and `progress` counts none. A
+	/// `.filenignore` is still read, as its rules decide what the walk admits.
+	MetadataOnly,
+}
+
+/// [`Hooks::on_admitted`]: called on the walk's thread for every entry below the root that the
+/// filter admitted, a directory once it was entered (so never for a loop), with its NFC key. Not
+/// for a name that is not UTF-8, nor for anything the filter refused (ignored, aliased, reserved, a
+/// download's temp file).
+type OnAdmitted<'h> = &'h mut dyn FnMut(&walk::Entry, &str);
 
 /// The links outside the root a previous pass walked, handed to a subtree walk (see
 /// [`scan_subtree`]).
@@ -1035,18 +1139,20 @@ enum Reading {
 		size: u64,
 		mtime_millis: i64,
 		mtime_nanos: i32,
-		/// The baseline's hash when the fast path took it (or `moved_hash` answered), read otherwise.
-		hash: std::io::Result<Blake3Hash>,
+		/// The baseline's hash when the fast path took it (or `moved_hash` answered), read otherwise;
+		/// `None` for a walk that reads no content ([`Content::MetadataOnly`]).
+		hash: Option<std::io::Result<Blake3Hash>>,
 	},
 	/// A socket, FIFO or device: not syncable, and skipped silently. (A broken symlink never gets
 	/// here: following it fails, and the walk hands it over as an error.)
 	Other,
 }
 
-/// `metadata` as a [`Reading`], with `hash` answering for a file by its size and mtime.
+/// `metadata` as a [`Reading`], with `hash` answering for a file by its size and mtime (`None`
+/// where the walk reads no content).
 fn reading(
 	metadata: &std::fs::Metadata,
-	hash: impl FnOnce(u64, i64) -> std::io::Result<Blake3Hash>,
+	hash: impl FnOnce(u64, i64) -> Option<std::io::Result<Blake3Hash>>,
 ) -> Reading {
 	let mtime_millis = FilenMetaExt::modified(metadata).timestamp_millis();
 	if metadata.is_dir() {
@@ -1105,14 +1211,14 @@ fn restat_failed_read(
 			size,
 			mtime_millis,
 			mtime_nanos,
-			hash: Err(source),
+			hash: Some(Err(source)),
 		} => match stat() {
-			Ok(now) if !now.is_file() => reading(&now, |_, _| Err(source)),
+			Ok(now) if !now.is_file() => reading(&now, |_, _| Some(Err(source))),
 			_ => Reading::File {
 				size,
 				mtime_millis,
 				mtime_nanos,
-				hash: Err(source),
+				hash: Some(Err(source)),
 			},
 		},
 		read => read,
@@ -1120,15 +1226,20 @@ fn restat_failed_read(
 }
 
 /// Stat `entry` and, for a file, take the hash `row` holds when the fast path allows it and read the
-/// file otherwise, counting the read in `progress`.
+/// file otherwise, counting the read in `progress`; a walk of `content` [`Content::MetadataOnly`]
+/// only stats it.
 fn read_entry(
 	entry: &walk::Entry,
 	row: Option<&BaselineEntry>,
 	progress: &WalkProgress,
+	content: Content,
 ) -> std::io::Result<Reading> {
-	let read = reading(&entry.metadata()?, |size, mtime_millis| {
-		fast_path_hash(row, size, mtime_millis)
-			.map_or_else(|| hash_file_counted(entry.path(), size, progress), Ok)
+	let read = reading(&entry.metadata()?, |size, mtime_millis| match content {
+		Content::Hash => Some(
+			fast_path_hash(row, size, mtime_millis)
+				.map_or_else(|| hash_file_counted(entry.path(), size, progress), Ok),
+		),
+		Content::MetadataOnly => None,
 	});
 	Ok(restat_failed_read(read, || entry.metadata()))
 }
@@ -1291,7 +1402,7 @@ impl<S: ScanSink> Window<'_, S> {
 				mtime_millis,
 				mtime_nanos,
 				hash,
-			}) => (NodeKind::File, size, mtime_millis, mtime_nanos, Some(hash)),
+			}) => (NodeKind::File, size, mtime_millis, mtime_nanos, hash),
 			Ok(Reading::Other) => return None,
 			// Gone since the walk listed it: the walk observed this entry and something removed it
 			// meanwhile, so nothing was missed and the scan still completed. Its absence is real
@@ -1403,21 +1514,29 @@ impl<S: ScanSink> Window<'_, S> {
 				.get(&rel_path)
 				.is_some_and(|entry| entry.kind == NodeKind::Dir);
 		let below_root = err.path().is_some_and(|path| path != root);
-		let source = err.into_io_error();
+		// No read failed at a loop: its gap is an error of no particular kind.
+		let (changed, kind) = match &err {
+			WalkError::Io { source, .. } => (changed_under_walk(source), source.kind()),
+			WalkError::Loop { .. } => (false, ErrorKind::Other),
+		};
 		// An entry gone or replaced since its directory was listed, or a directory gone or replaced
 		// by a file before its listing was read, changed under the walk: partial as above, but
 		// nothing is wrong with the tree, so nothing is reported. A missing pair root is reported,
 		// and so is an error that names no path, such as the handle of a directory the walk is inside
 		// that the loop check could not open: nothing places it below the root.
-		if below_root && !unfollowable && changed_under_walk(&source) {
+		if below_root
+			&& !unfollowable
+			&& changed
+			&& let WalkError::Io { source, .. } = &err
+		{
 			self.caught_mid_change(&rel_path, source);
 			return Ok(());
 		}
 		if incomplete {
 			self.complete = false;
-			self.gaps.unreadable(&rel_path, &source);
+			self.gaps.note(&rel_path, ScanGapCause::Unreadable { kind });
 		}
-		self.push(Listed::Error(ScanError::Io { rel_path, source }))?;
+		self.push(Listed::Error(ScanError::walk(rel_path, err)))?;
 		Ok(())
 	}
 
@@ -1446,10 +1565,11 @@ fn read_worker(
 	jobs: &Mutex<mpsc::Receiver<ReadJob>>,
 	done: &mpsc::Sender<ReadAnswer>,
 	progress: &WalkProgress,
+	content: Content,
 ) {
 	// The lock is let go before the read: only taking a job is serialized.
 	while let Ok(Ok((seq, entry, row))) = jobs.lock().map(|jobs| jobs.recv()) {
-		let read = std::panic::catch_unwind(|| read_entry(&entry, row.as_ref(), progress));
+		let read = std::panic::catch_unwind(|| read_entry(&entry, row.as_ref(), progress, content));
 		if done.send((seq, read)).is_err() {
 			return;
 		}
@@ -1478,9 +1598,11 @@ fn scan_local_watched<S: ScanSink>(
 		max_read_workers,
 		progress,
 		carried,
+		content,
+		mut on_admitted,
 	}: Hooks<'_>,
 	sink: S,
-) -> Result<(LocalScan, IgnoreRules), S::Error> {
+) -> Result<(LocalScan<S::Nodes>, IgnoreRules), S::Error> {
 	// Where the walk begins, and how far below the root that is. Every entry is keyed against the
 	// ROOT, so a subtree walk produces the very keys a whole-tree walk would; the two rules that go
 	// by depth — the pair's own quarantine directory and the alias rule's exemption for the anchor
@@ -1776,6 +1898,9 @@ fn scan_local_watched<S: ScanSink>(
 				}
 				continue;
 			};
+			if let Some(on_admitted) = on_admitted.as_deref_mut() {
+				on_admitted(&entry, &rel_path);
+			}
 
 			let blocked_rule_file = entry.file_name() == OsStr::new(FILENIGNORE) && {
 				let dir = parent_path(&rel_path);
@@ -1804,14 +1929,18 @@ fn scan_local_watched<S: ScanSink>(
 									})
 							})
 							.flatten();
-						if is_file && known.is_none() && max_read_workers > 0 {
+						if content == Content::Hash
+							&& is_file && known.is_none()
+							&& max_read_workers > 0
+						{
 							Next::HandOver(None)
 						} else {
-							let read = reading(&metadata, |size, _| {
-								known.map_or_else(
+							let read = reading(&metadata, |size, _| match content {
+								Content::Hash => Some(known.map_or_else(
 									|| hash_file_counted(entry.path(), size, progress),
 									Ok,
-								)
+								)),
+								Content::MetadataOnly => None,
 							});
 							Next::Read(Ok(restat_failed_read(read, || entry.metadata())))
 						}
@@ -1852,7 +1981,7 @@ fn scan_local_watched<S: ScanSink>(
 				let (jobs, done) = (&job_rx, done_tx.clone());
 				match std::thread::Builder::new()
 					.name("filen-sync-scan".to_owned())
-					.spawn_scoped(scope, move || read_worker(jobs, &done, progress))
+					.spawn_scoped(scope, move || read_worker(jobs, &done, progress, content))
 				{
 					Ok(_) => workers += 1,
 					// Out of threads: the walk goes on with the workers it has, and reads on its
@@ -1869,7 +1998,7 @@ fn scan_local_watched<S: ScanSink>(
 			// A job is sent only with a worker started to answer it: the waits on `done_rx` would
 			// otherwise never return.
 			if workers == 0 {
-				window.answer(seq, read_entry(&entry, row.as_ref(), progress))?;
+				window.answer(seq, read_entry(&entry, row.as_ref(), progress, content))?;
 			} else {
 				jobs.send((seq, entry, row))
 					.expect("the workers' channel outlives the walk (should be impossible)");
@@ -2035,6 +2164,8 @@ pub(crate) fn scan_subtree(
 				outside: carried,
 				contested: &mut contested,
 			}),
+			content: Content::Hash,
+			on_admitted: None,
 		},
 		// Sized to the walk and not to the pair: a subtree walk covers one directory, and the pair's
 		// count would size its table to the tree instead — a 50k-entry directory of a 100k-row pair

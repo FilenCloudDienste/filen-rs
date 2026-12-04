@@ -327,6 +327,13 @@ impl BuildHasher for SeededState {
 pub(crate) type SeededMap<K, V> = HashMap<K, V, SeededState>;
 pub(crate) type SeededSet<K> = HashSet<K, SeededState>;
 
+/// `n` as a `u64`, for a count or offset that crosses a wire or a public API. Never saturates in
+/// practice: no target this builds for has a `usize` wider than 64 bits.
+#[cfg(feature = "cache")]
+pub(crate) fn widen(n: usize) -> u64 {
+	u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 /// A panic's message, when its payload is text (what `panic!` makes).
 #[cfg(any(feature = "archive", feature = "cache"))]
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {

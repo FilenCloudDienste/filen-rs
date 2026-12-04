@@ -66,6 +66,8 @@ mod scan;
 mod seed;
 // The two sides a pass reconciles, behind the narrowest access each consumer needs.
 mod side;
+// What a local root would hold as a pair, counted before it becomes one.
+mod survey;
 // A pass's scratch SQLite file: its plan, staged for the apply to read a page at a time.
 mod stage;
 // The resident baseline tree a pass used to read its rows from: now the oracle the store-backed
@@ -98,7 +100,8 @@ pub use baseline::{PairId, PairRecord};
 pub use changes::{FullPassReason, LocalEventScope, local_event_scope};
 pub use engine::{
 	BaselineInUse, BaselineSchemaMismatch, CONFIRM_TENURE, ConflictResolution, ConflictResolved,
-	PATH_FAILURE_RETRY_INTERVAL, PairOverlap, ResolutionRefused, SyncEngine,
+	PATH_FAILURE_RETRY_INTERVAL, PairOverlap, PairParams, PairRefusal, PairSurvey, RemoteRootCheck,
+	ResolutionRefused, SyncEngine,
 };
 pub use events::{LocalScanProgress, SyncEvent, SyncObserver, TransferDirection};
 pub use guard::{DeleteGuard, GuardReason};
@@ -117,6 +120,9 @@ pub use outcome::{
 };
 pub use pause::{DEFAULT_CANCEL_AFTER, PauseMode, PauseOptions};
 pub use scan::{ScanGap, ScanGapCause};
+pub use survey::{
+	LocalSurvey, SurveyCollision, SurveyCounts, SurveyLoop, SurveyOutsideDir, SurveyUnreadable,
+};
 // The local watch's timings, for a watcher outside the engine that coalesces the same events; it
 // reads each event as the engine does through `local_event_scope`.
 pub use watch::{

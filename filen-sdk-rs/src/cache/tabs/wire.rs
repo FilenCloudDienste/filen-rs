@@ -23,6 +23,7 @@ use crate::{
 		handle::{CacheMessage, ResyncProgress},
 		search::{ReadReply, ReadRequest},
 	},
+	util::widen,
 };
 
 const MAGIC: [u8; 4] = *b"FCT1";
@@ -441,11 +442,6 @@ impl From<StatusWire> for CacheStatusMessage {
 			},
 		}
 	}
-}
-
-/// `usize` is at most 64 bits on every target.
-fn widen(n: usize) -> u64 {
-	u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// Which role a frame's sender has, in the header byte after the protocol version.
