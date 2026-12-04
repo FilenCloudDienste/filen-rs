@@ -45,6 +45,7 @@ import {
 	SyncEventMessage_Tags,
 	SocketEvent_Tags,
 	SyncMode,
+	SyncRemoteRootCheck_Tags,
 	UnauthJsClient,
 	WatchState
 } from "../node/index.js"
@@ -161,7 +162,16 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 				}
 			})
 			engine = await client.openSyncEngine(join(dir, "baseline.db"), listener)
-			pair = await engine.addPair(local, remoteRoot, SyncMode.TwoWay)
+			// The lent directory is a real one, which the prepare asks the server for.
+			const prepared = await engine.preparePair(
+				{ localRoot: local, remoteRoot, mode: SyncMode.TwoWay },
+				{ onProgress() {} },
+				{ abortSignal: undefined, pauseSignal: undefined }
+			)
+			const summary = prepared.summary()
+			assert.deepEqual(summary.remoteRootCheck, { tag: SyncRemoteRootCheck_Tags.Exists })
+			assert.equal(typeof summary.token, "string")
+			pair = await engine.confirmPair(summary.token)
 			// The first pass plans against the cache: wait for a resync of the new directory to
 			// converge, as the Rust tests do. Resyncs run one at a time, so the Finished after a
 			// Started is that resync's.

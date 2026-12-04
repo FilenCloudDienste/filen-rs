@@ -113,6 +113,24 @@ impl IntoWire for crate::sync_engine::JsSyncPlan {
 }
 
 #[cfg(feature = "sync-engine")]
+#[napi(js_name = "JsSyncPairPreparation")]
+pub(crate) struct JsSyncPairPreparation(pub(crate) crate::sync_engine::JsSyncPairPreparation);
+
+#[cfg(feature = "sync-engine")]
+#[deny(unsafe_code)]
+impl Wire for crate::sync_engine::JsSyncPairPreparation {
+	type Wire = JsSyncPairPreparation;
+}
+
+#[cfg(feature = "sync-engine")]
+#[deny(unsafe_code)]
+impl IntoWire for crate::sync_engine::JsSyncPairPreparation {
+	fn into_wire(self) -> JsSyncPairPreparation {
+		JsSyncPairPreparation(self)
+	}
+}
+
+#[cfg(feature = "sync-engine")]
 #[napi(js_name = "JsSyncWatch")]
 pub(crate) struct JsSyncWatch(pub(crate) crate::sync_engine::JsSyncWatch);
 

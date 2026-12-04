@@ -1,18 +1,23 @@
 use std::{
+	net::SocketAddr,
 	sync::{Arc, Mutex, mpsc},
 	time::{Duration, Instant},
 };
 
-use tokio::sync::{mpsc::unbounded_channel, oneshot, watch};
+use tokio::sync::{
+	mpsc::{UnboundedReceiver, unbounded_channel},
+	oneshot, watch,
+};
 
 use super::{
-	JsSyncEngine, JsSyncPlan, LOOP_ENDED, LiveState, OPEN_ENGINES, PairSlot, PauseRecord,
-	RECENT_EVENTS, StatusPump, SyncEngineCore, claim_key,
+	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, LOOP_ENDED, LiveState, OPEN_ENGINES, PairSlot,
+	PauseRecord, RECENT_EVENTS, StatusPump, SyncEngineCore, claim_key,
 	delivery::Delivery,
 	lock, pump_status,
 	types::{
 		DeleteGuardState, SyncConflictPage, SyncEventMessage, SyncGuardReason, SyncPairActivity,
-		SyncPairInfo, SyncPauseOptions, SyncPlanSummary, delete_guard,
+		SyncPairInfo, SyncPairParams, SyncPauseOptions, SyncPlanSummary, SyncRefusal,
+		SyncSurveyLoop, delete_guard, sync_refusal,
 	},
 };
 use crate::{
@@ -26,13 +31,15 @@ use crate::{
 		test_support::{offline_client, offline_client_with_root},
 		unauth::test_support::client_via_proxy,
 	},
+	js::{ManagedFuture, PauseSignal},
 	sync::lock::test_support::test_lock_on,
 	sync_engine::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, GuardReason,
-		LegacyImport, LocalScanProgress, PauseMode, PlanOutcome, PlannedAction, PlannedActionKind,
-		PlannedConflict, PlannedNodeKind, SyncEvent, SyncMode, SyncReport, TransferDirection,
-		WatchState, WatchStatus,
+		LegacyImport, LocalScanProgress, LocalSurvey, PairPreparation, PairSurvey, PauseMode,
+		PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict, PlannedNodeKind,
+		SurveyLoop, SyncEvent, SyncMode, SyncReport, TransferDirection, WatchState, WatchStatus,
 		baseline::{BaselineEntry, BaselineState, BaselineStore, NodeKind},
+		engine::closing,
 	},
 };
 
@@ -1156,8 +1163,266 @@ async fn every_control_verb_is_refused_once_the_engine_is_closed() {
 		refusal_message(core.set_user_ignore("*.tmp").await),
 		refusal_message(core.plan_pair(pair).await),
 		refusal_message(core.import_legacy_state(pair, scene.local()).await),
+		refusal_message(core.confirm_pair("token").await),
+		refusal_message(
+			core.prepare_pair(
+				SyncPairParams {
+					local_root: scene.local(),
+					remote_root: core.account,
+					mode: SyncMode::TwoWay,
+				},
+				&mut |_| {},
+			)
+			.await,
+		),
+		// What every binding's `preparePair` calls, which also watches for the close.
+		refusal_message(
+			JsSyncEngine {
+				core: Arc::clone(&core),
+			}
+			.prepare_pair_managed(
+				SyncPairParams {
+					local_root: scene.local(),
+					remote_root: core.account,
+					mode: SyncMode::TwoWay,
+				},
+				|_| {},
+				ManagedFuture {
+					abort_signal: None,
+					pause_signal: None,
+				},
+			)
+			.await,
+		),
 	];
 	for refused in refusals {
 		assert!(refused.contains("the sync engine is closed"), "{refused}");
 	}
+}
+
+/// A preparation of `loops` loops, numbered from 0, and nothing else.
+fn preparation_of(loops: usize) -> JsSyncPairPreparation {
+	JsSyncPairPreparation::new(PairPreparation::Confirmable {
+		token: "token".to_owned(),
+		survey: PairSurvey {
+			local_root: "/root".into(),
+			remote_root: uuid::Uuid::from_u128(1),
+			mode: SyncMode::TwoWay,
+			existing_pair: None,
+			refusal: None,
+			remote: None,
+			local: LocalSurvey {
+				loops: (0..loops)
+					.map(|index| SurveyLoop {
+						rel_path: format!("loop-{index}"),
+						ancestor: "/".into(),
+					})
+					.collect(),
+				..LocalSurvey::default()
+			},
+		},
+	})
+	.unwrap()
+}
+
+fn loop_paths(loops: &[SyncSurveyLoop]) -> Vec<&str> {
+	loops.iter().map(|entry| entry.rel_path.as_str()).collect()
+}
+
+#[test]
+fn a_preparations_pages_hold_at_most_a_thousand_and_one_past_the_end_is_empty() {
+	let preparation = preparation_of(1500);
+
+	assert_eq!(
+		loop_paths(&preparation.loops(1498, 5)),
+		["loop-1498", "loop-1499"]
+	);
+	let page = preparation.loops(0, u64::MAX);
+	assert_eq!(page.len(), 1000);
+	assert_eq!(
+		page.last().map(|entry| entry.rel_path.as_str()),
+		Some("loop-999")
+	);
+	assert!(preparation.loops(1500, 10).is_empty());
+	assert!(preparation.unreadable(0, 10).is_empty());
+}
+
+#[test]
+fn releasing_a_preparation_empties_its_lists_and_keeps_its_summary() {
+	let preparation = preparation_of(3);
+	let summary = preparation.summary();
+
+	preparation.release();
+	preparation.release();
+
+	assert_eq!(preparation.summary(), summary);
+	assert_eq!(summary.token.as_deref(), Some("token"));
+	assert!(preparation.loops(0, 10).is_empty());
+	assert!(preparation.unreadable(0, 10).is_empty());
+	assert!(preparation.collisions(0, 10).is_empty());
+	assert!(preparation.outside_dirs(0, 10).is_empty());
+	assert!(preparation.invalid_names(0, 10).is_empty());
+}
+
+/// A pair of the scene's local root against the drive root, which needs no request.
+fn drive_root_params(scene: &Scene, core: &SyncEngineCore) -> SyncPairParams {
+	SyncPairParams {
+		local_root: scene.local(),
+		remote_root: core.account,
+		mode: SyncMode::TwoWay,
+	}
+}
+
+#[tokio::test]
+async fn a_prepared_pair_is_registered_only_once_confirmed() {
+	let scene = Scene::new();
+	std::fs::write(std::path::Path::new(&scene.local()).join("a.txt"), "abc").unwrap();
+	let core = scene.open(offline_client()).await.unwrap();
+
+	let preparation = core
+		.prepare_pair(drive_root_params(&scene, &core), &mut |_| {})
+		.await
+		.unwrap();
+	let summary = preparation.summary();
+	assert_eq!((summary.files, summary.bytes), (1, 3));
+	assert!(core.list_pairs().await.unwrap().is_empty());
+
+	let token = summary.token.unwrap();
+	let pair = core.confirm_pair(&token).await.unwrap();
+	assert_eq!(pair_info(&core).await.id, pair);
+
+	let again = core.confirm_pair(&token).await.unwrap_err();
+	assert_eq!(
+		sync_refusal(&again),
+		Some(SyncRefusal::PreparationUsed { pair })
+	);
+}
+
+/// A proxy for an engine's client that holds the first request until `release` is sent, and
+/// refuses every later one once seen; `connects` gets the head of each request it accepts.
+struct HeldProxy {
+	addr: SocketAddr,
+	connects: UnboundedReceiver<String>,
+	release: oneshot::Sender<()>,
+}
+
+impl HeldProxy {
+	async fn start() -> Self {
+		let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = proxy.local_addr().unwrap();
+		let (seen, connects) = unbounded_channel();
+		let (release, released) = oneshot::channel::<()>();
+		tokio::spawn(async move {
+			let (mut held, _) = proxy.accept().await.unwrap();
+			let _ = seen.send(read_head(&mut held).await);
+			let _ = released.await;
+			drop(held);
+			loop {
+				let (mut socket, _) = proxy.accept().await.unwrap();
+				read_head(&mut socket).await;
+			}
+		});
+		Self {
+			addr,
+			connects,
+			release,
+		}
+	}
+}
+
+/// A pair of the scene's local root against a remote folder that is not the drive root, so the
+/// prepare asks the server for it.
+fn remote_params(scene: &Scene) -> SyncPairParams {
+	SyncPairParams {
+		local_root: scene.local(),
+		remote_root: uuid::Uuid::from_u128(7),
+		mode: SyncMode::TwoWay,
+	}
+}
+
+/// The error a prepare the close stopped failed with.
+fn stopped_by_close(prepared: Result<JsSyncPairPreparation, Error>) -> Error {
+	let error = match prepared {
+		Ok(_) => panic!("a prepare the close stopped got its token"),
+		Err(error) => error,
+	};
+	assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+	assert_eq!(error.to_string(), closing().to_string());
+	error
+}
+
+/// A close stops a prepare that would otherwise keep the engine, and returns only once it has let
+/// the engine go: here its remote root check is held at the proxy until the close has returned.
+#[tokio::test(start_paused = true)]
+async fn a_close_cancels_a_prepare_in_flight() {
+	let scene = Scene::new();
+	let mut proxy = HeldProxy::start().await;
+	let core = scene
+		.open(client_via_proxy(ClientConfig::default(), proxy.addr))
+		.await
+		.unwrap();
+	let preparing = tokio::spawn({
+		let core = Arc::clone(&core);
+		let params = remote_params(&scene);
+		async move { core.prepare_pair(params, &mut |_| {}).await }
+	});
+	assert!(
+		proxy
+			.connects
+			.recv()
+			.await
+			.unwrap()
+			.starts_with(GATEWAY_CONNECT),
+		"the prepare checks the remote root"
+	);
+
+	Arc::clone(&core).close().await.unwrap();
+	assert!(!claimed(&scene), "the close let the baseline go");
+	proxy.release.send(()).unwrap();
+
+	stopped_by_close(preparing.await.unwrap());
+}
+
+/// A close stops a paused prepare too, which its commander does not poll: the close returns, the
+/// baseline is no longer claimed, and the prepare fails as cancelled.
+#[tokio::test]
+async fn a_close_cancels_a_paused_prepare() {
+	let scene = Scene::new();
+	let mut proxy = HeldProxy::start().await;
+	let core = scene
+		.open(client_via_proxy(ClientConfig::default(), proxy.addr))
+		.await
+		.unwrap();
+	let pause = Arc::new(PauseSignal::new());
+	let preparing = tokio::spawn({
+		let engine = JsSyncEngine {
+			core: Arc::clone(&core),
+		};
+		let managed = ManagedFuture {
+			abort_signal: None,
+			pause_signal: Some(Arc::clone(&pause)),
+		};
+		let params = remote_params(&scene);
+		async move { engine.prepare_pair_managed(params, |_| {}, managed).await }
+	});
+	assert!(
+		proxy
+			.connects
+			.recv()
+			.await
+			.unwrap()
+			.starts_with(GATEWAY_CONNECT),
+		"the prepare checks the remote root"
+	);
+	pause.pause();
+
+	// Bounded only so that a close left waiting on the paused prepare fails rather than hangs.
+	tokio::time::timeout(Duration::from_secs(30), Arc::clone(&core).close())
+		.await
+		.expect("the close waited on the paused prepare")
+		.unwrap();
+	assert!(!claimed(&scene), "the close let the baseline go");
+	proxy.release.send(()).unwrap();
+
+	stopped_by_close(preparing.await.unwrap());
 }

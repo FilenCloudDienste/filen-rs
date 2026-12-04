@@ -1,6 +1,10 @@
 //! The sync engine's napi exports the macros do not write: `JsClient.openSyncEngine` with its
-//! listener, and `defaultSyncIgnorePatterns` (`FilenSdkError.syncRefusal` is with the class, in
-//! `js::napi`).
+//! listener, `JsSyncEngine.preparePair` with its progress callback, and `defaultSyncIgnorePatterns`
+//! (`FilenSdkError.syncRefusal` is with the class, in `js::napi`).
+//!
+//! `preparePair`'s callback object is one [`CallbackListener`], as a transfer's is: one
+//! weak threadsafe function called NonBlocking on an unbounded queue, and every call it makes
+//! before the prepare returns reaches JS before the promise settles, unless it was aborted.
 //!
 //! The listener is one weak threadsafe function per open, carrying whole chunks, so events and
 //! statuses reach JS in the order the delivery thread made them. Only the delivery thread calls
@@ -35,15 +39,18 @@ use napi::{
 };
 
 use super::{
-	JsSyncEngine, SyncEngineCore,
+	JsSyncEngine, JsSyncPairPreparation, SyncEngineCore,
 	delivery::{Delivery, Listener, ListenerCall, listener_calls},
 	lock,
-	types::SyncPassEvent,
+	types::{SyncPairParams, SyncPassEvent},
 };
 use crate::{
 	auth,
-	js::napi::{IntoWire, Wire, spawn_promise},
-	sync_engine::WatchStatus,
+	js::napi::{
+		FromWire, IntoWire, Listener as CallbackListener, ListenerCall as CallbackCall, Wire,
+		bound_method, read_managed_future, spawn_promise,
+	},
+	sync_engine::{LocalScanProgress, WatchStatus},
 };
 
 /// How many chunks the delivery thread may run ahead of a busy JS thread: two waiting while
@@ -271,8 +278,79 @@ fn open_sync_engine<'env>(
 	})
 }
 
+/// One progress report of a prepare, for its callback's `onProgress`.
+pub(crate) struct PrepareProgress(<LocalScanProgress as Wire>::Wire);
+
+impl CallbackCall for PrepareProgress {
+	type Methods = FunctionRef<<LocalScanProgress as Wire>::Wire, ()>;
+
+	fn bind(callback: &Object<'_>) -> napi::Result<Self::Methods> {
+		bound_method(callback, "onProgress")
+	}
+
+	fn call(self, env: &Env, on_progress: &Self::Methods) -> napi::Result<()> {
+		// `call`, not `apply`: it takes a throw out of the environment and returns it, where a
+		// pending one would end the process as an uncaught exception.
+		on_progress.borrow_back(env)?.call(self.0)
+	}
+}
+
+/// The progress reporter of a prepare whose callback is `listener`: each report becomes one
+/// `onProgress` call. Without a callback, reports go nowhere.
+fn prepare_progress(
+	listener: Option<CallbackListener<PrepareProgress>>,
+) -> impl FnMut(LocalScanProgress) + Send + 'static {
+	move |progress| {
+		if let Some(listener) = &listener {
+			listener.send(PrepareProgress(progress.into_wire()));
+		}
+	}
+}
+
+/// `preparePair`'s body, as a transfer's: a callback without a callable `onProgress` throws napi's
+/// own error synchronously; params or a managed future the SDK cannot read reject.
+// napi-derive registers the method calling this only outside `cfg(test)`.
+#[cfg_attr(test, allow(dead_code))]
+fn prepare_pair<'env>(
+	engine: &JsSyncEngine,
+	env: &'env Env,
+	params: <SyncPairParams as Wire>::Wire,
+	callback: Option<Object<'env>>,
+	managed_future: Object<'env>,
+	async_opts: Option<Object<'env>>,
+) -> napi::Result<PromiseRaw<'env, <JsSyncPairPreparation as Wire>::Wire>> {
+	let listener = callback
+		.map(|callback| CallbackListener::<PrepareProgress>::new(env, callback))
+		.transpose()?;
+	let managed_future = read_managed_future(&managed_future)?;
+	// Read here, on the JS thread: no JS value enters the future.
+	let params = SyncPairParams::from_wire(params);
+	// The promise's future owns its handle of the engine: the call's `this` stays on the JS thread.
+	let engine = engine.clone();
+	spawn_promise(env, async_opts, async move {
+		let params = params?;
+		let managed_future = managed_future?;
+		let prepared =
+			engine.prepare_pair_managed(params, prepare_progress(listener.clone()), managed_future);
+		flushed_after(listener.as_ref(), prepared).await
+	})
+}
+
+/// What `prepared` resolves to, once the JS thread has made every call `listener` was sent: a
+/// prepare settles only after its last `onProgress` call.
+async fn flushed_after<T>(
+	listener: Option<&CallbackListener<PrepareProgress>>,
+	prepared: impl Future<Output = T>,
+) -> T {
+	let prepared = prepared.await;
+	if let Some(listener) = listener {
+		listener.flushed().await;
+	}
+	prepared
+}
+
 // napi-derive's generated FFI glue (the raw N-API calls of each item's callback) lands in this
-// module, which holds nothing but the two napi items forwarding to plain Rust.
+// module, which holds nothing but the napi items forwarding to plain Rust.
 #[allow(unsafe_code)]
 mod class {
 	use napi::{
@@ -281,9 +359,9 @@ mod class {
 	};
 	use napi_derive::napi;
 
-	use super::open_sync_engine;
+	use super::{SyncPairParams, open_sync_engine, prepare_pair};
 	use crate::{
-		js::napi::{JsClient, JsSyncEngine},
+		js::napi::{JsClient, JsSyncEngine, JsSyncPairPreparation, Wire},
 		sync_engine::DEFAULT_IGNORE_PATTERNS,
 	};
 
@@ -321,6 +399,38 @@ mod class {
 		}
 	}
 
+	#[napi]
+	impl JsSyncEngine {
+		/// Survey `params` for a new pair without reading file content (but a `.filenignore`'s),
+		/// and return the survey with a token for `confirmPair`; nothing is registered. A survey
+		/// that would be refused carries the refusal and no token, and walks nothing. The remote
+		/// root is asked for once (not for the drive root): one the server reports missing or in
+		/// the trash is a refusal, one it cannot answer for is reported as unverified.
+		/// `callback.onProgress` gets how far the walk has got, at most every 500 ms.
+		///
+		/// A later prepare of the same local and remote roots supersedes this one: its token is
+		/// then refused, and a prepare still running fails as cancelled, its `syncRefusal`
+		/// `PreparationSuperseded`. One still running when the engine closes, paused or not, also
+		/// fails as cancelled, with no refusal. An abort through the managed future's
+		/// `ManagedAbortSignal` stops the walk and rejects as cancelled; a pause holds back the
+		/// progress calls while the walk runs on.
+		#[napi(
+			js_name = "preparePair",
+			ts_args_type = "params: SyncPairParams, callback: SyncPairPrepareCallback | undefined, managedFuture: ManagedFuture, asyncOpts_?: { signal: AbortSignal }",
+			ts_return_type = "Promise<JsSyncPairPreparation>"
+		)]
+		pub fn __napi_prepare_pair<'env>(
+			&self,
+			env: &'env Env,
+			params: <SyncPairParams as Wire>::Wire,
+			callback: Option<Object<'env>>,
+			managed_future: Object<'env>,
+			async_opts: Option<Object<'env>>,
+		) -> napi::Result<PromiseRaw<'env, JsSyncPairPreparation>> {
+			prepare_pair(&self.0, env, params, callback, managed_future, async_opts)
+		}
+	}
+
 	/// The ignore patterns every sync pair applies below its own, for an ignore editor to show as
 	/// built in.
 	#[napi(
@@ -341,7 +451,12 @@ mod tests {
 	use std::sync::Mutex;
 
 	use super::*;
-	use crate::{js::napi::FromWire, sync_engine::js_impl::types::SyncEventMessage};
+	use crate::{
+		js::napi::listener_test_support::{
+			holding as holding_callback, recording as recording_callback,
+		},
+		sync_engine::js_impl::types::SyncEventMessage,
+	};
 
 	/// What one listener call was, read back from its wire form.
 	#[derive(Debug, PartialEq)]
@@ -426,5 +541,64 @@ mod tests {
 			*sent.lock().unwrap(),
 			vec![vec![Shape::Events(1)], vec![Shape::Status(2)]]
 		);
+	}
+
+	#[test]
+	fn a_prepares_progress_reaches_on_progress_with_its_counts_in_order() {
+		let (listener, sent) = recording_callback::<PrepareProgress>();
+		let mut report = prepare_progress(Some(listener));
+
+		report(LocalScanProgress {
+			entries: 1,
+			..LocalScanProgress::default()
+		});
+		report(LocalScanProgress {
+			entries: u64::MAX,
+			files_to_hash: 2,
+			bytes_to_hash: 3,
+			files_hashed: 4,
+			bytes_hashed: 5,
+		});
+
+		let counts = |wire: <LocalScanProgress as Wire>::Wire| {
+			[
+				wire.entries,
+				wire.files_to_hash,
+				wire.bytes_to_hash,
+				wire.files_hashed,
+				wire.bytes_hashed,
+			]
+			.map(|count| u64::from_wire(count).expect("a count fits"))
+		};
+		let sent: Vec<_> = std::mem::take(&mut *sent.lock().unwrap())
+			.into_iter()
+			.map(|PrepareProgress(wire)| counts(wire))
+			.collect();
+		assert_eq!(sent, [[1, 0, 0, 0, 0], [u64::MAX, 2, 3, 4, 5]]);
+	}
+
+	#[tokio::test]
+	async fn a_prepare_settles_only_once_its_progress_calls_have_reached_js() {
+		let (listener, sent, flushes) = holding_callback::<PrepareProgress>();
+		let mut report = prepare_progress(Some(listener.clone()));
+		let prepare = async move {
+			report(LocalScanProgress {
+				entries: 1,
+				..LocalScanProgress::default()
+			});
+			"prepared"
+		};
+		let mut prepared = std::pin::pin!(flushed_after(Some(&listener), prepare));
+
+		assert!(
+			futures::poll!(prepared.as_mut()).is_pending(),
+			"the prepare is done, its progress call is not"
+		);
+		assert_eq!(sent.lock().unwrap().len(), 1);
+		// The JS thread makes the call, then reaches the marker.
+		for done in flushes.lock().unwrap().drain(..) {
+			done.send(()).unwrap();
+		}
+		assert_eq!(prepared.await, "prepared");
 	}
 }

@@ -4,7 +4,11 @@ use super::*;
 use crate::{
 	auth::test_support::offline_client,
 	cache::open_sqlite,
-	sync_engine::{IgnoreLevel, PlannedActionKind, PlannedNodeKind, SyncEngine, UnsyncableReason},
+	sync_engine::{
+		IgnoreLevel, LocalSurvey, PairParams, PairPreparation, PairSurvey, PlannedActionKind,
+		PlannedNodeKind, RemoteRootCheck, SurveyCollision, SurveyCounts, SurveyLoop,
+		SurveyOutsideDir, SurveyUnreadable, SyncEngine, UnsyncableReason,
+	},
 };
 
 fn conflict(index: usize) -> PlannedConflict {
@@ -561,4 +565,288 @@ fn a_refused_resolution_reads_as_its_refusal() {
 fn an_error_without_a_refusal_has_none() {
 	let error = Error::custom(ErrorKind::InvalidState, "unknown sync pair");
 	assert_eq!(sync_refusal(&error), None);
+}
+
+#[test]
+fn each_preparation_refusal_reads_as_its_refusal() {
+	let refusals = [
+		(PreparationRefused::Unknown, SyncRefusal::PreparationUnknown),
+		(
+			PreparationRefused::Used { pair: 4 },
+			SyncRefusal::PreparationUsed { pair: 4 },
+		),
+		(
+			PreparationRefused::Superseded,
+			SyncRefusal::PreparationSuperseded,
+		),
+	];
+	for (refused, expected) in refusals {
+		assert_eq!(sync_refusal(&refused.into()), Some(expected));
+	}
+}
+
+#[test]
+fn a_prepare_stopped_by_a_later_one_reads_as_superseded() {
+	// What a prepare still walking fails with when a later one of the same roots begins.
+	let error = Error::custom_with_source(
+		ErrorKind::Cancelled,
+		PreparationRefused::Superseded,
+		None::<&str>,
+	);
+	assert_eq!(
+		sync_refusal(&error),
+		Some(SyncRefusal::PreparationSuperseded)
+	);
+}
+
+#[test]
+fn each_local_root_refusal_reads_as_its_refusal() {
+	let refusals = [
+		(
+			PairRefusal::LocalRootUnresolvable {
+				path: PathBuf::from("/gone"),
+				source: std::io::Error::other("no such directory"),
+			},
+			SyncRefusal::LocalRootUnresolvable {
+				path: "/gone".to_owned(),
+				reason: "no such directory".to_owned(),
+			},
+		),
+		(
+			PairRefusal::LocalRootNotADirectory {
+				path: PathBuf::from("/a/file"),
+			},
+			SyncRefusal::LocalRootNotADirectory {
+				path: "/a/file".to_owned(),
+			},
+		),
+		(
+			PairRefusal::LocalRootNotUtf8 {
+				path: PathBuf::from("/a/root"),
+			},
+			SyncRefusal::LocalRootNotUtf8 {
+				path: "/a/root".to_owned(),
+			},
+		),
+		(
+			PairRefusal::LocalRootChanged {
+				prepared: PathBuf::from("/a/root"),
+				now: PathBuf::from("/b/root"),
+			},
+			SyncRefusal::LocalRootChanged {
+				prepared: "/a/root".to_owned(),
+				now: "/b/root".to_owned(),
+			},
+		),
+	];
+	for (refusal, expected) in refusals {
+		assert_eq!(sync_refusal(&refusal.into()), Some(expected));
+	}
+}
+
+#[test]
+fn each_remote_root_and_mode_refusal_reads_as_its_refusal() {
+	let root = Uuid::from_u128(9);
+	let refusals = [
+		(
+			PairRefusal::RemoteRootMissing { root },
+			SyncRefusal::RemoteRootMissing { root },
+		),
+		(
+			PairRefusal::RemoteRootTrashed { root },
+			SyncRefusal::RemoteRootTrashed { root },
+		),
+		(
+			PairRefusal::RegisteredWithMode {
+				pair: 3,
+				mode: SyncMode::TwoWay,
+				requested: SyncMode::LocalToRemote,
+			},
+			SyncRefusal::RegisteredWithMode {
+				pair: 3,
+				mode: SyncMode::TwoWay,
+				requested: SyncMode::LocalToRemote,
+			},
+		),
+	];
+	for (refusal, expected) in refusals {
+		assert_eq!(sync_refusal(&refusal.into()), Some(expected));
+	}
+}
+
+#[test]
+fn a_refusal_naming_a_negative_pair_does_not_cross() {
+	let error = PreparationRefused::Used { pair: -1 }.into();
+	assert_eq!(sync_refusal(&error), None);
+}
+
+/// A confirmable preparation of [`survey_of_every_kind`].
+fn surveyed() -> PairPreparation {
+	PairPreparation::Confirmable {
+		token: "token".to_owned(),
+		survey: survey_of_every_kind(),
+	}
+}
+
+/// A survey whose every count differs from the others, with one entry in each list.
+fn survey_of_every_kind() -> PairSurvey {
+	PairSurvey {
+		local_root: PathBuf::from("/a/root"),
+		remote_root: Uuid::from_u128(5),
+		mode: SyncMode::LocalBackup,
+		existing_pair: Some(6),
+		refusal: None,
+		remote: Some(RemoteRootCheck::Unverified {
+			error: Error::custom(ErrorKind::Server, "the server is down"),
+		}),
+		local: LocalSurvey {
+			complete: true,
+			counts: SurveyCounts {
+				dirs: 1,
+				files: 2,
+				bytes: 3,
+				symlinks_to_files: 4,
+				symlinks_to_dirs: 5,
+				outside_dirs: 6,
+				aliased_inside: 7,
+				aliased_outside: 8,
+				loops: 9,
+				unreadable: 10,
+				ignored: 11,
+				ignored_by_defaults: 12,
+				collisions: 13,
+				invalid_names: 14,
+				other_device_dirs: 15,
+				rule_errors: 16,
+			},
+			loops: vec![SurveyLoop {
+				rel_path: "z".to_owned(),
+				ancestor: PathBuf::from("/a"),
+			}],
+			unreadable: vec![SurveyUnreadable {
+				rel_path: "locked".to_owned(),
+				error: "permission denied".to_owned(),
+			}],
+			collisions: vec![SurveyCollision {
+				taken: "A".to_owned(),
+				refused: "a".to_owned(),
+			}],
+			outside_dirs: vec![SurveyOutsideDir {
+				rel_path: "out".to_owned(),
+				target: PathBuf::from("/elsewhere"),
+				other_device: true,
+			}],
+			invalid_names: vec![UnsyncablePath {
+				rel_path: "bad".to_owned(),
+				reason: UnsyncableReason::RemoteUndecodable,
+			}],
+		},
+	}
+}
+
+#[test]
+fn a_preparations_summary_carries_every_count_and_its_lists_every_entry() {
+	let (summary, lists) = split_preparation(surveyed()).unwrap();
+
+	assert_eq!(
+		summary,
+		SyncPairSurvey {
+			local_root: "/a/root".to_owned(),
+			remote_root: Uuid::from_u128(5),
+			mode: SyncMode::LocalBackup,
+			existing_pair_id: Some(6),
+			refusal: None,
+			remote_root_check: Some(survey::SyncRemoteRootCheck::Unverified {
+				error: "Error of kind Server: context: the server is down".to_owned(),
+				kind: ErrorKind::Server,
+			}),
+			token: Some("token".to_owned()),
+			complete: true,
+			dirs: 1,
+			files: 2,
+			bytes: 3,
+			symlinks_to_files: 4,
+			symlinks_to_dirs: 5,
+			outside_dirs: 6,
+			aliased_inside: 7,
+			aliased_outside: 8,
+			loops: 9,
+			unreadable: 10,
+			ignored: 11,
+			ignored_by_defaults: 12,
+			collisions: 13,
+			invalid_names: 14,
+			other_device_dirs: 15,
+			rule_errors: 16,
+		}
+	);
+	assert_eq!(
+		lists,
+		SurveyLists {
+			loops: vec![SyncSurveyLoop {
+				rel_path: "z".to_owned(),
+				ancestor: "/a".to_owned(),
+			}],
+			unreadable: vec![SyncSurveyUnreadable {
+				rel_path: "locked".to_owned(),
+				error: "permission denied".to_owned(),
+			}],
+			collisions: vec![SyncSurveyCollision {
+				taken: "A".to_owned(),
+				refused: "a".to_owned(),
+			}],
+			outside_dirs: vec![SyncSurveyOutsideDir {
+				rel_path: "out".to_owned(),
+				target: "/elsewhere".to_owned(),
+				other_device: true,
+			}],
+			invalid_names: vec![UnsyncablePath {
+				rel_path: "bad".to_owned(),
+				reason: UnsyncableReason::RemoteUndecodable,
+			}],
+		}
+	);
+}
+
+#[test]
+fn a_refused_preparations_summary_carries_its_refusal_and_no_token() {
+	let preparation = PairPreparation::Refused {
+		refusal: PairRefusal::RemoteRootTrashed {
+			root: Uuid::from_u128(5),
+		}
+		.into(),
+		survey: PairSurvey {
+			remote: None,
+			..survey_of_every_kind()
+		},
+	};
+
+	let (summary, _) = split_preparation(preparation).unwrap();
+
+	assert_eq!(
+		summary.refusal,
+		Some(SyncRefusal::RemoteRootTrashed {
+			root: Uuid::from_u128(5)
+		})
+	);
+	assert_eq!(summary.token, None);
+	assert_eq!(summary.remote_root_check, None);
+}
+
+#[test]
+fn the_params_of_a_prepare_keep_their_roots_and_mode() {
+	let params = PairParams::from(SyncPairParams {
+		local_root: "/a/root".to_owned(),
+		remote_root: Uuid::from_u128(5),
+		mode: SyncMode::RemoteToLocal,
+	});
+
+	assert_eq!(
+		params,
+		PairParams {
+			local_root: PathBuf::from("/a/root"),
+			remote_root: Uuid::from_u128(5),
+			mode: SyncMode::RemoteToLocal,
+		}
+	);
 }

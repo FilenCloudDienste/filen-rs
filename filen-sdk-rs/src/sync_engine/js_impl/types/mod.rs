@@ -3,21 +3,33 @@
 //! which crosses as is. Counts and bytes widen to `u64`, durations become milliseconds, paths
 //! become (lossy UTF-8) strings, and a report's lists are capped at [`REPORT_LIST_LIMIT`].
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+	fmt::Display,
+	path::{Path, PathBuf},
+	time::Duration,
+};
 
 use filen_macros::js_type;
 use filen_types::fs::Uuid;
 
+pub(super) use self::survey::{SurveyLists, split_preparation};
+// Reached from outside the bindings only through the mobile one, inside a `SyncPairSurvey`.
+#[cfg(feature = "uniffi")]
+pub use self::survey::SyncRemoteRootCheck;
+pub use self::survey::{
+	SyncPairParams, SyncPairSurvey, SyncSurveyCollision, SyncSurveyLoop, SyncSurveyOutsideDir,
+	SyncSurveyUnreadable,
+};
 use crate::{
 	Error, ErrorKind,
 	job::millis,
 	sync_engine::{
 		BaselineInUse, BaselineSchemaMismatch, ConflictReason, ConflictResolution,
 		ConflictResolved, DeleteGuard, GuardReason, HaltReason, IgnoredPath, LocalScanProgress,
-		PairId, PairOverlap, PairRecord, PauseMode, PauseOptions, PlanOutcome, PlannedAction,
-		PlannedActionKind, PlannedConflict, RefuseReason, ResolutionRefused, ScanGap, ScanGapCause,
-		SyncEvent, SyncMode, SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
-		WatchConfig, WatchStatus,
+		PairId, PairOverlap, PairRecord, PairRefusal, PauseMode, PauseOptions, PlanOutcome,
+		PlannedAction, PlannedActionKind, PlannedConflict, PreparationRefused, RefuseReason,
+		ResolutionRefused, ScanGap, ScanGapCause, SyncEvent, SyncMode, SyncReport,
+		TransferDirection, UnsyncablePath, UnsyncableReason, WatchConfig, WatchStatus,
 	},
 };
 
@@ -740,7 +752,8 @@ pub struct SyncConflictPage {
 	pub total: u64,
 }
 
-/// The refusals a sync call fails with that JS can tell apart without reading the message.
+/// The refusals a sync call fails with that JS can tell apart without reading the message, or that
+/// a pair's preparation reports in its summary (`SyncPairSurvey.refusal`).
 #[js_type(export, no_deser, tagged, napi)]
 pub enum SyncRefusal {
 	/// Another sync engine, in this process or another, has this baseline DB open.
@@ -770,6 +783,36 @@ pub enum SyncRefusal {
 		rel_path: String,
 		resolution: ConflictResolution,
 		reason: ConflictReason,
+	},
+	/// `confirmPair` was given a token no preparation of this engine has: never issued, issued by
+	/// another engine or before a restart (tokens are not persisted), or forgotten as one of the
+	/// oldest of more than 64.
+	PreparationUnknown,
+	/// `confirmPair` was given a token confirmed already, which registered sync pair `pair`.
+	PreparationUsed { pair: u64 },
+	/// A later `preparePair` of the same local and remote roots replaced this preparation: its
+	/// token is refused, or the prepare still walking was stopped.
+	PreparationSuperseded,
+	/// The local folder `path` (as given) does not resolve: it does not exist, or a folder on the
+	/// way to it cannot be read. `reason` is what resolving it failed with.
+	LocalRootUnresolvable { path: String, reason: String },
+	/// The local folder resolves to `path`, which is not a directory.
+	LocalRootNotADirectory { path: String },
+	/// The local folder resolves to `path` (lossy UTF-8 here), which is not valid UTF-8.
+	LocalRootNotUtf8 { path: String },
+	/// The local folder resolved to `prepared` when it was prepared and resolves to another
+	/// directory, `now`, at the confirmation: it, or a folder on the way to it, was replaced.
+	LocalRootChanged { prepared: String, now: String },
+	/// The server has no folder `root`.
+	RemoteRootMissing { root: Uuid },
+	/// The folder `root` is in the trash.
+	RemoteRootTrashed { root: Uuid },
+	/// Sync pair `pair` is registered for these roots already, in `mode`, where `requested` was
+	/// asked for: `reconfigurePair` changes its mode.
+	RegisteredWithMode {
+		pair: u64,
+		mode: SyncMode,
+		requested: SyncMode,
 	},
 }
 
@@ -840,6 +883,61 @@ impl TryFrom<&PairOverlap> for SyncRefusal {
 	}
 }
 
+impl TryFrom<&PairRefusal> for SyncRefusal {
+	type Error = Error;
+
+	fn try_from(refusal: &PairRefusal) -> Result<Self, Error> {
+		// JS gets its own copies of the paths; the error keeps its refusal.
+		let path = |path: &Path| path_string(path.to_path_buf());
+		Ok(match refusal {
+			PairRefusal::LocalRootUnresolvable {
+				path: given,
+				source,
+			} => Self::LocalRootUnresolvable {
+				path: path(given),
+				reason: source.to_string(),
+			},
+			PairRefusal::LocalRootNotADirectory { path: canonical } => {
+				Self::LocalRootNotADirectory {
+					path: path(canonical),
+				}
+			}
+			PairRefusal::LocalRootNotUtf8 { path: canonical } => Self::LocalRootNotUtf8 {
+				path: path(canonical),
+			},
+			PairRefusal::LocalRootChanged { prepared, now } => Self::LocalRootChanged {
+				prepared: path(prepared),
+				now: path(now),
+			},
+			PairRefusal::RemoteRootMissing { root } => Self::RemoteRootMissing { root: *root },
+			PairRefusal::RemoteRootTrashed { root } => Self::RemoteRootTrashed { root: *root },
+			PairRefusal::RegisteredWithMode {
+				pair,
+				mode,
+				requested,
+			} => Self::RegisteredWithMode {
+				pair: pair_id_out(*pair)?,
+				mode: *mode,
+				requested: *requested,
+			},
+		})
+	}
+}
+
+impl TryFrom<&PreparationRefused> for SyncRefusal {
+	type Error = Error;
+
+	fn try_from(refused: &PreparationRefused) -> Result<Self, Error> {
+		Ok(match refused {
+			PreparationRefused::Unknown => Self::PreparationUnknown,
+			PreparationRefused::Used { pair } => Self::PreparationUsed {
+				pair: pair_id_out(*pair)?,
+			},
+			PreparationRefused::Superseded => Self::PreparationSuperseded,
+		})
+	}
+}
+
 /// The typed refusal `error` carries, if it is one.
 pub(crate) fn sync_refusal(error: &Error) -> Option<SyncRefusal> {
 	if let Some(in_use) = error.downcast_ref::<BaselineInUse>() {
@@ -851,15 +949,28 @@ pub(crate) fn sync_refusal(error: &Error) -> Option<SyncRefusal> {
 	if let Some(refused) = error.downcast_ref::<ResolutionRefused>() {
 		return Some(refused.into());
 	}
-	let overlap = error.downcast_ref::<PairOverlap>()?;
-	match SyncRefusal::try_from(overlap) {
+	if let Some(overlap) = error.downcast_ref::<PairOverlap>() {
+		return crossed(SyncRefusal::try_from(overlap), overlap);
+	}
+	if let Some(refusal) = error.downcast_ref::<PairRefusal>() {
+		return crossed(SyncRefusal::try_from(refusal), refusal);
+	}
+	let refused = error.downcast_ref::<PreparationRefused>()?;
+	crossed(SyncRefusal::try_from(refused), refused)
+}
+
+/// `refusal`, the mirror of `what`, or `None` where it cannot cross (logged).
+fn crossed(refusal: Result<SyncRefusal, Error>, what: &dyn Display) -> Option<SyncRefusal> {
+	match refusal {
 		Ok(refusal) => Some(refusal),
 		Err(broken) => {
-			tracing::warn!("sync refusal {overlap} cannot cross to JS: {broken}");
+			tracing::warn!("sync refusal {what} cannot cross to JS: {broken}");
 			None
 		}
 	}
 }
 
+// The mirrors of a pair's preparation.
+mod survey;
 #[cfg(test)]
 mod tests;

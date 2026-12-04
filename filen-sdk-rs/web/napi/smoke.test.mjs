@@ -39,6 +39,7 @@ const {
 	JsClient,
 	JsRcloneDaemon,
 	JsSyncEngine,
+	JsSyncPairPreparation,
 	JsSyncPlan,
 	JsSyncWatch,
 	ListenerHandle,
@@ -57,6 +58,7 @@ const {
 	SyncMode,
 	SyncPairActivity,
 	SyncRefusal_Tags,
+	SyncRemoteRootCheck_Tags,
 	TransferDirection,
 	UnauthJsClient,
 	WatchState
@@ -177,6 +179,7 @@ describe("exports", () => {
 			"JsClient",
 			"JsRcloneDaemon",
 			"JsSyncEngine",
+			"JsSyncPairPreparation",
 			"JsSyncPlan",
 			"JsSyncWatch",
 			"ListenerHandle",
@@ -235,6 +238,8 @@ describe("exports", () => {
 			"SyncPairActivityNapi",
 			"SyncRefusalTags",
 			"SyncRefusal_Tags",
+			"SyncRemoteRootCheckTags",
+			"SyncRemoteRootCheck_Tags",
 			"SyncScanGapCauseTags",
 			"SyncScanGapCause_Tags",
 			"TransferDirection",
@@ -436,9 +441,20 @@ describe("exports", () => {
 				"RemoteRootInUse",
 				"RemoteRootNested",
 				"RemoteRootContains",
-				"ResolutionRefused"
+				"ResolutionRefused",
+				"PreparationUnknown",
+				"PreparationUsed",
+				"PreparationSuperseded",
+				"LocalRootUnresolvable",
+				"LocalRootNotADirectory",
+				"LocalRootNotUtf8",
+				"LocalRootChanged",
+				"RemoteRootMissing",
+				"RemoteRootTrashed",
+				"RegisteredWithMode"
 			])
 		)
+		assert.deepEqual({ ...SyncRemoteRootCheck_Tags }, tags(["Exists", "Unverified"]))
 		assert.deepEqual(
 			{ ...sdk.UnsyncableReason_Tags },
 			tags([
@@ -468,6 +484,7 @@ describe("exports", () => {
 			"approveDeletions",
 			"cancelPausedActions",
 			"close",
+			"confirmPair",
 			"conflictResolutions",
 			"importLegacyState",
 			"lastReport",
@@ -475,6 +492,7 @@ describe("exports", () => {
 			"listPairs",
 			"pausePair",
 			"planPair",
+			"preparePair",
 			"recentEvents",
 			"reconfigurePair",
 			"removePair",
@@ -494,6 +512,15 @@ describe("exports", () => {
 		])
 		assert.deepEqual(methods(JsSyncWatch), ["pairId", "status", "stop"])
 		assert.deepEqual(methods(JsSyncPlan), ["actions", "conflicts", "held", "ignored", "release", "summary", "unsyncable"])
+		assert.deepEqual(methods(JsSyncPairPreparation), [
+			"collisions",
+			"invalidNames",
+			"loops",
+			"outsideDirs",
+			"release",
+			"summary",
+			"unreadable"
+		])
 		assert.equal(typeof JsClient.prototype.openSyncEngine, "function")
 	})
 
@@ -718,7 +745,8 @@ const removeDir = dir => rmSync(dir, { recursive: true, force: true, maxRetries:
 // A client of a synthesized V2 account, with no cache configured.
 const synthClient = rootUuid => UnauthJsClient.fromConfig({}).fromStringified(synthStringified(rootUuid))
 
-// A worker_thread that opens an engine on `dbPath`, adds a pair beside it and watches it, offline
+// A worker_thread that opens an engine on `dbPath`, registers a pair beside it against the drive
+// root (which needs no request) and watches it, offline
 // as above, then runs until it is terminated (an engine does not keep the event loop alive). It
 // keeps the handles reachable, so only the end of its Node environment lets the engine go. It
 // posts "watching" once the watch runs.
@@ -733,14 +761,16 @@ function watchInWorker(dbPath, rootUuid) {
 			globalThis.engine = await client.openSyncEngine(dbPath, { onEvents() {}, onWatchStatus() {} })
 			const local = dbPath + ".local"
 			mkdirSync(local)
-			const id = await engine.addPair(local, crypto.randomUUID(), twoWay)
+			const params = { localRoot: local, remoteRoot: workerData.rootUuid, mode: twoWay }
+			const prepared = await engine.preparePair(params, undefined, { abortSignal: undefined, pauseSignal: undefined })
+			const id = await engine.confirmPair(prepared.summary().token)
 			globalThis.watch = await engine.watchPair(id, undefined)
 			parentPort.postMessage("watching")
 		})
 	`
 	return new Worker(source, {
 		eval: true,
-		workerData: { addon, dbPath, twoWay: SyncMode.TwoWay, stringified: synthStringified(rootUuid) }
+		workerData: { addon, dbPath, rootUuid, twoWay: SyncMode.TwoWay, stringified: synthStringified(rootUuid) }
 	})
 }
 
@@ -1654,14 +1684,13 @@ describe("rclone daemon, offline", { skip: rclone ? false : "FILEN_TEST_RCLONE i
 describe("sync engine, offline", () => {
 	const listener = { onEvents() {}, onWatchStatus() {} }
 	const rootUuid = randomUUID()
-	const remoteRoot = randomUUID()
 	let dir, local, dbPath, client, engine, attached, id
 
 	before(() => {
 		dir = tempDir("filen-sdk-rs-sync-")
 		local = join(dir, "local")
 		dbPath = join(dir, "baseline.db")
-		// No cache, as on the Rust tests' offline client: `addPair` then degrades the pair's remote
+		// No cache, as on the Rust tests' offline client: `confirmPair` then degrades the pair's remote
 		// notifications on the spot, where a configured cache would validate the remote root over the
 		// network first.
 		client = synthClient(rootUuid)
@@ -1677,16 +1706,66 @@ describe("sync engine, offline", () => {
 		assert.equal(await engine.userIgnore(), "")
 	})
 
-	test("addPair stores the pair with its defaults", async () => {
-		mkdirSync(local)
-		id = await engine.addPair(local, remoteRoot, SyncMode.TwoWay)
+	// The drive root as the remote root: a prepare asks the server for no other folder.
+	const params = () => ({ localRoot: local, remoteRoot: rootUuid, mode: SyncMode.TwoWay })
+	const refusalOf = e => assertThrownLikeUbrn(e).syncRefusal()
+
+	test("preparePair surveys the local root and registers nothing", async () => {
+		mkdirSync(join(local, "a", "b"), { recursive: true })
+		writeFileSync(join(local, "one.txt"), "1")
+		writeFileSync(join(local, "a", "two.txt"), "22")
+		writeFileSync(join(local, "a", "b", "three.txt"), "333")
+		// A walk this short reports no progress; what onProgress gets, and that every call reaches JS
+		// before the promise settles, is tested in Rust.
+		const prepared = await engine.preparePair(params(), { onProgress() {} }, noSignals)
+		assert.ok(prepared instanceof JsSyncPairPreparation)
+		const summary = prepared.summary()
+		assert.equal(canon(summary.localRoot), canon(realpathSync.native(local)))
+		assert.equal(summary.remoteRoot, rootUuid)
+		assert.equal(summary.mode, SyncMode.TwoWay)
+		assert.deepEqual(summary.remoteRootCheck, { tag: SyncRemoteRootCheck_Tags.Exists })
+		assert.equal(typeof summary.token, "string")
+		assert.equal(summary.complete, true)
+		assert.deepEqual([summary.dirs, summary.files, summary.bytes], [2n, 3n, 6n])
+		for (const key of ["existingPairId", "refusal"]) {
+			assert.equal(summary[key], undefined, key)
+		}
+		assert.deepEqual(prepared.loops(0n, 10n), [])
+		assert.deepEqual(prepared.unreadable(0n, 10n), [])
+		prepared.release()
+		assert.deepEqual(prepared.summary(), summary)
+		assert.deepEqual(await engine.listPairs(), [])
+	})
+
+	test("a later preparePair of the same roots supersedes the token of an earlier one", async () => {
+		const first = (await engine.preparePair(params(), undefined, noSignals)).summary().token
+		await engine.preparePair(params(), undefined, noSignals)
+		await assert.rejects(engine.confirmPair(first), e => {
+			assert.deepEqual(refusalOf(e), { tag: SyncRefusal_Tags.PreparationSuperseded })
+			return true
+		})
+		await assert.rejects(engine.confirmPair("00"), e => {
+			assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.InvalidState)
+			assert.deepEqual(refusalOf(e), { tag: SyncRefusal_Tags.PreparationUnknown })
+			return true
+		})
+		assert.deepEqual(await engine.listPairs(), [])
+		const prepared = await engine.preparePair(params(), undefined, noSignals)
+		id = await engine.confirmPair(prepared.summary().token)
 		assert.equal(typeof id, "bigint")
+		await assert.rejects(engine.confirmPair(prepared.summary().token), e => {
+			assert.deepEqual(refusalOf(e), { tag: SyncRefusal_Tags.PreparationUsed, inner: { pair: id } })
+			return true
+		})
+	})
+
+	test("confirmPair stores the pair with its defaults", async () => {
 		const pairs = await engine.listPairs()
 		assert.equal(pairs.length, 1)
 		const [pair] = pairs
 		assert.equal(pair.id, id)
 		assert.equal(canon(pair.localRoot), canon(realpathSync.native(local)))
-		assert.equal(pair.remoteRoot, remoteRoot)
+		assert.equal(pair.remoteRoot, rootUuid)
 		assert.equal(pair.mode, SyncMode.TwoWay)
 		assert.deepEqual(pair.deleteGuard, { tag: DeleteGuardState_Tags.Limited, inner: { floor: 10n, ratio: 0.5 } })
 		assert.equal(pair.paused, false)
@@ -1704,6 +1783,54 @@ describe("sync engine, offline", () => {
 		]) {
 			assert.equal(pair[key], undefined, key)
 		}
+	})
+
+	test("a prepare of registered roots names the pair, and one in another mode is refused", async () => {
+		const same = (await engine.preparePair(params(), undefined, noSignals)).summary()
+		assert.equal(same.existingPairId, id)
+		assert.equal(await engine.confirmPair(same.token), id)
+		const other = (await engine.preparePair({ ...params(), mode: SyncMode.LocalBackup }, undefined, noSignals)).summary()
+		assert.equal(other.token, undefined)
+		assert.deepEqual(other.refusal, {
+			tag: SyncRefusal_Tags.RegisteredWithMode,
+			inner: { pair: id, mode: SyncMode.TwoWay, requested: SyncMode.LocalBackup }
+		})
+	})
+
+	test("a prepare of a file as the local root is refused and walks nothing", async () => {
+		const file = join(dir, "a-file")
+		writeFileSync(file, "x")
+		const summary = (await engine.preparePair({ ...params(), localRoot: file }, undefined, noSignals)).summary()
+		assert.equal(summary.token, undefined)
+		assert.equal(summary.remoteRootCheck, undefined)
+		assert.deepEqual(summary.refusal, { tag: SyncRefusal_Tags.LocalRootNotADirectory, inner: { path: realpathSync.native(file) } })
+		assert.equal(summary.files, 0n)
+	})
+
+	test("a prepare with an aborted ManagedAbortSignal rejects as Cancelled", async () => {
+		const controller = new ManagedAbortController()
+		controller.abort()
+		const progress = []
+		await assert.rejects(
+			engine.preparePair(params(), { onProgress: p => progress.push(p) }, { abortSignal: controller.signal(), pauseSignal: undefined }),
+			e => {
+				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Cancelled)
+				return true
+			}
+		)
+		assert.deepEqual(progress, [])
+	})
+
+	test("a prepare callback without onProgress throws napi's own error", () => {
+		assert.throws(
+			() => engine.preparePair(params(), {}, noSignals),
+			e => {
+				assert.ok(e instanceof Error)
+				assert.equal(e.code, "InvalidArg")
+				assert.equal(FilenSdkError.hasInner(e), false)
+				return true
+			}
+		)
 	})
 
 	test("the delete guard reads back as set", async () => {

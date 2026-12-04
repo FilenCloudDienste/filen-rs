@@ -12,7 +12,8 @@
  * Promise, where ubrn's async methods reject. So does a cache listener without an onMessages
  * method, a sync engine listener without onEvents and onWatchStatus methods, and a transfer
  * callback without one of its methods (onUpdate, the six of a JsDirDownloadCallback, the five
- * of a JsDirUploadCallback, or a listing's onProgress or onErrors). Every
+ * of a JsDirUploadCallback, or a listing's onProgress or onErrors), and a preparePair callback
+ * without onProgress. Every
  * SDK error of an async call rejects, as under ubrn, and so
  * does a managedFuture whose abortSignal or pauseSignal is null or of another class (a
  * Conversion error).
@@ -27,7 +28,7 @@
  * goes to the new listener.
  *
  * A transfer's callback object (downloadFileToPath, uploadFile, downloadDirRecursively,
- * uploadDirRecursively, and listDirRecursiveWithPaths' two) is read
+ * uploadDirRecursively, and listDirRecursiveWithPaths' two), and preparePair's, is read
  * once, when the call is made, and its methods are called bound to it, on the JS thread, in order.
  * Every call made before the transfer settles runs before its promise settles, except after an
  * abort. One through asyncOpts_ rejects at once; one through the managedFuture's
@@ -91,6 +92,7 @@ export type JsClientInterface = JsClient
 export type UnauthJsClientInterface = UnauthJsClient
 export type FilenSdkErrorInterface = FilenSdkError
 export type JsSyncEngineInterface = JsSyncEngine
+export type JsSyncPairPreparationInterface = JsSyncPairPreparation
 export type JsSyncPlanInterface = JsSyncPlan
 export type JsSyncWatchInterface = JsSyncWatch
 export type JsRcloneDaemonInterface = JsRcloneDaemon
@@ -164,6 +166,15 @@ export interface SyncEngineListener {
 	onEvents(events: Array<SyncPassEvent>): void
 	/** A watch's status changed (and once when the watch starts). */
 	onWatchStatus(pairId: bigint, status: WatchStatus): void
+}
+
+/** Receives how far a preparePair walk has got. */
+export interface SyncPairPrepareCallback {
+	/**
+	 * At most one call every 500 ms, in order. The hash counts are always zero: the survey reads no
+	 * file's content.
+	 */
+	onProgress(progress: LocalScanProgress): void
 }
 
 /** Receives the socket's events (see addEventListener). */

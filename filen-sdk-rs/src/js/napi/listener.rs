@@ -218,6 +218,31 @@ pub(crate) mod test_support {
 		);
 		(listener, sent)
 	}
+
+	/// The flush markers a [`holding`] listener was sent, each unanswered until the test answers it.
+	pub(crate) type Flushes = Arc<Mutex<Vec<oneshot::Sender<()>>>>;
+
+	/// A listener that keeps the calls it is sent, as [`recording`] does, and whose flushes resolve
+	/// only once the test answers their markers, as the JS thread does once it reaches them.
+	pub(crate) fn holding<C: ListenerCall>() -> (Listener<C>, Sent<C>, Flushes) {
+		let sent = Sent::<C>::default();
+		let flushes = Flushes::default();
+		let (record, hold) = (Arc::clone(&sent), Arc::clone(&flushes));
+		let (env_alive, env_gone) = watch::channel(());
+		let listener = Listener::with_send(
+			move |message| {
+				// The environment lives as long as the listener.
+				let _ = &env_alive;
+				match message {
+					Message::Call(call) => record.lock().unwrap().push(call),
+					Message::Flush(done) => hold.lock().unwrap().push(done),
+				}
+				Status::Ok
+			},
+			env_gone,
+		);
+		(listener, sent, flushes)
+	}
 }
 
 #[cfg(test)]

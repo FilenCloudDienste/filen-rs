@@ -25,10 +25,12 @@ use filen_sdk_rs::{
 		HasName, HasUUID,
 		categories::{DirType, Normal},
 	},
+	js::ManagedFuture,
 	sync_engine::{
 		Backlog, ConflictReason, ConflictResolution, FullPassReason, IgnoreLevel, JsSyncEngine,
 		PauseMode, PlannedConflict, PlannedNodeKind, SyncEngineListener, SyncEventMessage,
-		SyncMode, SyncPassEvent, SyncRefusal, WatchState, WatchStatus,
+		SyncMode, SyncPairParams, SyncPassEvent, SyncRefusal, SyncRemoteRootCheck, WatchState,
+		WatchStatus,
 	},
 };
 use uuid::Uuid;
@@ -59,6 +61,38 @@ fn js_client(base: &Client) -> JsClient {
 	UnauthJsClient::from_config(config)
 		.unwrap()
 		.from_stringified(base.to_stringified())
+		.unwrap()
+}
+
+/// A managed future nothing pauses or aborts.
+fn unmanaged() -> ManagedFuture {
+	ManagedFuture {
+		abort_signal: None,
+		pause_signal: None,
+	}
+}
+
+/// Prepare a two-way pair of `local` and `remote` through `engine` and confirm it, checking that
+/// the prepare found the remote folder.
+async fn register(engine: &JsSyncEngine, local: &Path, remote: Uuid) -> u64 {
+	let prepared = engine
+		.prepare_pair(
+			SyncPairParams {
+				local_root: path_string(local),
+				remote_root: remote,
+				mode: SyncMode::TwoWay,
+			},
+			None,
+			unmanaged(),
+		)
+		.await
+		.unwrap();
+	let summary = prepared.summary();
+	assert_eq!(summary.refusal, None);
+	assert_eq!(summary.remote_root_check, Some(SyncRemoteRootCheck::Exists));
+	engine
+		.confirm_pair(summary.token.expect("an unrefused prepare has a token"))
+		.await
 		.unwrap()
 }
 
@@ -202,14 +236,7 @@ impl Scene {
 			)
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(
-				path_string(&dir.path().join("local")),
-				remote,
-				SyncMode::TwoWay,
-			)
-			.await
-			.unwrap();
+		let pair = register(&engine, &dir.path().join("local"), remote).await;
 		assert!(
 			poll_until(CACHE_CONVERGE_TIMEOUT, || cache.converged_on(remote)).await,
 			"the cache never converged on the test directory"
@@ -673,6 +700,58 @@ async fn bare_engine(dir: &tempfile::TempDir) -> JsSyncEngine {
 }
 
 #[shared_test_runtime]
+async fn prepare_reports_the_tree_and_confirm_registers_it() {
+	let resources = test_utils::RESOURCES.get_resources().await;
+	assert!(
+		resources.wait_visible().await,
+		"the server never showed the new test directory"
+	);
+	let dir = tempfile::tempdir().unwrap();
+	let engine = js_client(&resources.client)
+		.open_sync_engine(
+			path_string(&dir.path().join("baseline.db")),
+			Arc::new(Recorder::default()),
+		)
+		.await
+		.unwrap();
+	let local = dir.path().join("local");
+	std::fs::create_dir_all(local.join("sub")).unwrap();
+	std::fs::write(local.join("a.txt"), b"abc").unwrap();
+	std::fs::write(local.join("sub").join("b.txt"), b"de").unwrap();
+
+	let prepared = engine
+		.prepare_pair(
+			SyncPairParams {
+				local_root: path_string(&local),
+				remote_root: resources.dir.uuid(),
+				mode: SyncMode::TwoWay,
+			},
+			None,
+			unmanaged(),
+		)
+		.await
+		.unwrap();
+	let summary = prepared.summary();
+	assert_eq!(summary.remote_root_check, Some(SyncRemoteRootCheck::Exists));
+	assert_eq!((summary.dirs, summary.files, summary.bytes), (1, 2, 5));
+	assert!(engine.list_pairs().await.unwrap().is_empty());
+
+	let pair = engine
+		.confirm_pair(summary.token.expect("an unrefused prepare has a token"))
+		.await
+		.unwrap();
+	let pairs: Vec<u64> = engine
+		.list_pairs()
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|info| info.id)
+		.collect();
+	assert_eq!(pairs, [pair]);
+	engine.close().await.unwrap();
+}
+
+#[shared_test_runtime]
 async fn an_open_baseline_refuses_another_account() {
 	let dir = tempfile::tempdir().unwrap();
 	let engine = bare_engine(&dir).await;
@@ -710,8 +789,27 @@ async fn a_closed_engine_refuses_every_verb() {
 	assert_closed(
 		"add_pair",
 		engine
-			.add_pair(local, Uuid::from_u128(1), SyncMode::TwoWay)
+			.add_pair(local.clone(), Uuid::from_u128(1), SyncMode::TwoWay)
 			.await,
+	);
+	assert_closed(
+		"prepare_pair",
+		engine
+			.prepare_pair(
+				SyncPairParams {
+					local_root: local,
+					remote_root: Uuid::from_u128(1),
+					mode: SyncMode::TwoWay,
+				},
+				None,
+				unmanaged(),
+			)
+			.await
+			.map(|_| ()),
+	);
+	assert_closed(
+		"confirm_pair",
+		engine.confirm_pair("token".to_owned()).await,
 	);
 	assert_closed("remove_pair", engine.remove_pair(pair).await);
 	assert_closed(

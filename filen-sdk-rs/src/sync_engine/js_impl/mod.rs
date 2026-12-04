@@ -49,27 +49,34 @@ use filen_types::fs::Uuid;
 use futures::future::join_all;
 use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
 
-pub use self::types::{SyncEventMessage, SyncPairInfo, SyncPassEvent, SyncPassReport, SyncRefusal};
 #[cfg(feature = "uniffi")]
-pub use self::uniffi_impl::SyncEngineListener;
+pub use self::types::SyncRemoteRootCheck;
+pub use self::types::{
+	SyncEventMessage, SyncPairInfo, SyncPairParams, SyncPairSurvey, SyncPassEvent, SyncPassReport,
+	SyncRefusal, SyncSurveyCollision, SyncSurveyLoop, SyncSurveyOutsideDir, SyncSurveyUnreadable,
+};
+#[cfg(feature = "uniffi")]
+pub use self::uniffi_impl::{SyncEngineListener, SyncPairPrepareCallback};
 use self::{
 	delivery::{Delivery, Listener, ListenerSlot, spawn_delivery},
 	types::{
-		SyncConflictPage, SyncConflictResolved, SyncPairActivity, SyncPauseOptions,
-		SyncPlanSummary, SyncWatchConfig, page,
+		SurveyLists, SyncConflictPage, SyncConflictResolved, SyncPairActivity, SyncPauseOptions,
+		SyncPlanSummary, SyncWatchConfig, page, split_preparation,
 	},
 };
 use crate::{
 	Error, ErrorKind,
 	auth::Client,
 	fs::HasUUID,
+	js::ManagedFuture,
 	runtime::{do_on_commander, spawn, spawned},
 	sync::lock::LOCK_RELEASE_SETTLE_BOUND,
 	sync_engine::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, IgnoredPath,
-		LegacyImport, PairId, PauseMode, PauseOptions, PlanOutcome, PlannedAction, PlannedConflict,
-		SyncEngine, SyncEvent, SyncMode, SyncObserver, UnsyncablePath, WatchConfig, WatchHandle,
-		WatchState, WatchStatus, engine::unknown_pair,
+		LegacyImport, LocalScanProgress, PairId, PairParams, PairPreparation, PauseMode,
+		PauseOptions, PlanOutcome, PlannedAction, PlannedConflict, SyncEngine, SyncEvent, SyncMode,
+		SyncObserver, UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
+		engine::{closing, unknown_pair},
 	},
 };
 
@@ -408,6 +415,10 @@ pub(super) struct SyncEngineCore {
 	runtime: tokio::runtime::Handle,
 	/// The engine's client, whose lock releases [`close`](Self::close) waits for.
 	client: Arc<Client>,
+	/// `true` once [`close`](Self::close) has taken the engine. Every prepare holds a receiver for
+	/// as long as it may hold the engine, and stops when this turns `true`; `close` waits for the
+	/// last receiver to go, since a prepare reserves no slot.
+	closing: watch::Sender<bool>,
 }
 
 impl SyncEngineCore {
@@ -469,6 +480,7 @@ impl SyncEngineCore {
 			host,
 			runtime: tokio::runtime::Handle::current(),
 			client,
+			closing: watch::Sender::new(false),
 		});
 		lock(&OPEN_ENGINES).insert(key, Arc::downgrade(&core));
 		Ok(core)
@@ -534,9 +546,10 @@ impl SyncEngineCore {
 		}
 	}
 
-	/// Stop every watch, wait for every other activity to end, then let the engine go. A one-shot
-	/// pass parked on a pause, or waiting for the cache to finish listing its remote folder, is cut
-	/// loose until it returns; a transfer in flight is waited for.
+	/// Stop every watch and every prepare, wait for every other activity to end, then let the
+	/// engine go. A one-shot pass parked on a pause, or waiting for the cache to finish listing its
+	/// remote folder, is cut loose until it returns; a transfer in flight is waited for. A prepare
+	/// fails as cancelled, and is waited for only until it has let the engine go.
 	///
 	/// A close that finds the engine already taken waits for the same activities to end, so it
 	/// returns no earlier than the first; only the first, which holds the engine, cuts passes
@@ -550,6 +563,13 @@ impl SyncEngineCore {
 	/// drive lock and releases that lock; a worker another engine still uses keeps listing.
 	async fn close(self: Arc<Self>) -> Result<(), Error> {
 		let open = lock(&self.engine).take();
+		// A prepare reserves no slot: this stops every one that holds the engine, wherever it is
+		// (its remote root check, its walk, or held by a pause), and it fails as cancelled. The
+		// engine's own stop ends a walk on its blocking thread at its next entry.
+		self.closing.send_replace(true);
+		if let Some(open) = &open {
+			open.engine.cancel_preparations();
+		}
 		loop {
 			let (running, syncing_once) = {
 				let mut slots = lock(&self.slots);
@@ -591,6 +611,8 @@ impl SyncEngineCore {
 				tokio::time::sleep(CLOSE_POLL).await;
 			}
 		}
+		// Each prepare drops its handle of the engine before its receiver.
+		self.closing.closed().await;
 		drop(open);
 		// One bound over both: the cache worker this engine was the last user of ends a listing
 		// it was running under the drive lock and settles that lock's release before it exits,
@@ -702,6 +724,32 @@ impl SyncEngineCore {
 			.engine
 			.add_pair(PathBuf::from(local_root), remote_root, mode)
 			.await?;
+		types::pair_id_out(pair)
+	}
+
+	/// Prepare `params` for a new pair. Stopped by [`close`](Self::close), it fails as cancelled.
+	async fn prepare_pair(
+		&self,
+		params: SyncPairParams,
+		progress: &mut (dyn FnMut(LocalScanProgress) + Send),
+	) -> Result<JsSyncPairPreparation, Error> {
+		// Subscribed before the engine is taken, so a close that finds the engine taken waits for
+		// this prepare; declared before `open`, so it is dropped after it.
+		let mut on_close = self.closing.subscribe();
+		let open = self.engine()?;
+		let params = PairParams::from(params);
+		let preparation = tokio::select! {
+			// The close first, as in `prepare_pair_managed`.
+			biased;
+			// The sender lives as long as `self`: this fails only once it is gone.
+			_ = on_close.wait_for(|closing| *closing) => return Err(closing()),
+			prepared = open.engine.prepare_pair(&params, progress) => prepared?,
+		};
+		JsSyncPairPreparation::new(preparation)
+	}
+
+	async fn confirm_pair(&self, token: &str) -> Result<u64, Error> {
+		let pair = self.engine()?.engine.confirm_pair(token).await?;
 		types::pair_id_out(pair)
 	}
 
@@ -1130,6 +1178,40 @@ impl JsSyncEngine {
 		.await?;
 		Ok(Self { core })
 	}
+
+	/// `preparePair`'s body, every binding's: the prepare runs on the commander under
+	/// `managed_future`, reporting to `progress`. Not [`detached`]: an abort drops the prepare,
+	/// which stops its walk and leaves no token, and loses nothing a later call relies on.
+	///
+	/// The engine's close drops it the same way, here rather than only on the commander: a paused
+	/// prepare is not polled there, and would otherwise keep the engine until it was resumed.
+	async fn prepare_pair_managed(
+		&self,
+		params: SyncPairParams,
+		mut progress: impl FnMut(LocalScanProgress) + Send + 'static,
+		managed_future: ManagedFuture,
+	) -> Result<JsSyncPairPreparation, Error> {
+		// Subscribed before the engine is checked, so a close that takes it after the check is
+		// seen below.
+		let mut on_close = self.core.closing.subscribe();
+		// A closed engine refuses as every other verb does: `closing` stays `true` once the close
+		// is done, and would otherwise fail this as a close in progress.
+		if !self.core.is_open() {
+			return Err(closed());
+		}
+		let core = Arc::clone(&self.core);
+		let prepared = managed_future.into_js_managed_commander_future(move || async move {
+			core.prepare_pair(params, &mut progress).await
+		});
+		tokio::select! {
+			// The close first: a prepare it started ending fails as cancelled by it, whatever the
+			// commander returned meanwhile.
+			biased;
+			// Dropping the handle cancels the prepare on the commander, paused or not.
+			_ = on_close.wait_for(|closing| *closing) => Err(closing()),
+			prepared = prepared => prepared,
+		}
+	}
 }
 
 #[filen_macros::js_exports]
@@ -1138,10 +1220,11 @@ impl JsSyncEngine {
 #[cfg_attr(all(test, feature = "napi"), allow(dead_code))]
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl JsSyncEngine {
-	/// Stop every watch and let the engine go. A pass parked on a pause, or waiting for the cache
-	/// to finish listing its remote folder, is cut loose; a transfer in flight (at most one per
-	/// active pair) is waited for. Idempotent: a call made while another
-	/// is still closing returns once that one is done.
+	/// Stop every watch and every prepare, and let the engine go. A pass parked on a pause, or
+	/// waiting for the cache to finish listing its remote folder, is cut loose; a transfer in
+	/// flight (at most one per active pair) is waited for; a prepare, paused or not, fails as
+	/// cancelled. Idempotent: a call made while another is still closing returns once that one is
+	/// done.
 	#[napi_export]
 	pub async fn close(&self) -> Result<(), Error> {
 		detached(Arc::clone(&self.core), SyncEngineCore::close).await
@@ -1187,13 +1270,29 @@ impl JsSyncEngine {
 		.await
 	}
 
+	/// Register the pair a `preparePair` surveyed, by its summary's token, and return its id; for
+	/// roots and a mode a pair already has, that pair's id. Its first pass is a whole one. The
+	/// registration's checks run again: a local root that no longer resolves, or resolves to
+	/// another directory now, and a pair registered since for overlapping roots or for these roots
+	/// in another mode refuse it (`FilenSdkError.syncRefusal`), and leave the token confirmable for
+	/// a retry. So does a token that is unknown to this engine (tokens are kept in memory only),
+	/// confirmed already, or superseded by a later `preparePair` of the same roots.
+	#[napi_export]
+	pub async fn confirm_pair(&self, token: String) -> Result<u64, Error> {
+		// Detached: an abort must not drop a registration half-way.
+		detached(Arc::clone(&self.core), move |core| async move {
+			core.confirm_pair(&token).await
+		})
+		.await
+	}
+
 	/// Import what the filen-sync pair this one replaces last recorded as synced, from that pair's
 	/// state directory, `<dbPath>/state/v2/<pairUuid>/` of the old engine. Call it after
-	/// [`add_pair`](Self::add_pair) and before the pair's first pass: it is refused once the pair has
-	/// synced anything, and a second import before that replaces the first. A directory without
-	/// both of filen-sync's tree files imports nothing. A pass then records a file uploaded without
-	/// a BLAKE3 as synced where that state still matches both sides, instead of reading it as
-	/// created on both.
+	/// [`confirm_pair`](Self::confirm_pair) and before the pair's first pass: it is refused once
+	/// the pair has synced anything, and a second import before that replaces the first. A
+	/// directory without both of filen-sync's tree files imports nothing. A pass then records a
+	/// file uploaded without a BLAKE3 as synced where that state still matches both sides, instead
+	/// of reading it as created on both.
 	#[napi_export]
 	pub async fn import_legacy_state(
 		&self,
@@ -1454,6 +1553,43 @@ impl JsSyncEngine {
 	}
 }
 
+/// Lists JS reads a page at a time, which it can let go before it collects the object holding
+/// them: every page holds at most 1000 entries, one past the end is empty, and every page is empty
+/// once released.
+struct Paged<L: Send + 'static>(
+	// `None` once released
+	Mutex<Option<L>>,
+);
+
+impl<L: Send + 'static> Paged<L> {
+	fn new(lists: L) -> Self {
+		Self(Mutex::new(Some(lists)))
+	}
+
+	fn page_of<T: Clone>(&self, list: impl FnOnce(&L) -> &[T], offset: u64, limit: u64) -> Vec<T> {
+		lock(&self.0)
+			.as_ref()
+			.map(|lists| page(list(lists), offset, limit))
+			.unwrap_or_default()
+	}
+
+	/// Let the lists go. Idempotent.
+	fn release(&self) {
+		// Taken under the lock, and freed on a thread of its own: the call comes on the JS thread,
+		// and a large tree's lists are millions of allocations.
+		if let Some(released) = lock(&self.0).take() {
+			spawn(move || drop(released));
+		}
+	}
+}
+
+/// Lists JS collects without releasing are freed like released ones, off the JS thread.
+impl<L: Send + 'static> Drop for Paged<L> {
+	fn drop(&mut self) {
+		self.release();
+	}
+}
+
 /// A dry run's outcome, read a page at a time: on a first sync of a large tree its lists run to
 /// hundreds of MB, which JS should neither copy whole nor keep alive unseen. Every page holds at
 /// most 1000 entries; one past the end is empty.
@@ -1461,35 +1597,15 @@ impl JsSyncEngine {
 pub struct JsSyncPlan {
 	/// Counted when the plan is made, so it outlives [`release`](Self::release).
 	summary: SyncPlanSummary,
-	/// `None` once released.
-	outcome: Mutex<Option<PlanOutcome>>,
+	outcome: Paged<PlanOutcome>,
 }
 
 impl JsSyncPlan {
 	fn new(outcome: PlanOutcome) -> Self {
 		Self {
 			summary: SyncPlanSummary::from(&outcome),
-			outcome: Mutex::new(Some(outcome)),
+			outcome: Paged::new(outcome),
 		}
-	}
-
-	fn page_of<T: Clone>(
-		&self,
-		list: impl FnOnce(&PlanOutcome) -> &[T],
-		offset: u64,
-		limit: u64,
-	) -> Vec<T> {
-		lock(&self.outcome)
-			.as_ref()
-			.map(|outcome| page(list(outcome), offset, limit))
-			.unwrap_or_default()
-	}
-}
-
-/// A plan JS collects without releasing is freed like a released one, off the JS thread.
-impl Drop for JsSyncPlan {
-	fn drop(&mut self) {
-		self.release();
 	}
 }
 
@@ -1506,42 +1622,120 @@ impl JsSyncPlan {
 	/// The actions a pass would apply, in apply order.
 	#[napi_export]
 	pub fn actions(&self, offset: u64, limit: u64) -> Vec<PlannedAction> {
-		self.page_of(|outcome| outcome.actions.as_slice(), offset, limit)
+		self.outcome
+			.page_of(|outcome| outcome.actions.as_slice(), offset, limit)
 	}
 
 	/// What the mass-delete guard would hold back.
 	#[napi_export]
 	pub fn held(&self, offset: u64, limit: u64) -> Vec<PlannedAction> {
-		self.page_of(|outcome| outcome.held.as_slice(), offset, limit)
+		self.outcome
+			.page_of(|outcome| outcome.held.as_slice(), offset, limit)
 	}
 
 	/// The paths that would be held as conflicts.
 	#[napi_export]
 	pub fn conflicts(&self, offset: u64, limit: u64) -> Vec<PlannedConflict> {
-		self.page_of(|outcome| outcome.conflicts.as_slice(), offset, limit)
+		self.outcome
+			.page_of(|outcome| outcome.conflicts.as_slice(), offset, limit)
 	}
 
 	/// The paths the engine will not act on, and why.
 	#[napi_export]
 	pub fn unsyncable(&self, offset: u64, limit: u64) -> Vec<UnsyncablePath> {
-		self.page_of(|outcome| outcome.unsyncable.as_slice(), offset, limit)
+		self.outcome
+			.page_of(|outcome| outcome.unsyncable.as_slice(), offset, limit)
 	}
 
 	/// The top of each subtree the ignore rules would hide.
 	#[napi_export]
 	pub fn ignored(&self, offset: u64, limit: u64) -> Vec<IgnoredPath> {
-		self.page_of(|outcome| outcome.ignored.as_slice(), offset, limit)
+		self.outcome
+			.page_of(|outcome| outcome.ignored.as_slice(), offset, limit)
 	}
 
 	/// Let the plan's lists go now rather than when JS collects this object: every list is empty
 	/// afterwards, and [`summary`](Self::summary) stays. Idempotent.
 	#[napi_export]
 	pub fn release(&self) {
-		// Taken under the lock, and freed on a thread of its own: the call comes on the JS thread,
-		// and a first sync's lists are millions of allocations.
-		if let Some(released) = lock(&self.outcome).take() {
-			spawn(move || drop(released));
-		}
+		self.outcome.release();
+	}
+}
+
+/// A pair's preparation (`preparePair`), its lists read a page at a time: every page holds at most
+/// 1000 entries, and one past the end is empty. Confirm it with `confirmPair` and its summary's
+/// token.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
+pub struct JsSyncPairPreparation {
+	/// Made with the preparation, so it outlives [`release`](Self::release).
+	summary: SyncPairSurvey,
+	lists: Paged<SurveyLists>,
+}
+
+impl JsSyncPairPreparation {
+	fn new(preparation: PairPreparation) -> Result<Self, Error> {
+		let (summary, lists) = split_preparation(preparation)?;
+		Ok(Self {
+			summary,
+			lists: Paged::new(lists),
+		})
+	}
+}
+
+#[filen_macros::js_exports]
+// On napi these are reached only through the wrappers napi-derive registers, which it does only
+// outside `cfg(test)`, and the tests do not call every one.
+#[cfg_attr(all(test, feature = "napi"), allow(dead_code))]
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl JsSyncPairPreparation {
+	/// What the pair would cover, with the token that confirms it; the same after
+	/// [`release`](Self::release).
+	#[napi_export]
+	pub fn summary(&self) -> SyncPairSurvey {
+		// JS gets its own copy; the preparation keeps its summary.
+		self.summary.clone()
+	}
+
+	/// The directories that lead back onto one above them, or onto an ancestor of the local root.
+	#[napi_export]
+	pub fn loops(&self, offset: u64, limit: u64) -> Vec<SyncSurveyLoop> {
+		self.lists
+			.page_of(|lists| lists.loops.as_slice(), offset, limit)
+	}
+
+	/// The entries that could not be read.
+	#[napi_export]
+	pub fn unreadable(&self, offset: u64, limit: u64) -> Vec<SyncSurveyUnreadable> {
+		self.lists
+			.page_of(|lists| lists.unreadable.as_slice(), offset, limit)
+	}
+
+	/// The entries refused because another took the name they fold to.
+	#[napi_export]
+	pub fn collisions(&self, offset: u64, limit: u64) -> Vec<SyncSurveyCollision> {
+		self.lists
+			.page_of(|lists| lists.collisions.as_slice(), offset, limit)
+	}
+
+	/// The symlinks walked to a directory outside the local root.
+	#[napi_export]
+	pub fn outside_dirs(&self, offset: u64, limit: u64) -> Vec<SyncSurveyOutsideDir> {
+		self.lists
+			.page_of(|lists| lists.outside_dirs.as_slice(), offset, limit)
+	}
+
+	/// The entries whose name the remote would reject, or that is not valid UTF-8.
+	#[napi_export]
+	pub fn invalid_names(&self, offset: u64, limit: u64) -> Vec<UnsyncablePath> {
+		self.lists
+			.page_of(|lists| lists.invalid_names.as_slice(), offset, limit)
+	}
+
+	/// Let the lists go now rather than when JS collects this object: every list is empty
+	/// afterwards, and [`summary`](Self::summary) stays. Idempotent.
+	#[napi_export]
+	pub fn release(&self) {
+		self.lists.release();
 	}
 }
 

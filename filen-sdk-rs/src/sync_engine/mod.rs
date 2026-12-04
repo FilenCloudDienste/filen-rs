@@ -107,11 +107,15 @@ pub use events::{LocalScanProgress, SyncEvent, SyncObserver, TransferDirection};
 pub use guard::{DeleteGuard, GuardReason};
 #[cfg(feature = "uniffi")]
 pub use js_impl::{
-	JsSyncEngine, JsSyncPlan, JsSyncWatch, SyncEngineListener, SyncEventMessage, SyncPairInfo,
-	SyncPassEvent, SyncPassReport, SyncRefusal,
+	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, JsSyncWatch, SyncEngineListener,
+	SyncEventMessage, SyncPairInfo, SyncPairParams, SyncPairPrepareCallback, SyncPairSurvey,
+	SyncPassEvent, SyncPassReport, SyncRefusal, SyncRemoteRootCheck, SyncSurveyCollision,
+	SyncSurveyLoop, SyncSurveyOutsideDir, SyncSurveyUnreadable,
 };
 #[cfg(feature = "napi")]
-pub(crate) use js_impl::{JsSyncEngine, JsSyncPlan, JsSyncWatch, SyncRefusal, sync_refusal};
+pub(crate) use js_impl::{
+	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, JsSyncWatch, SyncRefusal, sync_refusal,
+};
 pub use legacy::LegacyImport;
 pub use mode::{Backlog, SyncMode};
 pub use outcome::{
