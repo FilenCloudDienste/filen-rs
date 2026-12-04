@@ -2,7 +2,7 @@
 //! pass owes a second look at.
 //!
 //! A whole-tree pass learns what it blocks by walking everything: a name the remote would reject, a
-//! symlink read under its real path, an ignored root, a remote item the view cannot place. A
+//! symlink read under another path, an ignored root, a remote item the view cannot place. A
 //! change-scoped pass reads the paths its changelists name and nothing else, so those facts have to
 //! be CARRIED — and carried facts go stale. [`PairFacts`] is the one place that state lives, with
 //! one rule holding it together:
@@ -71,9 +71,13 @@ pub(super) struct PairFacts {
 	/// Paths whose name the remote would reject, with the validator's message
 	/// ([`LocalScan::invalid_names`]).
 	pub(super) invalid_names: BTreeMap<String, String>,
-	/// Symlinked directories whose target lies inside the root, to that target's own path
-	/// ([`LocalScan::aliased_dirs`]).
+	/// Symlinked directories read under another path, to that path: the target's own, for a target
+	/// inside the root, or the link that won a target outside it ([`LocalScan::aliased_dirs`]).
 	pub(super) aliased_dirs: BTreeMap<String, String>,
+	/// The symlinked directories outside the root walked under their own path, each the link that
+	/// won its target ([`LocalScan::outside_dirs`]): what a subtree walk decides the links it meets
+	/// against.
+	pub(super) outside_dirs: BTreeSet<String>,
 	/// The top-most LOCAL paths the ignore rules hide, with the deciding rule.
 	pub(super) ignored_local: BTreeMap<String, IgnoreDecision>,
 	/// Directories whose own `.filenignore` a local walk could not use. The REMOTE rules' blocked
@@ -101,6 +105,7 @@ impl PairFacts {
 		}
 		clone_into(&mut self.invalid_names, &scan.invalid_names);
 		clone_into(&mut self.aliased_dirs, &scan.aliased_dirs);
+		self.outside_dirs.extend(scan.outside_dirs.iter().cloned());
 		clone_into(&mut self.ignored_local, &scan.ignored);
 		self.ignore_blocked
 			.extend(scan.ignore_blocked.iter().cloned());
@@ -199,6 +204,7 @@ impl PairFacts {
 	fn prune_local(&mut self, at: &str) {
 		prune_map(&mut self.invalid_names, at);
 		prune_map(&mut self.aliased_dirs, at);
+		prune_set(&mut self.outside_dirs, at);
 		prune_map(&mut self.ignored_local, at);
 		prune_set(&mut self.ignore_blocked, at);
 	}

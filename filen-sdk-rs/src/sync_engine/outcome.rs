@@ -361,10 +361,12 @@ pub enum UnsyncableReason {
 	/// listing, or the chain loops. Handled like [`RemoteUndecodable`](Self::RemoteUndecodable); for
 	/// an item that was never synced, `rel_path` is its bare name, since it has no path.
 	RemoteBrokenParent,
-	/// A local symlink to a directory inside the sync root. The directory is synced under its real
-	/// path, `target`; the link is left alone on both sides, so neither a copy synced at the link's
-	/// path before nor anything the remote holds there is deleted, and nothing is written through
-	/// the link.
+	/// A local directory that is synced under another path, `target`: a symlink to a directory
+	/// inside the sync root, synced under its real path; a symlink to a directory outside it, synced
+	/// under the path of the link that syncs it (or the path below that link where it lies); or a
+	/// directory reached through a symlink outside the root that another link syncs, synced under
+	/// that link's path. Its own path is left alone on both sides, so neither a copy synced there
+	/// before nor anything the remote holds there is deleted, and nothing is written through it.
 	LocalAlias { target: String },
 	/// Another local item in the same directory has the same name once case and Unicode form are
 	/// folded (`Report.txt` and `report.txt`, or the NFC and NFD spellings of one name), so the two
@@ -417,10 +419,7 @@ impl fmt::Display for UnsyncableReason {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::LocalAlias { target } => {
-				write!(
-					f,
-					"a symlink to {target:?}, which is synced under that path"
-				)
+				write!(f, "synced under {target:?} instead")
 			}
 			Self::InvalidName { detail } => {
 				write!(f, "the remote would reject this name: {detail}")

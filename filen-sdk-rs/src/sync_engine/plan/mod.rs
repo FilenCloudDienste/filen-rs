@@ -2698,6 +2698,11 @@ pub(super) fn is_under_held_path(key: &str, held: &BTreeSet<String>) -> bool {
 	at_or_under_root(held, key)
 }
 
+/// Whether `path` is `dir` or a descendant of it. Every path is at or under the pair root `""`.
+pub(super) fn is_at_or_under(path: &str, dir: &str) -> bool {
+	dir.is_empty() || path == dir || is_under(path, dir)
+}
+
 /// Whether `path` is a STRICT descendant of `prefix` (`prefix/...`).
 pub(super) fn is_under(path: &str, prefix: &str) -> bool {
 	path.len() > prefix.len()

@@ -133,7 +133,12 @@ fn unlock(path: &Path) {
 
 /// A walk from `start` in the tree whose pair root is `root`, as the scan builds one.
 fn walk_of(start: &Path, root: &Path) -> Walk {
-	Walk::new(start, root, fs::canonicalize(root).ok().as_deref())
+	walk_listed(start, root, in_order)
+}
+
+/// [`walk_of`], with each directory read by `lister`.
+fn walk_listed(start: &Path, root: &Path, lister: Lister) -> Walk {
+	Walk::new(start, root, fs::canonicalize(root).ok().as_deref(), lister)
 }
 
 /// What a walk over `start` yields, skipping `skip*` and removing `gone` once it is handed over.
@@ -741,7 +746,7 @@ fn a_pair_root_that_does_not_resolve_fails_every_check_at_its_directory() {
 	symlink(&outside, root.join("away")).unwrap();
 	symlink(&outside, root.join("back")).unwrap();
 
-	let mut items = Walk::new(&root, &root, None)
+	let mut items = Walk::new(&root, &root, None, in_order)
 		.map(|item| match item {
 			Ok(entry) => format!("entry {}", relative(&root, entry.path()).display()),
 			Err(WalkError::Io { path, source }) => format!(
@@ -791,8 +796,8 @@ fn a_link_to_the_root_under_another_spelling_is_a_loop() {
 	let link = root.join("sub").join("again");
 	symlink(&data_spelling, &link).unwrap();
 
-	// From the link, as a subtree walk below it starts: no directory the walk is inside holds the
-	// root.
+	// From the link, as the scan restarts at a link outside the root: no directory the walk is
+	// inside holds the root.
 	let items = walk_of(&link, &root)
 		.map(|item| match item {
 			Ok(entry) => Ok(entry.path().to_owned()),
@@ -876,4 +881,93 @@ fn walkdir_walks_through_a_link_to_an_ancestor_where_this_walk_stops() {
 		loops,
 		vec![(link, fs::canonicalize(base.join("t").join("a")).unwrap())]
 	);
+}
+
+/// A walk restarted at a link to a directory outside the root lists that directory as it lists a
+/// first start, and its loop checks still compare with the ancestors of the pair root, which the
+/// restart does not open again.
+#[test]
+fn a_restarted_walk_lists_its_new_start_and_still_stops_at_a_root_ancestor() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	let outside = base.join("outside");
+	fs::create_dir_all(&outside).unwrap();
+	fs::write(outside.join("o.txt"), b"o").unwrap();
+	symlink(base.join("t"), outside.join("up")).unwrap();
+	let link = root.join("away");
+	symlink(&outside, &link).unwrap();
+
+	let mut walk = walk_of(&root.join("sub").join("f.txt"), &root);
+	let first = walk.by_ref().map(Result::unwrap).count();
+	assert_eq!(first, 1, "a file start is one entry");
+	walk.restart(&link);
+	let (mut entries, mut loops) = (Vec::new(), Vec::new());
+	for item in walk {
+		match item {
+			Ok(entry) => entries.push((entry.path().to_owned(), entry.depth())),
+			Err(WalkError::Loop { ancestor, child }) => loops.push((child, ancestor)),
+			Err(err) => panic!("unexpected {err:?}"),
+		}
+	}
+	entries.sort();
+
+	assert_eq!(
+		entries,
+		vec![
+			(link.clone(), 0),
+			(link.join("o.txt"), 1),
+			(link.join("up"), 1),
+		]
+	);
+	assert_eq!(
+		loops,
+		vec![(link.join("up"), fs::canonicalize(base.join("t")).unwrap())]
+	);
+}
+
+/// A walk restarted before it has handed over everything from its last start drops what is left
+/// of it, rather than mixing it into the walk from the new start.
+#[test]
+fn a_walk_restarted_part_way_drops_what_its_last_start_left() {
+	let base = TempRoot::new();
+	fs::create_dir_all(base.join("d").join("deep")).unwrap();
+	fs::write(base.join("d").join("deep").join("f.txt"), b"f").unwrap();
+	fs::create_dir(base.join("other")).unwrap();
+	fs::write(base.join("other").join("o.txt"), b"o").unwrap();
+
+	let mut walk = walk_of(&base.join("d"), &base);
+	assert_eq!(walk.next().unwrap().unwrap().path(), base.join("d"));
+	assert_eq!(
+		walk.next().unwrap().unwrap().path(),
+		base.join("d").join("deep")
+	);
+	walk.restart(&base.join("other"));
+	let after = walk
+		.map(|item| item.unwrap().path().to_owned())
+		.collect::<Vec<_>>();
+
+	assert_eq!(
+		after,
+		vec![base.join("other"), base.join("other").join("o.txt")]
+	);
+}
+
+#[test]
+fn the_backwards_lister_lists_each_directory_backwards() {
+	let base = TempRoot::new();
+	fs::create_dir(base.join("d")).unwrap();
+	for name in ["a", "b", "c"] {
+		fs::write(base.join("d").join(name), name).unwrap();
+	}
+	let listed = |walk: Walk| {
+		walk.map(|item| item.unwrap().path().to_owned())
+			.filter(|path| path.parent() == Some(&*base.join("d")))
+			.collect::<Vec<_>>()
+	};
+
+	let natural = listed(walk_of(&base, &base));
+	let reversed = listed(walk_listed(&base, &base, test_support::backwards));
+
+	assert_eq!(natural.len(), 3);
+	assert_eq!(reversed, natural.iter().rev().cloned().collect::<Vec<_>>());
 }

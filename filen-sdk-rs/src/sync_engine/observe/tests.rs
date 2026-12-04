@@ -57,6 +57,7 @@ fn observed_or_whole(
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		&dirty,
+		&CarriedOutside::default(),
 	)
 	.map(|(observed, _)| observed)
 }
@@ -307,6 +308,7 @@ fn a_pulling_pairs_local_root_rule_file_decides_a_scoped_observation() {
 		IgnoreRules::default(),
 		&rule_files,
 		&dirty,
+		&CarriedOutside::default(),
 	)
 	.expect("a dirty set the caps narrow a pass to");
 
@@ -1175,6 +1177,7 @@ fn a_standing_adopted_directory_past_the_cap_leaves_the_pass_narrowed() {
 			IgnoreRules::default(),
 			&RuleFiles::Read,
 			&dirty,
+			&CarriedOutside::default(),
 		)
 		.map(|(out, _)| (keys(&out).join(","), out.complete));
 
@@ -1184,6 +1187,111 @@ fn a_standing_adopted_directory_past_the_cap_leaves_the_pass_narrowed() {
 		);
 		fs::remove_dir_all(&root).ok();
 	}
+}
+
+/// [`observed_or_whole`] with the links a previous pass found carried.
+#[cfg(unix)]
+fn observed_with_links(
+	root: &Path,
+	baseline: &Baseline,
+	paths: &[&str],
+	outside_dirs: &[&str],
+	aliased_dirs: &[(&str, &str)],
+) -> Result<LocalObservations, FullPassReason> {
+	let dirty: BTreeSet<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+	let outside_dirs: BTreeSet<String> =
+		outside_dirs.iter().map(|path| (*path).to_owned()).collect();
+	let aliased_dirs: BTreeMap<String, String> = aliased_dirs
+		.iter()
+		.map(|(link, target)| ((*link).to_owned(), (*target).to_owned()))
+		.collect();
+	observe_local(
+		root,
+		PairRoot::Directory,
+		baseline,
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		&dirty,
+		&CarriedOutside::new(&outside_dirs, &aliased_dirs),
+	)
+	.map(|(observed, _)| observed)
+}
+
+/// A new link in a dirty directory that would take a directory outside the root over from the link
+/// the previous pass synced it under, which has no row yet: only a whole walk decides that.
+#[cfg(unix)]
+#[test]
+fn an_outside_link_contested_in_a_subtree_reads_the_pass_whole() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = temp_root();
+	fs::write(outside.join("f.txt"), b"f").unwrap();
+	fs::create_dir(root.join("dir")).unwrap();
+	symlink(&outside, root.join("z")).unwrap();
+	symlink(&outside, root.join("dir").join("a")).unwrap();
+
+	let observed = observed_with_links(&root, &Baseline::default(), &["dir"], &["z"], &[]);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(observed.err(), Some(FullPassReason::OutsideLinkContested));
+}
+
+/// The previous pass walked `a` and aliased `b` to it. `a` now leads elsewhere: a walk of `a`
+/// decides `a` again, but `b` still leads where `a` did, which only a whole walk sorts out.
+#[cfg(unix)]
+#[test]
+fn a_retargeted_winner_with_an_alias_elsewhere_reads_the_pass_whole() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = temp_root();
+	let elsewhere = temp_root();
+	fs::write(outside.join("f.txt"), b"f").unwrap();
+	fs::write(elsewhere.join("e.txt"), b"e").unwrap();
+	symlink(&elsewhere, root.join("a")).unwrap();
+	symlink(&outside, root.join("b")).unwrap();
+	let baseline = Baseline::from_rows([row("a", NodeKind::Dir)]);
+
+	let retargeted = observed_with_links(&root, &baseline, &["a"], &["a"], &[("b", "a")]);
+	// The same walk with `a` still leading where `b` does stands.
+	fs::remove_file(root.join("a")).unwrap();
+	symlink(&outside, root.join("a")).unwrap();
+	let standing = observed_with_links(&root, &baseline, &["a"], &["a"], &[("b", "a")]);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+	fs::remove_dir_all(&elsewhere).ok();
+
+	assert_eq!(retargeted.err(), Some(FullPassReason::OutsideLinkContested));
+	let standing = standing.expect("the alias still leads where its winner does");
+	match &standing.observed["a"] {
+		LocalObservation::Dir(scan) => {
+			assert_eq!(sorted_nodes(scan), vec!["a", "a/f.txt"]);
+			assert_eq!(scan.outside_dirs, BTreeSet::from(["a".to_owned()]));
+		}
+		other => panic!("expected a walk of `a`, got {other:?}"),
+	}
+}
+
+/// The link the previous pass walked is gone, and an alias elsewhere still leads to its target:
+/// which link syncs that target now is the whole walk's to decide.
+#[cfg(unix)]
+#[test]
+fn a_removed_winner_with_an_alias_elsewhere_reads_the_pass_whole() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = temp_root();
+	fs::write(outside.join("f.txt"), b"f").unwrap();
+	symlink(&outside, root.join("b")).unwrap();
+	let baseline = Baseline::from_rows([row("a", NodeKind::Dir)]);
+
+	let observed = observed_with_links(&root, &baseline, &["a"], &["a"], &[("b", "a")]);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(observed.err(), Some(FullPassReason::OutsideLinkContested));
 }
 
 /// `t/a/root` under a fresh base, holding `keep.txt` and `sub/s.txt`, with `z` leading to `t`, an

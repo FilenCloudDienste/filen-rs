@@ -6,6 +6,10 @@
 //! open ancestors, a real ancestor of the pair root the walk belongs to, or that root under another
 //! spelling, is a loop error rather than a second descent.
 //!
+//! Once a walk has handed over everything from its start, [`Walk::restart`] walks on from another
+//! start: the scan walks each symlinked directory outside the pair root that way, once it has
+//! walked everything else. The directories the walk is inside start again at the new start.
+//!
 //! A directory is not opened when it is handed over, only when the walk descends into it: on the
 //! next [`next`](Iterator::next) unless the caller skipped it first, or at [`Walk::enter`]. A
 //! directory the caller skips is never opened, by its listing or by the loop check, so a link to a
@@ -42,19 +46,19 @@
 //! on the way down to a start are not checked here: the caller checks those (the change-scoped
 //! observation checks a dirty path's ancestors before it walks the path).
 //!
-//! The ancestors' handles are opened once per walk, at its first check, and held to its end: one
-//! set for every check, where a set per check would open as many handles again for each link
-//! followed (a `node_modules` tree has thousands), and holding them keeps an inode from being
-//! reused under the comparison. A walk that follows no directory opens none of them. Only the
-//! ancestors themselves are opened, never anything below one, so a root outside the folders macOS
-//! guards asks no permission for them (a root inside one is read with that permission already). An
-//! ancestor whose handle is refused for want of permission is left out of the check rather than
-//! failing it: opening a handle asks no more of a directory than listing it does, so a directory
-//! that is that ancestor is never descended into either, and fails its own handle at its path. Any
-//! other failure to open one, or a pair root that does not resolve, fails every check of the walk,
-//! each at the directory it leaves unread, with an error that names the ancestor (or the unresolved
-//! root). The failure is kept, logged once and never retried: the ancestors are opened once per
-//! walk either way.
+//! The ancestors' handles are opened once per walk, at its first check, and held to its end,
+//! across every [`Walk::restart`]: one set for every check, where a set per check would open as
+//! many handles again for each link followed (a `node_modules` tree has thousands), and holding
+//! them keeps an inode from being reused under the comparison. A walk that follows no directory
+//! opens none of them. Only the ancestors themselves are opened, never anything below one, so a
+//! root outside the folders macOS guards asks no permission for them (a root inside one is read
+//! with that permission already). An ancestor whose handle is refused for want of permission is
+//! left out of the check rather than failing it: opening a handle asks no more of a directory than
+//! listing it does, so a directory that is that ancestor is never descended into either, and fails
+//! its own handle at its path. Any other failure to open one, or a pair root that does not resolve,
+//! fails every check of the walk, each at the directory it leaves unread, with an error that names
+//! the ancestor (or the unresolved root). The failure is kept, logged once and never retried: the
+//! ancestors are opened once per walk either way.
 //!
 //! On unix it yields what `walkdir`'s `WalkDir::new(start).follow_links(true)` yields, entry for
 //! entry and error for error (the parity test below, unix-only, holds it to that), except where the
@@ -218,7 +222,7 @@ impl WalkError {
 type Listing = Result<Entry, WalkError>;
 
 /// What is left of one directory's listing.
-enum Remaining {
+pub(super) enum Remaining {
 	/// Still being read from the directory's open stream. Boxed because Windows' `ReadDir` holds
 	/// a whole `WIN32_FIND_DATAW` (over 600 bytes), which every directory read into memory would
 	/// otherwise carry too.
@@ -429,6 +433,8 @@ pub(super) struct Walk {
 	pair_root: PathBuf,
 	/// Its real ancestors, which a directory reached through a symlink is also checked against.
 	root_ancestors: RootAncestors,
+	/// How it reads each directory it opens.
+	lister: Lister,
 }
 
 impl Walk {
@@ -436,8 +442,14 @@ impl Walk {
 	/// `canonical_root` is `pair_root` canonicalized, `None` if it did not resolve. A followed
 	/// directory is a loop if it is one the walk is inside, a real ancestor of the pair root or the
 	/// root under another spelling, so a walk of a subtree still stops at a link to the pair root's
-	/// own ancestors.
-	pub(super) fn new(start: &Path, pair_root: &Path, canonical_root: Option<&Path>) -> Self {
+	/// own ancestors. `lister` reads each directory the walk opens: [`in_order`] in every walk but
+	/// the tests'.
+	pub(super) fn new(
+		start: &Path,
+		pair_root: &Path,
+		canonical_root: Option<&Path>,
+		lister: Lister,
+	) -> Self {
 		Self {
 			start: Some(start.to_owned()),
 			inside: Vec::new(),
@@ -445,7 +457,20 @@ impl Walk {
 			unentered: None,
 			pair_root: pair_root.to_owned(),
 			root_ancestors: RootAncestors::new(canonical_root),
+			lister,
 		}
+	}
+
+	/// Walk from `start` next: the same walk, so the pair root's ancestor handles its loop checks
+	/// opened are reused rather than opened again. `start` is handed over at depth `0`, as a walk's
+	/// first start is, and is followed and loop-checked like any link the walk meets. Meant for a
+	/// walk that has handed over everything from its last start; whatever it still had to hand over
+	/// from there is dropped, never mixed into the walk from `start`.
+	pub(super) fn restart(&mut self, start: &Path) {
+		self.inside.clear();
+		self.unentered = None;
+		self.start = Some(start.to_owned());
+		self.oldest_open = 0;
 	}
 
 	/// Leave the directory last handed over unread from here on, everything under it included. It
@@ -544,10 +569,7 @@ impl Walk {
 			self.oldest_open += 1;
 		}
 		let remaining = match fs::read_dir(&dir.path) {
-			Ok(stream) => Remaining::Open {
-				stream: Box::new(stream),
-				depth: dir.depth + 1,
-			},
+			Ok(stream) => (self.lister)(stream, &dir.path, dir.depth + 1),
 			// Reported as the next thing listed.
 			Err(source) => Remaining::Read(
 				vec![Err(WalkError::Io {
@@ -588,6 +610,50 @@ impl Iterator for Walk {
 			}
 		}
 		None
+	}
+}
+
+/// How a walk reads a directory it opens: what is left of the directory just opened at `path`,
+/// whose entries lie `depth` below the start.
+pub(super) type Lister = fn(ReadDir, &Path, usize) -> Remaining;
+
+/// The [`Lister`] of every walk but the tests': the directory's stream, read in the order the file
+/// system lists it.
+pub(super) fn in_order(stream: ReadDir, _path: &Path, depth: usize) -> Remaining {
+	Remaining::Open {
+		stream: Box::new(stream),
+		depth,
+	}
+}
+
+/// A [`Lister`] that lists every directory backwards, so a test can show that what the scan
+/// decides does not depend on the order a file system lists entries in. Unix only, as the symlinks
+/// those tests make are.
+#[cfg(all(test, unix))]
+pub(super) mod test_support {
+	use std::{fs::ReadDir, path::Path};
+
+	use super::{Entry, Remaining, WalkError};
+
+	/// The directory just opened at `path`, whose entries lie `depth` below the start, read into
+	/// memory backwards.
+	pub(in crate::sync_engine) fn backwards(
+		stream: ReadDir,
+		path: &Path,
+		depth: usize,
+	) -> Remaining {
+		let mut listed = stream
+			.map(|listed| {
+				listed
+					.map_err(|source| WalkError::Io {
+						path: Some(path.to_owned()),
+						source,
+					})
+					.and_then(|listed| Entry::listed(&listed, depth))
+			})
+			.collect::<Vec<_>>();
+		listed.reverse();
+		Remaining::Read(listed.into_iter())
 	}
 }
 

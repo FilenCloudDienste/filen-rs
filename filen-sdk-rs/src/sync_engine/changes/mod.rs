@@ -288,6 +288,11 @@ pub enum FullPassReason {
 	/// was built from (see `engine::assembly_bounds`). Deriving again from the same rows would
 	/// reproduce the miscount, so the next pass reads both sides.
 	AssemblyMismatch,
+	/// A change-scoped pass met a symlink to a directory outside the sync root that needs the whole
+	/// tree to decide which link syncs that directory: one that would take it over from a link
+	/// outside the paths the pass narrowed itself to, or one leading where a link the previous
+	/// pass synced no longer leads, or a link elsewhere still aliased to a link that changed.
+	OutsideLinkContested,
 }
 
 impl fmt::Display for FullPassReason {
@@ -323,6 +328,10 @@ impl fmt::Display for FullPassReason {
 			}
 			Self::AssemblyMismatch => {
 				"the previous pass's derived maps did not account for what they were built from"
+			}
+			Self::OutsideLinkContested => {
+				"a symlink to a directory outside the root needs the whole tree to decide which link \
+				 syncs it"
 			}
 		})
 	}

@@ -27,7 +27,7 @@ use crate::{
 		observe::observe_local,
 		plan::{PassHolds, RemoteView, SyncAction, place_remote_items},
 		remote::{RemoteObserved, delta_uuids, observe_remote},
-		scan::{LocalScan, PairRoot, RuleFiles, ScanGaps, ScanRoot, scan_local},
+		scan::{CarriedOutside, LocalScan, PairRoot, RuleFiles, ScanGaps, ScanRoot, scan_local},
 	},
 };
 
@@ -246,6 +246,7 @@ fn assembled(
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		&derived.dirty,
+		&CarriedOutside::default(),
 	)
 	.expect("a dirty set the caps narrow a pass to");
 	assert!(local.complete, "{:?}", local.errors);
@@ -870,6 +871,7 @@ fn a_hidden_path_with_a_carried_row_is_dropped_held_and_plans_nothing() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		&derived.dirty,
+		&CarriedOutside::default(),
 	)
 	.unwrap();
 	assert!(
@@ -947,6 +949,7 @@ fn an_incomplete_walk_drops_no_row() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		&derived.dirty,
+		&CarriedOutside::default(),
 	)
 	.unwrap();
 	fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1122,6 +1125,7 @@ fn merging_a_walk_moves_its_nodes_and_leaves_the_assembly_bounds_as_they_were() 
 			IgnoreRules::default(),
 			&RuleFiles::Read,
 			&dirty,
+			&CarriedOutside::default(),
 		)
 		.unwrap()
 		.0

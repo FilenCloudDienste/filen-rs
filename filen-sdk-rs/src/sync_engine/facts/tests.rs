@@ -11,7 +11,7 @@ use crate::sync_engine::{
 	observe::observe_local,
 	outcome::{ConflictReason, PlannedNodeKind},
 	plan::SyncAction,
-	scan::{PairRoot, RuleFiles, ScanRoot, scan_local},
+	scan::{CarriedOutside, PairRoot, RuleFiles, ScanRoot, scan_local},
 };
 
 fn temp_root() -> std::path::PathBuf {
@@ -66,6 +66,7 @@ fn observe(root: &Path, dirty: &[&str]) -> LocalObservations {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		&dirty,
+		&CarriedOutside::default(),
 	)
 	.unwrap()
 	.0
@@ -156,6 +157,38 @@ fn an_incomplete_walk_drops_no_fact() {
 	facts.merge_local_scan("d", &scan);
 
 	assert_eq!(keys(&facts.invalid_names), vec!["d/gone.txt"]);
+}
+
+/// The links outside the root a walk walked are a local fact like the others: a complete walk
+/// replaces the ones at or under where it walked, the whole tree's replaces all of them, and an
+/// incomplete one only adds.
+#[test]
+fn outside_links_merge_and_prune_like_the_other_local_facts() {
+	let carried = || PairFacts {
+		outside_dirs: ["d", "d/x", "d.txt", "e"]
+			.iter()
+			.map(|path| (*path).to_owned())
+			.collect(),
+		..PairFacts::default()
+	};
+	let mut walked = empty_scan();
+	walked.outside_dirs = BTreeSet::from(["d/y".to_owned()]);
+
+	let mut subtree = carried();
+	subtree.merge_local_scan("d", &walked);
+	assert_eq!(listed(&subtree.outside_dirs), vec!["d.txt", "d/y", "e"]);
+
+	let mut whole = carried();
+	whole.merge_local_scan("", &walked);
+	assert_eq!(listed(&whole.outside_dirs), vec!["d/y"]);
+
+	let mut incomplete = carried();
+	walked.complete = false;
+	incomplete.merge_local_scan("d", &walked);
+	assert_eq!(
+		listed(&incomplete.outside_dirs),
+		vec!["d", "d.txt", "d/x", "d/y", "e"]
+	);
 }
 
 /// The recompute is the whole-tree computation applied to a subtree: carrying the untouched

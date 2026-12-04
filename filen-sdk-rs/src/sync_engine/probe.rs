@@ -1513,6 +1513,7 @@ fn prepare_scoped(
 		remote_rules.rules,
 		&rule_files,
 		&dirty,
+		&scan::CarriedOutside::default(),
 	)
 	.expect("the probe's dirty paths are files, which no subtree cap reaches");
 	costs.push(

@@ -2790,6 +2790,7 @@ impl Prepared {
 				rekey_set(&mut self.local_scan.collisions, from, to);
 				rekey_paths(&mut self.facts.invalid_names, from, to);
 				rekey_paths(&mut self.facts.aliased_dirs, from, to);
+				rekey_set(&mut self.facts.outside_dirs, from, to);
 				for target in self.facts.aliased_dirs.values_mut() {
 					if let Some(path) = plan::moved_path(target, from, to) {
 						*target = path;
@@ -3190,11 +3191,12 @@ impl Prepared {
 	}
 
 	/// Every path this pass must not plan an action for: a name the remote would reject, a local
-	/// symlink to a directory inside the root, a path whose failure streak ran out or whose remote
-	/// file is still the version that did not match its hash, a synced path
-	/// whose remote item is out of the view, and a path of a name collision on either side, all
-	/// reported by [`unsyncable`](Self::unsyncable); and an ignored path, or one whose ignore rules
-	/// could not be read. What else a collision holds back is [`collisions`](Self::collisions)'s.
+	/// symlink to a directory inside the root or to one outside it that another link syncs, a path
+	/// whose failure streak ran out or whose remote file is still the version that did not match
+	/// its hash, a synced path whose remote item is out of the view, and a path of a name collision
+	/// on either side, all reported by [`unsyncable`](Self::unsyncable); and an ignored path, or
+	/// one whose ignore rules could not be read. What else a collision holds back is
+	/// [`collisions`](Self::collisions)'s.
 	fn blocked_paths(&self) -> BTreeSet<String> {
 		self.failures
 			.keys()
@@ -5528,6 +5530,9 @@ impl SyncEngine {
 		let for_local = inputs.baseline.clone();
 		let dirty = mem::take(&mut derived.dirty);
 		let pass_rules = remote_rules.rules;
+		// Copies: the walk runs off the runtime, and the facts themselves are merged into after it.
+		let outside_dirs = carried.facts.outside_dirs.clone();
+		let aliased_dirs = carried.facts.aliased_dirs.clone();
 		let observed = off_runtime("re-observing the local paths", move || {
 			observe::observe_local(
 				&local_root,
@@ -5536,6 +5541,7 @@ impl SyncEngine {
 				pass_rules,
 				&rule_files,
 				&dirty,
+				&scan::CarriedOutside::new(&outside_dirs, &aliased_dirs),
 			)
 		})
 		.await?;
@@ -5768,6 +5774,7 @@ impl SyncEngine {
 			// The scan struct is only the shape the rest of the pass expects its nodes in.
 			invalid_names: BTreeMap::new(),
 			aliased_dirs: BTreeMap::new(),
+			outside_dirs: BTreeSet::new(),
 			ignored: BTreeMap::new(),
 			ignored_default_untracked: 0,
 			ignore_blocked: BTreeSet::new(),
@@ -5985,6 +5992,7 @@ impl SyncEngine {
 		// the same reason.
 		local_scan.invalid_names = BTreeMap::new();
 		local_scan.aliased_dirs = BTreeMap::new();
+		local_scan.outside_dirs = BTreeSet::new();
 		local_scan.ignored = BTreeMap::new();
 		local_scan.ignore_blocked = BTreeSet::new();
 		let remote_blocked = remote_rules.blocked;

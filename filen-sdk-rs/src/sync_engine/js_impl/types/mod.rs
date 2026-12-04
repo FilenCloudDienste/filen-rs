@@ -315,8 +315,9 @@ pub struct SyncPassReport {
 	/// Paths the engine will not act on, and why.
 	pub unsyncable: Vec<UnsyncablePath>,
 	pub unsyncable_total: u64,
-	/// How many of the unsyncable paths are directory symlinks (`LocalAlias`), counted over all of
-	/// them: the rest are what needs a person.
+	/// How many of the unsyncable paths are directories synced under another path (`LocalAlias`):
+	/// directory symlinks, and directories under a symlink outside the root that another link
+	/// syncs. Counted over all of them: the rest are what needs a person.
 	pub unsyncable_local_alias_total: u64,
 	/// The top of each subtree the ignore rules hide.
 	pub ignored: Vec<IgnoredPath>,

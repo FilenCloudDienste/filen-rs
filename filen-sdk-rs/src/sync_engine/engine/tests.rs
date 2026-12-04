@@ -631,6 +631,11 @@ fn folded_pass(
 /// Fold and screen `prep` as a pass does.
 fn run_prepared(mut prep: Prepared) -> (Vec<SyncAction>, Vec<UnsyncablePath>) {
 	prep.fold_dir_moves().unwrap();
+	run_folded(prep)
+}
+
+/// Screen `prep`, whose directory moves are folded, as a pass does.
+fn run_folded(mut prep: Prepared) -> (Vec<SyncAction>, Vec<UnsyncablePath>) {
 	prep.release_changed_mismatches();
 	let screened = screened_both(&mut prep);
 	let mut actions = screened.decision.safe;
@@ -1135,6 +1140,7 @@ fn prepared(
 			errors: Vec::new(),
 			invalid_names: BTreeMap::new(),
 			aliased_dirs: BTreeMap::new(),
+			outside_dirs: BTreeSet::new(),
 			ignored: BTreeMap::new(),
 			ignored_default_untracked: 0,
 			ignore_blocked: BTreeSet::new(),
@@ -1206,6 +1212,7 @@ fn the_assembly_check_catches_a_path_no_observation_dropped() {
 		errors: Vec::new(),
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
+		outside_dirs: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),
@@ -1428,6 +1435,7 @@ fn the_assembly_check_subtracts_nested_pruned_roots_and_held_rows_once() {
 		errors: Vec::new(),
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::from([("docs/link".to_string(), "elsewhere".to_string())]),
+		outside_dirs: BTreeSet::new(),
 		ignored: BTreeMap::from([
 			("docs/build".to_string(), ignored("build/")),
 			("docs/build/cache".to_string(), ignored("cache/")),
@@ -2234,7 +2242,16 @@ fn a_local_move_carries_rejected_names_and_aliases() {
 	prep.facts
 		.aliased_dirs
 		.insert("docs/link".to_string(), "docs/sub".to_string());
-	let (actions, unsyncable) = run_prepared(prep);
+	prep.facts.outside_dirs.insert("docs/out".to_string());
+	prep.facts.outside_dirs.insert("elsewhere".to_string());
+	// What `run_prepared` does, with the facts looked at once the move is folded.
+	prep.fold_dir_moves().unwrap();
+	assert_eq!(
+		prep.facts.outside_dirs,
+		BTreeSet::from(["documents/out".to_string(), "elsewhere".to_string()]),
+		"the links outside the root a pass walked follow the move as its aliases do"
+	);
+	let (actions, unsyncable) = run_folded(prep);
 	assert_eq!(
 		actions,
 		vec![SyncAction::MoveLocal {
@@ -3386,12 +3403,32 @@ fn planned_over_scan(
 	baseline: &HashMap<String, BaselineEntry>,
 	remote: &impl Nodes<Node = RemoteNode>,
 ) -> Vec<SyncAction> {
+	planned_over_scan_of(root, baseline, &Baseline::default(), remote)
+}
+
+/// [`planned_over_scan`] with the scan reading `baseline` too, as a pass's does: which link a
+/// directory outside the root is synced under depends on the rows.
+#[cfg(unix)]
+fn planned_over_scan_with_rows(
+	root: &Path,
+	baseline: &HashMap<String, BaselineEntry>,
+	remote: &impl Nodes<Node = RemoteNode>,
+) -> Vec<SyncAction> {
+	planned_over_scan_of(root, baseline, &tree(baseline), remote)
+}
+
+fn planned_over_scan_of(
+	root: &Path,
+	baseline: &HashMap<String, BaselineEntry>,
+	scan_baseline: &Baseline,
+	remote: &impl Nodes<Node = RemoteNode>,
+) -> Vec<SyncAction> {
 	let (scan, _) = scan::scan_local(
 		ScanRoot {
 			path: root,
 			pair_root: PairRoot::Directory,
 		},
-		&Baseline::default(),
+		scan_baseline,
 		IgnoreRules::default(),
 		RuleFiles::Read,
 	);
@@ -3522,6 +3559,77 @@ fn a_symlink_to_a_directory_inside_the_root_plans_nothing_under_the_link() {
 	);
 
 	std::fs::remove_dir_all(&root).ok();
+}
+
+/// The synced directory and file rows, and the remote items, of `dirs` each holding `a.txt` as
+/// `payload`, as a pass that synced each of them left them.
+#[cfg(unix)]
+fn synced_dirs_holding_a_file(
+	dirs: &[&str],
+	payload: &[u8],
+) -> (HashMap<String, BaselineEntry>, Side<RemoteNode>) {
+	let hash: Blake3Hash = blake3::hash(payload).into();
+	let size = u64::try_from(payload.len()).unwrap();
+	let mut baseline = HashMap::new();
+	let mut remote = Side::default();
+	for dir in dirs {
+		let uuid = Uuid::new_v4();
+		baseline.insert((*dir).to_string(), dir_row(dir, uuid));
+		remote.insert((*dir).to_string(), remote_dir(dir, uuid));
+		let file = format!("{dir}/a.txt");
+		let uuid = Uuid::new_v4();
+		baseline.insert(file.clone(), synced_file(&file, uuid, hash, size));
+		remote.insert(file.clone(), remote_file(&file, uuid, hash, size));
+	}
+	(baseline, remote)
+}
+
+/// Two links to one directory outside the root that an earlier pass (before the scan walked such
+/// a directory once) uploaded twice: the smaller tracked link keeps syncing it, and the other's
+/// copy is neither trashed nor fed through the link.
+#[cfg(unix)]
+#[test]
+fn a_second_link_to_a_directory_outside_the_root_plans_nothing_under_the_link() {
+	let root = scan_root("outside_alias");
+	let outside = scan_root("outside_target");
+	std::fs::write(outside.join("a.txt"), b"payload").unwrap();
+	std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+	std::os::unix::fs::symlink(&outside, root.join("b")).unwrap();
+	let (baseline, mut remote) = synced_dirs_holding_a_file(&["a", "b"], b"payload");
+	// Something the remote gained under the second link's name since.
+	let other: Blake3Hash = blake3::hash(b"remote only").into();
+	remote.insert(
+		"b/new.txt".to_string(),
+		remote_file("b/new.txt", Uuid::new_v4(), other, 11),
+	);
+
+	let actions = planned_over_scan_with_rows(&root, &baseline, &remote.whole());
+	std::fs::remove_dir_all(&root).ok();
+	std::fs::remove_dir_all(&outside).ok();
+
+	assert!(
+		actions.is_empty(),
+		"no deletion of the second link's synced copy, no download through it: {actions:?}"
+	);
+}
+
+/// A link made to a directory outside the root after another link to it synced: the synced link
+/// keeps it, so nothing is uploaded a second time under the new one's smaller name.
+#[cfg(unix)]
+#[test]
+fn a_new_link_to_a_synced_outside_directory_does_not_take_it_over() {
+	let root = scan_root("outside_new_link");
+	let outside = scan_root("outside_synced");
+	std::fs::write(outside.join("a.txt"), b"payload").unwrap();
+	std::os::unix::fs::symlink(&outside, root.join("z")).unwrap();
+	std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+	let (baseline, remote) = synced_dirs_holding_a_file(&["z"], b"payload");
+
+	let actions = planned_over_scan_with_rows(&root, &baseline, &remote.whole());
+	std::fs::remove_dir_all(&root).ok();
+	std::fs::remove_dir_all(&outside).ok();
+
+	assert!(actions.is_empty(), "nothing uploads under `a`: {actions:?}");
 }
 
 /// Renaming an already-SYNCED file to a name the remote would reject must not read as a local
@@ -14580,6 +14688,7 @@ fn a_twin_a_scoped_walk_finds_keeps_the_synced_spellings_remote_copy() {
 		errors: Vec::new(),
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
+		outside_dirs: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),

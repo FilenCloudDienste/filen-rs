@@ -61,6 +61,13 @@
 //! whole instead ([`FullPassReason::LocalOverflow`]). So does a walk paired with a directory that
 //! large, before it takes a hash from those rows. The rows under the path that stand in for
 //! neither side are not counted: every pass holds those whatever changed (see [`cap_under`]).
+//!
+//! A walk decides the symlinked directories outside the root it meets against the ones the previous
+//! pass walked ([`CarriedOutside`]). One that only a whole walk can decide (a link that would take a
+//! target over from one walked outside the dirty path, see [`scan_subtree`]) makes the pass read the
+//! local side whole ([`FullPassReason::OutsideLinkContested`]), and so does a carried alias outside
+//! the dirty path whose target the observation no longer finds where the alias leads: walked
+//! elsewhere, gone, or no longer a directory.
 
 use std::{
 	cell::RefCell,
@@ -78,15 +85,16 @@ use super::{
 	changes::{FullPassReason, SUBTREE_CAP, past_cap},
 	ignore::{FILENIGNORE, IgnoreDecision, IgnoreRules, rule_file_dir},
 	names::{self, Leaf},
-	plan::{ancestors, is_under, subtree_bounds},
+	plan::{ancestors, is_at_or_under, is_under, subtree_bounds},
 	relpath::parent_path,
 	rows::Baseline,
 	scan::{
-		LocalNode, LocalScan, PairRoot, RuleFiles, ScanError, ScanGapCause, ScanGaps, ScanRoot,
-		collision_key, fast_path_hash, hash_file, load_rule_file, mtime_nanos, name_rejection,
-		record, scan_subtree, stat_pair_root,
+		CarriedOutside, LocalNode, LocalScan, PairRoot, RuleFiles, ScanError, ScanGapCause,
+		ScanGaps, ScanRoot, SubtreeCut, SubtreeHooks, TargetId, collision_key, fast_path_hash,
+		hash_file, load_rule_file, mtime_nanos, name_rejection, record, scan_subtree,
+		stat_pair_root,
 	},
-	side::Nodes,
+	side::{Nodes, NodesAt},
 	walk::{RootAncestors, WalkError},
 };
 use crate::io::FilenMetaExt;
@@ -137,7 +145,7 @@ pub(super) enum LocalObservation {
 
 impl LocalObservation {
 	/// The paths under this observation that its evidence does NOT cover, because the walk pruned
-	/// them: an ignored entry, and a symlinked directory read under its real path. A row at or
+	/// them: an ignored entry, and a symlinked directory read under another path. A row at or
 	/// under one of these is not absent merely because no node was observed for it.
 	///
 	/// A rejected NAME is not one of them: those entries are observed like any other and their
@@ -510,8 +518,13 @@ impl<'a> Origins<'a> {
 /// applied at that depth. `pair_root` says whether the tree holds the account's data directory,
 /// which its subtree walks never enter, as a whole walk does not.
 ///
-/// `Err` is a dirty path whose subtree is too large to narrow a pass to (see the module docs): the
-/// observation stops there, and the pass reads the local side whole instead.
+/// `carried` is what the previous pass found of the pair's symlinked directories, which each walk
+/// decides the links it meets against. The walks share it, so the targets of its links are resolved
+/// once for the whole observation.
+///
+/// `Err` is a dirty path whose subtree is too large to narrow a pass to, or a walk that met a link
+/// outside the root only a whole walk can decide (see the module docs): the observation stops
+/// there, and the pass reads the local side whole instead.
 pub(super) fn observe_local(
 	root: &Path,
 	pair_root: PairRoot,
@@ -519,6 +532,7 @@ pub(super) fn observe_local(
 	mut rules: IgnoreRules,
 	rule_files: &RuleFiles,
 	dirty: &BTreeSet<String>,
+	carried: &CarriedOutside<'_>,
 ) -> Result<(LocalObservations, IgnoreRules), FullPassReason> {
 	let mut out = LocalObservations {
 		observed: BTreeMap::new(),
@@ -653,7 +667,7 @@ pub(super) fn observe_local(
 				// Shared between the two hooks the walk is handed: the pairing writes it, and the
 				// walk stops once it says the directory paired with is too large.
 				let source = RefCell::new(Source::Unprobed);
-				let (mut scan, mut carried) = scan_subtree(
+				let (mut scan, mut carried_rules) = scan_subtree(
 					ScanRoot {
 						path: root,
 						pair_root,
@@ -662,14 +676,17 @@ pub(super) fn observe_local(
 					baseline,
 					rules,
 					rule_files,
-					&mut |rel_path, size, mtime| {
-						renames.hash(path, &mut source.borrow_mut(), rel_path, size, mtime)
-					},
-					&|listed| {
-						past_cap(listed, cap) || matches!(*source.borrow(), Source::Oversized)
+					SubtreeHooks {
+						moved_hash: &mut |rel_path, size, mtime| {
+							renames.hash(path, &mut source.borrow_mut(), rel_path, size, mtime)
+						},
+						stop: &|listed| {
+							past_cap(listed, cap) || matches!(*source.borrow(), Source::Oversized)
+						},
+						carried,
 					},
 				)
-				.ok_or(FullPassReason::LocalOverflow)?;
+				.map_err(full_pass_reason)?;
 				let source = source.into_inner();
 				if !source.fits(path, &scan, baseline) {
 					// Walked twice, rather than re-reading only the files that took a hash: a rename
@@ -683,21 +700,27 @@ pub(super) fn observe_local(
 						 it was paired with; walking it again, reading every file",
 						root.display()
 					);
-					(scan, carried) = scan_subtree(
+					(scan, carried_rules) = scan_subtree(
 						ScanRoot {
 							path: root,
 							pair_root,
 						},
 						path,
 						baseline,
-						carried,
+						carried_rules,
 						rule_files,
-						&mut |_, _, _| None,
-						&|listed| past_cap(listed, cap),
+						SubtreeHooks {
+							moved_hash: &mut |_, _, _| None,
+							stop: &|listed| past_cap(listed, cap),
+							carried,
+						},
 					)
-					.ok_or(FullPassReason::LocalOverflow)?;
+					.map_err(full_pass_reason)?;
 				}
-				rules = carried;
+				if !outside_aliases_hold(root, path, &scan, baseline, carried) {
+					return Err(FullPassReason::OutsideLinkContested);
+				}
+				rules = carried_rules;
 				out.complete &= scan.complete;
 				out.gaps.append(mem::take(&mut scan.gaps));
 				insert(&mut out, root, path, LocalObservation::Dir(Box::new(scan)));
@@ -780,7 +803,66 @@ pub(super) fn observe_local(
 		out.observed
 			.retain(|_, observation| !matches!(observation, LocalObservation::Absent(_)));
 	}
+	// A path observed gone, hidden or a file holds no directory an alias elsewhere can lean on: the
+	// link that won it went, and which link wins now is the whole walk's to decide. A walked one was
+	// checked as it was walked.
+	if out.observed.iter().any(|(at, observation)| {
+		!matches!(observation, LocalObservation::Dir(_))
+			&& outside_aliases_into(at, carried).next().is_some()
+	}) {
+		return Err(FullPassReason::OutsideLinkContested);
+	}
 	Ok((out, rules))
+}
+
+/// The full pass a subtree walk that handed nothing back asks for.
+fn full_pass_reason(cut: SubtreeCut) -> FullPassReason {
+	match cut {
+		SubtreeCut::Stopped => FullPassReason::LocalOverflow,
+		SubtreeCut::OutsideContested => FullPassReason::OutsideLinkContested,
+	}
+}
+
+/// The carried aliases outside `at` of a path at or under `at` that a link outside the root
+/// reaches: the aliases elsewhere that lean on what an observation of `at` decides again. An alias
+/// whose target lies inside the root is not one: its target is the directory's real path, which no
+/// link decides.
+fn outside_aliases_into<'c>(
+	at: &str,
+	carried: &CarriedOutside<'c>,
+) -> impl Iterator<Item = (&'c String, &'c String)> {
+	let winners = carried.winners;
+	carried.aliases.iter().filter(move |(alias, target)| {
+		!is_at_or_under(alias, at)
+			&& is_at_or_under(target, at)
+			&& winners.iter().any(|winner| is_at_or_under(target, winner))
+	})
+}
+
+/// Whether every carried alias that leans on `at` ([`outside_aliases_into`]) still leads where its
+/// target is, now that `scan` walked `at` again: the target is a directory of the walk, and the
+/// alias and the target lead to the same directory. The walk decides the links under `at` afresh,
+/// but not the aliases elsewhere: a walked link retargeted leaves its aliases pointing at a
+/// directory that is no longer theirs, which only a whole walk sorts out. Two stats per such alias,
+/// and none for a walk no alias leans on.
+fn outside_aliases_hold(
+	root: &Path,
+	at: &str,
+	scan: &LocalScan,
+	baseline: &Baseline,
+	carried: &CarriedOutside<'_>,
+) -> bool {
+	outside_aliases_into(at, carried).all(|(alias, target)| {
+		let is_dir = scan
+			.nodes
+			.of(baseline)
+			.at(target)
+			.is_some_and(|node| node.kind == NodeKind::Dir);
+		let id = |rel_path: &str| {
+			TargetId::resolve(&names::on_disk(root, rel_path, Leaf::Existing)).map(|(id, _)| id)
+		};
+		is_dir && matches!((id(alias), id(target)), (Ok(alias), Ok(target)) if alias == target)
+	})
 }
 
 /// Whether the rows strictly under `at` are few enough for an observation there: one that `at` is

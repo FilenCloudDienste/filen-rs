@@ -18,24 +18,41 @@
 //!
 //! Symlinks are followed and their targets read as regular files (Filen has no symlink concept and
 //! the engine never writes one); the walk's loop detection guards against cycles. A symlink that
-//! cannot be followed (dangling, or part of a loop) is recorded as an error but does not make the
-//! scan incomplete, unless the baseline tracks a directory at that path (see
-//! [`LocalScan::complete`]). Only a directory the scan admits is checked for a loop, as only one it
-//! admits is opened: a link back onto a directory inside the root is the alias below and never
-//! checked, and a link the rules ignore is never opened, so a loop is an error only through a link
-//! leading outside the root. A link to a real ancestor of the root (`/`, a Wine prefix's `z:`) is
-//! one, whatever the walk's start: the walk checks a followed directory, and every directory below
-//! one, against the pair root's ancestors too, so nothing above the root is walked through a link,
-//! nor the root again through a link to a directory that holds one of its ancestors under another
-//! path (macOS's `/System/Volumes/Data`).
+//! cannot be followed (dangling, or a loop) is recorded as an error but does not make the scan
+//! incomplete, unless the baseline tracks a directory at that path (see [`LocalScan::complete`]).
+//! Only a directory the scan admits is checked for a loop, as only one it admits is opened: a link
+//! back onto a directory the scan walks is one of the aliases below and never checked, and a link
+//! the rules ignore is never opened. So a loop is an error only through a link to a real ancestor of
+//! the root (`/`, a Wine prefix's `z:`), whatever the walk's start: the walk checks a followed
+//! directory, and every directory below one, against the pair root's ancestors too, so nothing
+//! above the root is walked through a link, nor the root again through a link to a directory that
+//! holds one of its ancestors under another path (macOS's `/System/Volumes/Data`).
 //!
 //! A symlinked DIRECTORY whose target lies inside the root is not walked: its target is walked under
 //! its real path, and walking the link as well would sync one subtree twice under two names. The
 //! real path is the one synced, whichever of the two the walk reaches first; the link is recorded in
 //! [`LocalScan::aliased_dirs`].
+//!
+//! A symlinked directory whose target lies OUTSIDE the root has no real path to win, so every link
+//! to it competes, and its target is walked once, under the winner. The walk defers each such link
+//! until it has listed everything else, then takes them in order of `(untracked, rel_path)`:
+//! `untracked` is false when the baseline has a directory row at the link's path, and the rel path
+//! is compared byte-wise. Each is decided against the links walked so far: a link to the same
+//! directory, or to one under it, is an alias of that link's path (or of the path below it); a link
+//! to a directory above one is walked, with that directory left out of its walk as an alias. The
+//! links a walked one leads to join the same order. Taking them only once a listing is complete
+//! makes the winner a function of the tree and the baseline, whatever order directories list their
+//! entries in, and the tracked flag keeps it across passes: a link created after its target synced
+//! never takes it over to upload a second copy. A link that leads elsewhere by the time it is taken
+//! changed under the walk: it is not walked, and the scan is partial. A subtree walk, which sees
+//! only the links below its start, decides the links it meets against
+//! the winners the previous pass walked, and stops where only a whole walk could decide (see
+//! [`scan_subtree`]).
 
 // The paths that left a read incomplete.
 mod gaps;
+// Which link a directory outside the root is walked under.
+mod outside;
 // How far a whole walk has got, and the events a pass reports it with.
 mod progress;
 
@@ -62,6 +79,9 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 use uuid::Uuid;
 
 pub use self::gaps::{ScanGap, ScanGapCause};
+pub(crate) use self::outside::CarriedOutside;
+pub(super) use self::outside::TargetId;
+use self::outside::{Decision, LinkTarget, OutsideLinks, link_target};
 pub(crate) use self::{
 	gaps::ScanGaps,
 	progress::{WalkProgress, report_scan_progress},
@@ -186,11 +206,11 @@ pub(crate) struct LocalNode {
 /// [`LocalScan::ignore_blocked`]), so nothing was missed, only withheld.
 #[derive(Debug)]
 pub(crate) enum ScanError {
-	/// An entry could not be read (permission, hash failure, a symlink that is dangling or part of a
-	/// loop, an unreadable `.filenignore`), or the root itself was gone when the walk finished. An
-	/// entry gone or replaced since the walk listed it is NOT one of these, nor is a directory gone
-	/// or replaced before the walk read its listing: nothing is wrong with the tree, so they are
-	/// logged at `debug` only. A FILE gone between the walk handing it over and the scan's stat or
+	/// An entry could not be read (permission, hash failure, a symlink that is dangling or leads to
+	/// an ancestor of the root, an unreadable `.filenignore`), or the root itself was gone when the
+	/// walk finished. An entry gone or replaced since the walk listed it is NOT one of these, nor is
+	/// a directory gone or replaced before the walk read its listing: nothing is wrong with the
+	/// tree, so they are logged at `debug` only. A FILE gone between the walk handing it over and the scan's stat or
 	/// hash read leaves the scan complete, since the walk observed it; any other such change leaves
 	/// it partial.
 	Io {
@@ -338,7 +358,7 @@ pub(crate) struct LocalScan {
 	/// [`collisions`](Self::collisions), which the engine acts on nowhere. The mass-delete guard refuses to propagate deletions
 	/// from an incomplete scan (an empty/half-read source must not nuke the destination).
 	///
-	/// A symlink that cannot be followed (dangling, or looping back onto an ancestor) leaves it
+	/// A symlink that cannot be followed (dangling, or leading to an ancestor of the root) leaves it
 	/// true: the link itself is all there is, and treating it as missing evidence would hold every
 	/// deletion of the pair for as long as the link exists. Unless the baseline has a DIRECTORY row
 	/// at that path: then the link used to lead to a tree that was synced (an unmounted drive, say),
@@ -365,11 +385,18 @@ pub(crate) struct LocalScan {
 	/// makes every apparent deletion untrustworthy. An unsyncable name is the opposite — a fully
 	/// observed item that simply cannot be pushed — so the guard must not be tripped by it.
 	pub(crate) invalid_names: BTreeMap<String, String>,
-	/// Symlinked directories whose target lies inside the root, mapped to the target's own path.
-	/// Neither the link nor anything under it is in `nodes`: the target is scanned under its real
-	/// path. The engine blocks every action at or under the link, so what an earlier pass synced
-	/// there is not read as deleted, and nothing is downloaded through the link.
+	/// Directories the walk reads under another path, each mapped to that path: a symlinked
+	/// directory whose target lies inside the root, to the target's own path; one whose target lies
+	/// outside it, to the path of the link that won the target, or the path below that link where
+	/// the target lies; and a directory under a walked outside link that another link walks, to that
+	/// link's path (see the module docs). Neither the alias nor anything under it is in `nodes`. The
+	/// engine blocks every action at or under the alias, so what an earlier pass synced there is not
+	/// read as deleted, and nothing is downloaded through it.
 	pub(crate) aliased_dirs: BTreeMap<String, String>,
+	/// The symlinked directories whose target lies outside the root that this walk walked: each the
+	/// link that won its target (see the module docs). A subtree walk decides the links it meets
+	/// against the ones the previous pass walked.
+	pub(crate) outside_dirs: BTreeSet<String>,
 	/// The top-most entries the ignore rules hide, with the deciding rule. Neither they nor anything
 	/// under them is in `nodes`, hashed or checked for collisions, and a `.filenignore` inside one is
 	/// never read.
@@ -479,7 +506,7 @@ pub(super) fn stat_pair_root(root: &Path) -> std::io::Result<()> {
 	}
 }
 
-/// Whether a walk error is a symlink that cannot be followed: one looping back onto an ancestor, or
+/// Whether a walk error is a symlink that cannot be followed: one leading back onto an ancestor, or
 /// one whose target does not resolve (dangling, or a link to itself). Only a target that does not
 /// resolve counts: a link whose target cannot be stat-ed for another reason (a denied directory on
 /// the way to it) leads somewhere that was not read, so it keeps the scan incomplete. A symlink to
@@ -527,22 +554,6 @@ fn changed_under_walk(source: &std::io::Error) -> bool {
 		source.kind(),
 		ErrorKind::NotFound | ErrorKind::NotADirectory
 	)
-}
-
-/// The root-relative path of the directory `entry` links to, if `entry` is a symlinked directory
-/// whose canonical target lies inside `canonical_root`. `depth` is the entry's depth below the PAIR
-/// ROOT, which is the one directory the rule does not apply to: a root reached through a symlink
-/// (macOS's `/var`) is the pair's anchor, not an alias of something else it syncs.
-fn alias_target(
-	entry: &walk::Entry,
-	canonical_root: Option<&Path>,
-	depth: usize,
-) -> Option<String> {
-	if depth == 0 || !entry.path_is_symlink() || !entry.file_type().is_dir() {
-		return None;
-	}
-	let target = std::fs::canonicalize(entry.path()).ok()?;
-	normalize_rel_path(target.strip_prefix(canonical_root?).ok()?)
 }
 
 /// The reason the remote would reject `rel_path`'s own name, or `None` if it would accept it.
@@ -892,11 +903,13 @@ pub(crate) fn scan_local(
 		rules,
 		&rule_files,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			moved_hash: None,
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		MapSink::with_capacity(baseline.len().max(1024)),
 	);
@@ -922,6 +935,9 @@ pub(crate) fn scan_local(
 /// `progress` counts what the walk lists and hashes as it goes, for the pass to report (see
 /// [`report_scan_progress`]).
 ///
+/// The symlinked directories whose target lies outside the root are walked last, once everything
+/// else is, in the order that decides which link each target is walked under (see the module docs).
+///
 /// Once `stop` is set the walk lists and hands over nothing more, and comes back incomplete once each
 /// worker has finished the read it is in, to its end (a hash read cannot be interrupted). That is
 /// how a pass gives up a walk it started before it knew the rules to walk with.
@@ -944,11 +960,13 @@ pub(crate) fn scan_local_staged(
 		rules,
 		&rule_files,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: Some(stop),
 			moved_hash: None,
 			max_read_workers: MAX_READ_WORKERS,
 			progress,
+			carried: None,
 		},
 		StageSink::new(stage, Paging::PASS)?,
 	)
@@ -976,6 +994,8 @@ type MovedHash<'h> = &'h mut dyn FnMut(&str, u64, i64) -> Option<Blake3Hash>;
 
 /// What a walk asks its caller as it goes (see [`scan_local_watched`]).
 struct Hooks<'h> {
+	/// How the walker reads each directory it opens: [`walk::in_order`] outside the tests.
+	lister: walk::Lister,
 	/// Called for every entry the walker lists, just before the scan reads it; a `Break` ends the
 	/// walk there, incomplete.
 	on_listed: &'h mut dyn FnMut(&Path) -> ControlFlow<()>,
@@ -991,6 +1011,19 @@ struct Hooks<'h> {
 	max_read_workers: usize,
 	/// What the walk has listed and hashed so far.
 	progress: &'h WalkProgress,
+	/// [`scan_subtree`]'s: the links outside the root the previous pass walked, to decide the walk's
+	/// own against. `None` for a whole walk, which decides every link itself.
+	carried: Option<Carried<'h>>,
+}
+
+/// The links outside the root a previous pass walked, handed to a subtree walk (see
+/// [`scan_subtree`]).
+struct Carried<'h> {
+	/// Their root-relative paths, and the previous pass's aliases, each to the path its target is
+	/// walked under, the holes it left in the directories those links walked among them.
+	outside: &'h CarriedOutside<'h>,
+	/// Set when the walk met a link it cannot decide against them: it stopped there.
+	contested: &'h mut bool,
 }
 
 /// What a listed entry turned out to be once read, followed through a symlink.
@@ -1438,11 +1471,13 @@ fn scan_local_watched<S: ScanSink>(
 	mut rules: IgnoreRules,
 	rule_files: &RuleFiles,
 	Hooks {
+		lister,
 		on_listed,
 		stop,
 		mut moved_hash,
 		max_read_workers,
 		progress,
+		carried,
 	}: Hooks<'_>,
 	sink: S,
 ) -> Result<(LocalScan, IgnoreRules), S::Error> {
@@ -1485,6 +1520,13 @@ fn scan_local_watched<S: ScanSink>(
 			);
 		})
 		.ok();
+	// A whole walk carries none: it decides every link itself.
+	let uncarried = CarriedOutside::default();
+	let (carried, mut contested) = match carried {
+		Some(Carried { outside, contested }) => (outside, Some(contested)),
+		None => (&uncarried, None),
+	};
+	let mut outside = OutsideLinks::new(root, canonical_root.as_deref(), baseline, start, carried);
 
 	if start_depth == 0 && rule_files.reads("") {
 		load_rule_file(
@@ -1536,14 +1578,50 @@ fn scan_local_watched<S: ScanSink>(
 		// what it listed and has yet to read, so it puts none of those reads: leaving the scope
 		// drops the receiver of their answers, and each worker stops at the first answer it cannot
 		// send. The scope joins every worker, so the walk still ends only once each has finished the
-		// read it was in, to its end.
-		let mut cut = false;
+		// read it was in, to its end. A start inside a directory a link walked leaves out what a
+		// whole walk of that directory would, or the walk cannot be decided here and lists nothing.
+		let mut cut = !outside.hole_start();
+		if cut && let Some(flag) = contested.as_deref_mut() {
+			*flag = true;
+		}
 
 		// An entry is keyed once for the filter and the read alike. A refused directory is skipped,
 		// so nothing under it is listed.
 		// The pair root, not the start: a subtree walk stops at a link to the root's ancestors too.
-		let mut walker = Walk::new(&start_path, root, canonical_root.as_deref());
-		'walk: while let Some(entry) = walker.next() {
+		let mut walker = Walk::new(&start_path, root, canonical_root.as_deref(), lister);
+		// How far below the root the walker's current start is: `start`, then each outside link it is
+		// restarted at.
+		let mut base_depth = start_depth;
+		// The region whose link the walker hands over next, claimed once that link is entered.
+		let mut region = None;
+		'walk: while !cut {
+			let Some(entry) = walker.next() else {
+				// Everything else is listed: the links leading outside the root, smallest key first.
+				loop {
+					match outside.pop() {
+						None => break 'walk,
+						Some(Decision::Alias { link, target }) => {
+							aliased_dirs.insert(link, target);
+						}
+						Some(Decision::Retargeted { link }) => {
+							window.caught_mid_change(&link, "the symlink leads elsewhere now");
+						}
+						Some(Decision::Walk { path, depth, claim }) => {
+							walker.restart(&path);
+							base_depth = depth;
+							region = Some(claim);
+							continue 'walk;
+						}
+						Some(Decision::Contested) => {
+							if let Some(flag) = contested.as_deref_mut() {
+								*flag = true;
+							}
+							cut = true;
+							break 'walk;
+						}
+					}
+				}
+			};
 			while window.listed.len() >= READ_WINDOW {
 				if stopped() {
 					cut = true;
@@ -1551,6 +1629,8 @@ fn scan_local_watched<S: ScanSink>(
 				}
 				wait(&mut window)?;
 			}
+			// Admitted already, as the link the walk deferred.
+			let region_start = region.take();
 			let entry = match entry {
 				Ok(entry) => entry,
 				Err(err) => {
@@ -1559,13 +1639,14 @@ fn scan_local_watched<S: ScanSink>(
 				}
 			};
 
-			let depth = start_depth + entry.depth();
+			let depth = base_depth + entry.depth();
 			// `file_type` is the followed type, as the walk follows links.
 			let is_dir = entry.file_type().is_dir();
 			let rel = entry.path().strip_prefix(root).ok();
 			// `None` for a non-UTF-8 path, which the filter lets through and the read reports.
 			let mut rel_path = rel.filter(|_| depth > 0).and_then(normalize_rel_path);
 			let admitted = depth == 0
+				|| region_start.is_some()
 				|| 'filter: {
 					// The engine's own files come before every rule, so no pattern can re-include one.
 					// Never descend into our own quarantine dir (it holds locally-deleted items).
@@ -1615,13 +1696,24 @@ fn scan_local_watched<S: ScanSink>(
 						}
 						break 'filter false;
 					}
-					if let Some(target) = alias_target(&entry, canonical_root.as_deref(), depth) {
-						// Only targets INSIDE the root have a real path that wins. Two links to one
-						// directory outside the root are both still walked, and upload it twice.
+					// A directory under this link that a link walked before this one leads to: an
+					// alias of that link.
+					if is_dir && let Some(target) = outside.take_hole(rel_path) {
 						aliased_dirs.insert(mem::take(rel_path), target);
 						break 'filter false;
 					}
-					true
+					match link_target(&entry, canonical_root.as_deref(), depth) {
+						// The target is walked under its real path.
+						Some(LinkTarget::Inside(target)) => {
+							aliased_dirs.insert(mem::take(rel_path), target);
+							false
+						}
+						// Decided once everything else is walked, against every other link to it.
+						Some(LinkTarget::Outside(canonical)) => {
+							!outside.defer(entry.path(), rel_path, depth, canonical)
+						}
+						None => true,
+					}
 				};
 			if !admitted {
 				if is_dir {
@@ -1637,6 +1729,11 @@ fn scan_local_watched<S: ScanSink>(
 			if is_dir && let Err(err) = walker.enter() {
 				window.walk_error(err, &mut rows)?;
 				continue;
+			}
+			// A link that cannot be entered claims nothing, and one that is no longer a directory is
+			// read as what it now is.
+			if is_dir && let Some(claim) = region_start {
+				outside.claim(claim);
 			}
 			if is_dir
 				&& let Some(rel_path) = rel_path.as_deref()
@@ -1854,6 +1951,7 @@ fn scan_local_watched<S: ScanSink>(
 		ignore_blocked,
 		stale_downloads,
 		collisions,
+		outside_dirs: outside.into_walked(),
 	};
 	Ok((scan, rules))
 }
@@ -1877,22 +1975,39 @@ fn scan_local_watched<S: ScanSink>(
 /// would have reported, so what the hook answers for is the caller's trust; a caller with no rename
 /// to offer passes `&mut |_, _, _| None`, and the walk is the one it always was.
 ///
-/// `None` for a walk `stop` cut short. It is asked before each entry is read, with how many entries
-/// below `start` the walk has listed by then, that one included: a change-scoped pass stops a walk
-/// that lists more than it would hold a node for each of, and reads whole instead. What such a
-/// walk found is evidence of nothing, so none of it is handed back.
+/// `carried` holds the links outside the root the previous pass walked (its
+/// [`LocalScan::outside_dirs`]): what a whole walk would decide the links under `start` against. A
+/// link the walk meets is decided against those not at or under `start` as a whole walk would
+/// decide it: an alias of one, an alias of a path below one, or walked around one. One that would
+/// win over such a link instead, or that leads nowhere they resolve to while one of them does not
+/// resolve, would need the whole tree to decide, and the walk stops there
+/// ([`SubtreeCut::OutsideContested`]), as it does wherever two of them now lead to one directory.
+/// A walk of the root itself decides every link on its own. `carried` holds the previous pass's
+/// aliases too: a link that would win over one of those links but leads below it is walked all the
+/// same where they hold the hole a whole walk leaves in that one for it. A start inside the
+/// directory one of those links walks leaves out the holes a whole walk leaves there, as aliases.
+/// Their targets are resolved once per `carried`, by the first walk that needs them.
+///
+/// `Err(SubtreeCut::Stopped)` for a walk `stop` cut short. It is asked before each entry is read,
+/// with how many entries below `start` the walk has listed by then, that one included: a
+/// change-scoped pass stops a walk that lists more than it would hold a node for each of, and reads
+/// whole instead. What a cut walk found is evidence of nothing, so none of it is handed back.
 pub(crate) fn scan_subtree(
 	root: ScanRoot<'_>,
 	start: &str,
 	baseline: &Baseline,
 	rules: IgnoreRules,
 	rule_files: &RuleFiles,
-	moved_hash: &mut dyn FnMut(&str, u64, i64) -> Option<Blake3Hash>,
-	stop: &dyn Fn(usize) -> bool,
-) -> Option<(LocalScan, IgnoreRules)> {
+	SubtreeHooks {
+		moved_hash,
+		stop,
+		carried,
+	}: SubtreeHooks<'_>,
+) -> Result<(LocalScan, IgnoreRules), SubtreeCut> {
 	let start_path = names::on_disk(root.path, start, Leaf::Existing);
 	let mut listed = 0usize;
 	let mut cut = false;
+	let mut contested = false;
 	let Ok(walked) = scan_local_watched(
 		root,
 		start,
@@ -1900,6 +2015,7 @@ pub(crate) fn scan_subtree(
 		rules,
 		rule_files,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |at| {
 				// The start is listed too, and is no entry below it.
 				listed += usize::from(at != start_path);
@@ -1915,6 +2031,10 @@ pub(crate) fn scan_subtree(
 			max_read_workers: MAX_READ_WORKERS,
 			// A subtree walk reads what a pass found changed, and reports nothing while it runs.
 			progress: &WalkProgress::default(),
+			carried: Some(Carried {
+				outside: carried,
+				contested: &mut contested,
+			}),
 		},
 		// Sized to the walk and not to the pair: a subtree walk covers one directory, and the pair's
 		// count would size its table to the tree instead — a 50k-entry directory of a 100k-row pair
@@ -1922,7 +2042,32 @@ pub(crate) fn scan_subtree(
 		// grows with the pair. It starts at a walk's worth and grows to what it finds.
 		MapSink::with_capacity(1024),
 	);
-	(!cut).then_some(walked)
+	if cut {
+		Err(SubtreeCut::Stopped)
+	} else if contested {
+		Err(SubtreeCut::OutsideContested)
+	} else {
+		Ok(walked)
+	}
+}
+
+/// What [`scan_subtree`] asks its caller as it goes.
+pub(crate) struct SubtreeHooks<'h> {
+	/// Asked about a file the fast path missed (see [`scan_subtree`]).
+	pub(crate) moved_hash: &'h mut dyn FnMut(&str, u64, i64) -> Option<Blake3Hash>,
+	/// Asked before each entry is read, with how many the walk has listed below its start.
+	pub(crate) stop: &'h dyn Fn(usize) -> bool,
+	/// The links outside the root the previous pass walked, and its aliases.
+	pub(crate) carried: &'h CarriedOutside<'h>,
+}
+
+/// Why [`scan_subtree`] handed nothing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubtreeCut {
+	/// Its `stop` hook cut it short.
+	Stopped,
+	/// It met a link outside the root that only a whole walk can decide.
+	OutsideContested,
 }
 
 #[cfg(test)]

@@ -1185,6 +1185,7 @@ fn a_twin_that_vanishes_before_its_hash_is_read_is_no_collision() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			// Asked about each file between its stat and its hash read, with no baseline to
@@ -1198,6 +1199,7 @@ fn a_twin_that_vanishes_before_its_hash_is_read_is_no_collision() {
 			}),
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		MapSink::with_capacity(4),
 	);
@@ -1331,6 +1333,7 @@ fn a_name_collision_is_not_reported_as_an_error_line() {
 		],
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
+		outside_dirs: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),
@@ -1399,20 +1402,20 @@ fn a_dangling_symlink_is_reported_and_a_loop_inside_the_root_is_an_alias_both_co
 	fs::remove_dir_all(&root).ok();
 }
 
-/// A loop the alias rule does not catch: through a link leading outside the root, back onto that
-/// link's target. The walk finds it only once the scan has admitted the looping link, and the
-/// link is neither recorded nor has its rule file read: as an empty directory it would be created
-/// on the remote, and a synced one would read as emptied.
+/// A link back onto a directory the scan walks through a link outside the root: an alias of that
+/// link, as a link back onto a directory inside the root is one of its real path. The link is
+/// neither recorded nor has its rule file read: as an empty directory it would be created on the
+/// remote, and a synced one would read as emptied.
 #[cfg(unix)]
 #[test]
-fn a_loop_through_a_link_leading_outside_the_root_is_reported_and_not_recorded() {
+fn a_link_back_onto_an_outside_directory_the_scan_walks_is_an_alias_and_not_recorded() {
 	use std::os::unix::fs::{PermissionsExt, symlink};
 
 	let root = temp_root();
 	let outside = temp_root();
 	fs::create_dir(outside.join("o")).unwrap();
 	fs::write(outside.join("o").join("f.txt"), b"f").unwrap();
-	// Read for `away`, and for the loop too if the scan read it before finding the loop.
+	// Read for `away`, and for the link back too if the scan read it.
 	fs::write(outside.join(FILENIGNORE), b"*.tmp").unwrap();
 	fs::set_permissions(outside.join(FILENIGNORE), fs::Permissions::from_mode(0o000)).unwrap();
 	symlink(&outside, outside.join("o").join("back")).unwrap();
@@ -1437,25 +1440,15 @@ fn a_loop_through_a_link_leading_outside_the_root_is_reported_and_not_recorded()
 	paths.sort();
 	assert_eq!(paths, vec!["away", "away/o", "away/o/f.txt"]);
 	assert_eq!(scan.ignore_blocked, BTreeSet::from(["away".to_string()]));
+	assert_eq!(
+		scan.aliased_dirs,
+		BTreeMap::from([("away/o/back".to_string(), "away".to_string())])
+	);
 	match scan.errors.as_slice() {
-		[
-			ScanError::Io {
-				rel_path: looped,
-				source,
-			},
-			ScanError::Io {
-				rel_path: rule_file,
-				..
-			},
-		] => {
-			assert_eq!(looped, "away/o/back");
-			assert!(
-				source.to_string().starts_with("symlink loops back onto "),
-				"{source}"
-			);
-			assert_eq!(rule_file, &format!("away/{FILENIGNORE}"));
+		[ScanError::Io { rel_path, .. }] => {
+			assert_eq!(rel_path, &format!("away/{FILENIGNORE}"));
 		}
-		errors => panic!("expected the loop and one rule file, got {errors:?}"),
+		errors => panic!("expected the one rule file, got {errors:?}"),
 	}
 }
 
@@ -1532,8 +1525,11 @@ fn a_subtree_walk_finds_a_link_to_an_ancestor_of_the_pair_root() {
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.expect("a walk nothing stops");
 	fs::remove_dir_all(&base).ok();
@@ -1553,25 +1549,7 @@ fn a_subtree_walk_finds_a_link_to_an_ancestor_of_the_pair_root() {
 #[test]
 fn a_link_to_an_ancestor_the_baseline_tracks_as_a_directory_marks_the_scan_incomplete() {
 	let (base, root) = under_its_ancestors();
-	let baseline = HashMap::from([(
-		"to_t".to_string(),
-		BaselineEntry {
-			rel_path: "to_t".to_string(),
-			kind: NodeKind::Dir,
-			remote_uuid: None,
-			content_hash: None,
-			size: None,
-			local_mtime: None,
-			remote_modified: None,
-			state: BaselineState::Synced,
-			local_kind: None,
-			remote_kind: None,
-			remote_hash: None,
-			remote_size: None,
-			remote_stable_uuid: None,
-			agreed_hash: None,
-		},
-	)]);
+	let baseline = dir_rows(&["to_t"]);
 
 	let scan = scan_plain(&root, &baseline);
 	fs::remove_dir_all(&base).ok();
@@ -1754,25 +1732,7 @@ fn a_dangling_symlink_the_baseline_tracks_marks_the_scan_incomplete() {
 	let root = temp_root();
 	// A link to a directory that was synced through it, and is now gone (an unmounted drive).
 	symlink(root.join("unmounted"), root.join("media")).unwrap();
-	let baseline = HashMap::from([(
-		"media".to_string(),
-		BaselineEntry {
-			rel_path: "media".to_string(),
-			kind: NodeKind::Dir,
-			remote_uuid: None,
-			content_hash: None,
-			size: None,
-			local_mtime: None,
-			remote_modified: None,
-			state: BaselineState::Synced,
-			local_kind: None,
-			remote_kind: None,
-			remote_hash: None,
-			remote_size: None,
-			remote_stable_uuid: None,
-			agreed_hash: None,
-		},
-	)]);
+	let baseline = dir_rows(&["media"]);
 
 	let scan = scan_plain(&root, &baseline);
 	assert!(
@@ -1782,6 +1742,632 @@ fn a_dangling_symlink_the_baseline_tracks_marks_the_scan_incomplete() {
 	assert_eq!(scan.reported_errors().count(), 1, "{:?}", scan.errors);
 
 	fs::remove_dir_all(&root).ok();
+}
+
+/// A baseline holding a synced directory row at each of `paths`.
+#[cfg(unix)]
+fn dir_rows(paths: &[&str]) -> HashMap<String, BaselineEntry> {
+	paths
+		.iter()
+		.map(|path| {
+			(
+				(*path).to_string(),
+				BaselineEntry {
+					rel_path: (*path).to_string(),
+					kind: NodeKind::Dir,
+					remote_uuid: None,
+					content_hash: None,
+					size: None,
+					local_mtime: None,
+					remote_modified: None,
+					state: BaselineState::Synced,
+					local_kind: None,
+					remote_kind: None,
+					remote_hash: None,
+					remote_size: None,
+					remote_stable_uuid: None,
+					agreed_hash: None,
+				},
+			)
+		})
+		.collect()
+}
+
+/// A directory outside any root, holding `f.txt` and `s/g.txt`.
+#[cfg(unix)]
+fn outside_dir() -> std::path::PathBuf {
+	let outside = temp_root();
+	fs::create_dir(outside.join("s")).unwrap();
+	fs::write(outside.join("f.txt"), b"f").unwrap();
+	fs::write(outside.join("s").join("g.txt"), b"g").unwrap();
+	outside
+}
+
+/// The scan of `root` with every directory listed in the file system's order, which must decide
+/// exactly what the same scan with every directory listed backwards decides.
+#[cfg(unix)]
+fn scan_both_orders(root: &Path, rows: &HashMap<String, BaselineEntry>) -> LocalScan {
+	let natural = scan_plain(root, rows);
+	let Ok((reversed, _)) = scan_local_watched(
+		ScanRoot {
+			path: root,
+			pair_root: PairRoot::Directory,
+		},
+		"",
+		&tree(rows),
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		Hooks {
+			lister: walk::test_support::backwards,
+			on_listed: &mut |_| ControlFlow::Continue(()),
+			stop: None,
+			moved_hash: None,
+			max_read_workers: MAX_READ_WORKERS,
+			progress: &WalkProgress::default(),
+			carried: None,
+			content: Content::Hash,
+			on_admitted: None,
+		},
+		MapSink::with_capacity(1024),
+	);
+	assert_eq!(sorted_paths(&natural), sorted_paths(&reversed));
+	assert_eq!(natural.aliased_dirs, reversed.aliased_dirs);
+	assert_eq!(natural.outside_dirs, reversed.outside_dirs);
+	natural
+}
+
+#[cfg(unix)]
+fn aliases(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+	pairs
+		.iter()
+		.map(|(link, target)| ((*link).to_string(), (*target).to_string()))
+		.collect()
+}
+
+#[cfg(unix)]
+fn path_set(paths: &[&str]) -> BTreeSet<String> {
+	paths.iter().map(|path| (*path).to_string()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn two_links_to_one_directory_outside_the_root_scan_it_once_under_the_smaller_path() {
+	use std::os::unix::fs::symlink;
+
+	for created in [["b", "a"], ["a", "b"]] {
+		let root = temp_root();
+		let outside = outside_dir();
+		for link in created {
+			symlink(&outside, root.join(link)).unwrap();
+		}
+
+		let scan = scan_both_orders(&root, &HashMap::new());
+		fs::remove_dir_all(&root).ok();
+		fs::remove_dir_all(&outside).ok();
+
+		assert!(scan.complete, "{:?}", scan.errors);
+		assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+		assert_eq!(
+			sorted_paths(&scan),
+			vec!["a", "a/f.txt", "a/s", "a/s/g.txt"]
+		);
+		assert_eq!(
+			scan.aliased_dirs,
+			aliases(&[("b", "a")]),
+			"created {created:?}"
+		);
+		assert_eq!(scan.outside_dirs, path_set(&["a"]));
+	}
+}
+
+/// Byte-wise, `a.x` sorts before `a/b` (`.` is below `/`), where a component-wise order would put
+/// `a/b` first.
+#[cfg(unix)]
+#[test]
+fn the_byte_wise_smallest_link_wins_not_the_first_listed() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	fs::create_dir(root.join("a")).unwrap();
+	for link in ["z", "a/b", "m", "a.x"] {
+		symlink(&outside, root.join(link)).unwrap();
+	}
+
+	let scan = scan_both_orders(&root, &HashMap::new());
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(
+		sorted_paths(&scan),
+		vec!["a", "a.x", "a.x/f.txt", "a.x/s", "a.x/s/g.txt"]
+	);
+	assert_eq!(
+		scan.aliased_dirs,
+		aliases(&[("a/b", "a.x"), ("m", "a.x"), ("z", "a.x")])
+	);
+	assert_eq!(scan.outside_dirs, path_set(&["a.x"]));
+}
+
+/// A link that synced has a row, so a link made later, whatever its name, does not take its
+/// target over and upload it a second time.
+#[cfg(unix)]
+#[test]
+fn a_link_the_baseline_tracks_keeps_its_target_over_a_smaller_new_one() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(&outside, root.join("z")).unwrap();
+	symlink(&outside, root.join("a")).unwrap();
+
+	let scan = scan_both_orders(&root, &dir_rows(&["z"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(
+		sorted_paths(&scan),
+		vec!["z", "z/f.txt", "z/s", "z/s/g.txt"]
+	);
+	assert_eq!(scan.aliased_dirs, aliases(&[("a", "z")]));
+	assert_eq!(scan.outside_dirs, path_set(&["z"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn of_two_tracked_links_the_smaller_wins() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(&outside, root.join("z")).unwrap();
+	symlink(&outside, root.join("a")).unwrap();
+
+	let scan = scan_both_orders(&root, &dir_rows(&["a", "z"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(
+		sorted_paths(&scan),
+		vec!["a", "a/f.txt", "a/s", "a/s/g.txt"]
+	);
+	assert_eq!(scan.aliased_dirs, aliases(&[("z", "a")]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_below_a_walked_outside_directory_is_an_alias_of_its_path_there() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(&outside, root.join("a")).unwrap();
+	symlink(outside.join("s"), root.join("b")).unwrap();
+
+	let scan = scan_both_orders(&root, &HashMap::new());
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(
+		sorted_paths(&scan),
+		vec!["a", "a/f.txt", "a/s", "a/s/g.txt"]
+	);
+	assert_eq!(scan.aliased_dirs, aliases(&[("b", "a/s")]));
+	assert_eq!(scan.outside_dirs, path_set(&["a"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_above_a_walked_outside_directory_walks_around_it() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(outside.join("s"), root.join("a")).unwrap();
+	symlink(&outside, root.join("b")).unwrap();
+
+	let scan = scan_both_orders(&root, &HashMap::new());
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["a", "a/g.txt", "b", "b/f.txt"]);
+	assert_eq!(scan.aliased_dirs, aliases(&[("b/s", "a")]));
+	assert_eq!(scan.outside_dirs, path_set(&["a", "b"]));
+}
+
+/// pnpm's layout: a store of packages outside the root whose `node_modules` link to each other,
+/// sideways and round in a cycle, reached from the root's own `node_modules`. Each package is
+/// walked once, under the smallest link to it, and every other link is an alias.
+#[cfg(unix)]
+#[test]
+fn a_pnpm_like_web_of_links_scans_each_package_once() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let store = temp_root();
+	for package in ["A", "B", "C"] {
+		fs::create_dir_all(store.join(package).join("node_modules")).unwrap();
+		fs::write(store.join(package).join(format!("{package}.txt")), package).unwrap();
+	}
+	for (from, to) in [("A", "B"), ("A", "C"), ("B", "C"), ("C", "A")] {
+		symlink(
+			store.join(to),
+			store.join(from).join("node_modules").join(to),
+		)
+		.unwrap();
+	}
+	fs::create_dir(root.join("node_modules")).unwrap();
+	for package in ["A", "B"] {
+		symlink(store.join(package), root.join("node_modules").join(package)).unwrap();
+	}
+
+	let scan = scan_both_orders(&root, &HashMap::new());
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&store).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+	let markers: Vec<String> = sorted_paths(&scan)
+		.into_iter()
+		.filter(|path| path.ends_with(".txt"))
+		.collect();
+	assert_eq!(
+		markers,
+		vec![
+			"node_modules/A/A.txt",
+			"node_modules/A/node_modules/B/B.txt",
+			"node_modules/A/node_modules/B/node_modules/C/C.txt",
+		]
+	);
+	assert_eq!(
+		scan.aliased_dirs,
+		aliases(&[
+			(
+				"node_modules/A/node_modules/B/node_modules/C/node_modules/A",
+				"node_modules/A"
+			),
+			(
+				"node_modules/A/node_modules/C",
+				"node_modules/A/node_modules/B/node_modules/C"
+			),
+			("node_modules/B", "node_modules/A/node_modules/B"),
+		])
+	);
+	assert_eq!(
+		scan.outside_dirs,
+		path_set(&[
+			"node_modules/A",
+			"node_modules/A/node_modules/B",
+			"node_modules/A/node_modules/B/node_modules/C",
+		])
+	);
+}
+
+/// A link to an ancestor of the root inside a directory walked through a link outside the root is
+/// still a loop: the target holds that directory, so it would otherwise be walked around it.
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_ancestor_of_the_root_inside_an_outside_directory_is_a_loop() {
+	use std::os::unix::fs::symlink;
+
+	let base = temp_root();
+	let root = base.join("root");
+	let outside = base.join("outside");
+	fs::create_dir_all(&root).unwrap();
+	fs::create_dir_all(&outside).unwrap();
+	fs::write(outside.join("f.txt"), b"f").unwrap();
+	symlink(&base, outside.join("up")).unwrap();
+	symlink(&outside, root.join("away")).unwrap();
+
+	let scan = scan_both_orders(&root, &HashMap::new());
+	fs::remove_dir_all(&base).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["away", "away/f.txt"]);
+	assert_eq!(loop_paths(&scan), vec!["away/up"]);
+	assert_eq!(scan.aliased_dirs, BTreeMap::new());
+}
+
+/// A subtree walk of `start` under `root` with `outside_dirs` carried from the previous pass.
+#[cfg(unix)]
+fn subtree_with(
+	root: &Path,
+	start: &str,
+	rows: &HashMap<String, BaselineEntry>,
+	outside_dirs: &BTreeSet<String>,
+) -> Result<LocalScan, SubtreeCut> {
+	subtree_carrying(root, start, rows, outside_dirs, &BTreeMap::new())
+}
+
+/// A subtree walk of `start` under `root` with `outside_dirs` and `aliased_dirs` carried from the
+/// previous pass.
+#[cfg(unix)]
+fn subtree_carrying(
+	root: &Path,
+	start: &str,
+	rows: &HashMap<String, BaselineEntry>,
+	outside_dirs: &BTreeSet<String>,
+	aliased_dirs: &BTreeMap<String, String>,
+) -> Result<LocalScan, SubtreeCut> {
+	scan_subtree(
+		ScanRoot {
+			path: root,
+			pair_root: PairRoot::Directory,
+		},
+		start,
+		&tree(rows),
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::new(outside_dirs, aliased_dirs),
+		},
+	)
+	.map(|(scan, _)| scan)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_aliases_a_link_whose_carried_winner_lies_outside_it() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	fs::create_dir(root.join("dir")).unwrap();
+	symlink(&outside, root.join("a")).unwrap();
+	symlink(&outside, root.join("dir").join("b")).unwrap();
+
+	let scan = subtree_with(&root, "dir", &dir_rows(&["a"]), &path_set(&["a"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	let scan = scan.expect("the carried winner decides the link");
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["dir"]);
+	assert_eq!(scan.aliased_dirs, aliases(&[("dir/b", "a")]));
+	assert_eq!(scan.outside_dirs, BTreeSet::new());
+}
+
+/// Under the winner, a walk lists the winner's directories as its own, and a link there back onto
+/// the winner's target is an alias of the winner, as a whole walk has it.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_started_under_the_winner_walks_it() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(&outside, root.join("a")).unwrap();
+	symlink(&outside, outside.join("s").join("back")).unwrap();
+
+	let scan = subtree_with(&root, "a/s", &dir_rows(&["a"]), &path_set(&["a"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	let scan = scan.expect("nothing to contest");
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["a/s", "a/s/g.txt"]);
+	assert_eq!(scan.aliased_dirs, aliases(&[("a/s/back", "a")]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_reports_a_link_that_would_take_over_a_carried_winner() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	fs::create_dir(root.join("dir")).unwrap();
+	symlink(&outside, root.join("z")).unwrap();
+	symlink(&outside, root.join("dir").join("a")).unwrap();
+
+	// `z` synced nothing yet, so `dir/a` outranks it.
+	let scan = subtree_with(&root, "dir", &HashMap::new(), &path_set(&["z"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(scan.err(), Some(SubtreeCut::OutsideContested));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_reports_an_outside_link_when_a_carried_winner_does_not_resolve() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	fs::create_dir(root.join("dir")).unwrap();
+	symlink(&outside, root.join("dir").join("b")).unwrap();
+
+	let scan = subtree_with(&root, "dir", &dir_rows(&["a"]), &path_set(&["a"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(scan.err(), Some(SubtreeCut::OutsideContested));
+}
+
+/// A walk of the root sees every link, so it decides them as a whole walk does, the carried winner
+/// included, rather than against it.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_of_the_root_decides_every_link_itself() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	symlink(&outside, root.join("a")).unwrap();
+	symlink(&outside, root.join("b")).unwrap();
+
+	let scan = subtree_with(&root, "", &dir_rows(&["a"]), &path_set(&["a"]));
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	let scan = scan.expect("nothing outside the walk to contest");
+	assert_eq!(
+		sorted_paths(&scan),
+		vec!["a", "a/f.txt", "a/s", "a/s/g.txt"]
+	);
+	assert_eq!(scan.aliased_dirs, aliases(&[("b", "a")]));
+	assert_eq!(scan.outside_dirs, path_set(&["a"]));
+}
+
+/// The carried winners are resolved only once the walk meets a link outside the root: one that
+/// does not resolve costs nothing, and contests nothing, where there is none.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_meeting_no_outside_link_resolves_no_seed() {
+	let root = temp_root();
+	fs::create_dir(root.join("dir")).unwrap();
+	fs::write(root.join("dir").join("f.txt"), b"f").unwrap();
+
+	let scan = subtree_with(&root, "dir", &dir_rows(&["a"]), &path_set(&["a"]));
+	fs::remove_dir_all(&root).ok();
+
+	let scan = scan.expect("no link to contest");
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["dir", "dir/f.txt"]);
+}
+
+/// `o` holding `m.txt` and `y/h/k.txt`, with `a -> o/y/h` and `b -> o` in a fresh root. A whole
+/// walk walks `a` first and `b` around it, leaving the hole `b/y/h` as an alias of `a`.
+#[cfg(unix)]
+fn a_hole_under_a_winner() -> (std::path::PathBuf, std::path::PathBuf) {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = temp_root();
+	fs::create_dir_all(outside.join("y").join("h")).unwrap();
+	fs::write(outside.join("y").join("m.txt"), b"m").unwrap();
+	fs::write(outside.join("y").join("h").join("k.txt"), b"k").unwrap();
+	symlink(outside.join("y").join("h"), root.join("a")).unwrap();
+	symlink(&outside, root.join("b")).unwrap();
+	(root, outside)
+}
+
+/// A subtree walk started inside a winner's directory, above a hole a whole walk leaves there,
+/// leaves the hole out as an alias too, rather than walking the other winner's directory again.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_started_above_a_hole_in_a_winner_leaves_the_hole_out() {
+	let (root, outside) = a_hole_under_a_winner();
+	let rows = dir_rows(&["a", "b"]);
+
+	let whole = scan_both_orders(&root, &rows);
+	let above = subtree_carrying(
+		&root,
+		"b/y",
+		&rows,
+		&whole.outside_dirs,
+		&whole.aliased_dirs,
+	);
+	let at = subtree_carrying(
+		&root,
+		"b/y/h",
+		&rows,
+		&whole.outside_dirs,
+		&whole.aliased_dirs,
+	);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(whole.aliased_dirs, aliases(&[("b/y/h", "a")]));
+	assert_eq!(whole.outside_dirs, path_set(&["a", "b"]));
+	let above = above.expect("the carried winners decide the hole");
+	assert!(above.complete, "{:?}", above.errors);
+	assert_eq!(sorted_paths(&above), vec!["b/y", "b/y/m.txt"]);
+	assert_eq!(above.aliased_dirs, aliases(&[("b/y/h", "a")]));
+	let at = at.expect("the carried winners decide the hole");
+	assert!(at.complete, "{:?}", at.errors);
+	assert_eq!(sorted_paths(&at), Vec::<String>::new());
+	assert_eq!(at.aliased_dirs, aliases(&[("b/y/h", "a")]));
+}
+
+/// A winner carried inside another winner's directory that the other outranks is one a whole walk
+/// would now read as an alias, which only a whole walk can decide.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_started_in_a_winner_holding_a_winner_it_outranks_is_contested() {
+	let (root, outside) = a_hole_under_a_winner();
+
+	// Only `b` synced, so `b` outranks `a`, and a whole walk would make `a` its alias.
+	let scan = subtree_carrying(
+		&root,
+		"b/y",
+		&dir_rows(&["b"]),
+		&path_set(&["a", "b"]),
+		&aliases(&[("b/y/h", "a")]),
+	);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(scan.err(), Some(SubtreeCut::OutsideContested));
+}
+
+/// Two links the previous pass walked that now lead to one directory: `c` led elsewhere then, and
+/// leads where `b` does now. A whole walk would make one an alias of the other, so a walk inside
+/// `b`'s directory cannot tell which holes to leave there, and reads whole rather than walk `a`'s
+/// directory a second time under `b`.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_in_a_winner_another_winner_now_shares_is_contested() {
+	use std::os::unix::fs::symlink;
+
+	let (root, outside) = a_hole_under_a_winner();
+	symlink(&outside, root.join("c")).unwrap();
+
+	let scan = subtree_carrying(
+		&root,
+		"b/y",
+		&dir_rows(&["a", "b", "c"]),
+		&path_set(&["a", "b", "c"]),
+		&aliases(&[("b/y/h", "a")]),
+	);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(scan.err(), Some(SubtreeCut::OutsideContested));
+}
+
+/// A link that outranks a carried winner but leads below it is walked by a whole walk first, and
+/// the winner around it: the hole carried in the winner says the whole walk already decided so.
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_walks_a_link_below_a_winner_it_outranks_whose_hole_is_carried() {
+	use std::os::unix::fs::symlink;
+
+	let root = temp_root();
+	let outside = outside_dir();
+	fs::create_dir(root.join("dir")).unwrap();
+	symlink(outside.join("s"), root.join("dir").join("l")).unwrap();
+	symlink(&outside, root.join("z")).unwrap();
+
+	let whole = scan_both_orders(&root, &HashMap::new());
+	let carried = subtree_carrying(
+		&root,
+		"dir",
+		&HashMap::new(),
+		&whole.outside_dirs,
+		&whole.aliased_dirs,
+	);
+	let uncarried = subtree_with(&root, "dir", &HashMap::new(), &whole.outside_dirs);
+	fs::remove_dir_all(&root).ok();
+	fs::remove_dir_all(&outside).ok();
+
+	assert_eq!(whole.aliased_dirs, aliases(&[("z/s", "dir/l")]));
+	assert_eq!(whole.outside_dirs, path_set(&["dir/l", "z"]));
+	let carried = carried.expect("the carried hole decides the link");
+	assert!(carried.complete, "{:?}", carried.errors);
+	assert_eq!(sorted_paths(&carried), vec!["dir", "dir/l", "dir/l/g.txt"]);
+	assert_eq!(carried.aliased_dirs, BTreeMap::new());
+	assert_eq!(carried.outside_dirs, path_set(&["dir/l"]));
+	// Without the hole, walking the link would leave `z` holding what it walked as its own.
+	assert_eq!(uncarried.err(), Some(SubtreeCut::OutsideContested));
 }
 
 #[test]
@@ -2431,8 +3017,11 @@ fn a_subtree_walk_from_a_drive_rooted_pairs_root_skips_the_account_data_director
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.unwrap();
 	assert_eq!(sorted_paths(&scan), vec!["kept.txt"]);
@@ -2462,8 +3051,11 @@ fn a_subtree_walk_keys_against_the_root_and_starts_at_its_own_directory() {
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.expect("a walk nothing stops");
 
@@ -2503,8 +3095,11 @@ fn a_subtree_walk_starts_at_an_nfd_directory_from_its_nfc_key() {
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.expect("a walk nothing stops");
 
@@ -2540,12 +3135,15 @@ fn a_subtree_start_removed_during_the_walk_leaves_the_scan_incomplete_and_unrepo
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|listed| {
-			if listed == 1 {
-				fs::remove_dir_all(&start).unwrap();
-			}
-			false
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|listed| {
+				if listed == 1 {
+					fs::remove_dir_all(&start).unwrap();
+				}
+				false
+			},
+			carried: &CarriedOutside::default(),
 		},
 	)
 	.expect("a walk nothing stops");
@@ -2576,8 +3174,11 @@ fn a_subtree_start_gone_before_the_walk_reads_it_leaves_the_scan_incomplete_and_
 		&Baseline::default(),
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.expect("a walk nothing stops");
 
@@ -2626,8 +3227,11 @@ fn a_subtree_walk_is_sized_to_the_walk_and_a_whole_one_to_the_pair() {
 		&baseline,
 		IgnoreRules::default(),
 		&RuleFiles::Read,
-		&mut |_, _, _| None,
-		&|_| false,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+		},
 	)
 	.expect("a walk nothing stops");
 	let whole = scan_local(
@@ -2835,8 +3439,9 @@ impl ScanSink for Recording<'_> {
 /// holds while one is read, a name the remote rejects (a file, and a directory with entries
 /// under it), an ignored file, a file removed once listed, files and a `.filenignore` that cannot
 /// be read, and, where the volume keeps them apart, case twins. Every directory holds a symlink
-/// to a file, one to a directory inside the root and one to a directory outside it, and two
-/// dangling ones, so the links past [`INLINE_STATS`] that resolve are stat-ed on a worker. It
+/// to a file, one to a directory inside the root and one to a directory outside it (walked once,
+/// after everything else), and two dangling ones, so the links past [`INLINE_STATS`] that resolve
+/// are stat-ed on a worker. It
 /// walks with no baseline, and once with a baseline whose every hash only the fast path can
 /// produce.
 #[cfg(unix)]
@@ -2909,6 +3514,7 @@ fn a_walk_reading_entries_on_workers_finds_what_one_reading_them_inline_finds() 
 			IgnoreRules::default(),
 			&RuleFiles::Read,
 			Hooks {
+				lister: walk::in_order,
 				on_listed: &mut |path| {
 					if path == gone {
 						fs::remove_file(path).unwrap();
@@ -2919,6 +3525,7 @@ fn a_walk_reading_entries_on_workers_finds_what_one_reading_them_inline_finds() 
 				moved_hash: None,
 				max_read_workers,
 				progress: &WalkProgress::default(),
+				carried: None,
 			},
 			Recording {
 				map: MapSink::with_capacity(1024),
@@ -3034,16 +3641,18 @@ fn a_walk_reading_entries_on_workers_finds_what_one_reading_them_inline_finds() 
 		vec!["bad.", "rej.", "rej./sub/bad."],
 		"a rejected name under another is recorded too"
 	);
+	// The outside directory is walked once, under the smallest of the five links to it.
 	assert_eq!(
-		inline.aliased_dirs.keys().cloned().collect::<Vec<_>>(),
+		inline.aliased_dirs,
 		(0..5)
-			.map(|dir| format!("d{dir}/alias"))
-			.collect::<Vec<_>>()
+			.map(|dir| (format!("d{dir}/alias"), "d0/deep".to_string()))
+			.chain((1..5).map(|dir| (format!("d{dir}/ext"), "d0/ext".to_string())))
+			.collect::<BTreeMap<_, _>>()
 	);
 	assert_eq!(inline.ignored.keys().collect::<Vec<_>>(), vec!["d1/x.log"]);
 	assert_eq!(inline.ignore_blocked.iter().collect::<Vec<_>>(), vec!["d2"]);
 	let nodes = sorted_entries(&inline.nodes.whole());
-	for linked in ["d3/link.txt", "d3/ext/o1.txt", "d3/ext/o2.txt"] {
+	for linked in ["d3/link.txt", "d0/ext/o1.txt", "d0/ext/o2.txt"] {
 		assert!(
 			nodes.iter().any(|(rel_path, _)| rel_path == linked),
 			"{linked} is walked through its link"
@@ -3143,6 +3752,7 @@ fn a_walk_cut_short_while_listing_puts_none_of_the_reads_under_way() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |path| {
 				listed += usize::from(path != root);
 				if listed == 200 {
@@ -3155,6 +3765,7 @@ fn a_walk_cut_short_while_listing_puts_none_of_the_reads_under_way() {
 			moved_hash: None,
 			max_read_workers: 1,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		Recording {
 			map: MapSink::with_capacity(300),
@@ -3183,11 +3794,13 @@ fn a_walk_stopped_while_it_waits_on_its_reads_waits_for_no_more_of_them() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: Some(&stop),
 			moved_hash: None,
 			max_read_workers: 1,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		StopAt {
 			map: MapSink::with_capacity(300),
@@ -3217,11 +3830,13 @@ fn scan_watched(
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed,
 			stop: None,
 			moved_hash: None,
 			max_read_workers: MAX_READ_WORKERS,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		MapSink::with_capacity(1024),
 	);
@@ -3258,11 +3873,13 @@ fn counted_walk(root: &Path, baseline: &Baseline, max_read_workers: usize) -> Lo
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			moved_hash: None,
 			max_read_workers,
 			progress: &progress,
+			carried: None,
 		},
 		MapSink::with_capacity(16),
 	);
@@ -3553,6 +4170,7 @@ fn a_directory_removed_under_the_walk_is_a_gap_of_the_scan() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			lister: walk::in_order,
 			on_listed: &mut |path| {
 				if path == going {
 					fs::remove_dir_all(path).unwrap();
@@ -3563,6 +4181,7 @@ fn a_directory_removed_under_the_walk_is_a_gap_of_the_scan() {
 			moved_hash: None,
 			max_read_workers: 0,
 			progress: &WalkProgress::default(),
+			carried: None,
 		},
 		MapSink::with_capacity(16),
 	);
