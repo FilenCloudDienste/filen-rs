@@ -131,6 +131,11 @@ fn unlock(path: &Path) {
 	}
 }
 
+/// A walk from `start` in the tree whose pair root is `root`, as the scan builds one.
+fn walk_of(start: &Path, root: &Path) -> Walk {
+	Walk::new(start, root, fs::canonicalize(root).ok().as_deref())
+}
+
 /// What a walk over `start` yields, skipping `skip*` and removing `gone` once it is handed over.
 fn walk_with<E>(
 	root: &Path,
@@ -156,7 +161,8 @@ fn walk_with<E>(
 }
 
 fn ours(root: &Path, start: &Path) -> Vec<Seen> {
-	let walk = RefCell::new(Walk::new(start));
+	// The tree's own root is the pair root for every start, the subtree one included.
+	let walk = RefCell::new(walk_of(start, &root.join("root")));
 	walk_with(
 		root,
 		|| {
@@ -360,7 +366,7 @@ fn a_followed_directory_the_caller_skips_is_never_opened() {
 			})
 		})
 		.collect::<Vec<_>>();
-	let mut walk = Walk::new(&root);
+	let mut walk = walk_of(&root, &root);
 	let mut mine = Vec::new();
 	while let Some(item) = walk.next() {
 		let item = item.map(|entry| entry.path().to_owned());
@@ -408,7 +414,7 @@ fn a_loop_under_an_entered_link_is_reported_at_the_link_after_its_entry() {
 		})
 		.collect::<Vec<_>>();
 	let loops = |enter: bool| {
-		let mut walk = Walk::new(&root);
+		let mut walk = walk_of(&root, &root);
 		let mut seen = Vec::new();
 		while let Some(item) = walk.next() {
 			match item {
@@ -455,7 +461,7 @@ fn after_removing_a_handed_over_dir(skip: bool) -> (PathBuf, Vec<Listing>) {
 	let base = TempRoot::new();
 	let dir = base.join("d");
 	fs::create_dir_all(&dir).unwrap();
-	let mut walk = Walk::new(&base);
+	let mut walk = walk_of(&base, &base);
 	assert_eq!(walk.next().unwrap().unwrap().path(), &*base);
 	assert_eq!(walk.next().unwrap().unwrap().path(), dir);
 	fs::remove_dir(&dir).unwrap();
@@ -493,7 +499,7 @@ fn a_plain_directory_the_caller_skips_is_never_listed() {
 fn a_missing_start_is_one_error_at_its_path() {
 	let base = TempRoot::new();
 	let start = base.join("missing");
-	let mut walk = Walk::new(&start);
+	let mut walk = walk_of(&start, &start);
 	match walk.next() {
 		Some(Err(WalkError::Io {
 			path: Some(path),
@@ -516,7 +522,7 @@ fn a_walk_deeper_than_max_open_keeps_at_most_max_open_streams_open() {
 		fs::create_dir_all(&deep).unwrap();
 		fs::write(deep.join("f.txt"), b"f").unwrap();
 	}
-	let mut walk = Walk::new(&base);
+	let mut walk = walk_of(&base, &base);
 	let (mut items, mut deepest) = (0, 0);
 	while let Some(item) = walk.next() {
 		item.unwrap();
@@ -535,4 +541,339 @@ fn a_walk_deeper_than_max_open_keeps_at_most_max_open_streams_open() {
 	}
 	assert_eq!(items, 1 + 2 * 3 * MAX_OPEN);
 	assert_eq!(deepest, 1 + 3 * MAX_OPEN);
+}
+
+/// What a walk of `start` in the tree rooted at `root` yields, sorted: the paths of its entries,
+/// and each loop as its link and the ancestor it leads back onto. Any other error fails the test.
+fn entries_and_loops(start: &Path, root: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+	let (mut entries, mut loops) = (Vec::new(), Vec::new());
+	for item in walk_of(start, root) {
+		match item {
+			Ok(entry) => entries.push(entry.path().to_owned()),
+			Err(WalkError::Loop { ancestor, child }) => loops.push((child, ancestor)),
+			Err(err) => panic!("unexpected {err:?}"),
+		}
+	}
+	entries.sort();
+	loops.sort();
+	(entries, loops)
+}
+
+/// `t/a/root` under `base`, holding `sub/f.txt`, with links to two of the root's ancestors: `to_a`
+/// to `t/a`, and `sub/to_t` to `t`. Each link is spelled through `base` as given, so on macOS it
+/// goes through `/var`, where the canonical ancestors are under `/private/var`.
+fn under_its_ancestors(base: &Path) -> PathBuf {
+	let root = base.join("t").join("a").join("root");
+	fs::create_dir_all(root.join("sub")).unwrap();
+	fs::write(root.join("sub").join("f.txt"), b"f").unwrap();
+	symlink(base.join("t").join("a"), root.join("to_a")).unwrap();
+	symlink(base.join("t"), root.join("sub").join("to_t")).unwrap();
+	root
+}
+
+#[test]
+fn a_link_to_an_ancestor_of_the_root_is_a_loop_and_nothing_under_it_is_walked() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+
+	let (entries, loops) = entries_and_loops(&root, &root);
+
+	assert_eq!(
+		entries,
+		vec![
+			root.clone(),
+			root.join("sub"),
+			root.join("sub").join("f.txt"),
+			root.join("sub").join("to_t"),
+			root.join("to_a"),
+		]
+	);
+	assert_eq!(
+		loops,
+		vec![
+			(root.join("sub").join("to_t"), canonical(&base.join("t"))),
+			(root.join("to_a"), canonical(&base.join("t").join("a"))),
+		]
+	);
+}
+
+#[test]
+fn a_subtree_walk_finds_a_link_to_an_ancestor_of_the_pair_root() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	let sub = root.join("sub");
+
+	let (entries, loops) = entries_and_loops(&sub, &root);
+
+	assert_eq!(
+		entries,
+		vec![sub.clone(), sub.join("f.txt"), sub.join("to_t")]
+	);
+	assert_eq!(
+		loops,
+		vec![(sub.join("to_t"), fs::canonicalize(base.join("t")).unwrap())]
+	);
+}
+
+/// `/` is an ancestor of every root, so nothing under the link is listed while the check holds.
+/// Without it the walk would list the whole filesystem: it reads no file, but the scan's tests
+/// leave this case to the walk for that reason.
+#[test]
+fn a_link_to_the_filesystem_root_is_a_loop() {
+	let base = TempRoot::new();
+	let root = base.join("root");
+	fs::create_dir_all(&root).unwrap();
+	symlink("/", root.join("to_slash")).unwrap();
+
+	let (entries, loops) = entries_and_loops(&root, &root);
+
+	assert_eq!(entries, vec![root.clone(), root.join("to_slash")]);
+	assert_eq!(loops, vec![(root.join("to_slash"), PathBuf::from("/"))]);
+}
+
+#[test]
+fn an_ancestor_whose_handle_cannot_be_opened_fails_no_other_check() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	// Searchable, so the root below it is reachable, but not readable, so neither its handle nor
+	// its listing opens.
+	fs::set_permissions(base.join("t"), fs::Permissions::from_mode(0o311)).unwrap();
+	let unopenable = Handle::from_path(base.join("t")).is_err();
+
+	let mut items = walk_of(&root, &root)
+		.map(|item| match item {
+			Ok(entry) => format!("entry {}", relative(&root, entry.path()).display()),
+			Err(WalkError::Loop { child, .. }) => {
+				format!("loop {}", relative(&root, &child).display())
+			}
+			Err(WalkError::Io { path, source }) => format!(
+				"io {:?} {:?}",
+				path.map(|path| relative(&root, &path)),
+				source.kind()
+			),
+		})
+		.collect::<Vec<_>>();
+	items.sort();
+
+	assert!(
+		unopenable,
+		"run as non-root: the case needs permissions enforced"
+	);
+	assert_eq!(
+		items,
+		vec![
+			"entry ",
+			"entry sub",
+			"entry sub/f.txt",
+			"entry sub/to_t",
+			"entry to_a",
+			// The link's own handle is the unreadable `t`'s: an error at the link, as for any link
+			// to a directory that cannot be opened.
+			"io Some(\"sub/to_t\") PermissionDenied",
+			"loop to_a",
+		]
+	);
+}
+
+/// A link met inside a directory outside the root, which a link inside the root leads to: the
+/// directories the walk is inside are then outside ones, and only the check against the pair
+/// root's ancestors finds the loop.
+#[test]
+fn a_link_to_an_ancestor_inside_a_followed_directory_outside_the_root_is_a_loop() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	let outside = base.join("outside");
+	fs::create_dir_all(&outside).unwrap();
+	fs::write(outside.join("o.txt"), b"o").unwrap();
+	symlink(base.join("t"), outside.join("up")).unwrap();
+	let away = root.join("away");
+	symlink(&outside, &away).unwrap();
+
+	let (entries, loops) = entries_and_loops(&root, &root);
+
+	assert!(entries.contains(&away.join("o.txt")), "{entries:#?}");
+	assert!(entries.contains(&away.join("up")), "{entries:#?}");
+	assert!(
+		entries
+			.iter()
+			.all(|entry| !entry.starts_with(away.join("up").join("a"))),
+		"nothing under the link is listed: {entries:#?}"
+	);
+	assert!(loops.contains(&(away.join("up"), fs::canonicalize(base.join("t")).unwrap())));
+}
+
+/// A subtree start reached through a link: the start is not followed, but it is checked against
+/// the pair root's ancestors as everything below a link is, so a start that is one walks nothing.
+#[test]
+fn a_start_reached_through_a_link_that_is_an_ancestor_of_the_pair_root_is_a_loop() {
+	let base = TempRoot::new();
+	let root = under_its_ancestors(&base);
+	// `z` leads to `t`, so `z/a` is `t/a`, an ancestor of the root reached as a plain directory.
+	symlink(base.join("t"), root.join("z")).unwrap();
+	let start = root.join("z").join("a");
+
+	let items = walk_of(&start, &root)
+		.map(|item| match item {
+			Ok(entry) => Ok(entry.path().to_owned()),
+			Err(WalkError::Loop { ancestor, child }) => Err((child, ancestor)),
+			Err(err) => panic!("unexpected {err:?}"),
+		})
+		.collect::<Vec<_>>();
+
+	assert_eq!(
+		items,
+		vec![
+			Ok(start.clone()),
+			Err((start, fs::canonicalize(base.join("t").join("a")).unwrap())),
+		]
+	);
+}
+
+/// A pair root that does not resolve leaves the check nothing to compare with, so it fails at every
+/// followed directory instead of passing it unchecked, each time at the directory it leaves unread.
+#[test]
+fn a_pair_root_that_does_not_resolve_fails_every_check_at_its_directory() {
+	let base = TempRoot::new();
+	let (root, outside) = (base.join("root"), base.join("outside"));
+	fs::create_dir_all(&root).unwrap();
+	fs::create_dir_all(&outside).unwrap();
+	symlink(&outside, root.join("away")).unwrap();
+	symlink(&outside, root.join("back")).unwrap();
+
+	let mut items = Walk::new(&root, &root, None)
+		.map(|item| match item {
+			Ok(entry) => format!("entry {}", relative(&root, entry.path()).display()),
+			Err(WalkError::Io { path, source }) => format!(
+				"io {} {:?}: {source}",
+				relative(&root, &path.expect("at the directory")).display(),
+				source.kind()
+			),
+			Err(err) => panic!("unexpected {err:?}"),
+		})
+		.collect::<Vec<_>>();
+	items.sort();
+
+	let unchecked = "the pair root does not resolve, so a directory reached through a symlink \
+	                 cannot be checked against its ancestors";
+	assert_eq!(
+		items,
+		vec![
+			"entry ".to_owned(),
+			"entry away".to_owned(),
+			"entry back".to_owned(),
+			format!("io away Other: {unchecked}"),
+			format!("io back Other: {unchecked}"),
+		]
+	);
+}
+
+/// On macOS the root's canonical path under `/System/Volumes/Data` is another spelling of the
+/// root, with its handle and a canonical path of its own. A link to it is the root again: a loop,
+/// where comparing paths alone would walk the whole root a second time under the link.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_link_to_the_root_under_another_spelling_is_a_loop() {
+	let base = TempRoot::new();
+	let root = base.join("root");
+	fs::create_dir_all(root.join("sub")).unwrap();
+	let canonical_root = fs::canonicalize(&root).unwrap();
+	let data_spelling = Path::new("/System/Volumes/Data").join(
+		canonical_root
+			.strip_prefix("/")
+			.expect("a canonical path is absolute"),
+	);
+	assert_ne!(
+		fs::canonicalize(&data_spelling).unwrap(),
+		canonical_root,
+		"the firmlinked spelling canonicalizes to itself"
+	);
+	let link = root.join("sub").join("again");
+	symlink(&data_spelling, &link).unwrap();
+
+	// From the link, as a subtree walk below it starts: no directory the walk is inside holds the
+	// root.
+	let items = walk_of(&link, &root)
+		.map(|item| match item {
+			Ok(entry) => Ok(entry.path().to_owned()),
+			Err(WalkError::Loop { ancestor, child }) => Err((child, ancestor)),
+			Err(err) => panic!("unexpected {err:?}"),
+		})
+		.collect::<Vec<_>>();
+
+	assert_eq!(items, vec![Ok(link.clone()), Err((link, canonical_root))]);
+}
+
+/// On macOS `/System/Volumes/Data` holds `private`, the directory `/private` firmlinks to, which
+/// is not itself an ancestor of a root under `/private/var`. A plain directory below a link is
+/// checked too, so the walk stops there rather than reach the root again. Every other directory
+/// is skipped, so the test lists the volume's top level and nothing below it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_firmlinked_ancestor_below_a_link_is_a_loop() {
+	let base = TempRoot::new();
+	let root = base.join("root");
+	fs::create_dir_all(&root).unwrap();
+	let data = Path::new("/System/Volumes/Data");
+	let link = root.join("data");
+	symlink(data, &link).unwrap();
+	let private = link.join("private");
+	assert!(
+		fs::canonicalize(&root).unwrap().starts_with("/private"),
+		"the temp dir is under /private/var"
+	);
+
+	let mut walk = walk_of(&root, &root);
+	let mut loops = Vec::new();
+	while let Some(item) = walk.next() {
+		match item {
+			Ok(entry) => {
+				if entry.depth() == 2 && entry.file_type().is_dir() && entry.path() != private {
+					walk.skip_current_dir();
+				}
+			}
+			Err(WalkError::Loop { ancestor, child }) => loops.push((child, ancestor)),
+			Err(err) => panic!("unexpected {err:?}"),
+		}
+	}
+
+	assert_eq!(loops, vec![(private, PathBuf::from("/private"))]);
+}
+
+/// `walkdir` checks a followed directory only against the directories it is inside, from its
+/// start down, so it walks into an ancestor of the start before it finds the loop there. This
+/// walk is meant to differ here (see the module docs).
+#[test]
+fn walkdir_walks_through_a_link_to_an_ancestor_where_this_walk_stops() {
+	let base = TempRoot::new();
+	let root = base.join("t").join("a").join("root");
+	fs::create_dir_all(&root).unwrap();
+	symlink(base.join("t").join("a"), root.join("to_a")).unwrap();
+
+	let theirs = walkdir::WalkDir::new(&root)
+		.follow_links(true)
+		.into_iter()
+		.map(|item| {
+			item.map(|entry| entry.path().to_owned())
+				.map_err(|err| err.path().map(Path::to_owned))
+		})
+		.collect::<Vec<_>>();
+	let (mine, loops) = entries_and_loops(&root, &root);
+
+	let link = root.join("to_a");
+	assert_eq!(
+		theirs,
+		vec![
+			Ok(root.clone()),
+			Ok(link.clone()),
+			Ok(link.join("root")),
+			Err(Some(link.join("root").join("to_a"))),
+		],
+		"walkdir lists the ancestor through the link, then loops one level down"
+	);
+	assert_eq!(mine, vec![root, link.clone()]);
+	assert_eq!(
+		loops,
+		vec![(link, fs::canonicalize(base.join("t").join("a")).unwrap())]
+	);
 }

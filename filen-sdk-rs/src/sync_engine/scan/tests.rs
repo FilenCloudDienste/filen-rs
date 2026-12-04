@@ -1459,6 +1459,127 @@ fn a_loop_through_a_link_leading_outside_the_root_is_reported_and_not_recorded()
 	}
 }
 
+/// `t/a/root` under a fresh base, holding `keep.txt` and `sub/s.txt`, with links to three of the
+/// root's ancestors: `to_a` to `t/a`, `to_t` to `t` and `sub/to_base` to the base, and one to the
+/// root itself, `sub/to_root`. Returns the base and the root. No link leads to `/`: were the check
+/// to fail, the scan would read every file it reaches there, so the walk's tests hold that case.
+#[cfg(unix)]
+fn under_its_ancestors() -> (std::path::PathBuf, std::path::PathBuf) {
+	use std::os::unix::fs::symlink;
+
+	let base = temp_root();
+	let root = base.join("t").join("a").join("root");
+	fs::create_dir_all(root.join("sub")).unwrap();
+	fs::write(root.join("keep.txt"), b"k").unwrap();
+	fs::write(root.join("sub").join("s.txt"), b"s").unwrap();
+	symlink(base.join("t").join("a"), root.join("to_a")).unwrap();
+	symlink(base.join("t"), root.join("to_t")).unwrap();
+	symlink(&base, root.join("sub").join("to_base")).unwrap();
+	symlink(&root, root.join("sub").join("to_root")).unwrap();
+	(base, root)
+}
+
+/// The rel path of each error, sorted, each of them a loop.
+#[cfg(unix)]
+fn loop_paths(scan: &LocalScan) -> Vec<&str> {
+	let mut looped: Vec<&str> = scan
+		.errors
+		.iter()
+		.map(|e| match e {
+			ScanError::Io { rel_path, source }
+				if source.to_string().starts_with("symlink loops back onto ") =>
+			{
+				rel_path.as_str()
+			}
+			other => panic!("expected a loop, got {other:?}"),
+		})
+		.collect();
+	looped.sort_unstable();
+	looped
+}
+
+/// A link to an ancestor of the root leads back onto the root from above: walked, it would sync
+/// the filesystem above the root, the root among it, under the link's name.
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_ancestor_of_the_root_is_a_loop_and_leaves_the_scan_complete() {
+	let (base, root) = under_its_ancestors();
+
+	let scan = scan_plain(&root, &HashMap::new());
+	fs::remove_dir_all(&base).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["keep.txt", "sub", "sub/s.txt"]);
+	assert_eq!(loop_paths(&scan), vec!["sub/to_base", "to_a", "to_t"]);
+	// The root itself is no ancestor of itself: a link to it is the alias it always was.
+	assert_eq!(
+		scan.aliased_dirs,
+		BTreeMap::from([("sub/to_root".to_string(), String::new())])
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_finds_a_link_to_an_ancestor_of_the_pair_root() {
+	let (base, root) = under_its_ancestors();
+
+	let (scan, _) = scan_subtree(
+		ScanRoot {
+			path: &root,
+			pair_root: PairRoot::Directory,
+		},
+		"sub",
+		&Baseline::default(),
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		&mut |_, _, _| None,
+		&|_| false,
+	)
+	.expect("a walk nothing stops");
+	fs::remove_dir_all(&base).ok();
+
+	assert!(scan.complete, "{:?}", scan.errors);
+	assert_eq!(sorted_paths(&scan), vec!["sub", "sub/s.txt"]);
+	assert_eq!(loop_paths(&scan), vec!["sub/to_base"]);
+	assert_eq!(
+		scan.aliased_dirs,
+		BTreeMap::from([("sub/to_root".to_string(), String::new())])
+	);
+}
+
+/// What a pass synced through a link that now leads to an ancestor is not read as deleted, as
+/// for any link that cannot be followed.
+#[cfg(unix)]
+#[test]
+fn a_link_to_an_ancestor_the_baseline_tracks_as_a_directory_marks_the_scan_incomplete() {
+	let (base, root) = under_its_ancestors();
+	let baseline = HashMap::from([(
+		"to_t".to_string(),
+		BaselineEntry {
+			rel_path: "to_t".to_string(),
+			kind: NodeKind::Dir,
+			remote_uuid: None,
+			content_hash: None,
+			size: None,
+			local_mtime: None,
+			remote_modified: None,
+			state: BaselineState::Synced,
+			local_kind: None,
+			remote_kind: None,
+			remote_hash: None,
+			remote_size: None,
+			remote_stable_uuid: None,
+			agreed_hash: None,
+		},
+	)]);
+
+	let scan = scan_plain(&root, &baseline);
+	fs::remove_dir_all(&base).ok();
+
+	assert!(!scan.complete, "{:?}", scan.errors);
+	assert_eq!(loop_paths(&scan), vec!["sub/to_base", "to_a", "to_t"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlink_to_a_directory_inside_the_root_is_scanned_once_under_its_real_path() {

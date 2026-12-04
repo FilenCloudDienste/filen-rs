@@ -23,7 +23,11 @@
 //! [`LocalScan::complete`]). Only a directory the scan admits is checked for a loop, as only one it
 //! admits is opened: a link back onto a directory inside the root is the alias below and never
 //! checked, and a link the rules ignore is never opened, so a loop is an error only through a link
-//! leading outside the root.
+//! leading outside the root. A link to a real ancestor of the root (`/`, a Wine prefix's `z:`) is
+//! one, whatever the walk's start: the walk checks a followed directory, and every directory below
+//! one, against the pair root's ancestors too, so nothing above the root is walked through a link,
+//! nor the root again through a link to a directory that holds one of its ancestors under another
+//! path (macOS's `/System/Volumes/Data`).
 //!
 //! A symlinked DIRECTORY whose target lies inside the root is not walked: its target is walked under
 //! its real path, and walking the link as well would sync one subtree twice under two names. The
@@ -1366,17 +1370,12 @@ impl<S: ScanSink> Window<'_, S> {
 				.get(&rel_path)
 				.is_some_and(|entry| entry.kind == NodeKind::Dir);
 		let below_root = err.path().is_some_and(|path| path != root);
-		let source = match err {
-			WalkError::Loop { ancestor, .. } => {
-				std::io::Error::other(format!("symlink loops back onto {}", ancestor.display()))
-			}
-			WalkError::Io { source, .. } => source,
-		};
+		let source = err.into_io_error();
 		// An entry gone or replaced since its directory was listed, or a directory gone or replaced
 		// by a file before its listing was read, changed under the walk: partial as above, but
 		// nothing is wrong with the tree, so nothing is reported. A missing pair root is reported,
-		// and so is an error that names no path, such as an ancestor's handle the loop check could
-		// not open: nothing places it below the root.
+		// and so is an error that names no path, such as the handle of a directory the walk is inside
+		// that the loop check could not open: nothing places it below the root.
 		if below_root && !unfollowable && changed_under_walk(&source) {
 			self.caught_mid_change(&rel_path, source);
 			return Ok(());
@@ -1475,8 +1474,17 @@ fn scan_local_watched<S: ScanSink>(
 	// Apart from `errors`: the rule files' errors are reported after the walk's.
 	let mut rule_errors = Vec::new();
 	// Canonical, so a root reached through a symlink (macOS's `/var`) compares with the canonical
-	// targets. A root that does not resolve fails the walk below anyway.
-	let canonical_root = std::fs::canonicalize(root).ok();
+	// targets, and the one resolution both the alias rule and the walk's loop check use. A root that
+	// does not resolve fails the walk below anyway; should it resolve by then, every loop check
+	// fails rather than pass unchecked.
+	let canonical_root = std::fs::canonicalize(root)
+		.inspect_err(|err| {
+			tracing::warn!(
+				"local scan of {}: the root does not resolve: {err}",
+				root.display()
+			);
+		})
+		.ok();
 
 	if start_depth == 0 && rule_files.reads("") {
 		load_rule_file(
@@ -1533,7 +1541,8 @@ fn scan_local_watched<S: ScanSink>(
 
 		// An entry is keyed once for the filter and the read alike. A refused directory is skipped,
 		// so nothing under it is listed.
-		let mut walker = Walk::new(&start_path);
+		// The pair root, not the start: a subtree walk stops at a link to the root's ancestors too.
+		let mut walker = Walk::new(&start_path, root, canonical_root.as_deref());
 		'walk: while let Some(entry) = walker.next() {
 			while window.listed.len() >= READ_WINDOW {
 				if stopped() {

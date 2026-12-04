@@ -47,6 +47,14 @@
 //! between the `stat` and the hash, a socket where a row sits). Its baseline row is carried
 //! unchanged and the next pass looks again.
 //!
+//! An ancestor reached through a symlink, its own or one above it, is checked against the real
+//! ancestors of the pair root, and the root itself, as the walk checks a directory it reaches that
+//! way ([`RootAncestors`]), and one that is such an ancestor, or the root under another spelling,
+//! gives no observation for anything under it: a whole walk lists nothing under that link either. The loop is reported at the ancestor, and
+//! leaves the observation complete unless the baseline tracks a directory there, as a whole walk
+//! has it. A watcher that follows links reports paths under a link to `/` (a Wine prefix's `z:`),
+//! and without the check the pass would read and sync what lies above the root under them.
+//!
 //! A path observed gone, hidden or walked takes every row under it out of the derived local map one
 //! by one, and a walk holds a node per entry it lists. So past [`SUBTREE_CAP`] rows under such a
 //! path, or entries below a walked one, the observation stops and the pass reads the local side
@@ -79,6 +87,7 @@ use super::{
 		record, scan_subtree, stat_pair_root,
 	},
 	side::Nodes,
+	walk::{RootAncestors, WalkError},
 };
 use crate::io::FilenMetaExt;
 
@@ -197,8 +206,62 @@ enum Ancestors<'p> {
 	Gone(&'p str),
 	/// The rules hide this ancestor, and with it everything below.
 	Hidden(&'p str, IgnoreDecision),
-	/// An ancestor could not be read, or is not a directory: no evidence for this path.
+	/// An ancestor could not be read, is not a directory, or is one already found below to lead
+	/// back onto an ancestor of the pair root: no evidence for this path.
 	Unreadable,
+	/// This ancestor, reached through a symlink, is a real ancestor of the pair root, or the root
+	/// under another spelling (the error says which): no evidence for anything under it, and the
+	/// loop is to be reported here.
+	Loop(&'p str, WalkError),
+}
+
+/// How an ancestor of a dirty path is reached from the pair root.
+#[derive(Debug, Clone, Copy)]
+enum Reached {
+	/// Through no symlink.
+	Directly,
+	/// Through a symlink, its own or one above it, and found to be no ancestor of the pair root.
+	ThroughLink,
+	/// Through a symlink, and found to be an ancestor of the pair root.
+	Loop,
+}
+
+/// The ancestors of the dirty paths [`walk_ancestors`] has taken so far.
+struct WalkedAncestors<'r> {
+	root: &'r Path,
+	/// Each one stat'd and found a directory the rules do not hide, with how it is reached. One
+	/// that is no loop has its own rule file loaded.
+	reached: BTreeMap<String, Reached>,
+	/// The real ancestors of the pair root, from the first ancestor reached through a symlink on.
+	root_ancestors: Option<RootAncestors>,
+}
+
+impl<'r> WalkedAncestors<'r> {
+	fn new(root: &'r Path) -> Self {
+		Self {
+			root,
+			reached: BTreeMap::new(),
+			root_ancestors: None,
+		}
+	}
+
+	/// Check `dir`, reached through a symlink, against the real ancestors of the pair root.
+	fn check(&mut self, dir: &Path) -> Result<(), WalkError> {
+		let root = self.root;
+		self.root_ancestors
+			.get_or_insert_with(|| {
+				let canonical_root = std::fs::canonicalize(root)
+					.inspect_err(|err| {
+						tracing::warn!(
+							"local observation of {}: the root does not resolve: {err}",
+							root.display()
+						);
+					})
+					.ok();
+				RootAncestors::new(canonical_root.as_deref())
+			})
+			.check(dir)
+	}
 }
 
 /// Pairs a directory walk with the directory it was renamed from, out of nothing but what this pass
@@ -489,7 +552,7 @@ pub(super) fn observe_local(
 	// Ancestors already stat'ed, found to be directories the rules do not hide, and whose own rule
 	// file is loaded. Depth × |dirty| stats is the cost plan 3.4 budgets; this is what keeps it to
 	// the distinct ancestors instead.
-	let mut walked: BTreeSet<String> = BTreeSet::new();
+	let mut walked = WalkedAncestors::new(root);
 
 	// A `.filenignore` decides what is hidden below its own directory, so what changed when it
 	// changed is that DIRECTORY — the rules it holds are what the walk of it applies. (The remote
@@ -539,6 +602,24 @@ pub(super) fn observe_local(
 				continue;
 			}
 			Ancestors::Unreadable => continue,
+			Ancestors::Loop(at, err) => {
+				// As a whole walk reports a link that loops (`scan::Window::walk_error`): what a
+				// pass synced through it is not read as deleted.
+				let source = err.into_io_error();
+				if rows.get(at).is_some_and(|row| row.kind == NodeKind::Dir) {
+					out.complete = false;
+					out.gaps.unreadable(at, &source);
+				}
+				record(
+					&mut out.errors,
+					root,
+					ScanError::Io {
+						rel_path: at.to_owned(),
+						source,
+					},
+				);
+				continue;
+			}
 		}
 
 		// Follows symlinks, so an entry is classified by its target — the walk classifies it the
@@ -745,19 +826,29 @@ fn cap_under(baseline: &Baseline, dirty: &BTreeSet<&str>, at: &str) -> usize {
 ///
 /// Stops at the first ancestor that answers: nothing under an ignored directory can be re-included
 /// and its own rule file is never read (the prune a whole-tree walk does at the top-most hidden
-/// directory), and nothing under a directory that is gone or unreadable can be observed at all.
+/// directory), and nothing under a directory that is gone or unreadable can be observed at all, nor
+/// under one reached through a symlink that leads back onto a real ancestor of the pair root or
+/// onto the root under another spelling (see the module docs).
 fn walk_ancestors<'p>(
 	root: &Path,
 	path: &'p str,
 	rules: &mut IgnoreRules,
 	rule_files: &RuleFiles,
-	walked: &mut BTreeSet<String>,
+	walked: &mut WalkedAncestors<'_>,
 	listings: &mut names::Listings,
 	out: &mut LocalObservations,
 ) -> Ancestors<'p> {
+	// Top down, so this says whether a symlink lies on the way down to the ancestor at hand.
+	let mut through_link = false;
 	for ancestor in ancestors(path) {
-		if walked.contains(ancestor) {
-			continue;
+		match walked.reached.get(ancestor) {
+			Some(Reached::Directly) => continue,
+			Some(Reached::ThroughLink) => {
+				through_link = true;
+				continue;
+			}
+			Some(Reached::Loop) => return Ancestors::Unreadable,
+			None => {}
 		}
 		let (dir_path, stat) = names::stat_on_disk(root, ancestor, listings);
 		match stat {
@@ -790,6 +881,23 @@ fn walk_ancestors<'p>(
 		if let Some(hit) = rules.decide(ancestor, true) {
 			return Ancestors::Hidden(ancestor, hit.into());
 		}
+		// After the rules, as the walk opens no link they hide, and before its rule file is read.
+		// A link that cannot be stat'd any more counts as one: that costs only the check.
+		through_link |=
+			!std::fs::symlink_metadata(&dir_path).is_ok_and(|m| !m.file_type().is_symlink());
+		if through_link {
+			match walked.check(&dir_path) {
+				Ok(()) => {}
+				Err(err @ WalkError::Loop { .. }) => {
+					walked.reached.insert(ancestor.to_owned(), Reached::Loop);
+					return Ancestors::Loop(ancestor, err);
+				}
+				Err(WalkError::Io { source, .. }) => {
+					out.io_failure(root, ancestor, source);
+					return Ancestors::Unreadable;
+				}
+			}
+		}
 		if rule_files.reads(ancestor) {
 			load_rule_file(
 				root,
@@ -801,7 +909,12 @@ fn walk_ancestors<'p>(
 				&mut out.errors,
 			);
 		}
-		walked.insert(ancestor.to_owned());
+		let reached = if through_link {
+			Reached::ThroughLink
+		} else {
+			Reached::Directly
+		};
+		walked.reached.insert(ancestor.to_owned(), reached);
 	}
 	Ancestors::Walked
 }

@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::symlink;
 
 use super::super::{derive::from_baseline, side::NodesAt};
 
@@ -520,7 +522,8 @@ fn an_ancestor_replaced_by_a_file_leaves_the_observation_incomplete_and_unreport
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
 	};
-	let mut walked = BTreeSet::from(["a".to_owned()]);
+	let mut walked = WalkedAncestors::new(&root);
+	walked.reached.insert("a".to_owned(), Reached::Directly);
 
 	let ancestors = walk_ancestors(
 		&root,
@@ -535,7 +538,7 @@ fn an_ancestor_replaced_by_a_file_leaves_the_observation_incomplete_and_unreport
 	assert!(matches!(ancestors, Ancestors::Unreadable));
 	assert!(!out.complete);
 	assert!(out.errors.is_empty(), "{:?}", out.errors);
-	assert_eq!(walked, BTreeSet::from(["a".to_owned()]));
+	assert_eq!(walked.reached.keys().collect::<Vec<_>>(), vec!["a"]);
 
 	fs::remove_dir_all(&root).ok();
 }
@@ -1181,4 +1184,120 @@ fn a_standing_adopted_directory_past_the_cap_leaves_the_pass_narrowed() {
 		);
 		fs::remove_dir_all(&root).ok();
 	}
+}
+
+/// `t/a/root` under a fresh base, holding `keep.txt` and `sub/s.txt`, with `z` leading to `t`, an
+/// ancestor of the root, as a Wine prefix's `z:` leads to `/`. Returns the base and the root.
+#[cfg(unix)]
+fn under_a_link_to_an_ancestor() -> (std::path::PathBuf, std::path::PathBuf) {
+	use std::os::unix::fs::symlink;
+
+	let base = temp_root();
+	let root = base.join("t").join("a").join("root");
+	fs::create_dir_all(root.join("sub")).unwrap();
+	fs::write(root.join("keep.txt"), b"k").unwrap();
+	fs::write(root.join("sub").join("s.txt"), b"s").unwrap();
+	symlink(base.join("t"), root.join("z")).unwrap();
+	(base, root)
+}
+
+/// The rel path of each error, each of them a loop.
+#[cfg(unix)]
+fn loop_paths(out: &LocalObservations) -> Vec<&str> {
+	out.errors
+		.iter()
+		.map(|e| match e {
+			ScanError::Io { rel_path, source }
+				if source.to_string().starts_with("symlink loops back onto ") =>
+			{
+				rel_path.as_str()
+			}
+			other => panic!("expected a loop, got {other:?}"),
+		})
+		.collect()
+}
+
+/// A watcher that follows links reports paths under a link to an ancestor of the root: the root's
+/// own file and directory again, and what lies beside them above the root. A whole walk lists
+/// nothing under that link, so none of them is observed, and the loop is reported once, at the link.
+#[cfg(unix)]
+#[test]
+fn a_dirty_path_under_a_link_to_an_ancestor_of_the_root_is_not_observed() {
+	let (base, root) = under_a_link_to_an_ancestor();
+
+	let out = observe(&root, &["z/a/root/keep.txt", "z/a/root/sub", "z/a"]);
+	fs::remove_dir_all(&base).ok();
+
+	assert!(out.observed.is_empty(), "{:?}", keys(&out));
+	assert_eq!(loop_paths(&out), vec!["z"]);
+	assert!(out.complete, "{:?}", out.errors);
+}
+
+/// What a pass synced through a link that now leads to an ancestor is not read as deleted, as a
+/// whole walk has it.
+#[cfg(unix)]
+#[test]
+fn a_dirty_path_under_a_loop_the_baseline_tracks_as_a_directory_leaves_the_observation_partial() {
+	let (base, root) = under_a_link_to_an_ancestor();
+	let baseline = Baseline::from_rows([row("z", NodeKind::Dir)]);
+
+	let out = observe_with(&root, &baseline, &["z/a/root/keep.txt"]);
+	fs::remove_dir_all(&base).ok();
+
+	assert!(out.observed.is_empty(), "{:?}", keys(&out));
+	assert_eq!(loop_paths(&out), vec!["z"]);
+	assert!(!out.complete);
+}
+
+/// A fresh root holding `keep.txt`, with `data` leading to `/System/Volumes/Data`: the volume whose
+/// `private` is the directory `/private` firmlinks to, so a plain directory below the link is an
+/// ancestor of the root without being a link itself. Returns the root and `keep.txt` spelled
+/// through `data`.
+#[cfg(target_os = "macos")]
+fn under_a_link_to_the_data_volume() -> (std::path::PathBuf, String) {
+	let root = temp_root();
+	fs::write(root.join("keep.txt"), b"k").unwrap();
+	symlink("/System/Volumes/Data", root.join("data")).unwrap();
+	let canonical = fs::canonicalize(&root).unwrap();
+	assert!(
+		canonical.starts_with("/private"),
+		"the temp dir is under /private/var"
+	);
+	let below = canonical
+		.strip_prefix("/")
+		.expect("a canonical path is absolute")
+		.join("keep.txt");
+	let keep = format!("data/{}", below.to_str().expect("a UTF-8 temp dir"));
+	(root, keep)
+}
+
+/// A directory below a link is checked against the root's ancestors though it is no link itself,
+/// as the walk checks it: `data/private` is `/private`, so nothing under it is observed, and the
+/// loop is reported there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dirty_path_under_a_firmlinked_ancestor_below_a_link_is_not_observed() {
+	let (root, keep) = under_a_link_to_the_data_volume();
+
+	let out = observe(&root, &[keep.as_str()]);
+	fs::remove_dir_all(&root).ok();
+
+	assert!(out.observed.is_empty(), "{:?}", keys(&out));
+	assert_eq!(loop_paths(&out), vec!["data/private"]);
+	assert!(out.complete, "{:?}", out.errors);
+}
+
+/// The link taken for an earlier dirty path is remembered as one, so a later dirty path below it
+/// still has the plain directories under it checked.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_firmlinked_ancestor_below_a_link_an_earlier_dirty_path_took_is_still_checked() {
+	let (root, keep) = under_a_link_to_the_data_volume();
+	let earlier = "data/Library/filen-observe-test-missing";
+
+	let out = observe(&root, &[earlier, keep.as_str()]);
+	fs::remove_dir_all(&root).ok();
+
+	assert_eq!(keys(&out), vec![earlier]);
+	assert_eq!(loop_paths(&out), vec!["data/private"]);
 }
