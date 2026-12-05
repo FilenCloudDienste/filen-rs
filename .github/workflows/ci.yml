@@ -38,8 +38,9 @@ jobs:
       - name: Install build tools for heif-decoder's vendored dav1d
         run: |
           sudo apt-get install -y meson ninja-build nasm
+      # Pinned: a new release's rules fail files no commit touched (4.6.0's LT02 did).
       - name: Install sqlfluff
-        run: pip install sqlfluff
+        run: pip install sqlfluff==4.5.0
       - name: Install Wild linker
         # Must run before the first cargo invocation: .cargo/config.toml routes every native
         # linux-gnu link through Wild, and even clippy links build scripts.
