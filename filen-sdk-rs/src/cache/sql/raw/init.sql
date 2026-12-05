@@ -21,11 +21,7 @@ CREATE TABLE items (
 	) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 );
 
--- Critical for every recursive parent-walk (evict_sync_root,
--- diff_subtree_absent, ancestry_of_uuid) and the cascade_on_delete
--- trigger's `DELETE ... WHERE parent = old.uuid`. Without it each recursive
--- step is a full table scan of items.
-CREATE INDEX idx_items_parent ON items (parent);
+-- Its index on `parent` is in `secondary_indexes.sql`.
 
 CREATE TABLE roots (
 	id BIGINT PRIMARY KEY NOT NULL,
@@ -67,11 +63,7 @@ CREATE TABLE files (
 	FOREIGN KEY (id) REFERENCES items (id) ON DELETE CASCADE
 );
 
--- A file sync root is keyed by the whole-life id, so its cached row is
--- looked up (and evicted) by stable_uuid. Deliberately NOT unique: while a
--- versioning-disabled edit's fileTrash/fileNew pair is only half-applied,
--- the superseded row and its successor both carry the lineage's id.
-CREATE INDEX idx_files_stable_uuid ON files (stable_uuid);
+-- Its index on `stable_uuid` is in `secondary_indexes.sql`.
 
 CREATE TABLE dirs (
 	id BIGINT PRIMARY KEY NOT NULL,

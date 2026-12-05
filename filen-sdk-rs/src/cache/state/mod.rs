@@ -903,6 +903,31 @@ impl ApplyBeat {
 	}
 }
 
+/// How a resync's apply keeps the secondary indexes of `items` and `files`
+/// (`raw/secondary_indexes.sql`), random-order trees that each upsert writes a page of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondaryIndexes {
+	/// Each upsert updates them, as every other write does.
+	Maintained,
+	/// On the first resync of an empty cache: dropped before the creates and moves, and built in one
+	/// sort once they are applied, before the deletes and changes and before the commit that reports
+	/// the roots converged. In Chromium, deferring them took the page writes of an 800k-item first
+	/// resync's apply from 1.13 M to 23k and its upserts from 191 s to 6.6 s. With the plan's
+	/// records also read in rowid order, that apply took 20.9 s plus 2.2 s for the build, against
+	/// 267.5 s, and the resync 116.4 s instead of 358.4 s (means of four runs each, in one session).
+	///
+	/// Nothing reads by parent or stable id meanwhile without an index to show for it. The apply's
+	/// creates and moves read `items` only by uuid; the deletes, whose cascade reads by parent, come
+	/// after the build. The worker serves no read task, socket event or file-root lookup while it
+	/// applies, which on the web is every read, a follower tab's included. Natively a search or a
+	/// sync pass reads on a connection of its own, and returns the same rows: a walk by parent there
+	/// builds a transient index of `items` first (an in-memory walk of 800k items took 0.6 s instead
+	/// of 0.4 s), a search of a dir's children scans `items`, and a search's refreshes wait for the
+	/// apply anyway. A first resync that stops before the build leaves the indexes missing, which
+	/// the next open and the next resync build ([`CacheState::ensure_secondary_indexes`]).
+	Deferred,
+}
+
 /// Run one search read task against the worker's connection, catching panics: a poisoned query
 /// must not kill the worker (native unwinds; on wasm panics abort regardless). The panicked
 /// task's reply sender drops, surfacing as an error on the engine side.
@@ -1705,12 +1730,31 @@ impl CacheState {
 			.copied()
 			.filter(|anchor| !short(anchor))
 			.collect();
-		for pass in PlanPass::ALL {
-			for &anchor in &planned {
-				self.apply_planned(anchor, pass, all_roots_listed, beat)
-					.await?;
+		let indexes = self
+			.secondary_indexes_for_apply(&planned)
+			.map_err(|e| db_err(e, "dropping the cache's secondary indexes"))?;
+		let creates = self
+			.apply_pass(&planned, PlanPass::CreatesAndMoves, all_roots_listed, beat)
+			.await;
+		// Built however the creates ended: a failed apply leaves the cache answering reads.
+		let built = match indexes {
+			SecondaryIndexes::Maintained => Ok(()),
+			SecondaryIndexes::Deferred => self.build_deferred_indexes(),
+		};
+		if let Err(e) = creates {
+			if let Err(built) = built {
+				self.surface_one(built);
 			}
+			return Err(e);
 		}
+		built?;
+		self.apply_pass(
+			&planned,
+			PlanPass::DeletesAndChanges,
+			all_roots_listed,
+			beat,
+		)
+		.await?;
 		// And so is what follows: the heads, the watermark's commit and the drain.
 		Self::announce_applying(&self.msg_sender).await;
 		self.apply_file_root_heads(file_root_heads)?;
@@ -1741,6 +1785,51 @@ impl CacheState {
 			tracing::debug!("post-resync wal_checkpoint failed (non-fatal): {e}");
 		}
 		Ok(applied)
+	}
+
+	/// Apply every planned root's part of its plan in `pass`, root by root.
+	async fn apply_pass(
+		&mut self,
+		planned: &[Uuid],
+		pass: PlanPass,
+		all_roots_listed: bool,
+		beat: &mut ApplyBeat,
+	) -> Result<(), Box<CacheError>> {
+		for &anchor in planned {
+			self.apply_planned(anchor, pass, all_roots_listed, beat)
+				.await?;
+		}
+		Ok(())
+	}
+
+	/// How this resync's apply keeps the secondary indexes (see [`SecondaryIndexes`]), dropping
+	/// them when it defers them: on the first resync of an empty cache, one that holds no row but
+	/// the account root and the node of each sync root, which `finalize_resync` materializes before
+	/// the apply. Any other cache keeps them.
+	fn secondary_indexes_for_apply(&self, planned: &[Uuid]) -> rusqlite::Result<SecondaryIndexes> {
+		if planned.is_empty() {
+			return Ok(SecondaryIndexes::Maintained);
+		}
+		let empty_holds = self.sync_roots.len().saturating_add(1);
+		if self.item_count_up_to(empty_holds.saturating_add(1))? > empty_holds {
+			return Ok(SecondaryIndexes::Maintained);
+		}
+		self.drop_secondary_indexes()?;
+		Ok(SecondaryIndexes::Deferred)
+	}
+
+	/// Build the secondary indexes a [`SecondaryIndexes::Deferred`] apply dropped. A failure keeps
+	/// `needs_resync` set, and the next resync builds them before it lists. It reports no `Applying`
+	/// of its own: at 800k items it takes less time than a chunk, and the apply reports again before
+	/// it commits.
+	fn build_deferred_indexes(&self) -> Result<(), Box<CacheError>> {
+		self.ensure_secondary_indexes().map_err(|e| {
+			self.mark_needs_resync_surfacing_errors();
+			Box::new(CacheError::db(
+				e,
+				"building the cache's secondary indexes".to_string(),
+			))
+		})
 	}
 
 	/// Return the DB's free pages to the file system once a resync is applied, on a
@@ -3551,6 +3640,14 @@ impl CacheState {
 		// Draining happens only BEFORE we hold the lock; the
 		// snapshot id we read once we hold it is >= any drained watermark (remote ids are
 		// monotonic), so committing it never regresses the watermark.
+		// The diff walks `items` by parent: build the secondary indexes a first resync that stopped
+		// before building them left missing. A failure is a write's, as a stage write's is.
+		if let Err(e) = self.ensure_secondary_indexes() {
+			return self.abort_resync_stage_failed(Box::new(CacheError::stage_write(
+				e,
+				"building the cache's secondary indexes".to_string(),
+			)));
+		}
 		// The listing goes into an empty stage, set up before the lock is held.
 		if let Err(e) = self.reset_resync_stage() {
 			return self.abort_resync_stage_failed(Box::new(CacheError::stage_write(

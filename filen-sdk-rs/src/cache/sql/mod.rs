@@ -13,8 +13,8 @@ use crate::cache::{
 	CacheState, keep_plans_across_bindings,
 	sql::{
 		columns::{
-			FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_AUTO_VACUUM, PRAGMA_JOURNAL_MODE,
-			PRAGMA_USER_VERSION,
+			COUNT, FILES_STABLE_UUID, ITEMS_ID, ITEMS_UUID, PRAGMA_AUTO_VACUUM,
+			PRAGMA_JOURNAL_MODE, PRAGMA_TEMP_STORE, PRAGMA_USER_VERSION,
 		},
 		statements::VACUUM,
 	},
@@ -129,10 +129,15 @@ pub(crate) enum StageRelease {
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 const TEMP_STORE: &str = "FILE";
 /// On the web TEMP stays in memory. The DB and its journal live in OPFS (`cache/opfs.rs`), in a
-/// pool with a fixed number of file slots, and TEMP files would be opened in that pool too, so
-/// moving them there means raising its capacity first.
+/// pool with a fixed number of file slots, and TEMP files are opened in that pool too. The one
+/// exception is the build of the secondary indexes
+/// ([`ensure_secondary_indexes`](CacheState::ensure_secondary_indexes)), whose sort grows with the
+/// drive and spills to the pool, which has room for it.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 const TEMP_STORE: &str = "MEMORY";
+
+/// `PRAGMA temp_store`'s value for FILE.
+const TEMP_STORE_FILE: i64 = 1;
 
 /// Bound what one connection to the cache DB holds in memory: a [`PAGE_CACHE_KIB`] page cache,
 /// [`TEMP_STORE`], and no memory map of the DB file.
@@ -479,6 +484,8 @@ impl CacheState {
 			bound_memory(&self.db)?;
 
 			self.db.execute_batch(statements::INIT)?;
+			self.db
+				.execute_batch(statements::SECONDARY_INDEXES_CREATE)?;
 
 			self.db.execute(statements::SET_USER_VERSION, [])?;
 
@@ -517,7 +524,75 @@ impl CacheState {
 		event::reset_converged_roots_on(&self.db)?;
 		// A resync that never committed left its stage behind: nothing reads it again.
 		self.drop_resync_stage()?;
+		// A first resync of an empty cache that stopped before it built the secondary indexes left
+		// them missing. Not fatal: the cache answers without them, only slower, and each resync
+		// builds them before it lists.
+		if let Err(e) = self.ensure_secondary_indexes() {
+			tracing::warn!(
+				"cache: could not build the missing secondary indexes (the next resync builds them): \
+				 {e}"
+			);
+		}
 		Ok(())
+	}
+
+	/// How many rows `items` holds, counting at most `up_to`.
+	pub(crate) fn item_count_up_to(&self, up_to: usize) -> rusqlite::Result<usize> {
+		let count: i64 = self.db.query_one(
+			statements::ITEM_COUNT_UP_TO,
+			rusqlite::params![i64::try_from(up_to).unwrap_or(i64::MAX)],
+			|row| row.get(COUNT),
+		)?;
+		// Never negative, and never more than `up_to`.
+		Ok(usize::try_from(count).unwrap_or(up_to))
+	}
+
+	/// Drop the secondary indexes of `items` and `files` (`raw/secondary_indexes.sql`), for a
+	/// first resync of an empty cache that builds them once its creates are applied. Both or
+	/// neither: a failed drop leaves no index missing for the apply's error path to build.
+	pub(crate) fn drop_secondary_indexes(&self) -> rusqlite::Result<()> {
+		let transaction = self.db.unchecked_transaction()?;
+		transaction.execute_batch(statements::SECONDARY_INDEXES_DROP)?;
+		transaction.commit()
+	}
+
+	/// Create the secondary indexes of `items` and `files` (`raw/secondary_indexes.sql`) if either
+	/// is missing. Outside a transaction: TEMP is set to a file for the build and set back after it,
+	/// which SQLite refuses inside one, and which drops every TEMP table of the connection (the
+	/// eviction's is created again whenever it is used).
+	///
+	/// The build sorts every row of `items` and `files`. With TEMP in memory, as on the web, that
+	/// sort grows with the drive, and wasm memory never shrinks; in a file it holds this
+	/// connection's page cache and spills the rest to temp files. In Chromium, building both after
+	/// an 800k-item first resync's creates took 2.2 s, with a 16.3 MiB temp file in the OPFS pool.
+	/// On Android the bundled SQLite keeps TEMP in memory whatever this says (see [`TEMP_STORE`]).
+	pub(crate) fn ensure_secondary_indexes(&self) -> rusqlite::Result<()> {
+		let present: i64 = self
+			.db
+			.query_one(statements::SECONDARY_INDEXES_COUNT, (), |row| {
+				row.get(COUNT)
+			})?;
+		if present == statements::SECONDARY_INDEXES {
+			return Ok(());
+		}
+		let temp_store: i64 = self.db.query_one(statements::GET_TEMP_STORE, (), |row| {
+			row.get(PRAGMA_TEMP_STORE)
+		})?;
+		if temp_store == TEMP_STORE_FILE {
+			return self.db.execute_batch(statements::SECONDARY_INDEXES_CREATE);
+		}
+		self.db
+			.execute_batch(&format!("PRAGMA temp_store = {TEMP_STORE_FILE};"))?;
+		let built = self.db.execute_batch(statements::SECONDARY_INDEXES_CREATE);
+		let restored = self
+			.db
+			.execute_batch(&format!("PRAGMA temp_store = {temp_store};"));
+		if let (Err(_), Err(e)) = (&built, &restored) {
+			tracing::warn!(
+				"cache: could not set TEMP storage back after a failed index build: {e}"
+			);
+		}
+		built.and(restored)
 	}
 
 	/// Return up to `pages` of the DB's free pages to the file system, in one transaction, and how

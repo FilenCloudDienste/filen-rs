@@ -135,7 +135,9 @@ pub(crate) enum PlanPass {
 }
 
 impl PlanPass {
-	/// The passes, in apply order.
+	/// The passes, in apply order. The apply runs them one at a time, the secondary indexes built
+	/// in between when it deferred them (`SecondaryIndexes` in `state/mod.rs`).
+	#[cfg(test)]
 	pub(crate) const ALL: [Self; 2] = [Self::CreatesAndMoves, Self::DeletesAndChanges];
 
 	/// Before the pass's first row.

@@ -18,6 +18,7 @@ def_sql_user_version!(6);
 pub(crate) const VACUUM: &str = "VACUUM;";
 pub(crate) const GET_USER_VERSION: &str = "PRAGMA user_version;";
 pub(crate) const GET_AUTO_VACUUM: &str = "PRAGMA auto_vacuum;";
+pub(crate) const GET_TEMP_STORE: &str = "PRAGMA temp_store;";
 
 pub(crate) const EVENT_INSERT: &str = include_str!("raw/event_insert.sql");
 pub(crate) const EVENT_LOAD_BATCH: &str = include_str!("raw/event_load_batch.sql");
@@ -144,6 +145,18 @@ pub(crate) const DIR_UPDATE_NAME: &str = include_str!("raw/dir_update_name.sql")
 pub(crate) const FILE_UPDATE_META: &str = include_str!("raw/file_update_meta.sql");
 
 pub(crate) const INIT: &str = include_str!("raw/init.sql");
+// The secondary indexes of `items` and `files`, which the first resync of an empty cache builds
+// after its creates (see `SecondaryIndexes` in `state/mod.rs`).
+pub(crate) const SECONDARY_INDEXES_CREATE: &str = include_str!("raw/secondary_indexes.sql");
+pub(crate) const SECONDARY_INDEXES_DROP: &str =
+	"DROP INDEX IF EXISTS idx_items_parent; DROP INDEX IF EXISTS idx_files_stable_uuid;";
+pub(crate) const SECONDARY_INDEXES_COUNT: &str = "SELECT count(*) AS count FROM sqlite_schema \
+	 WHERE type = 'index' AND name IN ('idx_items_parent', 'idx_files_stable_uuid')";
+/// How many indexes `SECONDARY_INDEXES_CREATE` creates.
+pub(crate) const SECONDARY_INDEXES: i64 = 2;
+// How many rows `items` holds, counting at most `?1`.
+pub(crate) const ITEM_COUNT_UP_TO: &str =
+	"SELECT count(*) AS count FROM (SELECT 1 FROM items LIMIT ?1)";
 
 pub(crate) const ITEM_DELETE: &str = include_str!("raw/item_delete.sql");
 pub(crate) const ITEM_DELETE_ALL_NON_ROOT: &str = include_str!("raw/item_delete_all_non_root.sql");

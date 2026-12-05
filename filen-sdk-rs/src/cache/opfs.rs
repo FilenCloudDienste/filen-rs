@@ -45,6 +45,14 @@ use crate::{
 	clock::{Instant, sleep},
 };
 
+/// How many files the pool has room for. sahpool's default of 6 leaves four beside the cache DB and
+/// its rollback journal, and building the secondary indexes with TEMP in a file
+/// ([`ensure_secondary_indexes`](crate::cache::CacheState::ensure_secondary_indexes)) opens more:
+/// the sort's run file, a second one when it merges more runs than one pass takes, and a TEMP
+/// database or statement journal beside them. The first resyncs of 800k items that measured that
+/// build ran with 10. A pool installed with fewer grows to this as it is installed.
+const POOL_CAPACITY: usize = 10;
+
 /// A cache worker's OPFS pool, installed and registered with SQLite under a name of its own.
 ///
 /// Pausing it, or dropping it, unregisters the VFS and closes every sync access handle, the `.lock`
@@ -86,6 +94,7 @@ impl CachePool {
 			.vfs_name(&vfs_name)
 			.directory(&pool_dir(account))
 			.clear_on_init(clear)
+			.initial_capacity(POOL_CAPACITY)
 			.build();
 		// Not the default VFS: the cache opens its file through this name, and nothing else in the
 		// module should land in the pool.

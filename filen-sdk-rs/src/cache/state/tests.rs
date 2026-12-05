@@ -7418,3 +7418,199 @@ fn a_failed_return_of_the_free_pages_leaves_the_resync_settled() {
 	assert!(!state.needs_resync().unwrap());
 	assert!(state.resync_retry.is_none());
 }
+
+/// `PRAGMA temp_store`'s value for MEMORY.
+const TEMP_STORE_MEMORY: i64 = 2;
+
+/// How many of the secondary indexes of `items` and `files` the DB holds.
+fn secondary_indexes(state: &CacheState) -> i64 {
+	state
+		.db
+		.query_one(
+			crate::cache::sql::statements::SECONDARY_INDEXES_COUNT,
+			(),
+			|row| row.get(COUNT),
+		)
+		.unwrap()
+}
+
+fn temp_store(state: &CacheState) -> i64 {
+	state
+		.db
+		.query_one("PRAGMA temp_store", (), |row| row.get(PRAGMA_TEMP_STORE))
+		.unwrap()
+}
+
+/// Record, as each row goes into `items`, how many secondary indexes the DB holds then.
+fn watch_secondary_indexes(state: &CacheState) {
+	state
+		.db
+		.execute_batch(
+			"CREATE TABLE seen_indexes (present INTEGER NOT NULL); \
+			 CREATE TRIGGER watch_secondary_indexes AFTER INSERT ON items BEGIN \
+			 INSERT INTO seen_indexes SELECT count(*) FROM sqlite_schema WHERE type = 'index' \
+			 AND name IN ('idx_items_parent', 'idx_files_stable_uuid'); END;",
+		)
+		.unwrap();
+}
+
+/// The fewest and the most secondary indexes a row going into `items` saw.
+fn seen_secondary_indexes(state: &CacheState) -> (i64, i64) {
+	state
+		.db
+		.query_one(
+			"SELECT min(present), max(present) FROM seen_indexes",
+			(),
+			|row| Ok((row.get(0)?, row.get(1)?)),
+		)
+		.unwrap()
+}
+
+/// A dir and two files under it, under `parent`, numbered from `first`.
+fn small_listing(
+	first: u128,
+	parent: Uuid,
+) -> (Vec<CacheableDir<'static>>, Vec<CacheableFile<'static>>) {
+	let dir = cache_dir(first, parent);
+	let files = vec![
+		cache_file(first + 1, dir.uuid, 100),
+		cache_file(first + 2, dir.uuid, 100),
+	];
+	(vec![dir], files)
+}
+
+fn remove_db_files(path: &Path) {
+	let _ = std::fs::remove_file(path);
+	let _ = std::fs::remove_file(path.with_extension("db-wal"));
+	let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// The first resync of an empty cache writes its creates without the secondary indexes and builds
+/// them before it is done, with TEMP set back to what it was.
+#[test]
+fn a_first_resync_of_an_empty_cache_builds_the_secondary_indexes_after_its_creates() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	state
+		.db
+		.execute_batch("PRAGMA temp_store = MEMORY;")
+		.unwrap();
+	watch_secondary_indexes(&state);
+	let (dirs, files) = small_listing(1, root);
+
+	state
+		.apply_listed(vec![(root, dirs, files)], &[], Vec::new(), 100, false)
+		.unwrap();
+
+	assert_eq!(seen_secondary_indexes(&state), (0, 0));
+	assert_eq!(secondary_indexes(&state), 2);
+	assert_eq!(temp_store(&state), TEMP_STORE_MEMORY);
+	assert_eq!(item_count(&state), 4);
+	assert_eq!(
+		item_parent(&state, Uuid::from_u128(2)),
+		Some(Uuid::from_u128(1))
+	);
+}
+
+/// A resync of a cache that holds items keeps the secondary indexes for every row it writes.
+#[test]
+fn a_resync_of_a_cache_that_holds_items_keeps_the_secondary_indexes() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let (cached_dirs, cached_files) = small_listing(1, root);
+	state.upsert_dirs(cached_dirs.iter()).unwrap();
+	state.upsert_files(cached_files.iter()).unwrap();
+	watch_secondary_indexes(&state);
+	let (dirs, files) = small_listing(10, root);
+
+	state
+		.apply_listed(
+			vec![(
+				root,
+				[cached_dirs, dirs].concat(),
+				[cached_files, files].concat(),
+			)],
+			&[],
+			Vec::new(),
+			100,
+			false,
+		)
+		.unwrap();
+
+	assert_eq!(seen_secondary_indexes(&state), (2, 2));
+	assert_eq!(secondary_indexes(&state), 2);
+	assert_eq!(item_count(&state), 7);
+}
+
+/// A first resync whose apply fails partway still builds the secondary indexes it dropped, and a
+/// reopened DB has them.
+#[test]
+fn a_first_resync_that_fails_mid_apply_leaves_the_secondary_indexes_in_place() {
+	let path = std::env::temp_dir().join(format!("filen-cache-deferidx-{}.db", Uuid::new_v4()));
+	let root = Uuid::new_v4();
+	{
+		let mut state = CacheState::new_on_path(&path, root);
+		// The second file of the listing fails to insert, after the dir and the first file.
+		state
+			.db
+			.execute_batch(&format!(
+				"CREATE TRIGGER fail_one BEFORE INSERT ON items WHEN new.uuid = X'{}' BEGIN \
+				 SELECT RAISE(ABORT, 'refused'); END;",
+				Uuid::from_u128(3).simple()
+			))
+			.unwrap();
+		let (dirs, files) = small_listing(1, root);
+
+		assert!(
+			state
+				.apply_listed(vec![(root, dirs, files)], &[], Vec::new(), 100, false)
+				.is_err()
+		);
+		assert_eq!(secondary_indexes(&state), 2);
+		assert!(state.needs_resync().unwrap());
+	}
+	let state = CacheState::new_on_path(&path, root);
+	assert_eq!(secondary_indexes(&state), 2);
+	drop(state);
+	remove_db_files(&path);
+}
+
+/// A first resync that stopped between dropping the secondary indexes and building them (a crash,
+/// a closed tab) leaves them missing, and the next open builds them.
+#[test]
+fn opening_the_cache_builds_secondary_indexes_a_first_resync_left_dropped() {
+	let path = std::env::temp_dir().join(format!("filen-cache-deferidx-{}.db", Uuid::new_v4()));
+	let root = Uuid::new_v4();
+	{
+		let mut state = CacheState::new_on_path(&path, root);
+		let (dirs, files) = small_listing(1, root);
+		state.upsert_dirs(dirs.iter()).unwrap();
+		state.upsert_files(files.iter()).unwrap();
+		state.drop_secondary_indexes().unwrap();
+		assert_eq!(secondary_indexes(&state), 0);
+	}
+	let state = CacheState::new_on_path(&path, root);
+	assert_eq!(secondary_indexes(&state), 2);
+	assert_eq!(
+		temp_store(&state),
+		1,
+		"TEMP back in a file, as `bound_memory` sets it"
+	);
+	drop(state);
+	remove_db_files(&path);
+}
+
+#[test]
+fn ensuring_the_secondary_indexes_builds_them_with_temp_in_a_file_and_sets_temp_back() {
+	let state = CacheState::new_in_memory();
+	state
+		.db
+		.execute_batch("PRAGMA temp_store = MEMORY;")
+		.unwrap();
+	state.drop_secondary_indexes().unwrap();
+
+	state.ensure_secondary_indexes().unwrap();
+
+	assert_eq!(secondary_indexes(&state), 2);
+	assert_eq!(temp_store(&state), TEMP_STORE_MEMORY);
+}
