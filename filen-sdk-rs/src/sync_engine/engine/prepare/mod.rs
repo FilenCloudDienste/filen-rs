@@ -32,11 +32,23 @@ use crate::{
 /// What a new pair would be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairParams {
-	/// The local folder, in any spelling: it is canonicalized as a registration stores it.
+	/// The local folder, in any spelling. It must exist and be a directory: a missing root is
+	/// refused here rather than surfacing a pass later as an incomplete scan that holds every
+	/// deletion. The pair stores it canonical, so its identity (and the anchor every write is
+	/// confined under) does not move with a symlink, and as text, so the canonical path must be
+	/// valid UTF-8. On Windows it is stored without the verbatim prefix (`C:\x`, not `\\?\C:\x`)
+	/// where `dunce` can drop it, so every caller reads back a root it can show and hand to the
+	/// shell; a path the plain form could mean another directory by (a long path, a reserved name)
+	/// keeps the prefix, as does a UNC share (`\\?\UNC\server\share`).
 	pub local_root: PathBuf,
-	/// The remote folder: the drive root or a directory in it.
+	/// The remote folder: the drive root or a directory in it. A pair rooted at the drive root
+	/// never syncs the `.filen` directory at its top, in any case, which Filen's apps keep the
+	/// account's own data in.
 	pub remote_root: Uuid,
-	/// How the pair would sync.
+	/// How the pair would sync. Roots a pair is registered for already in another mode are refused
+	/// ([`PairRefusal::RegisteredWithMode`]) rather than switched: a pair's direction decides
+	/// whether its next pass overwrites the local copy or the remote one, far too consequential to
+	/// change as a side effect of registering. [`SyncEngine::reconfigure_pair`] changes it.
 	pub mode: SyncMode,
 }
 

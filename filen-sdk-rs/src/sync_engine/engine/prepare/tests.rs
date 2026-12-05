@@ -5,7 +5,7 @@ use std::sync::{atomic::Ordering, mpsc};
 
 use tempfile::TempDir;
 
-use super::*;
+use super::{super::test_support::register, *};
 use crate::{auth::test_support::offline_client, sync_engine::SurveyCounts};
 
 /// An engine on a client that never reaches the network, in a fresh directory that also holds the
@@ -117,8 +117,7 @@ async fn a_survey_overlapping_a_pair_is_refused_before_any_request() {
 	let (dir, engine) = engine().await;
 	let outer = dir.path().join("outer");
 	std::fs::create_dir_all(outer.join("inner")).unwrap();
-	let pair = engine
-		.add_pair(outer.clone(), drive(&engine), SyncMode::TwoWay)
+	let pair = register(&engine, &outer, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -191,8 +190,7 @@ async fn a_survey_of_registered_roots_names_their_pair() {
 	let (dir, engine) = engine().await;
 	let root = dir.path().join("root");
 	std::fs::create_dir(&root).unwrap();
-	let pair = engine
-		.add_pair(root.clone(), drive(&engine), SyncMode::TwoWay)
+	let pair = register(&engine, &root, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -212,8 +210,7 @@ async fn a_survey_of_registered_roots_in_another_mode_is_refused() {
 	let (dir, engine) = engine().await;
 	let root = dir.path().join("root");
 	std::fs::create_dir(&root).unwrap();
-	let pair = engine
-		.add_pair(root.clone(), drive(&engine), SyncMode::TwoWay)
+	let pair = register(&engine, &root, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -231,33 +228,6 @@ async fn a_survey_of_registered_roots_in_another_mode_is_refused() {
 	));
 	assert_eq!(survey.existing_pair, Some(pair));
 	assert_walked_nothing(&survey);
-}
-
-/// A registration refused for its mode carries the same typed refusal as a survey of it.
-#[tokio::test]
-async fn add_pair_in_another_mode_carries_the_typed_refusal() {
-	let (dir, engine) = engine().await;
-	let root = dir.path().join("root");
-	std::fs::create_dir(&root).unwrap();
-	let pair = engine
-		.add_pair(root.clone(), drive(&engine), SyncMode::TwoWay)
-		.await
-		.unwrap();
-
-	let error = engine
-		.add_pair(root, drive(&engine), SyncMode::LocalBackup)
-		.await
-		.unwrap_err();
-
-	assert_eq!(error.kind(), ErrorKind::InvalidState, "{error}");
-	assert!(matches!(
-		error.downcast_ref::<PairRefusal>(),
-		Some(PairRefusal::RegisteredWithMode {
-			pair: p,
-			mode: SyncMode::TwoWay,
-			requested: SyncMode::LocalBackup,
-		}) if *p == pair
-	));
 }
 
 /// A remote root the server cannot be asked about (here: no network) refuses nothing: the survey
@@ -455,8 +425,7 @@ async fn a_prepare_through_a_link_to_the_same_root_supersedes_too() {
 async fn confirming_the_roots_and_mode_of_an_existing_pair_returns_that_pair() {
 	let (dir, engine) = engine().await;
 	let root = root_in(&dir, "root");
-	let existing = engine
-		.add_pair(root.clone(), drive(&engine), SyncMode::TwoWay)
+	let existing = register(&engine, &root, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let preparation = prepare(&engine, root, SyncMode::TwoWay).await;
@@ -472,8 +441,7 @@ async fn confirming_the_roots_and_mode_of_an_existing_pair_returns_that_pair() {
 async fn a_refused_prepare_issues_no_token_and_leaves_nothing_running() {
 	let (dir, engine) = engine().await;
 	let root = root_in(&dir, "root");
-	engine
-		.add_pair(root.clone(), drive(&engine), SyncMode::TwoWay)
+	register(&engine, &root, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -506,8 +474,7 @@ async fn a_pair_registered_for_overlapping_roots_since_the_prepare_refuses_the_c
 	let inner = outer.join("inner");
 	std::fs::create_dir(&inner).unwrap();
 	let preparation = prepare(&engine, inner, SyncMode::TwoWay).await;
-	let pair = engine
-		.add_pair(outer, drive(&engine), SyncMode::TwoWay)
+	let pair = register(&engine, &outer, drive(&engine), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -526,8 +493,7 @@ async fn a_pair_registered_in_another_mode_since_the_prepare_refuses_the_confirm
 	let (dir, engine) = engine().await;
 	let root = root_in(&dir, "root");
 	let preparation = prepare(&engine, root.clone(), SyncMode::TwoWay).await;
-	let pair = engine
-		.add_pair(root, drive(&engine), SyncMode::LocalBackup)
+	let pair = register(&engine, &root, drive(&engine), SyncMode::LocalBackup)
 		.await
 		.unwrap();
 

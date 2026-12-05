@@ -161,8 +161,7 @@ async fn sec01_baseline_has_no_credentials_or_key_material() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -217,8 +216,7 @@ async fn sec02_baseline_has_no_decrypted_content() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -291,8 +289,7 @@ async fn sec03_quarantine_has_only_recoverable_user_data() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -378,8 +375,7 @@ async fn sec04_decrypted_content_confined_to_destination() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -457,8 +453,7 @@ async fn sec09_created_files_use_restrictive_permissions() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -537,8 +532,7 @@ async fn sec10_event_stream_and_report_omit_secrets() {
 	let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -628,8 +622,7 @@ async fn sec15_watch_self_write_does_not_leak_or_reupload() {
 	// RemoteToLocal: the engine WRITES a decrypted file locally, which trips its own FS watcher; the
 	// debounced follow-up pass must recognize the self-write and neither re-emit its plaintext nor
 	// re-persist it insecurely (and a pull-only mode must never push it anywhere).
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -780,8 +773,7 @@ async fn sec11_decryption_failure_surfaced_not_silent_empty() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -839,8 +831,7 @@ async fn sec12_undecryptable_item_never_reuploaded_as_plaintext() {
 		let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
@@ -878,8 +869,7 @@ async fn sec12_undecryptable_item_never_reuploaded_as_plaintext() {
 	let engine = SyncEngine::open(relisted.client.clone(), baseline_db)
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let reported = vec![UnsyncablePath {
@@ -965,8 +955,7 @@ async fn undecryptable_child_survives_a_remote_dir_move(tag: &str, new_parent: O
 		let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
@@ -1027,8 +1016,7 @@ async fn undecryptable_child_survives_a_remote_dir_move(tag: &str, new_parent: O
 	let engine = SyncEngine::open(relisted.client.clone(), baseline_db)
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let reported = vec![UnsyncablePath {

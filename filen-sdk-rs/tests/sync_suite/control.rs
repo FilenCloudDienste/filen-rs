@@ -4,11 +4,11 @@
 //! overlapping/nested roots, baseline persistence across an engine re-open, detecting changes
 //! made while the engine was down, and watch-mode lifecycle — rather than the per-file diff logic.
 //!
-//! The PUBLIC engine surface is intentionally small: `open`, `add_pair` (idempotent for the same
-//! `(local, remote, mode)`, refused for overlapping roots), `remove_pair`, `reconfigure_pair`,
-//! `sync_once`, `sync_once_observed`, `watch`, `watch_observed`, `watch_with`, and
-//! `pause_pair` / `resume_pair` / `is_paused`. There is no public root reconfigure, clean-stop, or
-//! baseline-corruption seam. Every plan item that depends on one of those — and every fault-
+//! The PUBLIC engine surface is intentionally small: `open`, `prepare_pair` / `confirm_pair`
+//! (idempotent for the same `(local, remote, mode)`, refused for overlapping roots), `remove_pair`,
+//! `reconfigure_pair`, `sync_once`, `sync_once_observed`, `watch`, `watch_observed`, `watch_with`,
+//! and `pause_pair` / `resume_pair` / `is_paused`. There is no public root reconfigure, clean-stop,
+//! or baseline-corruption seam. Every plan item that depends on one of those — and every fault-
 //! injection item (mid-pass stop, crash, corrupted baseline) — is written as an `#[ignore]` stub
 //! that records its plan, because faking it would assert nothing real.
 use std::borrow::Cow;
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use filen_macros::shared_test_runtime;
+use filen_sdk_rs::ErrorKind;
 use filen_sdk_rs::auth::http::ClientConfig;
 use filen_sdk_rs::auth::unauth::UnauthClient;
 use filen_sdk_rs::cache::open_sqlite;
@@ -27,8 +28,8 @@ use filen_sdk_rs::fs::file::traits::HasFileInfo;
 use filen_sdk_rs::fs::{HasName, HasParent, HasUUID};
 use filen_sdk_rs::io::client_impl::IoSharedClientExt;
 use filen_sdk_rs::sync_engine::{
-	Backlog, CONFIRM_TENURE, IgnoreLevel, IgnoredPath, PauseMode, PauseOptions, SyncEngine,
-	SyncEvent, SyncMode, TransferDirection, WatchConfig, WatchState,
+	Backlog, CONFIRM_TENURE, IgnoreLevel, IgnoredPath, PairParams, PairPreparation, PauseMode,
+	PauseOptions, SyncEngine, SyncEvent, SyncMode, TransferDirection, WatchConfig, WatchState,
 };
 use filen_types::crypto::EncryptedString;
 use filen_types::fs::ParentUuid;
@@ -206,7 +207,7 @@ async fn control_04_add_second_pair_disjoint_both_converge() {
 	settle_cache(&cache, root, CACHE_CONVERGE_TIMEOUT).await;
 
 	// A subfolder per pair, inside the same converged cache subtree. They must be SIBLINGS: a pair
-	// rooted at the shared root would contain the other's folder, which `add_pair` refuses (and
+	// rooted at the shared root would contain the other's folder, which a registration refuses (and
 	// which would have P1 mirror the absence of P2's items).
 	let root_dt = DirType::<Normal>::Dir(std::borrow::Cow::Borrowed(&resources.dir));
 	let sub_a = cache
@@ -243,12 +244,10 @@ async fn control_04_add_second_pair_disjoint_both_converge() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair1 = engine
-		.add_pair(local_a.clone(), remote_a, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine, local_a.clone(), remote_a, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let pair2 = engine
-		.add_pair(local_b.clone(), remote_b, SyncMode::RemoteToLocal)
+	let pair2 = prepare_and_confirm(&engine, local_b.clone(), remote_b, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 	assert_ne!(pair1, pair2, "disjoint pairs must get distinct ids");
@@ -303,8 +302,7 @@ async fn control_user_ignore_applies_from_the_next_pass() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	// Upper case on purpose: the patterns match case-insensitively.
@@ -374,16 +372,13 @@ async fn control_07_three_disjoint_pairs_no_cross_contamination() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair1 = engine
-		.add_pair(local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine, local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let pair2 = engine
-		.add_pair(local2.clone(), r2.uuid(), SyncMode::RemoteToLocal)
+	let pair2 = prepare_and_confirm(&engine, local2.clone(), r2.uuid(), SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
-	let pair3 = engine
-		.add_pair(local3.clone(), r3.uuid(), SyncMode::TwoWay)
+	let pair3 = prepare_and_confirm(&engine, local3.clone(), r3.uuid(), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -420,7 +415,7 @@ async fn control_07_three_disjoint_pairs_no_cross_contamination() {
 }
 
 // ===========================================================================
-// CONTROL-10 — identical (L, R) for two add_pair calls is idempotent (the
+// CONTROL-10 — identical (L, R) for two registrations is idempotent (the
 // documented contract: "idempotent for the same (local_root, remote_root)").
 // ===========================================================================
 
@@ -432,13 +427,11 @@ async fn control_10_identical_pair_add_is_idempotent() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let p1 = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let p1 = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	// Re-add the IDENTICAL (local, remote): must de-duplicate to the SAME logical pair id.
-	let p2 = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let p2 = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -491,8 +484,7 @@ async fn control_11_baseline_persists_across_reopen() {
 		let engine = SyncEngine::open(cache.client.clone(), db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let r = engine.sync_once(pair).await.unwrap();
@@ -506,8 +498,7 @@ async fn control_11_baseline_persists_across_reopen() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db.clone())
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -544,8 +535,7 @@ async fn control_12_offline_changes_detected_after_reopen() {
 		let engine = SyncEngine::open(cache.client.clone(), db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let r = engine.sync_once(pair).await.unwrap();
@@ -571,8 +561,7 @@ async fn control_12_offline_changes_detected_after_reopen() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db.clone())
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -634,8 +623,7 @@ async fn control_20_watch_self_writes_do_not_loop() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -717,10 +705,14 @@ async fn control_22_bad_root_isolated_from_healthy_pair() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair1 = engine
-		.add_pair(local_p1.clone(), remote_p1, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair1 = prepare_and_confirm(
+		&engine,
+		local_p1.clone(),
+		remote_p1,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 
 	// P2: a local root that does NOT exist on disk.
 	let missing = std::env::temp_dir().join(format!("c22_missing_{}", Uuid::new_v4()));
@@ -728,12 +720,11 @@ async fn control_22_bad_root_isolated_from_healthy_pair() {
 		!missing.exists(),
 		"precondition: missing root must not exist"
 	);
-	let add_p2 = engine
-		.add_pair(missing.clone(), remote_p1, SyncMode::LocalToRemote)
-		.await;
+	let add_p2 =
+		prepare_and_confirm(&engine, missing.clone(), remote_p1, SyncMode::LocalToRemote).await;
 	assert!(
 		add_p2.is_err(),
-		"add_pair must reject a local root that does not exist"
+		"a registration must reject a local root that does not exist"
 	);
 
 	// Whether the add itself errors or defers the failure to the pass, the bad pair must never
@@ -787,15 +778,13 @@ async fn control_add_during_watch_live_pickup() {
 			.await
 			.unwrap(),
 	);
-	let pair1 = engine
-		.add_pair(local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine, local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let h1 = engine.clone().watch(pair1).await.unwrap();
 
 	// While P1's watcher is live, add P2 and start watching it too.
-	let pair2 = engine
-		.add_pair(local2.clone(), r2.uuid(), SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine, local2.clone(), r2.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let h2 = engine.clone().watch(pair2).await.unwrap();
@@ -857,8 +846,7 @@ async fn control_01_pause_halts_resume_continues() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	// A baseline first, so what follows is about the pause and not about first-sync semantics.
@@ -960,8 +948,7 @@ async fn control_02_pause_durable_across_safety_net() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -1057,8 +1044,7 @@ async fn control_03_resume_no_redundant_retransfer() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r = engine.sync_once(pair).await.unwrap();
@@ -1121,8 +1107,7 @@ async fn control_05_remove_pair_leaves_both_sides_intact() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
@@ -1211,8 +1196,7 @@ async fn control_06_remove_then_readd_first_sync_semantics() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	assert_eq!(engine.sync_once(pair).await.unwrap().uploaded, 3);
@@ -1224,8 +1208,7 @@ async fn control_06_remove_then_readd_first_sync_semantics() {
 	seed_remote_file(&cache, remote, "diverge.txt", b"REMOTE-SIDE").await;
 
 	// Re-add the SAME roots: a new pair with no baseline at all.
-	let readded = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let readded = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r = engine.sync_once(readded).await.unwrap();
@@ -1366,8 +1349,7 @@ async fn control_18_pause_mid_pass_coherent() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 
@@ -1490,8 +1472,7 @@ async fn control_18b_suspend_parks_and_resume_finishes_the_pass() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 
@@ -1645,10 +1626,14 @@ async fn interrupt_journaled_upload(
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.to_path_buf(), remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		local.to_path_buf(),
+		remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let running = tokio::spawn({
 		let engine = Arc::clone(&engine);
 		async move { engine.sync_once(pair).await.unwrap() }
@@ -1724,8 +1709,7 @@ async fn control_an_upload_cut_by_a_pause_resumes_after_an_engine_restart() {
 	let engine = SyncEngine::open(cache.client.clone(), db.clone())
 		.await
 		.unwrap();
-	let reopened = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let reopened = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_eq!(reopened, pair, "the same roots must find the same pair");
@@ -1786,8 +1770,7 @@ async fn control_a_journal_whose_file_changed_is_dropped_and_the_file_uploaded_f
 	let engine = SyncEngine::open(cache.client.clone(), db.clone())
 		.await
 		.unwrap();
-	engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	engine.resume_pair(pair).await.unwrap();
@@ -1840,16 +1823,13 @@ async fn control_19_remove_one_among_several() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_1 = engine
-		.add_pair(local_1.clone(), remote_1, SyncMode::LocalToRemote)
+	let pair_1 = prepare_and_confirm(&engine, local_1.clone(), remote_1, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let pair_2 = engine
-		.add_pair(local_2.clone(), remote_2, SyncMode::LocalToRemote)
+	let pair_2 = prepare_and_confirm(&engine, local_2.clone(), remote_2, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let pair_3 = engine
-		.add_pair(local_3.clone(), remote_3, SyncMode::LocalToRemote)
+	let pair_3 = prepare_and_confirm(&engine, local_3.clone(), remote_3, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	for pair in [pair_1, pair_2, pair_3] {
@@ -1906,8 +1886,7 @@ async fn control_19_remove_one_among_several() {
 
 	// Re-adding P2 starts over from an empty baseline (its rows were cascaded away): the file
 	// created while it was removed is a fresh create, uploaded on the next pass.
-	let readded = engine
-		.add_pair(local_2.clone(), remote_2, SyncMode::LocalToRemote)
+	let readded = prepare_and_confirm(&engine, local_2.clone(), remote_2, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r = engine.sync_once(readded).await.unwrap();
@@ -1946,8 +1925,7 @@ async fn control_add_remove_pair_mid_pass() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 
@@ -2025,8 +2003,7 @@ async fn control_add_remove_pair_mid_pass() {
 
 	// Re-adding it starts over from an empty baseline (its rows were cascaded away) and finishes
 	// the job: every file on the remote exactly once, and nothing left for the pass after that.
-	let readded = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let readded = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	// The backlog includes the 16 MiB upload the removal dropped. A single pass may lose a chunk of
@@ -2075,8 +2052,7 @@ async fn control_21_resume_long_pause_backlog_converges() {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let first = engine.sync_once(pair).await.unwrap();
@@ -2241,8 +2217,7 @@ async fn control_23_pause_status_survives_restart() {
 		let engine = SyncEngine::open(cache.client.clone(), db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		assert_eq!(engine.sync_once(pair).await.unwrap().uploaded, 1);
@@ -2386,14 +2361,22 @@ async fn control_add_persisted_pairs_autoload_on_fresh_start() {
 		let engine = SyncEngine::open(cache.client.clone(), db.clone())
 			.await
 			.unwrap();
-		let active = engine
-			.add_pair(local_active.clone(), remote_active, SyncMode::TwoWay)
-			.await
-			.unwrap();
-		let paused = engine
-			.add_pair(local_paused.clone(), remote_paused, SyncMode::LocalToRemote)
-			.await
-			.unwrap();
+		let active = prepare_and_confirm(
+			&engine,
+			local_active.clone(),
+			remote_active,
+			SyncMode::TwoWay,
+		)
+		.await
+		.unwrap();
+		let paused = prepare_and_confirm(
+			&engine,
+			local_paused.clone(),
+			remote_paused,
+			SyncMode::LocalToRemote,
+		)
+		.await
+		.unwrap();
 		assert_eq!(engine.sync_once(active).await.unwrap().uploaded, 1);
 		assert_eq!(engine.sync_once(paused).await.unwrap().uploaded, 1);
 		engine.pause_pair(paused).await.unwrap();
@@ -2403,7 +2386,7 @@ async fn control_add_persisted_pairs_autoload_on_fresh_start() {
 	write_file(&local_active, "a_new.txt", b"staged while down");
 	write_file(&local_paused, "p_new.txt", b"must not sync");
 
-	// --- session 2: a fresh engine on the same db, no add_pair at all ---
+	// --- session 2: a fresh engine on the same db, no registration at all ---
 	let engine = SyncEngine::open(cache.client.clone(), db).await.unwrap();
 	let pairs = engine.list_pairs().await.unwrap();
 	assert_eq!(pairs.len(), 2, "both pairs must reload: {pairs:?}");
@@ -2503,8 +2486,7 @@ async fn control_08_nested_local_roots_deterministic() {
 		.await
 		.unwrap();
 
-	let p1 = engine
-		.add_pair(local.clone(), mine.uuid(), SyncMode::TwoWay)
+	let p1 = prepare_and_confirm(&engine, local.clone(), mine.uuid(), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -2521,13 +2503,13 @@ async fn control_08_nested_local_roots_deterministic() {
 		),
 		("a folder containing it", outer, "contains sync pair"),
 	] {
-		let error = match engine
-			.add_pair(candidate.clone(), other.uuid(), SyncMode::TwoWay)
-			.await
-		{
-			Ok(id) => panic!("{label} ({candidate:?}) was accepted as pair {id}"),
-			Err(error) => error.to_string(),
-		};
+		let error =
+			match prepare_and_confirm(&engine, candidate.clone(), other.uuid(), SyncMode::TwoWay)
+				.await
+			{
+				Ok(id) => panic!("{label} ({candidate:?}) was accepted as pair {id}"),
+				Err(error) => error.to_string(),
+			};
 		assert!(
 			error.contains(expected),
 			"{label}: the refusal must say how the roots overlap, got {error}"
@@ -2541,8 +2523,7 @@ async fn control_08_nested_local_roots_deterministic() {
 
 	// A disjoint local root against the second remote is still accepted.
 	let elsewhere = fresh_local_dir("c08b");
-	engine
-		.add_pair(elsewhere.clone(), other.uuid(), SyncMode::TwoWay)
+	prepare_and_confirm(&engine, elsewhere.clone(), other.uuid(), SyncMode::TwoWay)
 		.await
 		.expect("a disjoint pair is accepted");
 
@@ -2578,8 +2559,8 @@ async fn control_add_concurrent_overlapping_registrations_refused() {
 		.unwrap();
 
 	let (outer, inner) = tokio::join!(
-		engine.add_pair(local.clone(), mine.uuid(), SyncMode::TwoWay),
-		engine.add_pair(nested.clone(), other.uuid(), SyncMode::TwoWay),
+		prepare_and_confirm(&engine, local.clone(), mine.uuid(), SyncMode::TwoWay),
+		prepare_and_confirm(&engine, nested.clone(), other.uuid(), SyncMode::TwoWay),
 	);
 	assert!(
 		outer.is_ok() != inner.is_ok(),
@@ -2613,8 +2594,7 @@ async fn control_09b_nested_remote_root_refused_before_the_cache_knows_it() {
 		.create_dir(&root_dt, "c09b_docs")
 		.await
 		.unwrap();
-	engine
-		.add_pair(local_a.clone(), docs.uuid(), SyncMode::TwoWay)
+	prepare_and_confirm(&engine, local_a.clone(), docs.uuid(), SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -2628,8 +2608,7 @@ async fn control_09b_nested_remote_root_refused_before_the_cache_knows_it() {
 		)
 		.await
 		.unwrap();
-	let error = engine
-		.add_pair(local_b.clone(), fresh.uuid(), SyncMode::TwoWay)
+	let error = prepare_and_confirm(&engine, local_b.clone(), fresh.uuid(), SyncMode::TwoWay)
 		.await
 		.expect_err("a remote root inside another pair's root must be refused, cached or not")
 		.to_string();
@@ -2653,13 +2632,11 @@ async fn control_09b_nested_remote_root_refused_before_the_cache_knows_it() {
 		)
 		.await
 		.unwrap();
-	let pair_inner = engine
-		.add_pair(local_b.clone(), inner.uuid(), SyncMode::TwoWay)
+	let pair_inner = prepare_and_confirm(&engine, local_b.clone(), inner.uuid(), SyncMode::TwoWay)
 		.await
 		.expect("a disjoint pair is accepted");
 	let local_c = fresh_local_dir("c09bc");
-	let error = engine
-		.add_pair(local_c.clone(), outer.uuid(), SyncMode::TwoWay)
+	let error = prepare_and_confirm(&engine, local_c.clone(), outer.uuid(), SyncMode::TwoWay)
 		.await
 		.expect_err("a remote root containing another pair's root must be refused")
 		.to_string();
@@ -2679,13 +2656,13 @@ async fn control_09b_nested_remote_root_refused_before_the_cache_knows_it() {
 }
 
 /// CONTROL-09c — a registered pair whose remote root someone else DELETED must not wedge every
-/// later registration. `add_pair` walks each registered root's ancestry on the server, so a root
-/// that will not resolve would refuse a registration the caller never asked about. The server
+/// later registration. A registration walks each registered root's ancestry on the server, so a
+/// root that will not resolve would refuse a registration the caller never asked about. The server
 /// answers for a deleted folder in one of two ways: as trashed (with `Trash` as its parent) until
 /// the backend purges it, then as not found. Either answer leaves the pair relating to nothing,
-/// and the new pair goes in. Both states are pinned here without waiting on the purge: a pair on a
-/// uuid the server never had stands in for the purged root (the server answers both alike), and a
-/// trashed root for the one still in the trash.
+/// and the new pair goes in. Both states are pinned here: a root deleted for good between its
+/// pair's preparation and its confirmation (which does not check the remote root again), once the
+/// server no longer finds it, and a trashed root for the one still in the trash.
 #[shared_test_runtime]
 async fn control_09c_a_deleted_pair_root_does_not_block_a_new_pair() {
 	let (resources, cache, _root, local_a) = raw_setup("c09ca").await;
@@ -2698,23 +2675,53 @@ async fn control_09c_a_deleted_pair_root_does_not_block_a_new_pair() {
 		.await
 		.unwrap();
 
-	// The first pair a caller registers has no other pair to overlap, so the server is not asked
-	// about its root at all. Registered on a uuid the server never had, it is a pair whose remote
-	// root has been purged.
-	engine
-		.add_pair(local_gone.clone(), Uuid::new_v4(), SyncMode::TwoWay)
-		.await
-		.expect("the first pair registers without the server being asked about its root");
-
+	// A pair whose remote root has been purged: prepared while the root exists, confirmed once the
+	// server no longer finds it.
 	let root_dt = DirType::<Normal>::Dir(std::borrow::Cow::Borrowed(&resources.dir));
+	let gone = cache
+		.client
+		.create_dir(&root_dt, "c09c_gone")
+		.await
+		.unwrap();
+	let gone_uuid = gone.uuid();
+	let PairPreparation::Confirmable { token, .. } = engine
+		.prepare_pair(
+			&PairParams {
+				local_root: local_gone.clone(),
+				remote_root: gone_uuid,
+				mode: SyncMode::TwoWay,
+			},
+			&mut |_| {},
+		)
+		.await
+		.unwrap()
+	else {
+		panic!("an existing remote root next to no other pair is refused nothing");
+	};
+	resources.client.delete_dir_permanently(gone).await.unwrap();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	loop {
+		match resources.client.get_dir(gone_uuid).await {
+			Err(error) if error.kind() == ErrorKind::FolderNotFound => break,
+			found => assert!(
+				tokio::time::Instant::now() < deadline,
+				"the server still finds the folder deleted for good: {found:?}"
+			),
+		}
+		tokio::time::sleep(Duration::from_secs(2)).await;
+	}
+	engine
+		.confirm_pair(&token)
+		.await
+		.expect("the first pair registers without the server being asked about its root again");
+
 	let mut doomed = cache
 		.client
 		.create_dir(&root_dt, "c09c_doomed")
 		.await
 		.unwrap();
 	let doomed_uuid = doomed.uuid();
-	engine
-		.add_pair(local_a.clone(), doomed_uuid, SyncMode::TwoWay)
+	prepare_and_confirm(&engine, local_a.clone(), doomed_uuid, SyncMode::TwoWay)
 		.await
 		.expect(
 			"a pair must register even when another pair's remote root is gone from the server",
@@ -2749,8 +2756,7 @@ async fn control_09c_a_deleted_pair_root_does_not_block_a_new_pair() {
 		.create_dir(&root_dt, "c09c_fresh")
 		.await
 		.unwrap();
-	let pair_b = engine
-		.add_pair(local_b.clone(), fresh.uuid(), SyncMode::TwoWay)
+	let pair_b = prepare_and_confirm(&engine, local_b.clone(), fresh.uuid(), SyncMode::TwoWay)
 		.await
 		.expect("a disjoint pair must register even when another pair's remote root is trashed");
 
@@ -2769,8 +2775,7 @@ async fn control_09c_a_deleted_pair_root_does_not_block_a_new_pair() {
 		.await
 		.unwrap();
 	let local_c = fresh_local_dir("c09cc");
-	let error = engine
-		.add_pair(local_c.clone(), nested.uuid(), SyncMode::TwoWay)
+	let error = prepare_and_confirm(&engine, local_c.clone(), nested.uuid(), SyncMode::TwoWay)
 		.await
 		.expect_err("a remote root inside a live pair's root must still be refused")
 		.to_string();
@@ -2808,8 +2813,7 @@ async fn control_09d_a_pass_over_a_root_deleted_under_the_engine_fails_at_once()
 		.await
 		.unwrap();
 	let doomed_uuid = doomed.uuid();
-	let pair = engine
-		.add_pair(local.clone(), doomed_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), doomed_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	engine
@@ -2836,7 +2840,7 @@ async fn control_09d_a_pass_over_a_root_deleted_under_the_engine_fails_at_once()
 		.expect_err("a pass over a trashed remote root cannot succeed");
 	assert_eq!(
 		failed.kind(),
-		filen_sdk_rs::ErrorKind::InvalidState,
+		ErrorKind::InvalidState,
 		"the cache's refusal of the trashed root, not a wait that ran out: {failed}"
 	);
 
@@ -2862,14 +2866,12 @@ async fn control_09_nested_remote_roots_deterministic() {
 	let root_dt = DirType::<Normal>::Dir(std::borrow::Cow::Borrowed(&resources.dir));
 	let docs = cache.client.create_dir(&root_dt, "c09_docs").await.unwrap();
 	let remote = docs.uuid();
-	let p1 = engine
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let p1 = prepare_and_confirm(&engine, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
 	// The SAME remote folder from a different local root: refused without needing the cache.
-	let error = engine
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let error = prepare_and_confirm(&engine, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.expect_err("two pairs may not share one remote root")
 		.to_string();
@@ -2891,8 +2893,7 @@ async fn control_09_nested_remote_roots_deterministic() {
 		poll_for_item(cache.db_path(), nested.uuid(), CACHE_CONVERGE_TIMEOUT).await,
 		"cache never observed the nested remote folder"
 	);
-	let error = engine
-		.add_pair(local_b.clone(), nested.uuid(), SyncMode::TwoWay)
+	let error = prepare_and_confirm(&engine, local_b.clone(), nested.uuid(), SyncMode::TwoWay)
 		.await
 		.expect_err("a remote root inside another pair's root must be refused")
 		.to_string();
@@ -2912,8 +2913,7 @@ async fn control_09_nested_remote_roots_deterministic() {
 		.create_dir(&root_dt, "c09_sibling")
 		.await
 		.unwrap();
-	engine
-		.add_pair(local_b.clone(), sibling.uuid(), SyncMode::TwoWay)
+	prepare_and_confirm(&engine, local_b.clone(), sibling.uuid(), SyncMode::TwoWay)
 		.await
 		.expect("a disjoint pair is accepted");
 	assert_eq!(engine.list_pairs().await.unwrap().len(), 2);

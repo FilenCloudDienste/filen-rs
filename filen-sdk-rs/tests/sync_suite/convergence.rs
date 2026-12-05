@@ -591,16 +591,13 @@ async fn converge_12_three_clients_union() {
 	let ec = SyncEngine::open(cache_c.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pa = ea
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let pa = prepare_and_confirm(&ea, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pb = eb
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let pb = prepare_and_confirm(&eb, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pc = ec
-		.add_pair(local_c.clone(), remote, SyncMode::TwoWay)
+	let pc = prepare_and_confirm(&ec, local_c.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -815,8 +812,7 @@ async fn converge_17_baseline_persists_across_restart() {
 		let engine = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let r0 = engine.sync_once(pair).await.unwrap();
@@ -829,8 +825,7 @@ async fn converge_17_baseline_persists_across_restart() {
 	let engine2 = SyncEngine::open(cache.client.clone(), baseline_db.clone())
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 

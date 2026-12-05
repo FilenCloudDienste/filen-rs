@@ -16,7 +16,9 @@ use filen_sdk_rs::cache::{
 	open_sqlite_with_flags,
 };
 #[cfg(feature = "sync-engine")]
-use filen_sdk_rs::sync_engine::{SyncEngine, SyncReport};
+use filen_sdk_rs::sync_engine::{
+	PairId, PairParams, PairPreparation, SyncEngine, SyncMode, SyncReport,
+};
 use filen_sdk_rs::{
 	auth::Client,
 	crypto::file::FileKey,
@@ -742,6 +744,27 @@ pub fn bytes_recoverable_anywhere(root: &Path, needle: &[u8]) -> bool {
 		}
 	}
 	false
+}
+
+/// Register the pair of `local_root` and `remote_root` in `mode` as an app does: prepare it, then
+/// confirm the token. A refused preparation is the error, as its refusal (a `PairRefusal` or a
+/// `PairOverlap` source); so is a failed confirmation.
+#[cfg(feature = "sync-engine")]
+pub async fn prepare_and_confirm(
+	engine: &SyncEngine,
+	local_root: PathBuf,
+	remote_root: Uuid,
+	mode: SyncMode,
+) -> Result<PairId, filen_sdk_rs::Error> {
+	let params = PairParams {
+		local_root,
+		remote_root,
+		mode,
+	};
+	match engine.prepare_pair(&params, &mut |_| {}).await? {
+		PairPreparation::Confirmable { token, .. } => engine.confirm_pair(&token).await,
+		PairPreparation::Refused { refusal, .. } => Err(refusal),
+	}
 }
 
 /// The order in which two clients' passes run within a convergence round.

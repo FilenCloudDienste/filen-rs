@@ -835,10 +835,14 @@ async fn move18_move_under_watch_does_not_loop() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	// Prime this engine's baseline (it has its own baseline DB) so the move is detected, not a
 	// fresh first-sync that re-uploads.
 	let _ = engine.sync_once(pair).await.unwrap();
@@ -1122,9 +1126,9 @@ async fn move23_empty_directory_rename() {
 #[shared_test_runtime]
 async fn move24_cross_pair_move() {
 	// Build two sibling remote roots under the test's scoped dir, both covered by the same cache.
-	// The engine holds NO pair on the scoped dir itself: `add_pair` refuses a root that contains an
-	// already-registered one, so a pair on the shared root could not coexist with the two inside it
-	// (the same reason CONTROL-04 registers its pairs on siblings).
+	// The engine holds NO pair on the scoped dir itself: a registration refuses a root that contains
+	// an already-registered one, so a pair on the shared root could not coexist with the two inside
+	// it (the same reason CONTROL-04 registers its pairs on siblings).
 	let resources = test_utils::RESOURCES.get_resources().await;
 	let root: Uuid = resources.dir.uuid();
 	let cache = TestCache::new(&resources.client, root).await;
@@ -1143,12 +1147,10 @@ async fn move24_cross_pair_move() {
 			.unwrap();
 	let l1 = fresh_local_dir("p1");
 	let l2 = fresh_local_dir("p2");
-	let p1 = engine
-		.add_pair(l1.clone(), r1_dir.uuid(), SyncMode::LocalToRemote)
+	let p1 = prepare_and_confirm(&engine, l1.clone(), r1_dir.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let p2 = engine
-		.add_pair(l2.clone(), r2_dir.uuid(), SyncMode::LocalToRemote)
+	let p2 = prepare_and_confirm(&engine, l2.clone(), r2_dir.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 

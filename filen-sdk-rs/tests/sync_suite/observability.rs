@@ -902,8 +902,7 @@ async fn observ_20_watch_self_writes_no_phantom_counts() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 
@@ -1321,8 +1320,7 @@ async fn observ_add_a_dry_run_beside_an_applying_pass_leaves_its_staged_plan_alo
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let stages = || -> Vec<String> {

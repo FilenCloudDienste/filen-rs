@@ -203,10 +203,14 @@ async fn l2r_new_file_uploads() {
 	write_local(&fx.local, "hello.txt", b"hello world");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(
@@ -235,10 +239,14 @@ async fn l2r_nested_dirs_and_files() {
 	write_local(&fx.local, "root.txt", b"r");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.uploaded, 3, "expected 3 file uploads: {report:?}");
@@ -272,10 +280,14 @@ async fn l2r_empty_file() {
 	write_local(&fx.local, "empty.bin", b"");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.uploaded, 1, "{report:?}");
@@ -295,10 +307,14 @@ async fn l2r_modify_then_resync_reuploads() {
 
 	write_local(&fx.local, "doc.txt", b"version one");
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
@@ -328,10 +344,14 @@ async fn l2r_local_delete_propagates_to_remote() {
 	write_local(&fx.local, "keep.txt", b"keep");
 	write_local(&fx.local, "gone.txt", b"gone");
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
@@ -364,10 +384,14 @@ async fn l2r_empty_directory() {
 	std::fs::create_dir_all(fx.local.join("emptydir")).unwrap();
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.uploaded, 0, "{report:?}");
@@ -396,10 +420,14 @@ async fn r2l_download_byte_exact() {
 	wait_cache_file_in_root(&fx, rf.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.downloaded, 1, "{report:?}");
@@ -437,10 +465,14 @@ async fn r2l_nested_and_empty_file() {
 	wait_cache_file_in_root(&fx, zero.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.downloaded, 2, "{report:?}");
@@ -473,10 +505,14 @@ async fn r2l_remote_modification_redownloads() {
 	wait_cache_file_in_root(&fx, rf.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(read_local(&fx.local, "m.txt"), b"first");
@@ -529,10 +565,14 @@ async fn r2l_remote_delete_removes_local() {
 	wait_cache_file_in_root(&fx, gone.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.downloaded, 2, "{r1:?}");
 	assert!(local_exists(&fx.local, "gone.txt"));
@@ -588,10 +628,14 @@ async fn r2l_deep_tree() {
 	wait_cache_file_in_root(&fx, bottom.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.downloaded, 2, "{report:?}");
@@ -619,8 +663,7 @@ async fn twoway_merge_both_sides_in_one_pass() {
 	write_local(&fx.local, "local_only.txt", b"from local");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
@@ -650,8 +693,7 @@ async fn twoway_same_content_both_sides_no_conflict() {
 	write_local(&fx.local, "same.txt", same);
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
@@ -683,8 +725,7 @@ async fn twoway_divergent_modification_conflicts_nondestructively() {
 	write_local(&fx.local, "fight.txt", base);
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	// First pass establishes baseline (same content -> no conflict).
@@ -726,8 +767,7 @@ async fn twoway_local_delete_propagates() {
 	wait_cache_file_in_root(&fx, rf.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
@@ -760,8 +800,7 @@ async fn twoway_idempotent_second_pass() {
 	write_local(&fx.local, "l.txt", b"local");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
@@ -799,10 +838,14 @@ async fn local_backup_pushes_but_never_trashes_remote_only() {
 	write_local(&fx.local, "pushed.txt", b"new local");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalBackup)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalBackup,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.uploaded, 1, "local file pushed: {report:?}");
@@ -837,10 +880,14 @@ async fn remote_backup_pulls_but_never_deletes_local_only() {
 	write_local(&fx.local, "local_survivor.txt", b"do not delete");
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteBackup)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteBackup,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.downloaded, 1, "remote file pulled: {report:?}");
@@ -877,10 +924,14 @@ async fn local_rename_moves_remote_in_place() {
 
 	write_local(&fx.local, "before.txt", b"stable content payload");
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
@@ -913,10 +964,14 @@ async fn remote_rename_moves_local_in_place() {
 	wait_cache_file_in_root(&fx, rf.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(
@@ -971,10 +1026,14 @@ async fn local_move_across_directories() {
 	write_local(&fx.local, "src/file.txt", b"moving payload bytes");
 	std::fs::create_dir_all(fx.local.join("dst")).unwrap();
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
@@ -1033,10 +1092,14 @@ async fn remote_move_across_directories() {
 	wait_cache_file_in_root(&fx, mover.uuid()).await;
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(
@@ -1105,10 +1168,14 @@ async fn mass_delete_guard_holds_large_deletion() {
 		);
 	}
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
 	assert_eq!(r1.uploaded, TOTAL, "{r1:?}");
 
@@ -1198,10 +1265,14 @@ async fn remote_case_collision_held_back() {
 	);
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
 	let held: Vec<&str> = report
@@ -1269,10 +1340,14 @@ async fn a_remote_file_not_matching_its_hash_is_skipped_until_it_changes() {
 	write_local(&fx.local, "bad.txt", local_copy);
 
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let skipped = |report: &SyncReport| {
 		report
 			.unsyncable
@@ -1351,8 +1426,7 @@ async fn a_local_edit_uploads_over_a_remote_file_not_matching_its_hash() {
 			"the cache never listed the synced file"
 		);
 		let engine = fx.open_engine().await;
-		let pair = engine
-			.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		let initial = engine.sync_once(pair).await.unwrap();
@@ -1487,8 +1561,7 @@ async fn local_edit_held_over_a_damaged_version(fx: &Fixture) -> (SyncEngine, i6
 		"the cache never listed the synced file"
 	);
 	let engine = fx.open_engine().await;
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let initial = engine.sync_once(pair).await.unwrap();
@@ -1801,10 +1874,14 @@ async fn a_watched_pairs_change_scoped_pass_keeps_the_skip_until_the_file_change
 	let local_copy = b"the local copy";
 	write_local(&fx.local, "bad.txt", local_copy);
 	let engine = Arc::new(fx.open_engine().await);
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 	let (handle, reports) = watch_reporting(&engine, pair, WatchConfig::default()).await;
 	assert!(
 		poll_until(CACHE_CONVERGE_TIMEOUT, || {
@@ -1853,8 +1930,7 @@ async fn a_watched_pairs_marked_file_deleted_on_the_remote_ends_the_skip() {
 	let fx = Fixture::new().await;
 	fx.wait_initial_converged().await;
 	let engine = Arc::new(fx.open_engine().await);
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	upload_remote(&fx, "bad.txt", b"the synced content").await;
@@ -1907,8 +1983,7 @@ async fn a_watched_pairs_local_edit_uploads_over_a_marked_version() {
 	fx.wait_initial_converged().await;
 	with_versioning(&fx.client, true, async {
 		let engine = Arc::new(fx.open_engine().await);
-		let pair = engine
-			.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
+		let pair = prepare_and_confirm(&engine, fx.local.clone(), fx.remote_uuid, SyncMode::TwoWay)
 			.await
 			.unwrap();
 		upload_remote(&fx, "bad.txt", b"the synced content").await;
@@ -1970,10 +2045,14 @@ async fn watch_auto_pushes_local_create() {
 	fx.wait_initial_converged().await;
 
 	let engine = Arc::new(fx.open_engine().await);
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let handle = engine.clone().watch(pair).await.unwrap();
 
 	// Create a file locally AFTER watch started.
@@ -2007,10 +2086,14 @@ async fn watch_propagates_modification() {
 	write_local(&fx.local, "live.txt", b"first version");
 
 	let engine = Arc::new(fx.open_engine().await);
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let handle = engine.clone().watch(pair).await.unwrap();
 
 	// Wait until the initial create is pushed.
@@ -2068,10 +2151,14 @@ async fn watch_uploads_a_change_inside_a_directory_outside_the_root() {
 	std::os::unix::fs::symlink(&elsewhere, fx.local.join("out")).unwrap();
 
 	let engine = Arc::new(fx.open_engine().await);
-	let pair = engine
-		.add_pair(fx.local.clone(), fx.remote_uuid, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		fx.local.clone(),
+		fx.remote_uuid,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let first = engine.sync_once(pair).await.unwrap();
 	assert_eq!(first.uploaded, 12, "{first:?}");
 	// The cache lists what that pass uploaded before the watch subscribes, so no pass of the watch

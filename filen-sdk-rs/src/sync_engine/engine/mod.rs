@@ -26,10 +26,10 @@ use futures::FutureExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use self::prepare::Preparations;
 pub use self::prepare::{
 	PairParams, PairPreparation, PairRefusal, PairSurvey, PreparationRefused, RemoteRootCheck,
 };
-use self::prepare::{Preparations, resolve_local_root};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, PlannedEntry, SyncReport},
@@ -174,7 +174,7 @@ const CONVERGENCE_WAIT: Duration = Duration::from_secs(15 * 60);
 pub(super) const SYNC_BULK_CHUNK: usize = 50;
 
 /// How many levels a registration's remote-ancestry walk ([`SyncEngine::confirm_pair`],
-/// [`SyncEngine::add_pair`]) climbs before it gives up.
+/// [`SyncEngine::survey_pair`]) climbs before it gives up.
 ///
 /// A flat ceiling rather than a chain read in one request, because no such endpoint exists — the
 /// walk is one `get_dir` per level, and a folder nested this deep is not somewhere a sync pair gets
@@ -1820,10 +1820,10 @@ pub struct SyncEngine {
 	/// [`GuardReason::RestoreUnfinished`]): persisted, read once at open, and changed only when a
 	/// restoration starts or ends.
 	restoring: Mutex<HashSet<PairId>>,
-	/// Serializes registrations ([`add_pair`](SyncEngine::add_pair),
-	/// [`confirm_pair`](SyncEngine::confirm_pair)): the overlap check reads the registry and then
-	/// inserts into it, with an `await` in between, so two concurrent registrations would otherwise
-	/// both find the roots free and both commit — the exact overlap the check exists to refuse.
+	/// Serializes registrations ([`confirm_pair`](SyncEngine::confirm_pair)): the overlap check
+	/// reads the registry and then inserts into it, with an `await` in between, so two concurrent
+	/// registrations would otherwise both find the roots free and both commit — the exact overlap
+	/// the check exists to refuse.
 	registrations: Mutex<()>,
 	/// The tokens [`prepare_pair`](SyncEngine::prepare_pair) issued and the prepares still walking.
 	/// In memory only, so a token dies with the engine. A std mutex: every section is a few map
@@ -1971,7 +1971,7 @@ pub(super) struct PassStructures {
 /// engine stops running stops being timed and a step it gains is timed the day it lands.
 #[cfg(feature = "bench-internals")]
 impl SyncEngine {
-	/// Register a pair by writing its registry row, with none of [`Self::add_pair`]'s overlap
+	/// Register a pair by writing its registry row, with none of [`Self::confirm_pair`]'s overlap
 	/// checks — those are what need the network.
 	pub(super) fn bench_create_pair(
 		&self,
@@ -2177,10 +2177,10 @@ impl SyncEngine {
 	}
 }
 
-/// Why a registration ([`SyncEngine::confirm_pair`], [`SyncEngine::add_pair`]) was refused, or a
-/// survey would be ([`SyncEngine::survey_pair`]): the pair's roots overlap one already
-/// registered, so the two pairs would fight over the same items — each reading the other's writes
-/// as foreign changes, re-uploading and re-deleting them without ever converging.
+/// Why a registration ([`SyncEngine::confirm_pair`]) was refused, or a survey would be
+/// ([`SyncEngine::survey_pair`]): the pair's roots overlap one already registered, so the two pairs
+/// would fight over the same items — each reading the other's writes as foreign changes,
+/// re-uploading and re-deleting them without ever converging.
 ///
 /// Carried as the source of the returned [`Error`], so a caller that wants to react per case can
 /// recover it with [`Error::downcast`].
@@ -2219,7 +2219,7 @@ pub enum PairOverlap {
 /// Both paths are canonical (every stored root was canonicalized when it was registered), so a
 /// prefix comparison is a real containment test rather than a string coincidence. Both are
 /// compared in their simplified spelling: on Windows a root stored with the verbatim prefix
-/// (`\\?\C:\x`, before `add_pair` simplified it, or one [`BaselineStore::open`] left as it was)
+/// (`\\?\C:\x`, before registrations simplified it, or one [`BaselineStore::open`] left as it was)
 /// names the same directory as `C:\x`, yet the two parse to different path prefixes.
 fn local_overlap(candidate: &Path, existing: &Path, pair: PairId) -> Option<PairOverlap> {
 	let candidate = dunce::simplified(candidate);
@@ -4203,6 +4203,31 @@ impl SyncEngine {
 		Ok(())
 	}
 
+	/// Refuse `pair` if its roots now overlap another registered pair's, as a confirmation of its
+	/// roots would be refused (see [`PairOverlap`]): two pairs registered apart can come to overlap
+	/// later, as when one remote root is moved into the other on the server, and nothing in a pass
+	/// checks for that. The confirmation's check alone, with no preparation and no walk, for a
+	/// caller that takes a pair registered earlier as it is instead of preparing its roots again.
+	///
+	/// A refusal is the error, carrying its [`PairOverlap`] as its source. Asks the server for the
+	/// remote ancestry only when another pair exists, as a confirmation does. `Err` too for an
+	/// unknown pair ([`ErrorKind::InvalidState`]), a registry that cannot be read, and an ancestry
+	/// the server cannot supply.
+	pub async fn check_pair_overlap(&self, pair: PairId) -> Result<(), Error> {
+		let record = self
+			.list_pairs()
+			.await?
+			.into_iter()
+			.find(|record| record.id == pair)
+			.ok_or_else(unknown_pair)?;
+		self.check_roots_free(
+			Path::new(&record.local_root),
+			&record.local_root,
+			record.remote_root,
+		)
+		.await
+	}
+
 	/// The overlap the CACHE can already see between `candidate` and one of `others`, or `None`.
 	///
 	/// Free — one indexed SQLite read per root — and enough to REFUSE on: a chain carrying the other
@@ -4274,41 +4299,6 @@ impl SyncEngine {
 		Ok(chain)
 	}
 
-	/// Register a sync pair, returning its id. `remote_root` is the drive root or a directory in
-	/// it. A pair rooted at the drive root never syncs the `.filen` directory at its top, in any
-	/// case, which Filen's apps keep the account's own data in.
-	///
-	/// Idempotent for the same `(local_root, remote_root, mode)`: the existing pair's id comes back
-	/// and nothing is disturbed. The same roots with a DIFFERENT mode is an ERROR, not a silent
-	/// switch — an established pair's direction decides whether the next pass overwrites the local
-	/// copy or the remote one, which is far too consequential to change as a side effect of a
-	/// registration call. Use [`reconfigure_pair`](Self::reconfigure_pair) to change it.
-	///
-	/// `local_root` must already EXIST and be a directory; it is canonicalized before being stored,
-	/// so the pair's identity (and the write-confinement anchor) is symlink-stable. A missing or
-	/// non-directory root is rejected here rather than surfacing a pass later as an
-	/// incomplete-scan guard hold with every deletion withheld. The canonical root must be valid
-	/// UTF-8, as it is stored as text. On Windows the canonical path is
-	/// stored without the verbatim prefix (`C:\x`, not `\\?\C:\x`), as `dunce` simplifies it, so
-	/// the root every caller reads back is one it can show and hand to the shell. A path the plain
-	/// form could mean another directory by (a long path, a reserved name) keeps the prefix, and so
-	/// does a UNC share (`\\?\UNC\server\share`), which `dunce` never simplifies.
-	///
-	/// A refusal carries its reason as the error's source: a [`PairRefusal`] for the local root or
-	/// the mode, a [`PairOverlap`] for roots another pair holds. [`survey_pair`](Self::survey_pair)
-	/// runs these checks, and one that the remote root exists, without registering anything.
-	pub async fn add_pair(
-		&self,
-		local_root: PathBuf,
-		remote_root: Uuid,
-		mode: SyncMode,
-	) -> Result<PairId, Error> {
-		let (local_root, local) = resolve_local_root(&local_root)?;
-		let registering = self.registrations.lock().await;
-		self.register_pair(&registering, &local_root, local, remote_root, mode)
-			.await
-	}
-
 	/// Register the canonical `local_root` (`local`, its text) against `remote_root` in `mode`, and
 	/// return its id: for roots and a mode a pair has already, that pair's. `registrations` is held
 	/// (`_registering` is its guard) across the overlap check AND the insert, so concurrent
@@ -4355,11 +4345,11 @@ impl SyncEngine {
 	/// Only its `previousLocalTree` and `previousRemoteTree` are read (see [`LegacyImport`] for
 	/// what is counted).
 	///
-	/// Call it after [`confirm_pair`](Self::confirm_pair) (or [`add_pair`](Self::add_pair)) and
-	/// before the pair's first pass. What it imports is evidence for the paths this engine has no
-	/// baseline row for, so it is refused once the pair has any row: by then the pair's own rows are
-	/// the better record. A second import before that replaces the first. A state directory without
-	/// both tree files is the old engine's own "nothing saved", and imports nothing.
+	/// Call it after [`confirm_pair`](Self::confirm_pair) and before the pair's first pass. What it
+	/// imports is evidence for the paths this engine has no baseline row for, so it is refused once
+	/// the pair has any row: by then the pair's own rows are the better record. A second import
+	/// before that replaces the first. A state directory without both tree files is the old
+	/// engine's own "nothing saved", and imports nothing.
 	///
 	/// A pass then records as synced a hashless remote file the import lists, at a path with no row,
 	/// while the remote is still the version the old engine listed there and the local file still
@@ -4449,9 +4439,9 @@ impl SyncEngine {
 	/// fails, a failed baseline read included (see [`plan_pair`](Self::plan_pair)). A remote folder
 	/// the cache has not finished listing fails it with [`ErrorKind::StaleState`] at once, as it
 	/// fails [`plan_pair`](Self::plan_pair): unlike a pass, the call does not wait for the listing.
-	/// The mode is left exactly as it was, so the call is safe to retry. Re-registering an existing pair through
-	/// [`add_pair`](Self::add_pair) with a different mode is an error rather than a silent switch,
-	/// so a mode change is always this explicit call.
+	/// The mode is left exactly as it was, so the call is safe to retry. Confirming a preparation of
+	/// an existing pair's roots in another mode is an error rather than a silent switch
+	/// ([`PairRefusal::RegisteredWithMode`]), so a mode change is always this explicit call.
 	pub async fn reconfigure_pair(
 		&self,
 		pair: PairId,
@@ -9345,6 +9335,6 @@ impl LocalWalk {
 // register it.
 mod prepare;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 #[cfg(test)]
 mod tests;

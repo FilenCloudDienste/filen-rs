@@ -199,8 +199,7 @@ async fn migrate_01_reopened_baseline_first_pass_is_noop() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -218,8 +217,7 @@ async fn migrate_01_reopened_baseline_first_pass_is_noop() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -262,8 +260,7 @@ async fn migrate_02_move_and_rename_detected_after_reopen() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -282,8 +279,7 @@ async fn migrate_02_move_and_rename_detected_after_reopen() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -334,8 +330,7 @@ async fn migrate_03_present_baseline_is_incremental_not_first_sync() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -348,8 +343,7 @@ async fn migrate_03_present_baseline_is_incremental_not_first_sync() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -375,8 +369,7 @@ async fn migrate_03_present_baseline_is_incremental_not_first_sync() {
 	let engine3 = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair3 = engine3
-		.add_pair(local_ctrl.clone(), remote, SyncMode::TwoWay)
+	let pair3 = prepare_and_confirm(&engine3, local_ctrl.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r3 = engine3.sync_once(pair3).await.unwrap();
@@ -417,8 +410,7 @@ async fn migrate_06_reopen_passes_are_idempotent() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_eq!(engine1.sync_once(pair1).await.unwrap().uploaded, 2);
@@ -427,8 +419,7 @@ async fn migrate_06_reopen_passes_are_idempotent() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_noop(&engine2.sync_once(pair2).await.unwrap());
@@ -456,8 +447,7 @@ async fn migrate_07_real_change_after_reopen_is_applied() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	assert_eq!(engine1.sync_once(pair1).await.unwrap().uploaded, 2);
@@ -477,8 +467,7 @@ async fn migrate_07_real_change_after_reopen_is_applied() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -525,8 +514,7 @@ async fn migrate_10_baseline_durable_across_repeated_cold_starts() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_eq!(engine1.sync_once(pair1).await.unwrap().uploaded, 4);
@@ -539,8 +527,7 @@ async fn migrate_10_baseline_durable_across_repeated_cold_starts() {
 		let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 			.await
 			.unwrap_or_else(|e| panic!("{tag} open failed: {e:?}"));
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 			.await
 			.unwrap();
 		assert_noop(&engine.sync_once(pair).await.unwrap());
@@ -575,8 +562,7 @@ async fn migrate_04_a_foreign_schema_version_fails_closed() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	assert_eq!(engine1.sync_once(pair1).await.unwrap().uploaded, 2);
@@ -643,8 +629,7 @@ async fn migrate_04_a_foreign_schema_version_fails_closed() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.expect("the untouched baseline must open again once its stamp is restored");
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	assert_noop(&engine2.sync_once(pair2).await.unwrap());
@@ -678,8 +663,7 @@ async fn migrate_11_a_hashless_remote_matching_size_and_mtime_is_recorded_as_syn
 	let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
@@ -725,8 +709,7 @@ async fn migrate_12_a_hashless_remote_matching_size_and_mtime_is_not_reuploaded(
 	let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	assert_noop(&engine.sync_once(pair).await.unwrap());
@@ -766,8 +749,7 @@ async fn migrate_15_a_dry_run_plans_no_upload_of_a_file_the_pass_records_as_sync
 	let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let plan = plan_settled(&engine, pair).await;
@@ -821,8 +803,7 @@ async fn migrate_13_empty_files_are_recorded_whatever_their_mtimes_but_a_1ms_mis
 	let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
@@ -920,8 +901,7 @@ async fn migrate_14_imported_filen_sync_state_records_a_hashless_file_as_synced(
 	let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let import = engine
@@ -940,8 +920,7 @@ async fn migrate_14_imported_filen_sync_state_records_a_hashless_file_as_synced(
 	let engine_ctrl = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_ctrl = engine_ctrl
-		.add_pair(local_ctrl.clone(), remote, SyncMode::TwoWay)
+	let pair_ctrl = prepare_and_confirm(&engine_ctrl, local_ctrl.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let r_ctrl = engine_ctrl.sync_once(pair_ctrl).await.unwrap();

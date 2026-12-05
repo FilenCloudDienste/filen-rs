@@ -440,8 +440,7 @@ async fn scale_05_deep_nesting_round_trips() {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::RemoteToLocal)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 	let r2 = engine_b.sync_once(pair_b).await.unwrap();
@@ -516,8 +515,7 @@ async fn scale_26_first_sync_of_more_dirs_than_a_chunk() {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::RemoteToLocal)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 	let pulled = engine_b.sync_once(pair_b).await.unwrap();
@@ -1381,8 +1379,7 @@ async fn scale_21_baseline_persists_across_restart() {
 		let engine = SyncEngine::open(cache.client.clone(), db_path.clone())
 			.await
 			.unwrap();
-		let pair = engine
-			.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+		let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::LocalToRemote)
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
@@ -1395,8 +1392,7 @@ async fn scale_21_baseline_persists_across_restart() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -1861,10 +1857,14 @@ async fn scale_16_watch_debounces_local_event_burst() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 
 	let passes = Arc::new(AtomicUsize::new(0));
 	let uploaded = Arc::new(AtomicUsize::new(0));

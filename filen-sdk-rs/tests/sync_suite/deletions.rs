@@ -965,10 +965,14 @@ async fn delete_19_watch_single_delete_propagates_once_no_loop() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	// Adopt the already-synced state into this engine's baseline: the pass transfers nothing but
 	// records w.txt, so the later delete is screened as a tracked deletion rather than held as a
 	// first sync against a non-empty destination.

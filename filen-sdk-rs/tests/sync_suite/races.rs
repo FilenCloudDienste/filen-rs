@@ -902,10 +902,14 @@ async fn race_08_rapid_edits_coalesce_to_final() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let handle = engine.clone().watch(pair).await.unwrap();
 
 	// Burst-write 10 versions in quick succession.
@@ -967,10 +971,14 @@ async fn race_17_self_write_does_not_loop() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::RemoteToLocal)
-		.await
-		.unwrap();
+	let pair = prepare_and_confirm(
+		&engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::RemoteToLocal,
+	)
+	.await
+	.unwrap();
 
 	// Count downloads across the continuous watch; the self-write must not keep retriggering them.
 	let downloads = Arc::new(AtomicUsize::new(0));

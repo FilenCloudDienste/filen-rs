@@ -411,8 +411,7 @@ async fn resil_21_baseline_reused_on_reopen_no_churn() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -424,8 +423,7 @@ async fn resil_21_baseline_reused_on_reopen_no_churn() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();

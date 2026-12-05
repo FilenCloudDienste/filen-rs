@@ -263,7 +263,9 @@ pub async fn single_client(mode: SyncMode) -> SingleClient {
 	let engine = SyncEngine::open(cache.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair = engine.add_pair(local.clone(), remote, mode).await.unwrap();
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, mode)
+		.await
+		.unwrap();
 	SingleClient {
 		resources,
 		cache,
@@ -471,12 +473,10 @@ pub async fn two_clients_on(resources: test_utils::TestResources, mode: SyncMode
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_a = engine_a
-		.add_pair(local_a.clone(), remote, mode)
+	let pair_a = prepare_and_confirm(&engine_a, local_a.clone(), remote, mode)
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, mode)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, mode)
 		.await
 		.unwrap();
 	TwoClients {

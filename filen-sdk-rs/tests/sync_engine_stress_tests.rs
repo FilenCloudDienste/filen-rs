@@ -94,8 +94,7 @@ async fn roundtrip_large_tree_local_to_remote_then_remote_to_local() {
 	let engine_a = SyncEngine::open(cache_a.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_a = engine_a
-		.add_pair(local_a.clone(), remote, SyncMode::LocalToRemote)
+	let pair_a = prepare_and_confirm(&engine_a, local_a.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 
@@ -147,8 +146,7 @@ async fn roundtrip_large_tree_local_to_remote_then_remote_to_local() {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::RemoteToLocal)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 
@@ -267,12 +265,10 @@ async fn twoway_two_clients_contend_and_converge() {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pair_a = engine_a
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let pair_a = prepare_and_confirm(&engine_a, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -538,12 +534,10 @@ async fn twoway_noncolliding_changes_propagate_both_ways_in_any_order() {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pa = engine_a
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let pa = prepare_and_confirm(&engine_a, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pb = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let pb = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let peer_a = Peer {
@@ -793,12 +787,10 @@ async fn converge_disjoint_under(order: Order) -> TreeMap {
 	let engine_b = SyncEngine::open(cache_b.client.clone(), temp_cache_path())
 		.await
 		.unwrap();
-	let pa = engine_a
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let pa = prepare_and_confirm(&engine_a, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pb = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let pb = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let peer_a = Peer {

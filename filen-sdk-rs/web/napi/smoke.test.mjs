@@ -480,7 +480,6 @@ describe("exports", () => {
 				.sort()
 		}
 		assert.deepEqual(methods(JsSyncEngine), [
-			"addPair",
 			"approveDeletions",
 			"cancelPausedActions",
 			"close",

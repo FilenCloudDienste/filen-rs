@@ -713,20 +713,6 @@ impl SyncEngineCore {
 		Ok(lock(&self.live.recent).iter().cloned().collect())
 	}
 
-	async fn add_pair(
-		&self,
-		local_root: String,
-		remote_root: Uuid,
-		mode: SyncMode,
-	) -> Result<u64, Error> {
-		let pair = self
-			.engine()?
-			.engine
-			.add_pair(PathBuf::from(local_root), remote_root, mode)
-			.await?;
-		types::pair_id_out(pair)
-	}
-
 	/// Prepare `params` for a new pair. Stopped by [`close`](Self::close), it fails as cancelled.
 	async fn prepare_pair(
 		&self,
@@ -1254,20 +1240,6 @@ impl JsSyncEngine {
 	#[napi_export]
 	pub async fn recent_events(&self) -> Result<Vec<SyncPassEvent>, Error> {
 		self.core.recent_events()
-	}
-
-	/// Register a pair (idempotent for the same roots and mode) and return its id.
-	#[napi_export]
-	pub async fn add_pair(
-		&self,
-		local_root: String,
-		remote_root: Uuid,
-		mode: SyncMode,
-	) -> Result<u64, Error> {
-		detached(Arc::clone(&self.core), move |core| async move {
-			core.add_pair(local_root, remote_root, mode).await
-		})
-		.await
 	}
 
 	/// Register the pair a `preparePair` surveyed, by its summary's token, and return its id; for

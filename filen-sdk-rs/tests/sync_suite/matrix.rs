@@ -472,8 +472,7 @@ async fn matrix_09_baseline_persists_restart_l2r() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -485,8 +484,7 @@ async fn matrix_09_baseline_persists_restart_l2r() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -530,8 +528,7 @@ async fn matrix_10_baseline_persists_restart_r2l() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
@@ -553,8 +550,7 @@ async fn matrix_10_baseline_persists_restart_r2l() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::RemoteToLocal)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::RemoteToLocal)
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
@@ -611,7 +607,9 @@ async fn matrix_11_baseline_persists_restart_two_way_and_backup() {
 		let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 			.await
 			.unwrap();
-		let pair1 = engine1.add_pair(local.clone(), remote, mode).await.unwrap();
+		let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, mode)
+			.await
+			.unwrap();
 		// Converge over a few passes (two-way may need a round to settle both directions).
 		let mut last = engine1.sync_once(pair1).await.unwrap();
 		assert!(last.errors.is_empty(), "mode {mode:?}: {last:?}");
@@ -633,7 +631,9 @@ async fn matrix_11_baseline_persists_restart_two_way_and_backup() {
 		let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 			.await
 			.unwrap();
-		let pair2 = engine2.add_pair(local.clone(), remote, mode).await.unwrap();
+		let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, mode)
+			.await
+			.unwrap();
 		let r = engine2.sync_once(pair2).await.unwrap();
 		assert_noop(&r);
 

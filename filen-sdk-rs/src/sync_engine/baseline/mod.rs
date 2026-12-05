@@ -840,8 +840,7 @@ pub struct PairRecord {
 }
 
 /// A registered pair's id, handed back by
-/// [`SyncEngine::confirm_pair`](super::SyncEngine::confirm_pair) and
-/// [`SyncEngine::add_pair`](super::SyncEngine::add_pair).
+/// [`SyncEngine::confirm_pair`](super::SyncEngine::confirm_pair).
 pub type PairId = i64;
 
 /// Where the baseline records each of the remote items a pass is about to ask about.
@@ -1200,10 +1199,11 @@ fn create_schema(conn: &Connection, schema: &str) -> rusqlite::Result<()> {
 	tx.commit()
 }
 
-/// Rewrite every stored local root `add_pair` would no longer store in that spelling: on Windows,
-/// one canonicalized with the verbatim prefix (`\\?\C:\x`) before `add_pair` simplified it, becomes
-/// `C:\x` (see [`root_rewrites`]). What `dunce` keeps verbatim stays: a root the plain form could
-/// mean another directory by, and a UNC share, which `add_pair` stores verbatim too.
+/// Rewrite every stored local root a registration would no longer store in that spelling: on
+/// Windows, one canonicalized with the verbatim prefix (`\\?\C:\x`) before registrations
+/// simplified it, becomes `C:\x` (see [`root_rewrites`]). What `dunce` keeps verbatim stays: a
+/// root the plain form could mean another directory by, and a UNC share, which a registration
+/// stores verbatim too.
 ///
 /// Run on every open, like [`ADDITIVE_SCHEMA`], and for the same reason [`SCHEMA_VERSION`] does
 /// not move: the row still names the same directory, and every column means what it meant.

@@ -868,12 +868,10 @@ async fn filter_user_level_all_pairs() {
 		.await
 		.unwrap();
 	engine.set_user_ignore("*.psd").await.unwrap();
-	let pair1 = engine
-		.add_pair(local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
+	let pair1 = prepare_and_confirm(&engine, local1.clone(), r1.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
-	let pair2 = engine
-		.add_pair(local2.clone(), r2.uuid(), SyncMode::LocalToRemote)
+	let pair2 = prepare_and_confirm(&engine, local2.clone(), r2.uuid(), SyncMode::LocalToRemote)
 		.await
 		.unwrap();
 	let rep1 = engine.sync_once(pair1).await.unwrap();
@@ -938,8 +936,7 @@ async fn filter_watch_applies_a_new_filenignore() {
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::TwoWay)
+	let pair = prepare_and_confirm(&engine, sc.local.clone(), sc.remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let seed = engine.sync_once(pair).await.unwrap();

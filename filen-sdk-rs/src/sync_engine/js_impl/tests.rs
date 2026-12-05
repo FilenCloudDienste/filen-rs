@@ -82,13 +82,17 @@ impl Scene {
 		SyncEngineCore::open(Arc::new(client), self.db(), HOST, recording().0).await
 	}
 
-	/// An open core with one registered pair.
+	/// An open core with one pair, prepared and confirmed against the drive root.
 	async fn with_pair(&self) -> (Arc<SyncEngineCore>, u64) {
 		let core = self.open(offline_client()).await.unwrap();
-		let pair = core
-			.add_pair(self.local(), uuid::Uuid::from_u128(7), SyncMode::TwoWay)
+		let token = core
+			.prepare_pair(drive_root_params(self, &core), &mut |_| {})
 			.await
-			.unwrap();
+			.unwrap()
+			.summary()
+			.token
+			.expect("the drive root and an empty local root are refused nothing");
+		let pair = core.confirm_pair(&token).await.unwrap();
 		(core, pair)
 	}
 }

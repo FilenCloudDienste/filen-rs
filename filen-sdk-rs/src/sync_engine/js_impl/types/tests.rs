@@ -4,10 +4,12 @@ use super::*;
 use crate::{
 	auth::test_support::offline_client,
 	cache::open_sqlite,
+	fs::HasUUID,
 	sync_engine::{
 		IgnoreLevel, LocalSurvey, PairParams, PairPreparation, PairSurvey, PlannedActionKind,
 		PlannedNodeKind, RemoteRootCheck, SurveyCollision, SurveyCounts, SurveyLoop,
 		SurveyOutsideDir, SurveyUnreadable, SyncEngine, UnsyncableReason,
+		engine::test_support::prepare_and_confirm,
 	},
 };
 
@@ -492,8 +494,27 @@ async fn a_baseline_at_another_schema_version_is_refused_as_a_typed_refusal() {
 	);
 }
 
-/// The refusals `add_pair` fails with for overlapping roots, read off the engine's own errors,
-/// naming the conflicting pair by its JS id.
+/// The refusal of the prepare of `local_root` against `remote_root` for a two-way pair, as JS reads
+/// it; `None` for a confirmable one.
+async fn refusal_of(
+	engine: &SyncEngine,
+	local_root: PathBuf,
+	remote_root: Uuid,
+) -> Option<SyncRefusal> {
+	let params = PairParams {
+		local_root,
+		remote_root,
+		mode: SyncMode::TwoWay,
+	};
+	match engine.prepare_pair(&params, &mut |_| {}).await.unwrap() {
+		PairPreparation::Confirmable { .. } => None,
+		PairPreparation::Refused { refusal, .. } => sync_refusal(&refusal),
+	}
+}
+
+/// The refusals a prepare carries for overlapping roots, read off the engine's own errors, naming
+/// the conflicting pair by its JS id. Both are decided before any request, which the offline client
+/// could not answer.
 #[tokio::test]
 async fn an_overlapping_pair_reads_as_its_refusal() {
 	let dir = tempfile::tempdir().unwrap();
@@ -505,19 +526,15 @@ async fn an_overlapping_pair_reads_as_its_refusal() {
 	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
 		.await
 		.unwrap();
-	let remote = Uuid::from_u128(1);
-	let pair = engine
-		.add_pair(outer.clone(), remote, SyncMode::TwoWay)
+	// The drive root: its check asks the server nothing.
+	let remote = engine.client.root().uuid();
+	let pair = prepare_and_confirm(&engine, outer.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let pair = u64::try_from(pair).unwrap();
 
-	let nested = engine
-		.add_pair(inner, Uuid::from_u128(2), SyncMode::TwoWay)
-		.await
-		.unwrap_err();
 	assert_eq!(
-		sync_refusal(&nested),
+		refusal_of(&engine, inner, Uuid::from_u128(2)).await,
 		Some(SyncRefusal::LocalRootNested {
 			pair,
 			existing: dunce::canonicalize(&outer)
@@ -527,12 +544,8 @@ async fn an_overlapping_pair_reads_as_its_refusal() {
 		})
 	);
 
-	let same_remote = engine
-		.add_pair(other, remote, SyncMode::TwoWay)
-		.await
-		.unwrap_err();
 	assert_eq!(
-		sync_refusal(&same_remote),
+		refusal_of(&engine, other, remote).await,
 		Some(SyncRefusal::RemoteRootInUse {
 			pair,
 			existing: remote,

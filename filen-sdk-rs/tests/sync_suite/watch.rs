@@ -66,8 +66,7 @@ async fn watch_engine(sc: &SingleClient, mode: SyncMode) -> (Arc<SyncEngine>, i6
 			.await
 			.unwrap(),
 	);
-	let pair = engine
-		.add_pair(sc.local.clone(), sc.remote, mode)
+	let pair = prepare_and_confirm(&engine, sc.local.clone(), sc.remote, mode)
 		.await
 		.unwrap();
 	(engine, pair)
@@ -1371,7 +1370,7 @@ async fn watch_per_action_events_emitted() {
 // ============================================================================
 
 #[shared_test_runtime]
-async fn watch_add_pair_to_live_engine() {
+async fn watch_a_pair_registered_on_a_live_engine() {
 	// Use two separate single-client setups so each pair has its OWN local+remote dir, but drive
 	// both through ONE Arc<SyncEngine> (the live engine that gains a pair at runtime).
 	let sc_a = single_client(SyncMode::LocalToRemote).await;
@@ -1382,10 +1381,14 @@ async fn watch_add_pair_to_live_engine() {
 			.await
 			.unwrap(),
 	);
-	let pair_a = engine
-		.add_pair(sc_a.local.clone(), sc_a.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair_a = prepare_and_confirm(
+		&engine,
+		sc_a.local.clone(),
+		sc_a.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let log_a = Arc::new(WatchLog::default());
 	let handle_a = engine
 		.clone()
@@ -1397,10 +1400,14 @@ async fn watch_add_pair_to_live_engine() {
 	let a_passes_before = log_a.passes();
 
 	// Add pair B to the already-running engine, then start watching it (no engine restart).
-	let pair_b = engine
-		.add_pair(sc_b.local.clone(), sc_b.remote, SyncMode::LocalToRemote)
-		.await
-		.unwrap();
+	let pair_b = prepare_and_confirm(
+		&engine,
+		sc_b.local.clone(),
+		sc_b.remote,
+		SyncMode::LocalToRemote,
+	)
+	.await
+	.unwrap();
 	let log_b = Arc::new(WatchLog::default());
 	let handle_b = engine
 		.clone()

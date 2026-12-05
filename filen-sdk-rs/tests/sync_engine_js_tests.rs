@@ -787,12 +787,6 @@ async fn a_closed_engine_refuses_every_verb() {
 		engine.import_legacy_state(pair, local.clone()).await,
 	);
 	assert_closed(
-		"add_pair",
-		engine
-			.add_pair(local.clone(), Uuid::from_u128(1), SyncMode::TwoWay)
-			.await,
-	);
-	assert_closed(
 		"prepare_pair",
 		engine
 			.prepare_pair(

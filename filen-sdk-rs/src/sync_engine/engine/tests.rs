@@ -5,8 +5,6 @@ use std::{
 		mpsc,
 	},
 };
-#[cfg(unix)]
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 use filen_types::{crypto::Blake3Hash, fs::StableUuid};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -6256,7 +6254,7 @@ fn a_verbatim_root_overlaps_its_plain_spelling() {
 	assert!(local_overlap(Path::new(r"C:\Sync\Database"), drive, 1).is_none());
 }
 
-/// The error `add_pair` refused with.
+/// The error a registration refused with.
 #[cfg(windows)]
 fn refused(result: Result<PairId, Error>) -> Error {
 	match result {
@@ -6265,21 +6263,20 @@ fn refused(result: Result<PairId, Error>) -> Error {
 	}
 }
 
-/// `add_pair` stores a Windows root without the verbatim prefix, and either spelling of a
+/// A confirmation stores a Windows root without the verbatim prefix, and either spelling of a
 /// registered root finds the same pair again.
 #[cfg(windows)]
 #[tokio::test]
-async fn add_pair_stores_a_windows_root_without_the_verbatim_prefix() {
+async fn a_confirmation_stores_a_windows_root_without_the_verbatim_prefix() {
 	let dir = tempfile::tempdir().unwrap();
 	let root = dir.path().join("root");
 	std::fs::create_dir(&root).unwrap();
 	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
 		.await
 		.unwrap();
-	let remote = Uuid::from_u128(1);
+	let remote = engine.client.root().uuid();
 
-	let pair = engine
-		.add_pair(root.clone(), remote, SyncMode::TwoWay)
+	let pair = test_support::prepare_and_confirm(&engine, root.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	let pairs = engine.list_pairs().await.unwrap();
@@ -6295,8 +6292,7 @@ async fn add_pair_stores_a_windows_root_without_the_verbatim_prefix() {
 	assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
 	for spelling in [root.clone(), verbatim, PathBuf::from(stored)] {
 		assert_eq!(
-			engine
-				.add_pair(spelling.clone(), remote, SyncMode::TwoWay)
+			test_support::prepare_and_confirm(&engine, spelling.clone(), remote, SyncMode::TwoWay)
 				.await
 				.unwrap(),
 			pair,
@@ -6320,7 +6316,7 @@ async fn a_verbatim_root_an_older_build_stored_is_still_overlapped() {
 	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
 		.await
 		.unwrap();
-	// As an `add_pair` that stored `std::fs::canonicalize`'s spelling did. Written after the open,
+	// As a registration that stored `std::fs::canonicalize`'s spelling did. Written after the open,
 	// so no open has simplified it.
 	let verbatim = std::fs::canonicalize(&root).unwrap();
 	let verbatim = verbatim.to_string_lossy();
@@ -6331,33 +6327,27 @@ async fn a_verbatim_root_an_older_build_stored_is_still_overlapped() {
 		.unwrap();
 
 	assert!(matches!(
-		refused(engine.add_pair(root.clone(), remote, SyncMode::TwoWay).await)
+		refused(test_support::register(&engine, &root, remote, SyncMode::TwoWay).await)
 			.downcast_ref::<PairOverlap>(),
 		Some(PairOverlap::LocalRootInUse { pair: p, .. }) if *p == pair
 	));
 	assert!(matches!(
 		refused(
-			engine
-				.add_pair(root, Uuid::from_u128(2), SyncMode::TwoWay)
-				.await
+			test_support::register(&engine, &root, Uuid::from_u128(2), SyncMode::TwoWay).await
 		)
 		.downcast_ref::<PairOverlap>(),
 		Some(PairOverlap::LocalRootInUse { pair: p, .. }) if *p == pair
 	));
 	assert!(matches!(
 		refused(
-			engine
-				.add_pair(inner, Uuid::from_u128(3), SyncMode::TwoWay)
-				.await
+			test_support::register(&engine, &inner, Uuid::from_u128(3), SyncMode::TwoWay).await
 		)
 		.downcast_ref::<PairOverlap>(),
 		Some(PairOverlap::LocalRootNested { pair: p, .. }) if *p == pair
 	));
 	assert!(matches!(
 		refused(
-			engine
-				.add_pair(outer, Uuid::from_u128(4), SyncMode::TwoWay)
-				.await
+			test_support::register(&engine, &outer, Uuid::from_u128(4), SyncMode::TwoWay).await
 		)
 		.downcast_ref::<PairOverlap>(),
 		Some(PairOverlap::LocalRootContains { pair: p, .. }) if *p == pair
@@ -6365,31 +6355,73 @@ async fn a_verbatim_root_an_older_build_stored_is_still_overlapped() {
 	assert_eq!(engine.list_pairs().await.unwrap().len(), 1);
 }
 
-/// A local root whose name is not valid UTF-8 is refused at registration, rather than stored
-/// under a lossy spelling that names another directory.
-#[cfg(unix)]
+/// Two pairs whose roots overlap now, however they were registered (here: written past the
+/// registration's checks), are each refused by the overlap check, naming the other.
 #[tokio::test]
-async fn add_pair_refuses_a_non_utf8_root() {
+async fn the_overlap_check_refuses_a_pair_whose_roots_overlap_another() {
 	let dir = tempfile::tempdir().unwrap();
-	let root = dir.path().join(OsStr::from_bytes(b"bad\xff"));
-	if let Err(error) = std::fs::create_dir(&root) {
-		// APFS, for one, refuses a name that is not valid UTF-8.
-		eprintln!("skipped: this filesystem refuses a non-UTF-8 directory name: {error}");
-		return;
-	}
+	let outer = dunce::canonicalize(dir.path()).unwrap().join("outer");
+	let inner = outer.join("inner");
+	std::fs::create_dir_all(&inner).unwrap();
+	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
+		.await
+		.unwrap();
+	let (outer_pair, _) = locked(&engine.control)
+		.create_pair(
+			outer.to_str().unwrap(),
+			Uuid::from_u128(1),
+			SyncMode::TwoWay,
+		)
+		.unwrap();
+	let (inner_pair, _) = locked(&engine.control)
+		.create_pair(
+			inner.to_str().unwrap(),
+			Uuid::from_u128(2),
+			SyncMode::TwoWay,
+		)
+		.unwrap();
+
+	let nested = engine.check_pair_overlap(inner_pair).await.unwrap_err();
+	let contains = engine.check_pair_overlap(outer_pair).await.unwrap_err();
+
+	assert!(matches!(
+		nested.downcast_ref::<PairOverlap>(),
+		Some(PairOverlap::LocalRootNested { pair, .. }) if *pair == outer_pair
+	));
+	assert!(matches!(
+		contains.downcast_ref::<PairOverlap>(),
+		Some(PairOverlap::LocalRootContains { pair, .. }) if *pair == inner_pair
+	));
+}
+
+/// A pair alone in the registry overlaps nothing, and is checked without a request (the client is
+/// offline).
+#[tokio::test]
+async fn the_overlap_check_passes_a_pair_alone_in_the_registry() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().join("root");
+	std::fs::create_dir(&root).unwrap();
+	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
+		.await
+		.unwrap();
+	let remote = engine.client.root().uuid();
+	let pair = test_support::prepare_and_confirm(&engine, root, remote, SyncMode::TwoWay)
+		.await
+		.unwrap();
+
+	engine.check_pair_overlap(pair).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_overlap_check_of_an_unknown_pair_is_an_error() {
+	let dir = tempfile::tempdir().unwrap();
 	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
 		.await
 		.unwrap();
 
-	let refused = match engine
-		.add_pair(root, Uuid::from_u128(1), SyncMode::TwoWay)
-		.await
-	{
-		Ok(pair) => panic!("registered a non-UTF-8 root as pair {pair}"),
-		Err(error) => error,
-	};
-	assert_eq!(refused.kind(), ErrorKind::InvalidState, "{refused}");
-	assert!(engine.list_pairs().await.unwrap().is_empty());
+	let error = engine.check_pair_overlap(7).await.unwrap_err();
+
+	assert_eq!(error.kind(), ErrorKind::InvalidState, "{error}");
 }
 
 /// The same relation between two REMOTE roots, decided from their ancestor chains. The chains
@@ -14819,8 +14851,7 @@ async fn only_a_pass_after_a_full_local_disk_measures_the_volume() {
 	let engine = SyncEngine::open(Arc::new(offline_client()), dir.path().join("baseline.db"))
 		.await
 		.unwrap();
-	let pair = engine
-		.add_pair(root, Uuid::from_u128(1), SyncMode::TwoWay)
+	let pair = test_support::register(&engine, &root, Uuid::from_u128(1), SyncMode::TwoWay)
 		.await
 		.unwrap();
 

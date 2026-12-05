@@ -1631,7 +1631,7 @@ async fn conflict_add_local_backup_content_divergence_no_conflict() {
 // second pair on the same relative filename (multi-pair on ONE engine each)
 // ===========================================================================
 #[shared_test_runtime]
-async fn conflict_add_pair_isolation() {
+async fn conflict_pair_isolation() {
 	// Build two two-way pairs sharing the SAME remote root but DIFFERENT local roots, one pair per
 	// engine. Pair A's both-sides divergence must not raise a conflict or alter pair B. Because both
 	// pairs map the same remote dir, we keep the filenames disjoint per pair to make "no leakage"
@@ -1797,12 +1797,10 @@ async fn conflict_25_watch_mode_conflict_does_not_loop() {
 			.await
 			.unwrap(),
 	);
-	let pair_a = engine_a
-		.add_pair(local_a.clone(), remote, SyncMode::TwoWay)
+	let pair_a = prepare_and_confirm(&engine_a, local_a.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
-	let pair_b = engine_b
-		.add_pair(local_b.clone(), remote, SyncMode::TwoWay)
+	let pair_b = prepare_and_confirm(&engine_b, local_b.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -2397,8 +2395,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 	let engine1 = SyncEngine::open(cache.client.clone(), db_path.clone())
 		.await
 		.unwrap();
-	let pair1 = engine1
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair1 = prepare_and_confirm(&engine1, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 
@@ -2453,8 +2450,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 	let engine2 = SyncEngine::open(cache.client.clone(), db_path)
 		.await
 		.unwrap();
-	let pair2 = engine2
-		.add_pair(local.clone(), remote, SyncMode::TwoWay)
+	let pair2 = prepare_and_confirm(&engine2, local.clone(), remote, SyncMode::TwoWay)
 		.await
 		.unwrap();
 	assert_eq!(pair2, pair1, "re-registering the pair must reuse its id");

@@ -16,7 +16,8 @@ use filen_sdk_rs::{
 		categories::{NonRootFileType, NonRootItemType},
 	},
 	sync_engine::{
-		DeleteGuard, LegacyImport, PairId, PairOverlap, PairRecord, SyncEngine, SyncMode,
+		DeleteGuard, LegacyImport, LocalScanProgress, PairId, PairOverlap, PairParams,
+		PairPreparation, PairRecord, PairRefusal, SyncEngine, SyncMode,
 	},
 };
 use filen_types::fs::Uuid;
@@ -27,7 +28,7 @@ use super::{
 	pair_address,
 };
 use crate::{
-	ui::UI,
+	ui::{StderrProgress, UI},
 	util::{RemotePath, uuid_v5},
 };
 
@@ -428,24 +429,37 @@ async fn add_sync_pairs(
 		legacy_state_dir,
 	} in pairs
 	{
-		// the engine takes the path, which the messages below still name
-		let pair = match engine.add_pair(local.clone(), *remote_root, *mode).await {
+		let registered = match registered_mode(engine, local, *remote_root).await {
+			// Every run registers its pairs again: one registered already is taken as it is, as a
+			// survey of it would walk its root a second time before its pass walks it again. Its
+			// root must still be a directory, which the preparation checks for any other pair, and
+			// it must still overlap no other pair: a remote root moved into another pair's since
+			// they were registered is refused as a registration would refuse it.
+			Some((pair, registered)) if registered == *mode && local.is_dir() => {
+				engine.check_pair_overlap(pair).await.map(|()| pair)
+			}
+			// A pair the engine has not got yet, one registered in another mode, or one whose root
+			// is gone, each of which the preparation refuses.
+			_ => prepare_and_confirm(ui, engine, local, *remote_root, *mode).await,
+		};
+		let pair = match registered {
 			Ok(pair) => pair,
 			Err(e) => {
-				let message = match e.downcast_ref::<PairOverlap>() {
-					Some(overlap) => {
-						let other = other_pair_label(engine, client, overlap_pair(overlap)).await;
-						overlap_message(local, remote_path, overlap, &other)
-					}
-					None => match registered_mode(engine, local, *remote_root).await {
-						Some((pair, registered)) if registered != *mode => {
-							mode_mismatch_message(local, remote_path, *mode, pair, registered)
-						}
-						_ => format!(
-							"Failed to set up the sync pair {} <> {remote_path}: {e}",
-							local.display()
-						),
-					},
+				let message = if let Some(overlap) = e.downcast_ref::<PairOverlap>() {
+					let other = other_pair_label(engine, client, overlap_pair(overlap)).await;
+					overlap_message(local, remote_path, overlap, &other)
+				} else if let Some(PairRefusal::RegisteredWithMode {
+					pair,
+					mode: registered,
+					..
+				}) = e.downcast_ref::<PairRefusal>()
+				{
+					mode_mismatch_message(local, remote_path, *mode, *pair, *registered)
+				} else {
+					format!(
+						"Failed to set up the sync pair {} <> {remote_path}: {e}",
+						local.display()
+					)
 				};
 				return Err(UI::failure(&message));
 			}
@@ -525,6 +539,41 @@ async fn import_legacy_state(
 			local.display(),
 			state_dir.display()
 		)),
+	}
+}
+
+/// Registers the pair of `local` and `remote_root` in `mode` through the engine's preparation,
+/// confirmed straight away: the CLI was told to sync it, so what the preparation surveyed is not
+/// shown. The preparation walks the whole local root, which the pair's first pass then walks
+/// again, so how far it has got is drawn on a progress line meanwhile. A refusal is the error,
+/// carrying its reason as its source, as is a failed confirmation.
+async fn prepare_and_confirm(
+	ui: &UI,
+	engine: &SyncEngine,
+	local: &Path,
+	remote_root: Uuid,
+	mode: SyncMode,
+) -> Result<PairId, filen_sdk_rs::Error> {
+	let params = PairParams {
+		// the engine takes the path, which the caller's messages still name
+		local_root: local.to_path_buf(),
+		remote_root,
+		mode,
+	};
+	let progress = StderrProgress::new(ui);
+	let prepared = engine
+		.prepare_pair(&params, &mut |walked: LocalScanProgress| {
+			progress.draw(&format!(
+				"Scanning local files of {}: {} found",
+				local.display(),
+				walked.entries
+			));
+		})
+		.await;
+	progress.end();
+	match prepared? {
+		PairPreparation::Confirmable { token, .. } => engine.confirm_pair(&token).await,
+		PairPreparation::Refused { refusal, .. } => Err(refusal),
 	}
 }
 

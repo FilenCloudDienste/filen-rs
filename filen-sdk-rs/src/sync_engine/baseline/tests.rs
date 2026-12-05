@@ -2942,7 +2942,7 @@ fn no_stored_root_means_no_rewrite() {
 	);
 }
 
-/// The open rewrites a drive root an older `add_pair` stored with the verbatim prefix, keeps a
+/// The open rewrites a drive root an older registration stored with the verbatim prefix, keeps a
 /// long path and a UNC share verbatim, leaves two spellings of one directory as they were, and
 /// keeps each pair's id and rows.
 #[cfg(windows)]
@@ -2978,7 +2978,7 @@ fn an_open_simplifies_the_verbatim_roots_an_older_build_stored() {
 	assert_eq!(roots[&drive], r"C:\Users\u\Work");
 	assert_eq!(
 		roots[&unc], r"\\?\UNC\server\share\x",
-		"`dunce` keeps a UNC share verbatim, as `add_pair` stores it"
+		"`dunce` keeps a UNC share verbatim, as a registration stores it"
 	);
 	assert_eq!(roots[&kept], long, "a long path needs the prefix");
 	assert_eq!(roots[&first], r"\\?\D:\Same", "the same directory twice");

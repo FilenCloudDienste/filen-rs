@@ -864,8 +864,8 @@ async fn mode_19_identical_no_baseline_recognized_as_synced() {
 
 // `SyncEngine::reconfigure_pair` changes an established pair's `SyncMode` prospectively: the
 // baseline is kept, nothing is re-run, and the next pass reconciles the sides as they are now under
-// the new rules. `add_pair` with a different mode is an error rather than a silent switch, so these
-// tests go through `reconfigure_pair`.
+// the new rules. Registering the roots in another mode is an error rather than a silent switch, so
+// these tests go through `reconfigure_pair`.
 
 /// MODE-20 — switching two-way -> local->remote makes the local side authoritative: a local delete
 /// is mirrored, and a remote-only edit is overwritten instead of pulled.
@@ -1155,22 +1155,23 @@ async fn mode_22c_adopt_destination_adopts_nothing_at_an_ignored_path() {
 /// Re-registering an established pair with a different mode is refused rather than silently
 /// re-pointing it; the same mode is idempotent.
 #[shared_test_runtime]
-async fn mode_add_pair_refuses_a_silent_mode_change() {
+async fn mode_registering_again_refuses_a_silent_mode_change() {
 	let sc = single_client(SyncMode::TwoWay).await;
 
-	let same = sc
-		.engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::TwoWay)
+	let same = prepare_and_confirm(&sc.engine, sc.local.clone(), sc.remote, SyncMode::TwoWay)
 		.await
 		.expect("re-registering the same pair is idempotent");
 	assert_eq!(same, sc.pair, "the same roots return the same id");
 
-	let error = sc
-		.engine
-		.add_pair(sc.local.clone(), sc.remote, SyncMode::LocalBackup)
-		.await
-		.expect_err("a different mode must be refused")
-		.to_string();
+	let error = prepare_and_confirm(
+		&sc.engine,
+		sc.local.clone(),
+		sc.remote,
+		SyncMode::LocalBackup,
+	)
+	.await
+	.expect_err("a different mode must be refused")
+	.to_string();
 	assert!(
 		error.contains("reconfigure_pair"),
 		"the refusal must point at the explicit call: {error}"
