@@ -55,6 +55,7 @@ pub(crate) const RESYNC_LISTING_RUN_END: &str =
 pub(crate) const RESYNC_LISTING_CLEAR: &str = "DELETE FROM resync_listing";
 pub(crate) const RESYNC_RECORD_INSERT: &str = "INSERT INTO resync_record (payload) VALUES (?1)";
 pub(crate) const RESYNC_RECORD_DELETE: &str = "DELETE FROM resync_record WHERE id = ?1";
+pub(crate) const RESYNC_RECORD_PAYLOAD: &str = "SELECT payload FROM resync_record WHERE id = ?1";
 pub(crate) const RESYNC_STAGE_DELETE: &str =
 	"DELETE FROM resync_stage WHERE anchor = ?1 AND uuid = ?2";
 pub(crate) const RESYNC_STAGE_DIR_COUNT: &str =

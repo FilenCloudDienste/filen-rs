@@ -692,6 +692,49 @@ fn plan_resync_orders_creates_then_deletes_then_changes() {
 	);
 }
 
+/// A chunk reads its records in their rowid order, which is the listing's, and still hands its
+/// events back in apply order: here the listing runs against the plan's uuid order, and one pass
+/// holds deletes beside content changes.
+#[test]
+fn a_chunk_returns_its_events_in_apply_order_whatever_order_its_records_were_listed_in() {
+	let mut state = CacheState::new_in_memory();
+	let root = state.root_uuid;
+	let gone: Vec<_> = (20..=21).map(|n| make_file(n, root)).collect();
+	let mut changed: Vec<_> = (30..=32).map(|n| make_file(n, root)).collect();
+	put_items(&mut state, &[], &[gone.clone(), changed.clone()].concat());
+	for file in &mut changed {
+		file.size = 4242;
+	}
+	let created: Vec<_> = (10..=13).map(|n| make_file(n, root)).collect();
+	let listed: Vec<_> = created.iter().chain(&changed).rev().cloned().collect();
+	stage_diff(&mut state, &[], &listed);
+
+	assert_eq!(state.plan_resync(root).unwrap(), 2);
+	assert_eq!(
+		summaries(&planned(&state, root)),
+		vec![
+			("file_new", Uuid::from_u128(10)),
+			("file_new", Uuid::from_u128(11)),
+			("file_new", Uuid::from_u128(12)),
+			("file_new", Uuid::from_u128(13)),
+			("file_removed", Uuid::from_u128(20)),
+			("file_removed", Uuid::from_u128(21)),
+			("file_changed", Uuid::from_u128(30)),
+			("file_changed", Uuid::from_u128(31)),
+			("file_changed", Uuid::from_u128(32)),
+		]
+	);
+}
+
+#[test]
+fn put_in_slot_order_moves_each_item_to_its_slot() {
+	let mut items = ['a', 'b', 'c', 'd', 'e', 'f'];
+	let mut slots = [3, 0, 4, 1, 2, 5];
+	put_in_slot_order(&mut items, &mut slots);
+	assert_eq!(items, ['b', 'd', 'e', 'a', 'c', 'f']);
+	assert_eq!(slots, [0, 1, 2, 3, 4, 5]);
+}
+
 #[test]
 fn plan_resync_is_empty_when_converged() {
 	let mut state = CacheState::new_in_memory();
