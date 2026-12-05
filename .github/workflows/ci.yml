@@ -355,6 +355,16 @@ jobs:
       - name: Build WASM bundle
         run: sh wasm-pack.sh
         working-directory: ./filen-sdk-rs
+      - uses: taiki-e/cache-cargo-install-action@v2
+        with:
+          tool: wasm-tools@1.264.0
+      # A browser without WebAssembly SIMD (an x86 CPU without SSE4.1, in any browser) refuses a module
+      # holding a single SIMD instruction anywhere, so neither build may hold one.
+      - name: Check the wasm needs no SIMD
+        run: |
+          wasm-tools validate --features=-simd,-relaxed-simd web/sdk-rs_bg.wasm
+          wasm-tools validate --features=-simd,-relaxed-simd web/service-worker/sdk-rs_bg.wasm
+        working-directory: ./filen-sdk-rs
       - name: Install dependencies
         run: npm install --package-lock-only && npm ci
         working-directory: ./filen-sdk-rs/web

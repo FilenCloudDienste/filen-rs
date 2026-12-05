@@ -18,6 +18,16 @@ fi
 # formatting and the like, same results), as the whole build is opt-level "s". Naming a feature
 # drops std's defaults, panic-unwind and backtrace, which neither build links: wasm32 panics abort.
 BUILD_STD="-Z build-std=panic_abort,std -Z build-std-features=optimize_for_size"
+# Both builds are a cdylib alone, for the time they run: beside the rlib and staticlib the native
+# builds need, cargo drops the profile's LTO. Without it each crate is its own LLVM module, and one
+# that holds a simd128 function (zenwebp's wasm tiers, which never run) gets SIMD code throughout,
+# which browsers without WebAssembly SIMD (x86 CPUs without SSE4.1, in any browser) refuse to load.
+# LTO also makes the module smaller and faster. Cargo.toml is restored however the script ends.
+MANIFEST_BACKUP="$(mktemp)"
+cp Cargo.toml "$MANIFEST_BACKUP"
+trap 'cp "$MANIFEST_BACKUP" Cargo.toml; rm -f "$MANIFEST_BACKUP"' EXIT
+sed 's/^crate-type = .*/crate-type = ["cdylib"]/' "$MANIFEST_BACKUP" > Cargo.toml
+grep -q '^crate-type = \["cdylib"\]$' Cargo.toml
 wasm-pack build --target web -s filen --out-name sdk-rs --out-dir web/tmp --profile web-release --no-pack . -- -F wasm-full,cache,heif-decoder $BUILD_STD
 rm web/tmp/.gitignore
 rsync -av web/tmp/ web
