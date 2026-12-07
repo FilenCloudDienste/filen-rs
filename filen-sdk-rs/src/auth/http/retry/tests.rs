@@ -12,8 +12,8 @@ use tokio::time::Duration;
 use tower::{Layer, Service, ServiceExt, retry::Policy};
 
 use super::{
-	MAX_CONNECT_RETRIES, MAX_RETRIES, OnFailedAttemptLayer, Replayable, RetryError, RetryMapLayer,
-	RetryPolicy,
+	MAX_CONNECT_RETRIES, MAX_LOST_TRANSPORT_RETRIES, MAX_RETRIES, MAX_TRANSPORT_RETRIES,
+	OnFailedAttemptLayer, Replayable, RetryError, RetryMapLayer, RetryPolicy,
 };
 use crate::auth::http::{test_support::pauses, tower_wasm_time::tps_budget::TpsBudget};
 
@@ -23,15 +23,38 @@ impl Replayable for () {
 	fn is_replay_safe(&self) -> bool {
 		false
 	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		false
+	}
 }
 
-/// A request that can be sent a second time: a read of the API.
+/// A chunk of a transfer: it can be sent a second time, and is waited for while the network is
+/// away.
+#[derive(Clone)]
+struct Chunk;
+
+impl Replayable for Chunk {
+	fn is_replay_safe(&self) -> bool {
+		true
+	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		true
+	}
+}
+
+/// A request that can be sent a second time and is no chunk of a transfer: a read of the API.
 #[derive(Clone)]
 struct Read;
 
 impl Replayable for Read {
 	fn is_replay_safe(&self) -> bool {
 		true
+	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		false
 	}
 }
 
@@ -44,7 +67,25 @@ impl Replayable for Asked {
 		self.0.fetch_add(1, Ordering::SeqCst);
 		true
 	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		false
+	}
 }
+
+const CONNECT_PAUSES: [Duration; 3] = [
+	Duration::from_millis(200),
+	Duration::from_millis(400),
+	Duration::from_millis(800),
+];
+
+const TRANSPORT_PAUSES: [Duration; 5] = [
+	Duration::from_secs(1),
+	Duration::from_secs(2),
+	Duration::from_secs(4),
+	Duration::from_secs(8),
+	Duration::from_secs(16),
+];
 
 /// A single request that always fails with a retryable error must give up after `MAX_RETRIES`
 /// retries — even though the budget (with its constant `reserve` floor) would otherwise keep
@@ -155,7 +196,43 @@ async fn connect_cap_does_not_consume_the_immediate_cap() {
 async fn an_ambiguous_failure_is_retried_only_for_a_replay_safe_request() {
 	let ambiguous = || RetryError::RetryIfReplaySafe(());
 	assert_eq!(pauses(Read, ambiguous).await, [Duration::ZERO; 10]);
+	assert_eq!(pauses(Chunk, ambiguous).await, [Duration::ZERO; 10]);
 	assert_eq!(pauses((), ambiguous).await, [Duration::ZERO; 0]);
+}
+
+/// A lost transport under a chunk of a transfer is waited out on the transport schedule: 31s
+/// without a network, six sends.
+#[tokio::test(start_paused = true)]
+async fn a_lost_transport_is_waited_out_for_a_chunk_of_a_transfer() {
+	let waited = pauses(Chunk, || RetryError::RetryLostTransport(())).await;
+	assert_eq!(waited, TRANSPORT_PAUSES);
+	assert_eq!(waited.iter().sum::<Duration>(), Duration::from_secs(31));
+}
+
+/// Under any other request that can be sent a second time it is retried at once, twice: enough
+/// for a connection closed under the request, and over without a pause when the network is
+/// what is gone. Under one that cannot, not at all.
+#[tokio::test(start_paused = true)]
+async fn a_lost_transport_is_retried_twice_at_once_for_a_request_of_no_transfer() {
+	let lost = || RetryError::RetryLostTransport(());
+	assert_eq!(pauses(Read, lost).await, [Duration::ZERO; 2]);
+	assert_eq!(MAX_LOST_TRANSPORT_RETRIES, 2);
+	assert_eq!(pauses((), lost).await, [Duration::ZERO; 0]);
+}
+
+/// A connect that keeps failing means the network is away for longer than a blip. A chunk of a
+/// transfer goes on from the connect class's pauses to the transport schedule's: 32.4s, nine
+/// sends. Any other request still gives up after the connect class's, also one that can be sent
+/// a second time: a device without a network hears so promptly.
+#[tokio::test(start_paused = true)]
+async fn only_a_chunk_of_a_transfer_outlasts_the_connect_backoff() {
+	let refused = || RetryError::RetryAfterBackoff(());
+	assert_eq!(
+		pauses(Chunk, refused).await,
+		[&CONNECT_PAUSES[..], &TRANSPORT_PAUSES[..]].concat()
+	);
+	assert_eq!(pauses(Read, refused).await, CONNECT_PAUSES);
+	assert_eq!(pauses((), refused).await, CONNECT_PAUSES);
 }
 
 /// A request is asked whether it can be sent a second time once, however many of its attempts
@@ -176,11 +253,168 @@ async fn a_request_is_asked_for_its_replay_safety_once_and_only_when_it_matters(
 	assert!(policy.retry(&mut request, &mut last).is_none());
 	assert_eq!(asked.load(Ordering::SeqCst), 0);
 
-	for _ in 0..3 {
+	for _ in 0..MAX_LOST_TRANSPORT_RETRIES {
 		let mut ambiguous: Result<(), RetryError<()>> = Err(RetryError::RetryIfReplaySafe(()));
 		assert!(policy.retry(&mut request, &mut ambiguous).is_some());
+		let mut lost: Result<(), RetryError<()>> = Err(RetryError::RetryLostTransport(()));
+		assert!(policy.retry(&mut request, &mut lost).is_some());
 	}
 	assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// How many instant retries `policy`'s shared budget still grants with the clock standing still,
+/// asked as fresh requests so no per-request cap ends the count early.
+fn instant_retries_left(policy: &RetryPolicy) -> u32 {
+	let mut granted = 0;
+	loop {
+		// a request's own policy, as tower clones it: the shared budget, fresh caps
+		let mut request = policy.clone();
+		let mut result: Result<(), RetryError<()>> = Err(RetryError::Retry(()));
+		if request.retry(&mut (), &mut result).is_none() {
+			return granted;
+		}
+		granted += 1;
+	}
+}
+
+/// How many requests fail together below: more than the web app's widest transfer pool.
+const CONCURRENT_REQUESTS: usize = 160;
+
+/// A network that goes away fails every request in flight at once. The retries of their lost
+/// transports take nothing from the shared budget, a chunk's or any other request's, so it
+/// still grants the requests that follow what it would have: charged, 160 requests would have
+/// emptied it at their first retry.
+#[tokio::test(start_paused = true)]
+async fn lost_transport_retries_leave_the_shared_budget_untouched() {
+	let policy = RetryPolicy::new(TpsBudget::default());
+	let untouched = instant_retries_left(&RetryPolicy::new(TpsBudget::default()));
+	assert_eq!(
+		untouched, 100,
+		"what the default budget grants at a standstill"
+	);
+
+	// The pauses are not awaited, so the clock stands still and nothing could refill.
+	for _ in 0..CONCURRENT_REQUESTS {
+		let (mut chunk, mut read) = (policy.clone(), policy.clone());
+		let mut lost: Result<(), RetryError<()>> = Err(RetryError::RetryLostTransport(()));
+		while chunk.retry(&mut Chunk, &mut lost).is_some() {}
+		while read.retry(&mut Read, &mut lost).is_some() {}
+	}
+
+	assert_eq!(instant_retries_left(&policy), untouched);
+}
+
+/// Fails every call with `error`, counting the calls.
+#[derive(Clone)]
+struct AlwaysFails {
+	calls: Arc<AtomicUsize>,
+	error: RetryError<&'static str>,
+}
+
+impl<Req> Service<Req> for AlwaysFails {
+	type Response = ();
+	type Error = RetryError<&'static str>;
+	type Future = std::future::Ready<Result<(), RetryError<&'static str>>>;
+
+	fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn call(&mut self, _req: Req) -> Self::Future {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		// cloned per call: the future must own what it fails with
+		std::future::ready(Err(self.error.clone()))
+	}
+}
+
+/// Sends `requests` copies of `request` at once through the real production stack, on a budget
+/// that grants nothing at all, every send failing with a lost transport: how many sends each
+/// made.
+async fn sends_of_requests_failing_together<Req>(request: Req, requests: usize) -> Vec<usize>
+where
+	Req: Replayable + Clone,
+{
+	let layer = RetryMapLayer::new(RetryPolicy::new(TpsBudget::new(
+		Duration::from_secs(1),
+		0,
+		0.0,
+	)));
+	let calls: Vec<_> = (0..requests)
+		.map(|_| Arc::new(AtomicUsize::new(0)))
+		.collect();
+	let results = futures::future::join_all(calls.iter().map(|calls| {
+		layer
+			.layer(AlwaysFails {
+				calls: Arc::clone(calls),
+				error: RetryError::RetryLostTransport("fetch failed"),
+			})
+			.oneshot(request.clone())
+	}))
+	.await;
+	assert!(results.iter().all(|result| *result == Err("fetch failed")));
+	calls
+		.iter()
+		.map(|calls| calls.load(Ordering::SeqCst))
+		.collect()
+}
+
+/// Every chunk of many failing together gets its whole transport schedule, whatever the budget.
+#[tokio::test(start_paused = true)]
+async fn every_chunk_failing_together_gets_its_whole_transport_schedule() {
+	let start = tokio::time::Instant::now();
+	let sends = sends_of_requests_failing_together(Chunk, CONCURRENT_REQUESTS).await;
+	assert_eq!(start.elapsed(), Duration::from_secs(31));
+	assert_eq!(
+		sends,
+		[(MAX_TRANSPORT_RETRIES + 1) as usize; CONCURRENT_REQUESTS]
+	);
+}
+
+/// Every other replay-safe request of many failing together is sent three times at most, with
+/// no pause, whatever the budget.
+#[tokio::test(start_paused = true)]
+async fn every_request_of_no_transfer_failing_together_is_sent_three_times_at_most() {
+	let start = tokio::time::Instant::now();
+	let sends = sends_of_requests_failing_together(Read, CONCURRENT_REQUESTS).await;
+	assert_eq!(start.elapsed(), Duration::ZERO);
+	assert_eq!(sends, [3; CONCURRENT_REQUESTS]);
+}
+
+/// A request sent once (see [`RetryMapLayer::single_attempt`]) is not sent again for a lost
+/// transport either.
+#[tokio::test(start_paused = true)]
+async fn a_single_attempt_is_not_retried_after_a_lost_transport() {
+	let calls = Arc::new(AtomicUsize::new(0));
+	let stack = RetryMapLayer::new(RetryPolicy::new(TpsBudget::default()))
+		.single_attempt()
+		.layer(AlwaysFails {
+			calls: calls.clone(),
+			error: RetryError::RetryLostTransport("fetch failed"),
+		});
+	assert_eq!(stack.clone().oneshot(Chunk).await, Err("fetch failed"));
+	assert_eq!(calls.load(Ordering::SeqCst), 1);
+	assert_eq!(stack.oneshot(Read).await, Err("fetch failed"));
+	assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Dropping a request's future during a pause ends it there: the request is not sent again and
+/// nothing waits the pause out. This is how an aborted or failed transfer stops its chunks.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_request_during_a_transport_pause_sends_nothing_more() {
+	let calls = Arc::new(AtomicUsize::new(0));
+	let stack = RetryMapLayer::new(RetryPolicy::new(TpsBudget::default())).layer(AlwaysFails {
+		calls: calls.clone(),
+		error: RetryError::RetryLostTransport("fetch failed"),
+	});
+
+	// 1s + 2s of pauses have passed and the third attempt has failed: the request is dropped
+	// half a second into its 4s pause.
+	let dropped = tokio::time::timeout(Duration::from_millis(3500), stack.oneshot(Chunk)).await;
+	assert!(dropped.is_err(), "the request was still pausing");
+	assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+	tokio::time::sleep(Duration::from_secs(60)).await;
+	assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 // ---- Reproduction of the nightly hang (deterministic, via tokio's paused clock) ----

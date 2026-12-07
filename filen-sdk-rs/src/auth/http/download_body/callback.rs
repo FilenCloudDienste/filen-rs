@@ -200,11 +200,10 @@ mod boxed {
 				{
 					let chunk = match chunk_res {
 						Ok(c) => c,
-						// NOTE: opposite polarity from the native pipeline (which fails fast
-						// on timeouts and retries other transport loss) and no truncation
-						// check — the truncated-body class is intentionally unhandled on
-						// wasm; see full.rs's wasm arm.
-						Err(e) => return Err(RetryError::replayable_if(e.is_timeout(), e.into())),
+						// A transport lost mid-body, and no truncation check — the
+						// truncated-body class is intentionally unhandled on wasm; see
+						// full.rs's wasm arm.
+						Err(e) => return Err(RetryError::RetryLostTransport(e.into())),
 					};
 					append_chunk(&mut collected, &chunk, max_body_len)?;
 					if last_update_time.elapsed() >= CALLBACK_INTERVAL

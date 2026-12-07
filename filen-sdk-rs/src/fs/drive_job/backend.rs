@@ -31,7 +31,7 @@ use crate::{
 		},
 		name::ValidatedName,
 	},
-	sync::lock::{Lease, ResourceLock},
+	sync::lock::{Lease, ResourceLock, confirm_or_retake, send_through_an_outage},
 	util::{MaybeSend, MaybeSendSync},
 };
 
@@ -339,7 +339,23 @@ impl DriveBackend for ClientBackend {
 		// the upload is shared with its chunk uploads; register a copy that carries the final name
 		let mut file = upload.file.clone();
 		file.root.name = name.clone();
-		let response = complete_upload(&self.client, &file, &upload.upload_key, completion).await?;
+		// The job confirmed its lock right before this. A send after a pause, which could
+		// outlast that lease, takes the drive lock through the client's lock cache instead (the
+		// job's lock while its lease stands, see `set_dir_color`) and confirms it first.
+		let relocked = async |held: Option<Arc<ResourceLock>>| -> Result<_, Error> {
+			let lock = match held {
+				Some(lock) => lock,
+				None => self.client.lock_drive().await?,
+			};
+			let retaken = confirm_or_retake(&lock, || self.client.lock_drive()).await?;
+			Ok(Some(retaken.unwrap_or(lock)))
+		};
+		let (response, _lock) = send_through_an_outage(
+			None,
+			|| complete_upload(&self.client, &file, &upload.upload_key, completion),
+			relocked,
+		)
+		.await?;
 		Ok(remote_file_from_upload(file, response, info, completion))
 	}
 }

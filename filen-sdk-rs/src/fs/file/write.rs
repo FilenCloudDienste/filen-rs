@@ -25,7 +25,7 @@ use crate::{
 	fs::{categories::NonRootItemType, file::chunk::Chunk},
 	progress::ThrottledProgress,
 	runtime::{blocking_join, do_cpu_intensive},
-	sync::lock::{ResourceLock, confirm_or_retake},
+	sync::lock::{ResourceLock, confirm_or_retake, send_through_an_outage},
 	util::{MaybeArc, MaybeParallelHasher, MaybeSend, MaybeSendBoxFuture, MaybeSendCallback},
 };
 
@@ -204,11 +204,19 @@ pub(crate) async fn register_upload_under_lock(
 	// The lock may have been taken long before, as the writer waits for it together with the
 	// confirm callback, which can take long. Nothing was read under it, so a lost lease is taken
 	// again rather than the uploaded chunks thrown away.
-	let drive_lock = confirm_or_retake(&drive_lock, || client.lock_drive())
-		.await?
-		.unwrap_or(drive_lock);
-	let response = complete_upload(client, file, upload_key, completion).await?;
-	Ok((response, drive_lock))
+	let confirmed = async |drive_lock: Arc<ResourceLock>| -> Result<_, Error> {
+		Ok(confirm_or_retake(&drive_lock, || client.lock_drive())
+			.await?
+			.unwrap_or(drive_lock))
+	};
+	// Registering is not left to the retry layer to send again while the network is away: its
+	// pauses could outlast the lease. It is sent again here, the lease confirmed before each.
+	send_through_an_outage(
+		confirmed(drive_lock).await?,
+		|| complete_upload(client, file, upload_key, completion),
+		confirmed,
+	)
+	.await
 }
 
 /// The [`RemoteFile`] an upload produced, from the local file, the server's registration

@@ -75,6 +75,7 @@ pub(crate) use answers::ServerAnswers;
 use class_limit::{RequestClass, RequestLimits};
 use deserialize::{Accepted, DeserializeLayer, Json, Msgpack, ResponseSlot, WireFormat};
 use resizable::ResizableSemaphore;
+pub(crate) use retry::transport_pauses;
 use tower_wasm_time::tps_budget::TpsBudget;
 
 impl Client {
@@ -1103,11 +1104,30 @@ async fn execute_request(
 					"connection died during the request",
 				);
 			}
-			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-			if let Some(dead) = dead_connection(&e) {
-				return tag_dead_connection(dead, Error::from(e));
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			{
+				let (status, is_request, is_timeout) = (e.status(), e.is_request(), e.is_timeout());
+				if is_rejected_fetch(status, is_request, is_timeout) {
+					// The request's own log line reports only the final error, so a failure the
+					// retry absorbs would otherwise leave no trace. The cause alone: the enclosing
+					// request span names the endpoint, and a URL would put the query in the log.
+					tracing::warn!(cause = ?std::error::Error::source(&e), "fetch rejected");
+				}
+				tag_fetch_failure(
+					status,
+					e.is_builder(),
+					is_request,
+					is_timeout,
+					Error::from(e),
+				)
 			}
-			tag_failed_attempt(e.status(), e.is_builder(), e.is_request(), Error::from(e))
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			match dead_connection(&e) {
+				Some(dead) => tag_dead_connection(dead, Error::from(e)),
+				None => {
+					tag_failed_attempt(e.status(), e.is_builder(), e.is_request(), Error::from(e))
+				}
+			}
 		})?;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	let response = fetch_timeout::TimedResponse::new(response, timer);
@@ -1148,10 +1168,11 @@ async fn execute_request(
 ///
 /// The transport failures that say more never reach this function: [`execute_request`] tags a
 /// connect failure that is *not* a timeout as [`retry::RetryError::RetryAfterBackoff`] first (see
-/// [`is_pre_send_connect_failure`]), and a connection that died under the request by when it died
-/// ([`tag_dead_connection`]). The layers that read the response tag what they find the same way:
-/// a body lost or cut short mid-read as a request that may have been processed, the gateway's
-/// `internal_error` answer as one to send again.
+/// [`is_pre_send_connect_failure`]), a connection that died under the request by when it died
+/// ([`tag_dead_connection`]), and over fetch a rejected `fetch()` ([`tag_fetch_failure`]). The
+/// layers that read the response tag what they find the same way: a body lost or cut short
+/// mid-read as a request that may have been processed, the gateway's `internal_error` answer as
+/// one to send again.
 fn tag_failed_attempt(
 	status: Option<reqwest::StatusCode>,
 	is_builder: bool,
@@ -1175,7 +1196,55 @@ fn tag_dead_connection(dead: DeadConnection, error: Error) -> retry::RetryError<
 	match dead {
 		DeadConnection::BeforeSend => retry::RetryError::Retry(error),
 		DeadConnection::AfterSend => retry::RetryError::RetryIfReplaySafe(error),
+		DeadConnection::NetworkGone => retry::RetryError::RetryLostTransport(error),
 	}
+}
+
+/// Whether a failed attempt over fetch is a rejected `fetch()` (a connection reset or closed, a
+/// network change, a wake from sleep): reqwest reports a request error with no status, and
+/// nothing of how far the request got shows through fetch. A timeout is a request error too.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+fn is_rejected_fetch(
+	status: Option<reqwest::StatusCode>,
+	is_request: bool,
+	is_timeout: bool,
+) -> bool {
+	status.is_none() && is_request && !is_timeout
+}
+
+/// [`tag_failed_attempt`] for an attempt over fetch, which adds one class to it: a rejected
+/// `fetch()` ([`is_rejected_fetch`]) is a lost transport,
+/// [`retry::RetryError::RetryLostTransport`]. A timeout fails fast, as everywhere.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+fn tag_fetch_failure(
+	status: Option<reqwest::StatusCode>,
+	is_builder: bool,
+	is_request: bool,
+	is_timeout: bool,
+	error: Error,
+) -> retry::RetryError<Error> {
+	if is_rejected_fetch(status, is_request, is_timeout) {
+		retry::RetryError::RetryLostTransport(error)
+	} else {
+		tag_failed_attempt(status, is_builder, is_request, error)
+	}
+}
+
+/// Whether `error` is a transport lost under a request with no answer to it: over fetch a
+/// rejected `fetch()`, natively a connect that failed or a connection that died under the
+/// request. What the retry layer waits out for a chunk of a transfer, for a caller that waits it
+/// out itself between sends of its own.
+pub(crate) fn is_lost_transport(error: &Error) -> bool {
+	error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		{
+			is_rejected_fetch(e.status(), e.is_request(), e.is_timeout())
+		}
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		{
+			is_pre_send_connect_failure(e) || dead_connection(e).is_some()
+		}
+	})
 }
 
 /// Whether `status` says the server cannot serve anything for now rather than anything about the
@@ -1270,6 +1339,9 @@ enum DeadConnection {
 	/// While or after it was written ([`is_incomplete_message`], [`dead_connection_io_error`]):
 	/// it may have been processed. The next connection usually works.
 	AfterSend,
+	/// With the network it ran over, after the connect ([`is_network_gone`]): the request may
+	/// have been processed, and nothing connects until the network is back.
+	NetworkGone,
 }
 
 /// The connection that died under the request, if that is why the attempt failed with `err`.
@@ -1279,6 +1351,8 @@ fn dead_connection(err: &reqwest::Error) -> Option<DeadConnection> {
 		Some(DeadConnection::BeforeSend)
 	} else if is_incomplete_message(err) || dead_connection_io_error(err).is_some() {
 		Some(DeadConnection::AfterSend)
+	} else if is_network_gone(err) {
+		Some(DeadConnection::NetworkGone)
 	} else {
 		None
 	}
@@ -1292,25 +1366,58 @@ pub(crate) fn is_connection_lost(err: &reqwest::Error) -> bool {
 	dead_connection(err).is_some()
 }
 
+/// The first I/O error in `err`'s [`source`](std::error::Error::source) chain whose kind
+/// `is_kind` holds for.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn io_error_in_chain<'a>(
+	err: &'a (dyn std::error::Error + 'static),
+	is_kind: fn(io::ErrorKind) -> bool,
+) -> Option<&'a io::Error> {
+	error_chain(err).find_map(|e| {
+		e.downcast_ref::<io::Error>()
+			.filter(|io_error| is_kind(io_error.kind()))
+	})
+}
+
 /// The first I/O error in `err`'s [`source`](std::error::Error::source) chain whose kind means the
 /// connection is dead: the walk behind [`dead_connection_io_error`], minus its connect-phase guard.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn dead_connection_in_chain<'a>(
 	err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a io::Error> {
-	error_chain(err).find_map(|e| {
-		e.downcast_ref::<io::Error>().filter(|io_error| {
-			matches!(
-				io_error.kind(),
-				io::ErrorKind::ConnectionReset
-					| io::ErrorKind::BrokenPipe
-					| io::ErrorKind::ConnectionAborted
-					| io::ErrorKind::NotConnected
-					| io::ErrorKind::AddrNotAvailable
-					| io::ErrorKind::UnexpectedEof
-			)
-		})
+	io_error_in_chain(err, |kind| {
+		matches!(
+			kind,
+			io::ErrorKind::ConnectionReset
+				| io::ErrorKind::BrokenPipe
+				| io::ErrorKind::ConnectionAborted
+				| io::ErrorKind::NotConnected
+				| io::ErrorKind::AddrNotAvailable
+				| io::ErrorKind::UnexpectedEof
+		)
 	})
+}
+
+/// Whether `err`'s [`source`](std::error::Error::source) chain holds an I/O error whose kind
+/// means the network itself went away: the interface is down, or nothing routes to the host.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn network_gone_in_chain(err: &(dyn std::error::Error + 'static)) -> bool {
+	io_error_in_chain(err, |kind| {
+		matches!(
+			kind,
+			io::ErrorKind::NetworkDown
+				| io::ErrorKind::HostUnreachable
+				| io::ErrorKind::NetworkUnreachable
+		)
+	})
+	.is_some()
+}
+
+/// Whether the network went away under a request already on a connection. While connecting it
+/// is a connect failure like any other ([`is_pre_send_connect_failure`]), which sent nothing.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn is_network_gone(err: &reqwest::Error) -> bool {
+	!err.is_connect() && network_gone_in_chain(err)
 }
 
 /// True for a connect failure that is not a timeout: the name did not resolve, or the TCP connect
@@ -1704,8 +1811,9 @@ impl UnauthClient {
 	/// bandwidth and none completes (so none would report) for the first several seconds.
 	///
 	/// A chunk download: sent as a [`RequestClass::Transfer`], like its upload counterpart
-	/// [`AuthClient::post_raw_bytes_auth`], and marked for the retry layer as one that can be
-	/// sent a second time ([`Replay::Safe`]).
+	/// [`AuthClient::post_raw_bytes_auth`], and marked as one for the retry layer
+	/// ([`Replay::Transfer`]). Any other GET sent through it would be waited for through an
+	/// outage it has no claim to.
 	pub(crate) async fn get_raw_bytes_with_callback<F>(
 		&self,
 		url: &str,
@@ -1745,7 +1853,7 @@ impl UnauthClient {
 			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
 			.oneshot(
 				Request::new(RequestMethod::Get, url, self.reqwest_client.clone())
-					.with_replay(Replay::Safe),
+					.with_replay(Replay::Transfer),
 			)
 			.await
 	}
@@ -2091,10 +2199,10 @@ impl AuthClient {
 	}
 
 	/// Uploads one file chunk: sent as a [`RequestClass::Transfer`], so it waits for a transfer
-	/// place before it takes a place in the request pool, and marked for the retry layer as one
-	/// that can be sent a second time ([`Replay::Safe`]): a repeat stores the same chunk. Its
-	/// only production caller is `api::v3::upload::upload_file_chunk`; any other raw body sent
-	/// through it would take a transfer place, and be sent again, with no claim to either.
+	/// place before it takes a place in the request pool, and marked as a chunk for the retry
+	/// layer ([`Replay::Transfer`]): a repeat stores the same chunk. Its only production caller is
+	/// `api::v3::upload::upload_file_chunk`; any other raw body sent through it would take a
+	/// transfer place, and be sent again, with no claim to either.
 	pub(crate) async fn post_raw_bytes_auth<Res>(
 		&self,
 		request: Bytes,
@@ -2109,7 +2217,7 @@ impl AuthClient {
 			url,
 			endpoint,
 			RequestClass::Transfer,
-			Replay::Safe,
+			Replay::Transfer,
 			ignore_failed_attempt,
 		)
 		.await
@@ -2269,13 +2377,16 @@ struct Request<Body, Url> {
 }
 
 /// What says whether a request can be sent a second time (see [`retry::Replayable`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Replay {
 	/// Its method and URL, by the list in [`replay`].
 	Listed,
-	/// Its caller, for a request whose URL does not tell: a chunk of a transfer, up or down, and
-	/// a lock Acquire, which shares its path with the lock's other operations.
+	/// Its caller, for a request whose URL does not tell: a lock Acquire, which shares its path
+	/// with the lock's other operations.
 	Safe,
+	/// Its caller, for a chunk of a transfer, up or down: it can be sent a second time, and is
+	/// worth waiting for while the network is away.
+	Transfer,
 }
 
 impl<Body, Url> Request<Body, Url> {
@@ -2297,7 +2408,7 @@ impl<Body, Url> Request<Body, Url> {
 impl<Body> retry::Replayable for Request<Body, reqwest::Url> {
 	fn is_replay_safe(&self) -> bool {
 		match (self.replay, &self.method) {
-			(Replay::Safe, _) => true,
+			(Replay::Safe | Replay::Transfer, _) => true,
 			(Replay::Listed, RequestMethod::Get) => {
 				replay::is_replay_safe(&reqwest::Method::GET, &self.url)
 			}
@@ -2305,6 +2416,10 @@ impl<Body> retry::Replayable for Request<Body, reqwest::Url> {
 				replay::is_replay_safe(&reqwest::Method::POST, &self.url)
 			}
 		}
+	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		self.replay == Replay::Transfer
 	}
 }
 

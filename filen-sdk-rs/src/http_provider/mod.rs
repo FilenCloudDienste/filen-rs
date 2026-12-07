@@ -52,7 +52,9 @@ const MAX_READ_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
 /// the streaming reader behind it and frees its budget. Covers both a peer that stopped reading
 /// (writes back up against a full socket buffer) and a peer that connected but never sent a
 /// complete request (no inbound bytes). Mirrors nginx's `send_timeout` + `client_header_timeout`.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than a chunk download waits for a network that is away (1.4s of connect pauses, then
+/// 31s), during which the stream writes nothing: a stream outlasts what its chunk does.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Resolves the effective read-ahead window from the optional `?buffer=` query value: applies the
 /// default, clamps to `[MIN, MAX]`, then caps at half the shared memory `budget` so a single stream

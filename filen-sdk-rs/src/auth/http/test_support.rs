@@ -30,6 +30,10 @@ impl<Body> Replayable for Request<Body, ()> {
 	fn is_replay_safe(&self) -> bool {
 		true
 	}
+
+	fn outlasts_an_outage(&self) -> bool {
+		false
+	}
 }
 
 /// The pauses a fresh retry policy sends `request` again after, when every attempt of it fails

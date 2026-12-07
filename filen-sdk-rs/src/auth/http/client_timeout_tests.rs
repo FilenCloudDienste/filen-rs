@@ -181,7 +181,8 @@ async fn incomplete_message_is_retryable() {
 			"IncompleteMessage leaves open whether the request was processed, so it must not \
 				 be sent again whatever the request: {e}"
 		),
-		super::retry::RetryError::RetryAfterBackoff(e) => panic!(
+		super::retry::RetryError::RetryAfterBackoff(e)
+		| super::retry::RetryError::RetryLostTransport(e) => panic!(
 			"IncompleteMessage is a response-read failure, not a pre-send connect failure, so \
 				 it must retry immediately rather than pay a backoff: {e}"
 		),

@@ -70,14 +70,13 @@ where
 					match body.next_chunk().await {
 						Ok(Some(Ok(chunk))) => collected.extend_from_slice(&chunk),
 						Ok(None) => return Ok(collected),
-						// NOTE: opposite polarity from the native pipeline (which fails fast on
-						// timeouts and retries other transport loss) and no truncation check —
+						// A read that failed is a transport lost mid-body, after the request
+						// was processed. It is never a timeout over fetch: a body that stops
+						// arriving is the timer's to end, below. NOTE: no truncation check —
 						// the truncated-body class is intentionally unhandled here; truncated
 						// API documents are still caught by the deserialize layer's EOF
 						// classification, which is target-agnostic.
-						Ok(Some(Err(e))) => {
-							return Err(RetryError::replayable_if(e.is_timeout(), e.into()));
-						}
+						Ok(Some(Err(e))) => return Err(RetryError::RetryLostTransport(e.into())),
 						// fails fast, as a read timeout does on the other targets
 						Err(timeout) => return Err(RetryError::NoRetry(timeout.into())),
 					}

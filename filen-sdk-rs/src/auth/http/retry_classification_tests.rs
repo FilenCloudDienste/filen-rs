@@ -13,13 +13,13 @@ use filen_types::{
 };
 use reqwest::{StatusCode, Url};
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use super::dead_connection_in_chain;
 use super::{
 	DeadConnection, Replay, Request, RequestMethod, deserialize::response_error_into_retry,
 	error_chain_mentions, retry::RetryError, tag_dead_connection, tag_failed_attempt,
-	test_support::pauses,
+	tag_fetch_failure, test_support::pauses,
 };
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use super::{dead_connection_in_chain, network_gone_in_chain};
 use crate::{
 	Error, ErrorKind,
 	consts::{gateway_url, random_egest_url, random_ingest_url},
@@ -55,7 +55,7 @@ fn chunks() -> [Request<(), Url>; 2] {
 	]
 	.map(|(method, url)| {
 		Request::new(method, Url::parse(&url).unwrap(), reqwest::Client::new())
-			.with_replay(Replay::Safe)
+			.with_replay(Replay::Transfer)
 	})
 }
 
@@ -87,18 +87,40 @@ fn not_replay_safe() -> [Request<(), Url>; 5] {
 
 /// The instant class's ten retries.
 const AT_ONCE: [Duration; 10] = [Duration::ZERO; 10];
+/// The two instant retries of a lost transport under a request that is no chunk.
+const TWICE_AT_ONCE: [Duration; 2] = [Duration::ZERO; 2];
 const NEVER: [Duration; 0] = [];
 const CONNECT_PAUSES: [Duration; 3] = [
 	Duration::from_millis(200),
 	Duration::from_millis(400),
 	Duration::from_millis(800),
 ];
+const TRANSPORT_PAUSES: [Duration; 5] = [
+	Duration::from_secs(1),
+	Duration::from_secs(2),
+	Duration::from_secs(4),
+	Duration::from_secs(8),
+	Duration::from_secs(16),
+];
 
 /// Asserts the pauses the retry layer sends a request again after, until it gives up, when every
-/// attempt of it fails as `tag` tags it: `safe` for every request that can be sent a second
-/// time, `other` for every one that cannot.
-async fn assert_pauses(tag: impl Fn() -> RetryError<Error>, safe: &[Duration], other: &[Duration]) {
-	for request in chunks().into_iter().chain(replay_safe()) {
+/// attempt of it fails as `tag` tags it: `chunk` for the chunks of a transfer, `safe` for every
+/// other request that can be sent a second time, `other` for every one that cannot.
+async fn assert_pauses(
+	tag: impl Fn() -> RetryError<Error>,
+	chunk: &[Duration],
+	safe: &[Duration],
+	other: &[Duration],
+) {
+	for request in chunks() {
+		assert_eq!(
+			pauses(request.clone(), &tag).await,
+			chunk,
+			"{}",
+			request.url
+		);
+	}
+	for request in replay_safe() {
 		assert_eq!(pauses(request.clone(), &tag).await, safe, "{}", request.url);
 	}
 	for request in not_replay_safe() {
@@ -111,11 +133,15 @@ async fn assert_pauses(tag: impl Fn() -> RetryError<Error>, safe: &[Duration], o
 	}
 }
 
-/// How an attempt that failed with `status`, and is neither a builder nor a request error, is
-/// tagged: through the function `execute_request` calls.
-fn tagged(status: Option<StatusCode>) -> RetryError<Error> {
-	tag_failed_attempt(status, false, false, failed())
-}
+/// How an attempt that failed with a status, or with none, is tagged.
+type Tag = fn(Option<StatusCode>) -> RetryError<Error>;
+
+/// The tagging of an attempt that is neither a builder nor a request error, natively and over
+/// fetch: through the functions `execute_request` calls on each.
+const ON_EVERY_TARGET: [Tag; 2] = [
+	|status| tag_failed_attempt(status, false, false, failed()),
+	|status| tag_fetch_failure(status, false, false, false, failed()),
+];
 
 /// A permanent 4xx (the egest `404 Not Found` for a missing chunk) must NOT be retried — this
 /// is the regression that hung the nightly test job forever.
@@ -128,7 +154,9 @@ async fn permanent_4xx_status_is_not_retried() {
 		StatusCode::UNAUTHORIZED,
 		StatusCode::GONE,
 	] {
-		assert_pauses(|| tagged(Some(status)), &NEVER, &NEVER).await;
+		for tag in ON_EVERY_TARGET {
+			assert_pauses(|| tag(Some(status)), &NEVER, &NEVER, &NEVER).await;
+		}
 	}
 }
 
@@ -144,14 +172,14 @@ async fn transient_statuses_are_retried() {
 		StatusCode::GATEWAY_TIMEOUT,
 		StatusCode::REQUEST_TIMEOUT,
 	] {
-		assert_pauses(|| tagged(Some(status)), &AT_ONCE, &NEVER).await;
+		for tag in ON_EVERY_TARGET {
+			assert_pauses(|| tag(Some(status)), &AT_ONCE, &AT_ONCE, &NEVER).await;
+		}
 	}
-	assert_pauses(
-		|| tagged(Some(StatusCode::TOO_MANY_REQUESTS)),
-		&AT_ONCE,
-		&AT_ONCE,
-	)
-	.await;
+	let status = StatusCode::TOO_MANY_REQUESTS;
+	for tag in ON_EVERY_TARGET {
+		assert_pauses(|| tag(Some(status)), &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
+	}
 }
 
 /// Transport errors (no HTTP status): a builder or request error may have been partially sent
@@ -160,10 +188,12 @@ async fn transient_statuses_are_retried() {
 #[tokio::test(start_paused = true)]
 async fn transport_errors_without_status_keep_prior_behavior() {
 	let builder = || tag_failed_attempt(None, true, false, failed());
-	assert_pauses(builder, &NEVER, &NEVER).await;
+	assert_pauses(builder, &NEVER, &NEVER, &NEVER).await;
 	let request_or_timeout = || tag_failed_attempt(None, false, true, failed());
-	assert_pauses(request_or_timeout, &NEVER, &NEVER).await;
-	assert_pauses(|| tagged(None), &AT_ONCE, &NEVER).await;
+	assert_pauses(request_or_timeout, &NEVER, &NEVER, &NEVER).await;
+	for tag in ON_EVERY_TARGET {
+		assert_pauses(|| tag(None), &AT_ONCE, &AT_ONCE, &NEVER).await;
+	}
 }
 
 /// A dead pooled connection (`DispatchGone`) failed before the request was written, so it is
@@ -171,7 +201,7 @@ async fn transport_errors_without_status_keep_prior_behavior() {
 #[tokio::test(start_paused = true)]
 async fn dispatch_gone_is_always_retryable() {
 	let gone = || tag_dead_connection(DeadConnection::BeforeSend, failed());
-	assert_pauses(gone, &AT_ONCE, &AT_ONCE).await;
+	assert_pauses(gone, &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
 }
 
 /// A connection that died while or after the request was written (`IncompleteMessage`, a reset)
@@ -180,7 +210,29 @@ async fn dispatch_gone_is_always_retryable() {
 #[tokio::test(start_paused = true)]
 async fn a_connection_dead_after_the_send_is_retried_only_for_a_replay_safe_request() {
 	let died = || tag_dead_connection(DeadConnection::AfterSend, failed());
-	assert_pauses(died, &AT_ONCE, &NEVER).await;
+	assert_pauses(died, &AT_ONCE, &AT_ONCE, &NEVER).await;
+}
+
+/// A lost transport: natively the network gone under a request already written, over fetch a
+/// rejected `fetch()`, which is a request error with no status and no word on whether the
+/// request was sent. A chunk of a transfer waits it out on the transport schedule; any other
+/// request that can be sent a second time is sent twice more at once, so that it fails without
+/// a pause when the network is what is gone; one that cannot is not sent again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_transport_is_waited_out_only_for_a_chunk_of_a_transfer() {
+	let network_gone = || tag_dead_connection(DeadConnection::NetworkGone, failed());
+	assert_pauses(network_gone, &TRANSPORT_PAUSES, &TWICE_AT_ONCE, &NEVER).await;
+	let rejected_fetch = || tag_fetch_failure(None, false, true, false, failed());
+	assert_pauses(rejected_fetch, &TRANSPORT_PAUSES, &TWICE_AT_ONCE, &NEVER).await;
+}
+
+/// A fetch that timed out, or could not be built, fails fast like its native counterparts.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_timeout_and_a_fetch_builder_error_are_not_retried() {
+	let timeout = || tag_fetch_failure(None, false, true, true, failed());
+	assert_pauses(timeout, &NEVER, &NEVER, &NEVER).await;
+	let builder = || tag_fetch_failure(None, true, false, false, failed());
+	assert_pauses(builder, &NEVER, &NEVER, &NEVER).await;
 }
 
 /// The gateway's `internal_error` answer asks for the request again, whatever the request; any
@@ -195,16 +247,24 @@ async fn an_internal_error_answer_is_sent_again_whatever_the_request() {
 			})
 		}
 	};
-	assert_pauses(answer("internal_error"), &AT_ONCE, &AT_ONCE).await;
-	assert_pauses(answer("folder_not_found"), &NEVER, &NEVER).await;
+	assert_pauses(answer("internal_error"), &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
+	assert_pauses(answer("folder_not_found"), &NEVER, &NEVER, &NEVER).await;
 }
 
 /// A connect that failed sent nothing, so every request tries again on the connect class's
-/// pauses, and gives up after their 1.4s.
+/// pauses. Only a chunk of a transfer then goes on to the transport schedule. Every other
+/// request gives up after the 1.4s it always took a device without a network to hear so: a
+/// lock Acquire among them, and the two requests that register an upload, which their callers
+/// send again themselves, under a lock confirmed anew.
 #[tokio::test(start_paused = true)]
-async fn a_failed_connect_is_retried_on_the_connect_backoff_whatever_the_request() {
+async fn only_a_chunk_of_a_transfer_waits_a_failed_connect_out() {
 	let refused = || RetryError::RetryAfterBackoff(failed());
-	assert_pauses(refused, &CONNECT_PAUSES, &CONNECT_PAUSES).await;
+	let ridden_out = [&CONNECT_PAUSES[..], &TRANSPORT_PAUSES[..]].concat();
+	assert_pauses(refused, &ridden_out, &CONNECT_PAUSES, &CONNECT_PAUSES).await;
+	assert_eq!(
+		CONNECT_PAUSES.iter().sum::<Duration>(),
+		Duration::from_millis(1400)
+	);
 }
 
 #[derive(Debug)]
@@ -298,5 +358,50 @@ fn dead_connection_kinds_are_found_through_the_chain() {
 			dead_connection_in_chain(&io::Error::from(kind)).is_none(),
 			"{kind:?} must not mark the connection dead"
 		);
+	}
+}
+
+/// The kinds that say the network itself went away, found directly and below an outer error.
+/// They are no dead connection: the next one would fare no better until the network is back.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[test]
+fn network_gone_kinds_are_found_through_the_chain() {
+	#[derive(Debug)]
+	struct Outer(io::Error);
+
+	impl std::fmt::Display for Outer {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			f.write_str("client error (SendRequest)")
+		}
+	}
+
+	impl std::error::Error for Outer {
+		fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+			Some(&self.0)
+		}
+	}
+
+	for kind in [
+		io::ErrorKind::NetworkDown,
+		io::ErrorKind::HostUnreachable,
+		io::ErrorKind::NetworkUnreachable,
+	] {
+		assert!(network_gone_in_chain(&io::Error::from(kind)), "{kind:?}");
+		assert!(
+			network_gone_in_chain(&Outer(io::Error::from(kind))),
+			"{kind:?} must be found below an outer error"
+		);
+		assert!(
+			dead_connection_in_chain(&io::Error::from(kind)).is_none(),
+			"{kind:?} must not mark the connection dead"
+		);
+	}
+	for kind in [
+		io::ErrorKind::ConnectionReset,
+		io::ErrorKind::ConnectionRefused,
+		io::ErrorKind::TimedOut,
+		io::ErrorKind::Other,
+	] {
+		assert!(!network_gone_in_chain(&io::Error::from(kind)), "{kind:?}");
 	}
 }

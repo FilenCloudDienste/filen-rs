@@ -161,8 +161,8 @@ fn body_read_error(e: reqwest::Error, url: &reqwest::Url) -> RetryError<Error> {
 /// The error a failed read of the body is, as the buffered download classifies it.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn body_read_error(e: reqwest::Error, _url: &reqwest::Url) -> RetryError<Error> {
-	// the opposite polarity from native, as in the buffered download's wasm arm
-	RetryError::replayable_if(e.is_timeout(), Error::from(e))
+	// a transport lost mid-body, as in the buffered download's wasm arm
+	RetryError::RetryLostTransport(Error::from(e))
 }
 
 /// One attempt: resets the sink, then decodes the body a chunk at a time, awaiting the sink on

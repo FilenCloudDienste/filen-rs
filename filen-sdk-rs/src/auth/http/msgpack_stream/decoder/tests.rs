@@ -160,7 +160,8 @@ fn is_retried(e: &RetryError<Error>) -> bool {
 	match e {
 		RetryError::Retry(_)
 		| RetryError::RetryIfReplaySafe(_)
-		| RetryError::RetryAfterBackoff(_) => true,
+		| RetryError::RetryAfterBackoff(_)
+		| RetryError::RetryLostTransport(_) => true,
 		RetryError::NoRetry(_) => false,
 	}
 }

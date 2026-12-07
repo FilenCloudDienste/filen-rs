@@ -28,7 +28,7 @@ use crate::{
 	ErrorKind, api,
 	auth::{
 		Client,
-		http::{AuthClient, failed_before_sending},
+		http::{AuthClient, failed_before_sending, is_lost_transport, transport_pauses},
 	},
 	consts::gateway_url,
 	error::{Error, LockLostError},
@@ -1850,6 +1850,43 @@ where
 			retake().await.map(Some)
 		}
 		Err(error) => Err(error),
+	}
+}
+
+/// Sends with `send`, under a lease its caller confirmed right before, and waits out a network
+/// that is away between sends: after one that failed with a lost transport
+/// ([`is_lost_transport`]) it pauses as the retry layer does for a chunk of a transfer
+/// ([`transport_pauses`]), hands `lease` to `reconfirm` for the lease to send under next, which
+/// confirms the held one or takes a new one (see [`confirm_or_retake`]), and sends again. So a
+/// request that must only go out under the lock is never sent again under a lease that may have
+/// lapsed during the pause, which the retry layer, sending it again itself, could not promise.
+///
+/// Returns the answer with the lease the answered send went out under. A failure to reconfirm
+/// ends it with nothing more sent, as does any other failure of `send`, and a transport still
+/// lost after the last pause.
+pub(crate) async fn send_through_an_outage<L, T, SendFut, ReconfirmFut>(
+	mut lease: L,
+	mut send: impl FnMut() -> SendFut,
+	mut reconfirm: impl FnMut(L) -> ReconfirmFut,
+) -> Result<(T, L), Error>
+where
+	SendFut: Future<Output = Result<T, Error>>,
+	ReconfirmFut: Future<Output = Result<L, Error>>,
+{
+	let mut pauses = transport_pauses();
+	loop {
+		match send().await {
+			Ok(answer) => return Ok((answer, lease)),
+			Err(error) if is_lost_transport(&error) => {
+				let Some(pause) = pauses.next() else {
+					return Err(error);
+				};
+				tracing::warn!("{error}; sending again under the lock in {pause:?}");
+				sleep(pause).await;
+				lease = reconfirm(lease).await?;
+			}
+			Err(error) => return Err(error),
+		}
 	}
 }
 
