@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use digest::{Digest, FixedOutput, Update};
 use filen_macros::js_type;
 use filen_types::{
-	auth::{AuthVersion, FileEncryptionVersion, FilenSDKConfig, MetaEncryptionVersion},
-	crypto::{EncryptedMetaKey, EncryptedString},
+	auth::{APIKey, AuthVersion, FileEncryptionVersion, FilenSDKConfig, MetaEncryptionVersion},
+	crypto::{EncryptedMetaKey, EncryptedString, rsa::EncryptedPrivateKey},
 	serde::{rsa::RsaDerPublicKey, str::SizedHexString},
 };
 use hmac::KeyInit;
@@ -713,6 +713,7 @@ impl Client {
 		Ok(())
 	}
 
+	/// Changes the account's password and takes the API key and master keys it issues.
 	pub async fn change_password(
 		&self,
 		current_password: &str,
@@ -798,37 +799,52 @@ impl Client {
 		)
 		.await?;
 
-		*self
-			.client()
-			.api_key()
-			.write()
-			.unwrap_or_else(|e| e.into_inner()) = resp.new_api_key;
-
-		// The password change already replaced the master-key chain server-side, so update the
-		// local auth_info to match BEFORE the key_pair step. If key_pair::update then fails, this
-		// session keeps the new master keys instead of a stale chain that could not decrypt items
-		// other clients now encrypt with the new key (and that a persisted snapshot would capture).
 		let new_auth_info = match auth_version {
 			AuthVersion::V1 => AuthInfo::V1(v2::AuthInfo { master_keys }),
 			AuthVersion::V2 => AuthInfo::V2(v2::AuthInfo { master_keys }),
 			AuthVersion::V3 => unreachable!("checked above"),
 		};
+		self.apply_password_change(resp.new_api_key, new_auth_info, private_key_encrypted)
+			.await;
+		Ok(())
+	}
+
+	/// Takes a changed password's credentials, then re-encrypts the private key under the new
+	/// master key. A failure there is only logged: the change already took effect, and the
+	/// previous master key, which the chain keeps, still decrypts the stored private key.
+	async fn apply_password_change(
+		&self,
+		api_key: APIKey<'static>,
+		auth_info: AuthInfo,
+		private_key: EncryptedPrivateKey<'static>,
+	) {
+		// The chain before the API key: a snapshot taken in between then pairs the new chain
+		// with the old key, never the new key with the old chain.
 		{
 			let mut write_lock = self.auth_info.write().unwrap_or_else(|e| e.into_inner());
-			*write_lock = Arc::new(new_auth_info);
+			*write_lock = Arc::new(auth_info);
 			self.auth_info.clear_poison();
 		}
+		*self
+			.client()
+			.api_key()
+			.write()
+			.unwrap_or_else(|e| e.into_inner()) = api_key;
 
-		api::v3::user::key_pair::update::post(
+		if let Err(error) = api::v3::user::key_pair::update::post(
 			self.client(),
 			&api::v3::user::key_pair::update::Request {
 				public_key: RsaDerPublicKey(Cow::Borrowed(&self.public_key)),
-				private_key: private_key_encrypted,
+				private_key,
 			},
 		)
-		.await?;
-
-		Ok(())
+		.await
+		{
+			tracing::warn!(
+				"password changed, but the private key stays encrypted under the previous master \
+				 key: {error}"
+			);
+		}
 	}
 
 	pub async fn export_master_keys(&self) -> Result<String, Error> {
@@ -1073,6 +1089,86 @@ mod tests {
 		] {
 			let time = DateTime::from_timestamp(timestamp, 0).expect("a timestamp in range");
 			assert_eq!(secret.make_totp_code(time).unwrap(), code);
+		}
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	mod password_change {
+		use std::sync::{Arc, Mutex};
+
+		use tracing::{Level, Subscriber};
+		use tracing_subscriber::{
+			layer::{Context, Layer, SubscriberExt},
+			registry,
+		};
+
+		use super::*;
+
+		/// Records the level and target of every event.
+		struct Events(Arc<Mutex<Vec<(Level, String)>>>);
+
+		impl<S: Subscriber> Layer<S> for Events {
+			fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+				let metadata = event.metadata();
+				self.0
+					.lock()
+					.expect("no test thread panics holding it")
+					.push((*metadata.level(), metadata.target().to_owned()));
+			}
+		}
+
+		// On an offline client the private key's upload fails: the client still takes the new
+		// API key and master keys, the private key as stored before still decrypts with them,
+		// and the failure is logged here, apart from the request's own log line.
+		#[tokio::test(start_paused = true)]
+		async fn a_failed_private_key_upload_keeps_the_new_credentials() {
+			let events = Arc::new(Mutex::new(Vec::new()));
+			let _subscriber =
+				tracing::subscriber::set_default(registry().with(Events(Arc::clone(&events))));
+			let client = unauth::test_support::offline_client();
+			let old_auth_info = client.auth_info.read().unwrap().clone();
+			let stored_private_key =
+				crypto::rsa::encrypt_private_key(&client.private_key, &*old_auth_info)
+					.await
+					.unwrap();
+			let auth_info = AuthInfo::from_string_and_version(
+				&format!("{}|{}", "f".repeat(64), old_auth_info),
+				2,
+			)
+			.unwrap();
+			let expected_auth_info = auth_info.to_string();
+			let private_key = crypto::rsa::encrypt_private_key(&client.private_key, &auth_info)
+				.await
+				.unwrap();
+
+			client
+				.apply_password_change(
+					APIKey(Cow::Borrowed("rotated-api-key")),
+					auth_info,
+					private_key,
+				)
+				.await;
+
+			let stringified = client.to_stringified();
+			assert_eq!(stringified.api_key, "rotated-api-key");
+			assert_eq!(stringified.auth_info, expected_auth_info);
+			let new_auth_info = client.auth_info.read().unwrap().clone();
+			assert!(
+				crypto::rsa::get_key_pair(
+					client.public_key.clone(),
+					&stored_private_key,
+					&*new_auth_info,
+				)
+				.await
+				.is_ok()
+			);
+			let events = events.lock().unwrap();
+			assert!(
+				events
+					.iter()
+					.any(|(level, target)| *level == Level::WARN && target == "filen_sdk_rs::auth"),
+				"{events:?}"
+			);
 		}
 	}
 }
