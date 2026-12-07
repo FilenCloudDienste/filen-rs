@@ -614,6 +614,28 @@ async fn a_confirmation_failing_in_transport_is_asked_again() {
 	assert!(lock.is_valid());
 }
 
+/// An answer cut short on its way says nothing of the lease either, and the request's stack
+/// does not send a Refresh a second time for it: it is asked again like a failed request.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[tokio::test(start_paused = true)]
+async fn a_confirmation_answered_with_a_body_cut_short_is_asked_again() {
+	let lock = unconfirmed_lock(LOCK_LOSS_BUDGET + Duration::from_secs(5));
+	let begin = Instant::now();
+	let asked = std::cell::Cell::new(0);
+	lock.confirm_via(scripted_answers(
+		&asked,
+		[
+			(Duration::ZERO, Err(ErrorKind::Response)),
+			(Duration::ZERO, Ok(true)),
+		],
+	))
+	.await
+	.unwrap();
+	assert_eq!(asked.get(), 2);
+	assert_eq!(begin.elapsed(), LOCK_RETRY_INTERVAL);
+	assert!(lock.is_valid());
+}
+
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
 async fn a_confirmation_failing_in_transport_until_the_lease_lapses_loses_the_lock() {
@@ -2525,7 +2547,7 @@ async fn a_written_attempt_behind_a_refused_connect_is_noted() {
 	let error = send_acquire(
 		&client,
 		&format!("http://{addr}/v3/user/lock"),
-		Bytes::new(),
+		&lock_payload(LockType::Acquire, Uuid::from_u128(1), "r").unwrap(),
 		{
 			let lost = Arc::clone(&lost);
 			move |error: &Error| lost.note(error)

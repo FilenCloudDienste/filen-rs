@@ -34,7 +34,7 @@ use crate::{
 		unauth::UnauthClient,
 	},
 	consts::{FULL_CHUNK_BYTES, gateway_url},
-	sync::lock::{LeaseTermsSlot, LockBoard, LockListenerSlot, PendingReleases},
+	sync::lock::{LeaseTermsSlot, LockBoard, LockListenerSlot, LockPayload, PendingReleases},
 	thumbnail::{MAX_THUMBNAIL_SOURCE_BYTES, REMOTE_SOURCE_RESIDENT_BYTES},
 	util::{MaybeSend, MaybeSendSync, MaybeSendSyncRefFn},
 };
@@ -58,6 +58,7 @@ mod fetch_timeout;
 mod limit;
 mod logging;
 pub(crate) mod msgpack_stream;
+mod replay;
 mod resizable;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) mod resolver;
@@ -1081,7 +1082,7 @@ async fn execute_request(
 		.inspect(|resp| answers.note(resp.url(), resp.status()))
 		.and_then(|resp| resp.error_for_status())
 		.map_err(|e| {
-			// Classified before `is_attempt_retryable`, which would otherwise reject it as a
+			// Classified before `tag_failed_attempt`, which would otherwise reject it as a
 			// request-kind error: this one provably never reached the wire, and it wants a pause
 			// rather than the instant re-attempt every other retryable class gets.
 			// A rejected certificate is rejected again: a retry would repeat the handshake, and
@@ -1102,80 +1103,85 @@ async fn execute_request(
 					"connection died during the request",
 				);
 			}
-			let retryable = is_attempt_retryable(
-				e.status(),
-				e.is_builder(),
-				e.is_request(),
-				is_connection_lost(&e),
-			);
-			retry::RetryError::from_retryable(retryable, Error::from(e))
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			if let Some(dead) = dead_connection(&e) {
+				return tag_dead_connection(dead, Error::from(e));
+			}
+			tag_failed_attempt(e.status(), e.is_builder(), e.is_request(), Error::from(e))
 		})?;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	let response = fetch_timeout::TimedResponse::new(response, timer);
 	Ok(response)
 }
 
-/// Decide whether a failed HTTP attempt should be retried.
+/// Tags `error`, a failed HTTP attempt, for the retry layer, from what the failure says about the
+/// request having been processed. A request that provably was not is sent again whatever it is.
+/// One that may have been is sent again only if it can be sent a second time
+/// ([`retry::Replayable`], decided by [`replay`]): the retry replays it byte for byte (the
+/// serialize layer sits outside the retry layer), and a replay of anything else is exposed. It
+/// can create a second item, send a second email, remove what arrived between the two sends, or
+/// be answered an error although the first send did it. A new endpoint should answer a repeat
+/// as it answered the first, so that it can be listed in [`replay`].
 ///
 /// `status` is `Some` only when the failure is an HTTP error *response* surfaced by
-/// [`error_for_status`](reqwest::Response::error_for_status). In that case retry only transient
-/// statuses — any 5xx, plus 408 (Request Timeout) and 429 (Too Many Requests). A permanent 4xx
-/// such as 404 must NOT be retried: the egest/ingest file servers answer a genuinely-missing
-/// object with a real `404 Not Found`, and retrying it spins against the retry budget's `reserve`
-/// floor — which throttles but never *exhausts* for a single forever-failing request — so above a
-/// modest round-trip time the retries never outpace the floor and the call hangs indefinitely.
-/// (This is exactly what hung the nightly test job: `download_file_chunk_by_uuid` for a random UUID
-/// 404s, was retried forever at the runners' egest RTT, and the binary never finished. Gateway API
-/// errors instead arrive as HTTP 200 + `{status:false}` JSON, so they never reach this branch.)
+/// [`error_for_status`](reqwest::Response::error_for_status). Gateway API errors arrive as HTTP
+/// 200 + `{status:false}` JSON, so they never reach this branch.
+/// - 429 (Too Many Requests) refused the request before it was processed: retried for every
+///   request.
+/// - A 5xx or 408 (Request Timeout) says nothing of how far the request got: retried only for a
+///   request that can be sent again.
+/// - Any other status is final. A permanent 4xx such as 404 must NOT be retried: the egest/ingest
+///   file servers answer a genuinely-missing object with a real `404 Not Found`, and retrying it
+///   spins against the retry budget's `reserve` floor — which throttles but never *exhausts* for
+///   a single forever-failing request — so above a modest round-trip time the retries never
+///   outpace the floor and the call hangs indefinitely. (This is exactly what hung the nightly
+///   test job: `download_file_chunk_by_uuid` for a random UUID 404s, was retried forever at the
+///   runners' egest RTT, and the binary never finished.)
 ///
-/// When `status` is `None` the failure is a transport/connection error with no HTTP response.
-/// `dispatch_gone` flags a *dead connection* — hyper `DispatchGone` (its dispatch task was dropped
-/// before the request was written), `IncompleteMessage` (the server closed an idle keep-alive the
-/// SDK then reused), or an I/O error that killed the connection once the request was handed to it,
-/// while or after it was written ([`dead_connection_io_error`]). Only the first proves the request
-/// never reached the server; after the other two it may already have been processed, and the retry
-/// replays it byte for byte (the serialize layer sits outside the retry layer). A replay is a no-op
-/// only when the request carries a key the client generated and the first answer holds nothing the
-/// server minted or decided once: a client-generated uuid, name-hash dedup, uuid+index chunk
-/// uploads, GETs. A replayed `v3/upload/done` is unverified: it carries a client uuid, but the
-/// server versions same-name files by `(parent, name_hashed)`, and its answer to a second `done`
-/// has not been observed. Everything else is exposed, for example: a replayed
-/// `v3/notes/tags/create` or `v3/contacts/requests/send` can create a second tag or request, a
-/// replayed `v3/trash/empty` or `v3/user/delete/*` also removes what arrived between the two
-/// sends, a replayed `v3/confirmation/send`, `v3/user/password/forgot` or
-/// `v3/user/settings/email/change` mails the user twice, and a replayed
-/// `v3/user/settings/password/change` or `v3/user/2fa/enable` answers differently, because the
-/// first send already changed what it checks. A new endpoint should carry a client-generated key
-/// so that replaying it is a no-op. The transient-5xx and mid-body
-/// retries carry the same exposure. A dead connection is retryable, as is anything that is neither
-/// a builder nor a request error. A builder or request error may have been partially sent, so it
-/// stays non-retryable — EXCEPT when `dispatch_gone` already marked it a dead connection. A connect
-/// or read timeout also surfaces as a `Kind::Request` error (`is_request`) but is not a dead
-/// connection, so timeouts fall here and are NOT retried — fail fast rather than spend another
-/// full timeout on a stalled host.
+/// When `status` is `None` the failure is a transport error with no HTTP response.
+/// - A builder error was never sent and would fail to build again. Any other request error may
+///   have been partially sent, and that includes a connect or read timeout, which surfaces as a
+///   `Kind::Request` error (`is_request`): neither is retried. A timeout fails fast rather than
+///   spend another full timeout on a stalled host.
+/// - Anything else tells no more than a connection that died under the request: retried only
+///   for a request that can be sent again.
 ///
-/// A connect failure that is *not* a timeout never reaches this function at all:
-/// [`execute_request`] classifies it as [`retry::RetryError::RetryAfterBackoff`] first. See
-/// [`is_pre_send_connect_failure`].
-fn is_attempt_retryable(
+/// The transport failures that say more never reach this function: [`execute_request`] tags a
+/// connect failure that is *not* a timeout as [`retry::RetryError::RetryAfterBackoff`] first (see
+/// [`is_pre_send_connect_failure`]), and a connection that died under the request by when it died
+/// ([`tag_dead_connection`]). The layers that read the response tag what they find the same way:
+/// a body lost or cut short mid-read as a request that may have been processed, the gateway's
+/// `internal_error` answer as one to send again.
+fn tag_failed_attempt(
 	status: Option<reqwest::StatusCode>,
 	is_builder: bool,
 	is_request: bool,
-	dispatch_gone: bool,
-) -> bool {
-	if dispatch_gone {
-		return true;
-	}
+	error: Error,
+) -> retry::RetryError<Error> {
 	match status {
-		Some(status) => is_transient_status(status),
-		None => !(is_builder || is_request),
+		Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => retry::RetryError::Retry(error),
+		Some(status) => retry::RetryError::replayable_if(
+			status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT,
+			error,
+		),
+		None => retry::RetryError::replayable_if(!(is_builder || is_request), error),
+	}
+}
+
+/// Tags `error`, an attempt that failed with a connection that died under the request as `dead`
+/// says ([`dead_connection`]).
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn tag_dead_connection(dead: DeadConnection, error: Error) -> retry::RetryError<Error> {
+	match dead {
+		DeadConnection::BeforeSend => retry::RetryError::Retry(error),
+		DeadConnection::AfterSend => retry::RetryError::RetryIfReplaySafe(error),
 	}
 }
 
 /// Whether `status` says the server cannot serve anything for now rather than anything about the
-/// request: any 5xx, 408 (Request Timeout) or 429 (Too Many Requests). The statuses an attempt is
-/// retried on (see [`is_attempt_retryable`]), and the ones that are no answer from the server (see
-/// [`ServerAnswers`]).
+/// request: any 5xx, 408 (Request Timeout) or 429 (Too Many Requests). The statuses that are no
+/// answer from the server (see [`ServerAnswers`]); [`tag_failed_attempt`] says which of them an
+/// attempt is retried on.
 pub(crate) fn is_transient_status(status: reqwest::StatusCode) -> bool {
 	status.is_server_error()
 		|| status == reqwest::StatusCode::REQUEST_TIMEOUT
@@ -1183,6 +1189,7 @@ pub(crate) fn is_transient_status(status: reqwest::StatusCode) -> bool {
 }
 
 /// `err` followed by its [`source`](std::error::Error::source) chain.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn error_chain<'a>(
 	err: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
@@ -1191,6 +1198,7 @@ fn error_chain<'a>(
 
 /// True if any link of `err`'s [`error_chain`] has a `Display` containing one of `needles`. Used
 /// to detect a specific lower-layer error that the public error API does not otherwise expose.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn error_chain_mentions(err: &(dyn std::error::Error + 'static), needles: &[&str]) -> bool {
 	error_chain(err).any(|e| {
 		let msg = e.to_string();
@@ -1206,6 +1214,7 @@ fn error_chain_mentions(err: &(dyn std::error::Error + 'static), needles: &[&str
 /// later reused from another — a known reqwest/hyper cross-runtime connection-pool hazard. hyper
 /// exposes no predicate for it (`is_canceled()` covers only `Kind::Canceled`; `is_user()` would
 /// also match the partially-sent body-write-abort case), so we match its stable `Display` string.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn is_dispatch_gone(err: &reqwest::Error) -> bool {
 	error_chain_mentions(
 		err,
@@ -1218,10 +1227,11 @@ fn is_dispatch_gone(err: &reqwest::Error) -> bool {
 /// — the classic stale-pool race. Like [`is_dispatch_gone`] this surfaces as a request-kind error,
 /// but UNLIKE `DispatchGone` (which fails provably *before* the request is written) `IncompleteMessage`
 /// surfaces when the *response* read hits EOF, so the server may already have received and processed
-/// the request — receipt is genuinely ambiguous (hyperium/hyper#2136). The retry replays it anyway;
-/// [`is_attempt_retryable`] says which endpoints that is a no-op for and which it is not. reqwest
+/// the request — receipt is genuinely ambiguous (hyperium/hyper#2136). The retry replays only a
+/// request that can be sent a second time (see [`tag_failed_attempt`]). reqwest
 /// does not re-export hyper's `Error::is_incomplete_message()`, so — like [`is_dispatch_gone`] — we
 /// match the stable `Display`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn is_incomplete_message(err: &reqwest::Error) -> bool {
 	error_chain_mentions(err, &["connection closed before message completed"])
 }
@@ -1235,7 +1245,7 @@ fn is_incomplete_message(err: &reqwest::Error) -> bool {
 /// nightlies macOS runners lost pooled connections this way: three lock polls failed with
 /// EADDRNOTAVAIL 20-27s after the send, and an egest read on a reused connection failed after ~15s,
 /// its errno unlogged. As with [`is_incomplete_message`] receipt is ambiguous; see
-/// [`is_attempt_retryable`] for what a replay means. `TimedOut` is deliberately absent: a stalled
+/// [`tag_failed_attempt`] for what a replay means. `TimedOut` is deliberately absent: a stalled
 /// connection fails fast like every other timeout here. `reqwest::Error::is_connect` exists only
 /// off wasm, and the fetch backend surfaces no socket errors, so the class is empty there.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -1251,12 +1261,35 @@ fn dead_connection_io_error(_err: &reqwest::Error) -> Option<&io::Error> {
 	None
 }
 
-/// Whether `err` is a connection that died under the request: one of the dead-connection classes
-/// [`is_attempt_retryable`] retries ([`is_dispatch_gone`], [`is_incomplete_message`],
-/// [`dead_connection_io_error`]). A caller that sees one after the retries ran out is looking at
-/// the network, not at the request.
+/// How a connection died under a request, as far as the request is concerned.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[derive(Debug, PartialEq)]
+enum DeadConnection {
+	/// Before the request was written ([`is_dispatch_gone`]): it was never sent.
+	BeforeSend,
+	/// While or after it was written ([`is_incomplete_message`], [`dead_connection_io_error`]):
+	/// it may have been processed. The next connection usually works.
+	AfterSend,
+}
+
+/// The connection that died under the request, if that is why the attempt failed with `err`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn dead_connection(err: &reqwest::Error) -> Option<DeadConnection> {
+	if is_dispatch_gone(err) {
+		Some(DeadConnection::BeforeSend)
+	} else if is_incomplete_message(err) || dead_connection_io_error(err).is_some() {
+		Some(DeadConnection::AfterSend)
+	} else {
+		None
+	}
+}
+
+/// Whether `err` is a connection that died under the request ([`dead_connection`]). A caller
+/// that sees one after the retries ran out, or for a request that is not sent a second time, is
+/// looking at the network, not at the request.
+#[cfg(feature = "sync-engine")]
 pub(crate) fn is_connection_lost(err: &reqwest::Error) -> bool {
-	is_dispatch_gone(err) || is_incomplete_message(err) || dead_connection_io_error(err).is_some()
+	dead_connection(err).is_some()
 }
 
 /// The first I/O error in `err`'s [`source`](std::error::Error::source) chain whose kind means the
@@ -1671,7 +1704,8 @@ impl UnauthClient {
 	/// bandwidth and none completes (so none would report) for the first several seconds.
 	///
 	/// A chunk download: sent as a [`RequestClass::Transfer`], like its upload counterpart
-	/// [`AuthClient::post_raw_bytes_auth`].
+	/// [`AuthClient::post_raw_bytes_auth`], and marked for the retry layer as one that can be
+	/// sent a second time ([`Replay::Safe`]).
 	pub(crate) async fn get_raw_bytes_with_callback<F>(
 		&self,
 		url: &str,
@@ -1709,11 +1743,10 @@ impl UnauthClient {
 		};
 		builder
 			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
-			.oneshot(Request::new(
-				RequestMethod::Get,
-				url,
-				self.reqwest_client.clone(),
-			))
+			.oneshot(
+				Request::new(RequestMethod::Get, url, self.reqwest_client.clone())
+					.with_replay(Replay::Safe),
+			)
 			.await
 	}
 }
@@ -2058,9 +2091,10 @@ impl AuthClient {
 	}
 
 	/// Uploads one file chunk: sent as a [`RequestClass::Transfer`], so it waits for a transfer
-	/// place before it takes a place in the request pool. Its only production caller is
-	/// `api::v3::upload::upload_file_chunk`; any other raw body sent through it would take a
-	/// transfer place it has no claim to.
+	/// place before it takes a place in the request pool, and marked for the retry layer as one
+	/// that can be sent a second time ([`Replay::Safe`]): a repeat stores the same chunk. Its
+	/// only production caller is `api::v3::upload::upload_file_chunk`; any other raw body sent
+	/// through it would take a transfer place, and be sent again, with no claim to either.
 	pub(crate) async fn post_raw_bytes_auth<Res>(
 		&self,
 		request: Bytes,
@@ -2075,6 +2109,7 @@ impl AuthClient {
 			url,
 			endpoint,
 			RequestClass::Transfer,
+			Replay::Safe,
 			ignore_failed_attempt,
 		)
 		.await
@@ -2082,16 +2117,19 @@ impl AuthClient {
 
 	/// [`Self::post_raw_bytes_auth`] for a lock request: sent as a [`RequestClass::Lock`], in the
 	/// lock requests' own pool, so it waits neither for chunk transfers nor for the request pool.
+	/// Of the lock's operations only an Acquire is sent a second time after a failure that leaves
+	/// open whether it was processed: a repeat of it is granted again, and the lock's own loops
+	/// send the others again, on their own schedule.
 	pub(crate) async fn post_raw_bytes_auth_lock<Res>(
 		&self,
-		request: Bytes,
+		payload: &LockPayload,
 		url: &str,
 		endpoint: Cow<'static, str>,
 	) -> Result<Res, Error>
 	where
 		Res: DeserializeOwned + Debug + MaybeSend,
 	{
-		self.post_raw_bytes_auth_lock_reporting(request, url, endpoint, ignore_failed_attempt)
+		self.post_raw_bytes_auth_lock_reporting(payload, url, endpoint, ignore_failed_attempt)
 			.await
 	}
 
@@ -2100,7 +2138,7 @@ impl AuthClient {
 	/// call returns is only the last attempt's.
 	pub(crate) async fn post_raw_bytes_auth_lock_reporting<Res, F>(
 		&self,
-		request: Bytes,
+		payload: &LockPayload,
 		url: &str,
 		endpoint: Cow<'static, str>,
 		on_failed_attempt: F,
@@ -2109,24 +2147,32 @@ impl AuthClient {
 		Res: DeserializeOwned + Debug + MaybeSend,
 		F: Fn(&Error) + Clone + MaybeSendSync + 'static,
 	{
+		let replay = if payload.is_acquire() {
+			Replay::Safe
+		} else {
+			Replay::Listed
+		};
 		self.post_raw_bytes_auth_with(
-			request,
+			payload.body(),
 			url,
 			endpoint,
 			RequestClass::Lock,
+			replay,
 			on_failed_attempt,
 		)
 		.await
 	}
 
-	/// [`Self::post_raw_bytes_auth`] under the limits of `class`, handing the error of each failed
-	/// attempt to `on_failed_attempt`.
+	/// [`Self::post_raw_bytes_auth`] under the limits of `class`, `replay` saying whether the
+	/// request can be sent a second time, handing the error of each failed attempt to
+	/// `on_failed_attempt`.
 	async fn post_raw_bytes_auth_with<Res, F>(
 		&self,
 		request: Bytes,
 		url: &str,
 		endpoint: Cow<'static, str>,
 		class: RequestClass,
+		replay: Replay,
 		on_failed_attempt: F,
 	) -> Result<Res, Error>
 	where
@@ -2136,8 +2182,12 @@ impl AuthClient {
 		let slot = ResponseSlot::new();
 		let accepted = self
 			.post_raw_bytes_auth_stack(
-				request,
-				url,
+				Request::new(
+					RequestMethod::Post(request),
+					url,
+					self.unauthed.reqwest_client.clone(),
+				)
+				.with_replay(replay),
 				endpoint,
 				class,
 				&on_failed_attempt,
@@ -2150,8 +2200,7 @@ impl AuthClient {
 	/// The stack of [`Self::post_raw_bytes_auth_with`].
 	async fn post_raw_bytes_auth_stack<W: WireFormat>(
 		&self,
-		request: Bytes,
-		url: &str,
+		request: Request<Bytes, &str>,
 		endpoint: Cow<'static, str>,
 		class: RequestClass,
 		on_failed_attempt: &MaybeSendSyncRefFn<'_, Error>,
@@ -2189,11 +2238,7 @@ impl AuthClient {
 			.service_fn(move |request| {
 				execute_request(request, Arc::clone(&self.unauthed.state.answers))
 			})
-			.oneshot(Request::new(
-				RequestMethod::Post(request),
-				url,
-				self.unauthed.reqwest_client.clone(),
-			))
+			.oneshot(request)
 			.await
 	}
 }
@@ -2220,6 +2265,17 @@ struct Request<Body, Url> {
 	response_type: ResponseType,
 	url: Url,
 	client: reqwest::Client,
+	replay: Replay,
+}
+
+/// What says whether a request can be sent a second time (see [`retry::Replayable`]).
+#[derive(Clone, Copy, Debug)]
+enum Replay {
+	/// Its method and URL, by the list in [`replay`].
+	Listed,
+	/// Its caller, for a request whose URL does not tell: a chunk of a transfer, up or down, and
+	/// a lock Acquire, which shares its path with the lock's other operations.
+	Safe,
 }
 
 impl<Body, Url> Request<Body, Url> {
@@ -2229,6 +2285,25 @@ impl<Body, Url> Request<Body, Url> {
 			response_type: ResponseType::Standard,
 			url,
 			client,
+			replay: Replay::Listed,
+		}
+	}
+
+	fn with_replay(self, replay: Replay) -> Self {
+		Self { replay, ..self }
+	}
+}
+
+impl<Body> retry::Replayable for Request<Body, reqwest::Url> {
+	fn is_replay_safe(&self) -> bool {
+		match (self.replay, &self.method) {
+			(Replay::Safe, _) => true,
+			(Replay::Listed, RequestMethod::Get) => {
+				replay::is_replay_safe(&reqwest::Method::GET, &self.url)
+			}
+			(Replay::Listed, RequestMethod::Post(_)) => {
+				replay::is_replay_safe(&reqwest::Method::POST, &self.url)
+			}
 		}
 	}
 }

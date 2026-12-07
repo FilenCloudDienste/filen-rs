@@ -10,6 +10,6 @@ pub(crate) async fn post(
 	payload: &LockPayload,
 ) -> Result<Response<'static>, Error> {
 	client
-		.post_raw_bytes_auth_lock(payload.body(), url, ENDPOINT.into())
+		.post_raw_bytes_auth_lock(payload, url, ENDPOINT.into())
 		.await
 }

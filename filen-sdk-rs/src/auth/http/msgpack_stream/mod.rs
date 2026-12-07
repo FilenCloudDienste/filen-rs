@@ -153,15 +153,16 @@ where
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn body_read_error(e: reqwest::Error, url: &reqwest::Url) -> RetryError<Error> {
 	// A mid-body read timeout fails fast, as a request timeout does; every other failure is
-	// transport loss and redriven. The body's error names no URL, so it gets the request's.
-	RetryError::from_retryable(!e.is_timeout(), Error::from(e.with_url(url.clone())))
+	// transport loss and redriven, when the request can be sent a second time. The body's error
+	// names no URL, so it gets the request's.
+	RetryError::replayable_if(!e.is_timeout(), Error::from(e.with_url(url.clone())))
 }
 
 /// The error a failed read of the body is, as the buffered download classifies it.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn body_read_error(e: reqwest::Error, _url: &reqwest::Url) -> RetryError<Error> {
 	// the opposite polarity from native, as in the buffered download's wasm arm
-	RetryError::from_retryable(e.is_timeout(), Error::from(e))
+	RetryError::replayable_if(e.is_timeout(), Error::from(e))
 }
 
 /// One attempt: resets the sink, then decodes the body a chunk at a time, awaiting the sink on
@@ -208,7 +209,7 @@ async fn stream_decode<S: ListingSink>(
 	if let Some(expected) = expected
 		&& received < expected
 	{
-		return Err(RetryError::Retry(Error::custom(
+		return Err(RetryError::RetryIfReplaySafe(Error::custom(
 			ErrorKind::Response,
 			format!("response body truncated: got {received} of {expected} bytes"),
 		)));

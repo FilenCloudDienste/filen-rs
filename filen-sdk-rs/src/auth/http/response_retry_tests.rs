@@ -3,12 +3,16 @@
 //! answer are not. Driven through `post_raw_bytes_auth` against a scripted local server for the
 //! JSON stacks, and through the client's retry layer for both formats.
 
-use std::sync::{
-	Arc,
-	atomic::{AtomicUsize, Ordering},
+use std::{
+	borrow::Cow,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
 };
 
 use bytes::Bytes;
+use filen_types::{api::v3::user::lock, fs::Uuid};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
@@ -18,12 +22,12 @@ use tokio::{
 use tower::{ServiceBuilder, ServiceExt};
 
 use super::{
-	ClientConfig, Request, RequestMethod, ResponseType,
+	ClientConfig, Replay, Request, RequestMethod, ResponseType,
 	deserialize::{DeserializeLayer, Json, Msgpack, ResponseSlot, WireFormat},
 	retry::RetryError,
 	test_support::client,
 };
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, sync::lock::LockPayload};
 
 /// The `data` every answer here carries.
 #[derive(Deserialize, Debug, PartialEq)]
@@ -39,21 +43,35 @@ const FOLDER_NOT_FOUND: &str =
 	r#"{"status":false,"message":"Folder not found.","code":"folder_not_found"}"#;
 const WRONG_TYPE: &str = r#"{"status":true,"message":"ok","code":"ok","data":{"n":"seven"}}"#;
 
-/// Reads one request head, or `None` once the client closed the connection.
+/// Reads one request, or `None` once the client closed the connection: its head, and the body
+/// a request with one is streamed in chunks.
 async fn next_head(socket: &mut TcpStream) -> Option<()> {
-	let mut head = Vec::new();
+	let mut request = Vec::new();
 	let mut byte = [0u8; 1];
-	while !head.ends_with(b"\r\n\r\n") {
+	let mut end = &b"\r\n\r\n"[..];
+	loop {
 		match socket.read(&mut byte).await {
-			Ok(1) => head.push(byte[0]),
+			Ok(1) => request.push(byte[0]),
 			_ => return None,
 		}
+		if !request.ends_with(end) {
+			continue;
+		}
+		let chunked = end.len() == 4
+			&& request
+				.to_ascii_lowercase()
+				.windows(26)
+				.any(|line| line == b"transfer-encoding: chunked");
+		if !chunked {
+			return Some(());
+		}
+		// the head ended: the body's last chunk is what ends the request
+		end = b"0\r\n\r\n";
 	}
-	Some(())
 }
 
 /// Answers each request, on whichever connection it arrives, with the next of `answers`, and
-/// counts them. Every request here has an empty body, so a head is a whole request.
+/// counts them.
 async fn serve(answers: &'static [&'static str]) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
@@ -93,6 +111,43 @@ async fn post_answered(answers: &'static [&'static str]) -> (Result<Answer, Erro
 async fn a_truncated_json_body_is_sent_again() {
 	let (result, attempts) = post_answered(&[TRUNCATED, GOOD]).await;
 	assert_eq!(result.unwrap(), Answer { n: 7 });
+	assert_eq!(attempts, 2);
+}
+
+const LOCK_REFRESHED: &str = r#"{"status":true,"message":"ok","code":"ok","data":{"acquired":false,"released":false,"refreshed":true,"resource":"r"}}"#;
+
+/// Sends one lock Refresh, a request that cannot be sent a second time, to a server answering
+/// with `answers` in turn: whether it was refreshed and how many attempts reached the server.
+async fn refresh_answered(answers: &'static [&'static str]) -> (Result<bool, Error>, usize) {
+	let (url, served, server) = serve(answers).await;
+	let client = client(ClientConfig::default());
+	let payload = LockPayload::new(&lock::Request {
+		uuid: Uuid::from_u128(1),
+		r#type: lock::LockType::Refresh,
+		resource: Cow::Borrowed("r"),
+	})
+	.unwrap();
+	let result = crate::api::v3::user::lock::post(&client, &url, &payload)
+		.await
+		.map(|answer| answer.refreshed);
+	server.abort();
+	(result, served.load(Ordering::SeqCst))
+}
+
+/// A body cut short arrived after the request was processed, so a request that cannot be sent a
+/// second time fails on it.
+#[tokio::test]
+async fn a_truncated_json_body_is_not_sent_again_for_a_request_that_is_not_replay_safe() {
+	let (result, attempts) = refresh_answered(&[TRUNCATED, LOCK_REFRESHED]).await;
+	assert_eq!(result.unwrap_err().kind(), ErrorKind::Response);
+	assert_eq!(attempts, 1);
+}
+
+/// The gateway's `internal_error` asks for the request again, whatever the request.
+#[tokio::test]
+async fn an_internal_error_answer_is_sent_again_for_a_request_that_is_not_replay_safe() {
+	let (result, attempts) = refresh_answered(&[INTERNAL_ERROR, LOCK_REFRESHED]).await;
+	assert!(result.unwrap());
 	assert_eq!(attempts, 2);
 }
 
@@ -158,6 +213,7 @@ where
 			response_type: ResponseType::Standard,
 			url: (),
 			client: reqwest::Client::new(),
+			replay: Replay::Listed,
 		})
 		.await;
 	let result = accepted.and_then(|accepted| slot.into_response(accepted));

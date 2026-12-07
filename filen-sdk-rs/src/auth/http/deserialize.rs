@@ -58,11 +58,13 @@ fn decode_json_envelope(bytes: &[u8]) -> Result<FilenResponse<'_, &RawValue>, Re
 	serde_json::from_slice(bytes).map_err(|e| json_decode_error(e, bytes.len()))
 }
 
-/// The error for a JSON body of `len` bytes that did not decode, retryable when it ran out of
-/// bytes. `data` is only decoded once the whole envelope has, so only the envelope can run out.
+/// The error for a JSON body of `len` bytes that did not decode. One that ran out of bytes was
+/// cut short on its way, after the server processed the request: the request is sent again if it
+/// can be sent a second time. `data` is only decoded once the whole envelope has, so only the
+/// envelope can run out.
 fn json_decode_error(e: serde_json::Error, len: usize) -> RetryError<Error> {
 	let truncated = e.classify() == serde_json::error::Category::Eof;
-	RetryError::from_retryable(
+	RetryError::replayable_if(
 		truncated,
 		Error::custom_with_source(
 			ErrorKind::Response,
@@ -106,14 +108,14 @@ pub(crate) fn msgpack_error_is_truncation(e: &rmp_serde::decode::Error) -> bool 
 	}
 }
 
-/// Maps a msgpack decode failure of a `body_len`-byte body: truncation is retryable, anything
-/// else is not.
+/// Maps a msgpack decode failure of a `body_len`-byte body: after a truncation the request is
+/// sent again if it can be sent a second time, anything else is final.
 pub(crate) fn msgpack_decode_error(
 	e: rmp_serde::decode::Error,
 	body_len: usize,
 ) -> RetryError<Error> {
 	let truncated = msgpack_error_is_truncation(&e);
-	RetryError::from_retryable(
+	RetryError::replayable_if(
 		truncated,
 		Error::custom_with_source(
 			ErrorKind::Response,
@@ -314,7 +316,7 @@ mod tests {
 	use tower::{Layer, Service};
 
 	use super::{DeserializeFuture, DeserializeLayer, Json, Msgpack, ResponseSlot, WireFormat};
-	use crate::auth::http::{Request, RequestMethod, ResponseType, retry::RetryError};
+	use crate::auth::http::{Replay, Request, RequestMethod, ResponseType, retry::RetryError};
 
 	#[derive(Deserialize, Debug)]
 	struct UuidHolder {
@@ -398,8 +400,10 @@ mod tests {
 
 		let msgpack = rmp_serde::to_vec(&document).unwrap();
 		match run::<Msgpack>(msgpack[..msgpack.len() / 2].to_vec()) {
-			Err(RetryError::Retry(_)) => {}
-			other => panic!("a truncated msgpack response must be Retry, got {other:?}"),
+			Err(RetryError::RetryIfReplaySafe(_)) => {}
+			other => {
+				panic!("a truncated msgpack response must be RetryIfReplaySafe, got {other:?}")
+			}
 		}
 		match run::<Msgpack>(
 			rmp_serde::to_vec(&serde_json::json!({ "status": "not-a-bool" })).unwrap(),
@@ -410,8 +414,8 @@ mod tests {
 
 		let json = serde_json::to_vec(&document).unwrap();
 		match run::<Json>(json[..json.len() / 2].to_vec()) {
-			Err(RetryError::Retry(_)) => {}
-			other => panic!("a truncated json response must be Retry, got {other:?}"),
+			Err(RetryError::RetryIfReplaySafe(_)) => {}
+			other => panic!("a truncated json response must be RetryIfReplaySafe, got {other:?}"),
 		}
 		match run::<Json>(b"{\"status\": \"not-a-bool\"}".to_vec()) {
 			Err(RetryError::NoRetry(_)) => {}
@@ -436,6 +440,7 @@ mod tests {
 				response_type: carried,
 				url: (),
 				client: reqwest::Client::new(),
+				replay: Replay::Listed,
 			}));
 			// only the request the inner service saw matters here
 			assert!(decoded.is_err(), "an empty body must not decode");

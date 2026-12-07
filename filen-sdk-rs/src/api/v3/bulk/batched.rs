@@ -4,7 +4,9 @@
 //! Every row must be replay-safe: sending its whole bulk body again must leave the drive as one
 //! send would and answer each item as the first send did. A lost response, a 5xx the stack
 //! retries, an answer whose result count does not match and a member taking over a dropped
-//! sender's flush all re-send the whole body, after some of its items may have run.
+//! sender's flush all re-send the whole body, after some of its items may have run. The stack
+//! itself sends a bulk body again, after a failure that leaves open whether it ran, only for the
+//! routes `auth::http::replay` lists.
 //! Reads trivially are. The writes here answer a replayed item with the success code it first
 //! got: `trash`, file `delete/permanent`, `share` and `dir/link/add` as a no-op; `dir/color`,
 //! `favorite` and dir `delete/permanent` by applying it again, so their events go out again (for

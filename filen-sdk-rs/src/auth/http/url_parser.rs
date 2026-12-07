@@ -44,6 +44,7 @@ where
 					response_type: req.response_type,
 					url,
 					client: req.client,
+					replay: req.replay,
 				};
 				UrlParseFuture::Inner(self.inner.call(req_with_url))
 			}

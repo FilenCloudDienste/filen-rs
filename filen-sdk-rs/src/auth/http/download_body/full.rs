@@ -76,7 +76,7 @@ where
 						// API documents are still caught by the deserialize layer's EOF
 						// classification, which is target-agnostic.
 						Ok(Some(Err(e))) => {
-							return Err(RetryError::from_retryable(e.is_timeout(), e.into()));
+							return Err(RetryError::replayable_if(e.is_timeout(), e.into()));
 						}
 						// fails fast, as a read timeout does on the other targets
 						Err(timeout) => return Err(RetryError::NoRetry(timeout.into())),
@@ -197,11 +197,12 @@ mod native {
 								// (connection reset, incomplete framing — and, over-broadly but
 								// bounded by MAX_RETRIES, decompression errors) is classified as
 								// transient transport loss and redriven instead of surfacing a
-								// body that was never fully received.
+								// body that was never fully received, when the request can be
+								// sent a second time: the server has processed it.
 								// A body error names no URL of its own (reqwest sets one only on errors
 								// before the response), so it gets the request's: what tells the sync
 								// engine which server it failed on (`sync_engine::apply::reach`).
-								return Poll::Ready(Err(RetryError::from_retryable(
+								return Poll::Ready(Err(RetryError::replayable_if(
 									!e.is_timeout(),
 									Error::from(e.with_url(url.clone())),
 								)));
@@ -219,13 +220,15 @@ mod native {
 								if let Some(expected) = *expected
 									&& (collected.len() as u64) < expected
 								{
-									return Poll::Ready(Err(RetryError::Retry(Error::custom(
-										ErrorKind::Response,
-										format!(
-											"response body truncated: got {} of {expected} bytes",
-											collected.len()
+									return Poll::Ready(Err(RetryError::RetryIfReplaySafe(
+										Error::custom(
+											ErrorKind::Response,
+											format!(
+												"response body truncated: got {} of {expected} bytes",
+												collected.len()
+											),
 										),
-									))));
+									)));
 								}
 								return Poll::Ready(Ok(std::mem::take(collected)));
 							}
@@ -285,11 +288,8 @@ mod tests {
 			DownloadBodyFuture::new(async move { Ok::<_, RetryError<crate::Error>>(response) });
 		match fut.await {
 			Err(RetryError::NoRetry(_)) => {}
-			Err(RetryError::Retry(e)) => {
-				panic!("a mid-body read timeout must be NoRetry (fail-fast), but was Retry: {e}")
-			}
-			Err(RetryError::RetryAfterBackoff(e)) => {
-				panic!("a mid-body read timeout is not a pre-send connect failure: {e}")
+			Err(tagged) => {
+				panic!("a mid-body read timeout must be NoRetry (fail-fast), but was {tagged:?}")
 			}
 			Ok(_) => panic!("the body read must not complete while the server stalls mid-body"),
 		}
@@ -297,8 +297,8 @@ mod tests {
 
 	/// A host that promises a Content-Length then closes the connection early delivers a
 	/// truncated body. That is transient transport loss, not a malformed response, so it must be
-	/// classified Retry — the 2026-08-16 nightly accepted such a body and failed msgpack
-	/// deserialization as NoRetry instead.
+	/// classified as retryable for a request that can be sent a second time — the 2026-08-16
+	/// nightly accepted such a body and failed msgpack deserialization as NoRetry instead.
 	#[tokio::test]
 	async fn mid_body_connection_loss_is_retryable() {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -320,12 +320,9 @@ mod tests {
 		let fut =
 			DownloadBodyFuture::new(async move { Ok::<_, RetryError<crate::Error>>(response) });
 		match fut.await {
-			Err(RetryError::Retry(_)) => {}
-			Err(RetryError::RetryAfterBackoff(e)) => {
-				panic!("a body-read failure is not a pre-send connect failure: {e}")
-			}
-			Err(RetryError::NoRetry(e)) => {
-				panic!("a connection lost mid-body must be Retry, but was NoRetry: {e}")
+			Err(RetryError::RetryIfReplaySafe(_)) => {}
+			Err(tagged) => {
+				panic!("a connection lost mid-body must be RetryIfReplaySafe, but was {tagged:?}")
 			}
 			Ok(body) => panic!(
 				"a body truncated by connection loss must not be accepted (got {} bytes)",

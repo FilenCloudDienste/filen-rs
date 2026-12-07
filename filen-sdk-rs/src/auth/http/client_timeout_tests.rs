@@ -19,6 +19,7 @@ use crate::sync::lock::LockPayload;
 use super::{
 	AuthClient, ClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
 	class_limit::CONTROL_REQUEST_HEADROOM,
+	ignore_failed_attempt,
 	test_support::{GATEWAY_CONNECT, Stall, client, client_via_proxy, read_head, respond_with},
 };
 
@@ -83,12 +84,16 @@ async fn read_timeout_aborts_a_silent_server() {
 		"a timeout must not be absorbed by the pre-send connect class — that class exists for \
 			 failures that cost nothing, and a stalled host must keep failing fast"
 	);
+	assert_eq!(super::dead_connection(&err), None);
 	assert!(
-		!super::is_attempt_retryable(
-			err.status(),
-			err.is_builder(),
-			err.is_request(),
-			super::is_dispatch_gone(&err),
+		matches!(
+			super::tag_failed_attempt(
+				err.status(),
+				err.is_builder(),
+				err.is_request(),
+				crate::Error::from(err),
+			),
+			super::retry::RetryError::NoRetry(_)
 		),
 		"a read timeout must be classified non-retryable"
 	);
@@ -171,7 +176,11 @@ async fn incomplete_message_is_retryable() {
 	.expect_err("a connection closed before responding must error");
 
 	match err {
-		super::retry::RetryError::Retry(_) => {}
+		super::retry::RetryError::RetryIfReplaySafe(_) => {}
+		super::retry::RetryError::Retry(e) => panic!(
+			"IncompleteMessage leaves open whether the request was processed, so it must not \
+				 be sent again whatever the request: {e}"
+		),
 		super::retry::RetryError::RetryAfterBackoff(e) => panic!(
 			"IncompleteMessage is a response-read failure, not a pre-send connect failure, so \
 				 it must retry immediately rather than pay a backoff: {e}"
@@ -271,7 +280,8 @@ where
 async fn lock_acquires_do_not_wait_for_the_request_pool() {
 	lock_request_beside_a_full_request_pool(LOCK_ANSWER, |client, url| async move {
 		// the poll acquire_lock sends
-		crate::sync::lock::send_acquire(&client, &url, Bytes::new(), |_: &crate::Error| {})
+		let payload = lock_payload(LockType::Acquire)?;
+		crate::sync::lock::send_acquire(&client, &url, &payload, ignore_failed_attempt)
 			.await
 			.map(drop)
 	})
@@ -288,14 +298,18 @@ async fn send_lock_request(
 	url: String,
 	kind: LockType,
 ) -> Result<(), crate::Error> {
-	let payload = LockPayload::new(&Request {
+	crate::api::v3::user::lock::post(&client, &url, &lock_payload(kind)?)
+		.await
+		.map(drop)
+}
+
+/// The serialized lock request of `kind`.
+fn lock_payload(kind: LockType) -> Result<LockPayload, crate::Error> {
+	Ok(LockPayload::new(&Request {
 		uuid: Uuid::new_v4(),
 		r#type: kind,
 		resource: Cow::Borrowed("r"),
-	})?;
-	crate::api::v3::user::lock::post(&client, &url, &payload)
-		.await
-		.map(drop)
+	})?)
 }
 
 #[tokio::test]
@@ -341,14 +355,71 @@ async fn connection_reset_after_request_written_is_retried() {
 	});
 
 	let client = client(ClientConfig::default());
-	let url = format!("http://{addr}/v3/user/lock");
+	let url = format!("http://{addr}/v3/upload");
 	for call in 1..=2 {
 		// An empty body keeps each request to one header block: a non-empty one is streamed
 		// chunked by the upload limiter, and the reset could then land before it is all read.
 		client
-			.post_raw_bytes_auth::<()>(Bytes::new(), &url, "v3/user/lock".into())
+			.post_raw_bytes_auth::<()>(Bytes::new(), &url, "v3/upload".into())
 			.await
 			.unwrap_or_else(|e| panic!("call {call} must succeed, got {e:?}"));
 	}
+	server.await.unwrap();
+}
+
+/// A chunk download is marked for the retry layer as its upload counterpart is: the same reset
+/// under one is replayed on a fresh connection.
+#[tokio::test]
+async fn connection_reset_after_request_written_is_retried_for_a_chunk_download() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(async move {
+		let (mut pooled, _) = listener.accept().await.unwrap();
+		read_head(&mut pooled).await;
+		respond(&mut pooled).await;
+		read_head(&mut pooled).await;
+		pooled.set_zero_linger().unwrap();
+		drop(pooled);
+		let (mut fresh, _) = listener.accept().await.unwrap();
+		read_head(&mut fresh).await;
+		respond(&mut fresh).await;
+	});
+
+	let client = client(ClientConfig::default());
+	let url = format!("http://{addr}/region/bucket/uuid/0");
+	for call in 1..=2 {
+		client
+			.unauthed
+			.get_raw_bytes_with_callback(&url, "test".into(), None, None::<&fn(u64, Option<u64>)>)
+			.await
+			.unwrap_or_else(|e| panic!("call {call} must succeed, got {e:?}"));
+	}
+	server.await.unwrap();
+}
+
+/// The same reset under a request that cannot be sent a second time, a lock Refresh, fails it:
+/// it may have been processed, and the lock's own loop decides what to send next.
+#[tokio::test]
+async fn connection_reset_after_request_written_is_not_retried_for_a_lock_refresh() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(async move {
+		let (mut pooled, _) = listener.accept().await.unwrap();
+		read_head(&mut pooled).await;
+		respond_with(&mut pooled, LOCK_ANSWER).await;
+		read_head(&mut pooled).await;
+		pooled.set_zero_linger().unwrap();
+		drop(pooled);
+	});
+
+	let client = Arc::new(client(ClientConfig::default()));
+	let url = format!("http://{addr}/v3/user/lock");
+	send_lock_request(Arc::clone(&client), url.clone(), LockType::Refresh)
+		.await
+		.expect("the first call is answered");
+	let error = send_lock_request(client, url, LockType::Refresh)
+		.await
+		.expect_err("the second call's connection is reset and it is not sent again");
+	assert_eq!(error.kind(), crate::ErrorKind::Reqwest);
 	server.await.unwrap();
 }

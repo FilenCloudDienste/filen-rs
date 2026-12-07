@@ -22,7 +22,7 @@
 use std::{future::Future, time::Duration};
 
 use bytes::Bytes;
-use filen_types::api::v3::user::lock::{Request, Response};
+use filen_types::api::v3::user::lock::{LockType, Request, Response};
 #[cfg(any(
 	not(all(target_family = "wasm", target_os = "unknown")),
 	feature = "wasm-full"
@@ -39,17 +39,33 @@ use crate::{auth::http::AuthClient, error::Error};
 /// A lock request serialized once, as the JSON object both transports carry: the body of
 /// `POST /v3/user/lock`, and the argument of a `lock` event (the server reads them alike).
 #[derive(Debug, Clone)]
-pub(crate) struct LockPayload(Bytes);
+pub(crate) struct LockPayload {
+	json: Bytes,
+	acquire: bool,
+}
 
 impl LockPayload {
 	pub(crate) fn new(request: &Request<'_>) -> Result<Self, serde_json::Error> {
-		serde_json::to_vec(request).map(|json| Self(Bytes::from_owner(json)))
+		serde_json::to_vec(request).map(|json| Self {
+			json: Bytes::from_owner(json),
+			acquire: match request.r#type {
+				LockType::Acquire => true,
+				LockType::Refresh | LockType::Status | LockType::Release => false,
+			},
+		})
 	}
 
 	/// The request as the body of `POST /v3/user/lock`.
 	pub(crate) fn body(&self) -> Bytes {
 		// refcount bump
-		self.0.clone()
+		self.json.clone()
+	}
+
+	/// Whether the request is an Acquire: of the lock's operations the one that can be sent a
+	/// second time after a failure that leaves open whether it was processed, as a repeat of it
+	/// is granted again.
+	pub(crate) fn is_acquire(&self) -> bool {
+		self.acquire
 	}
 
 	/// The request as JSON text.
@@ -58,7 +74,7 @@ impl LockPayload {
 		feature = "wasm-full"
 	))]
 	pub(crate) fn json(&self) -> &str {
-		str::from_utf8(&self.0).expect("serde_json writes UTF-8 (should be impossible)")
+		str::from_utf8(&self.json).expect("serde_json writes UTF-8 (should be impossible)")
 	}
 }
 

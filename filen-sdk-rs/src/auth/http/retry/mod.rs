@@ -39,6 +39,13 @@ const MAX_CONNECT_RETRIES: u32 = 3;
 /// offline device pays on every single request.
 const CONNECT_BACKOFF_BASE: Duration = Duration::from_millis(200);
 
+/// A request that knows whether it can be sent a second time: whether a repeat of it changes
+/// nothing more and is answered as the first was. The retry policy asks it only once an attempt
+/// has failed in a way that leaves open whether the request was processed.
+pub(crate) trait Replayable {
+	fn is_replay_safe(&self) -> bool;
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RetryPolicy {
 	budget: Arc<TpsBudget>,
@@ -48,6 +55,10 @@ pub(crate) struct RetryPolicy {
 	/// Retries left for the pre-send connect class specifically, counted separately because each
 	/// one sleeps. Cloned per request like `retries_remaining`, so it too bounds a single call.
 	connect_retries_remaining: u32,
+	/// What the request answered when a failed attempt made the policy ask whether it can be
+	/// sent a second time: asked at most once per request, and never of one whose attempts all
+	/// succeed.
+	replayable: Option<bool>,
 }
 
 impl RetryPolicy {
@@ -56,46 +67,95 @@ impl RetryPolicy {
 			budget: Arc::new(budget),
 			retries_remaining: MAX_RETRIES,
 			connect_retries_remaining: MAX_CONNECT_RETRIES,
+			replayable: None,
+		}
+	}
+
+	/// Whether `req` can be sent a second time (see [`Replayable`]).
+	fn can_replay(&mut self, req: &impl Replayable) -> bool {
+		*self.replayable.get_or_insert_with(|| req.is_replay_safe())
+	}
+
+	/// An instant retry, if this request and the shared budget have one left. The per-request
+	/// cap comes first (it short-circuits, so an exhausted request does not also spend a shared
+	/// budget token), then the rate budget. Either failing gives up and lets the real last error
+	/// propagate to the caller.
+	fn at_once(&mut self) -> Option<RetryDelay> {
+		if self.retries_remaining > 0 && self.budget.withdraw() {
+			self.retries_remaining -= 1;
+			Some(Either::Left(future::ready(())))
+		} else {
+			None
+		}
+	}
+
+	/// A retry after the connect class's next pause. The same two gates as [`Self::at_once`],
+	/// against this class's own much smaller cap: a retry that sleeps must not be handed out
+	/// `MAX_RETRIES` times.
+	fn after_connect_backoff(&mut self) -> Option<RetryDelay> {
+		if self.connect_retries_remaining > 0 && self.budget.withdraw() {
+			let attempt = MAX_CONNECT_RETRIES - self.connect_retries_remaining;
+			self.connect_retries_remaining -= 1;
+			Some(Either::Right(sleep(CONNECT_BACKOFF_BASE * (1 << attempt))))
+		} else {
+			None
 		}
 	}
 }
 
+/// `Left` retries immediately, `Right` after a pause. Naming both branches keeps the delay off
+/// the hot path: an instant retry still resolves without touching a timer.
+type RetryDelay = Either<future::Ready<()>, Sleep>;
+
+/// How the retry layer treats a failed attempt. An attempt's own layers tag it by what the
+/// failure says about the request having reached the server; whether the request can be sent a
+/// second time is the policy's to ask ([`Replayable`]), so that it is asked of failed requests
+/// only.
 #[derive(Clone, Debug)]
 pub(crate) enum RetryError<E> {
+	/// Retried at once, whatever the request: it provably was not processed (a pooled connection
+	/// gone before the request was written, a 429), or the answer asks for it again (the
+	/// gateway's `internal_error`).
 	Retry(E),
+	/// Retried at once, but only when the request can be sent a second time: it may have been
+	/// processed, and only its answer was lost or cut short (a connection that died under the
+	/// request, a 5xx or 408, a body that ended early).
+	RetryIfReplaySafe(E),
 	/// Retryable, but only after a pause. The transport failed before the request was sent and the
 	/// cause is the local network stack rather than the peer — a resolver that briefly went away,
 	/// a refused connect — so an immediate re-attempt would just re-ask the same broken resolver
 	/// and burn the per-request cap in a few milliseconds. Paced by [`MAX_CONNECT_RETRIES`] and
-	/// [`CONNECT_BACKOFF_BASE`] instead of the instant [`Self::Retry`] path.
+	/// [`CONNECT_BACKOFF_BASE`] instead of the instant [`Self::Retry`] path, whatever the request.
 	RetryAfterBackoff(E),
 	NoRetry(E),
 }
 
 impl<E> RetryError<E> {
-	/// Tag `error` as retryable-or-not from a `bool` — the natural inverse of
-	/// [`into_inner`](Self::into_inner), so call sites read "classify, then tag" instead of
-	/// open-coding the `if retryable { Retry } else { NoRetry }` branch.
-	pub(crate) fn from_retryable(retryable: bool, error: E) -> Self {
-		if retryable {
-			RetryError::Retry(error)
+	/// Tag `error` from whether its request, if it can be sent a second time, is worth sending
+	/// again, so call sites read "classify, then tag".
+	pub(crate) fn replayable_if(replayable: bool, error: E) -> Self {
+		if replayable {
+			RetryError::RetryIfReplaySafe(error)
 		} else {
 			RetryError::NoRetry(error)
 		}
 	}
 
 	pub(crate) fn into_inner(self) -> E {
-		match self {
-			RetryError::Retry(e) | RetryError::RetryAfterBackoff(e) => e,
-			RetryError::NoRetry(e) => e,
-		}
+		let (RetryError::Retry(e)
+		| RetryError::RetryIfReplaySafe(e)
+		| RetryError::RetryAfterBackoff(e)
+		| RetryError::NoRetry(e)) = self;
+		e
 	}
 
 	/// The error, however it was tagged.
 	fn inner(&self) -> &E {
-		match self {
-			RetryError::Retry(e) | RetryError::RetryAfterBackoff(e) | RetryError::NoRetry(e) => e,
-		}
+		let (RetryError::Retry(e)
+		| RetryError::RetryIfReplaySafe(e)
+		| RetryError::RetryAfterBackoff(e)
+		| RetryError::NoRetry(e)) = self;
+		e
 	}
 }
 
@@ -140,7 +200,7 @@ pub(crate) struct RetryMapService<S> {
 impl<S, Req, Res, E> Service<Req> for RetryMapService<S>
 where
 	S: Service<Req, Response = Res, Error = RetryError<E>> + Clone,
-	Req: Clone,
+	Req: Clone + Replayable,
 	E: std::fmt::Debug,
 {
 	type Response = Res;
@@ -165,15 +225,13 @@ where
 impl<Req, Res, E> Policy<Req, Res, RetryError<E>> for RetryPolicy
 where
 	E: std::fmt::Debug,
-	Req: Clone,
+	Req: Clone + Replayable,
 {
-	/// `Left` retries immediately, `Right` after a pause. Naming both branches keeps the delay off
-	/// the hot path: an instant retry still resolves without touching a timer.
-	type Future = Either<future::Ready<()>, Sleep>;
+	type Future = RetryDelay;
 
 	fn retry(
 		&mut self,
-		_req: &mut Req,
+		req: &mut Req,
 		result: &mut Result<Res, RetryError<E>>,
 	) -> Option<Self::Future> {
 		match result {
@@ -181,28 +239,15 @@ where
 				self.budget.deposit();
 				None
 			}
-			Err(RetryError::Retry(_)) => {
-				// Per-request cap first (short-circuits, so an exhausted request does not also
-				// spend a shared budget token), then the rate budget. Either failing gives up and
-				// lets the real last error propagate to the caller.
-				if self.retries_remaining > 0 && self.budget.withdraw() {
-					self.retries_remaining -= 1;
-					Some(Either::Left(future::ready(())))
+			Err(RetryError::Retry(_)) => self.at_once(),
+			Err(RetryError::RetryIfReplaySafe(_)) => {
+				if self.can_replay(req) {
+					self.at_once()
 				} else {
 					None
 				}
 			}
-			Err(RetryError::RetryAfterBackoff(_)) => {
-				// Same two gates as above, against this class's own much smaller cap: a retry that
-				// sleeps must not be handed out `MAX_RETRIES` times.
-				if self.connect_retries_remaining > 0 && self.budget.withdraw() {
-					let attempt = MAX_CONNECT_RETRIES - self.connect_retries_remaining;
-					self.connect_retries_remaining -= 1;
-					Some(Either::Right(sleep(CONNECT_BACKOFF_BASE * (1 << attempt))))
-				} else {
-					None
-				}
-			}
+			Err(RetryError::RetryAfterBackoff(_)) => self.after_connect_backoff(),
 			Err(RetryError::NoRetry(_)) => None,
 		}
 	}

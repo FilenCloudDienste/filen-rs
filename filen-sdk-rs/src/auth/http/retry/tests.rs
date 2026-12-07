@@ -12,9 +12,39 @@ use tokio::time::Duration;
 use tower::{Layer, Service, ServiceExt, retry::Policy};
 
 use super::{
-	MAX_CONNECT_RETRIES, MAX_RETRIES, OnFailedAttemptLayer, RetryError, RetryMapLayer, RetryPolicy,
+	MAX_CONNECT_RETRIES, MAX_RETRIES, OnFailedAttemptLayer, Replayable, RetryError, RetryMapLayer,
+	RetryPolicy,
 };
-use crate::auth::http::tower_wasm_time::tps_budget::TpsBudget;
+use crate::auth::http::{test_support::pauses, tower_wasm_time::tps_budget::TpsBudget};
+
+/// The request most tests here send: one that cannot be sent a second time, which is how every
+/// class behaved before a request could say otherwise.
+impl Replayable for () {
+	fn is_replay_safe(&self) -> bool {
+		false
+	}
+}
+
+/// A request that can be sent a second time: a read of the API.
+#[derive(Clone)]
+struct Read;
+
+impl Replayable for Read {
+	fn is_replay_safe(&self) -> bool {
+		true
+	}
+}
+
+/// A [`Read`] that counts how often it is asked whether it can be sent a second time.
+#[derive(Clone)]
+struct Asked(Arc<AtomicUsize>);
+
+impl Replayable for Asked {
+	fn is_replay_safe(&self) -> bool {
+		self.0.fetch_add(1, Ordering::SeqCst);
+		true
+	}
+}
 
 /// A single request that always fails with a retryable error must give up after `MAX_RETRIES`
 /// retries — even though the budget (with its constant `reserve` floor) would otherwise keep
@@ -116,6 +146,41 @@ async fn connect_cap_does_not_consume_the_immediate_cap() {
 		policy.retry(&mut (), &mut immediate).is_some(),
 		"but the instant cap is untouched"
 	);
+}
+
+/// A failure that leaves open whether the request was processed is retried at once, under the
+/// instant class's cap, for a request that can be sent a second time, and not at all for one
+/// that cannot.
+#[tokio::test(start_paused = true)]
+async fn an_ambiguous_failure_is_retried_only_for_a_replay_safe_request() {
+	let ambiguous = || RetryError::RetryIfReplaySafe(());
+	assert_eq!(pauses(Read, ambiguous).await, [Duration::ZERO; 10]);
+	assert_eq!(pauses((), ambiguous).await, [Duration::ZERO; 0]);
+}
+
+/// A request is asked whether it can be sent a second time once, however many of its attempts
+/// fail, and never while they succeed or fail in a way that does not depend on the answer.
+#[tokio::test(start_paused = true)]
+async fn a_request_is_asked_for_its_replay_safety_once_and_only_when_it_matters() {
+	let asked = Arc::new(AtomicUsize::new(0));
+	let mut request = Asked(Arc::clone(&asked));
+	let mut policy = RetryPolicy::new(TpsBudget::default());
+
+	let mut ok: Result<(), RetryError<()>> = Ok(());
+	assert!(policy.retry(&mut request, &mut ok).is_none());
+	let mut instant: Result<(), RetryError<()>> = Err(RetryError::Retry(()));
+	assert!(policy.retry(&mut request, &mut instant).is_some());
+	let mut connect: Result<(), RetryError<()>> = Err(RetryError::RetryAfterBackoff(()));
+	assert!(policy.retry(&mut request, &mut connect).is_some());
+	let mut last: Result<(), RetryError<()>> = Err(RetryError::NoRetry(()));
+	assert!(policy.retry(&mut request, &mut last).is_none());
+	assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+	for _ in 0..3 {
+		let mut ambiguous: Result<(), RetryError<()>> = Err(RetryError::RetryIfReplaySafe(()));
+		assert!(policy.retry(&mut request, &mut ambiguous).is_some());
+	}
+	assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 // ---- Reproduction of the nightly hang (deterministic, via tokio's paused clock) ----

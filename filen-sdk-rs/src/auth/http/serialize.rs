@@ -56,6 +56,7 @@ where
 			response_type: req.response_type,
 			url: req.url,
 			client: req.client,
+			replay: req.replay,
 		}))
 	}
 }

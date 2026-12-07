@@ -5,6 +5,7 @@ use std::{
 	borrow::Cow,
 	net::SocketAddr,
 	sync::{Arc, RwLock},
+	time::Duration,
 };
 
 use bytes::Bytes;
@@ -14,9 +15,46 @@ use tokio::{
 	net::{TcpListener, TcpStream},
 	task::JoinHandle,
 };
+use tower::retry::Policy;
 
-use super::{AuthClient, ClientConfig, UnauthClient};
+use super::{
+	AuthClient, ClientConfig, Request, UnauthClient,
+	retry::{Replayable, RetryError, RetryPolicy},
+	tower_wasm_time::tps_budget::TpsBudget,
+};
 use crate::{api::download::download_file_chunk_by_uuid, consts::random_ingest_url};
+
+/// A request with no URL to tell it by counts as one that can be sent a second time, so that a
+/// test of a layer under the retry layer sees its failures sent again.
+impl<Body> Replayable for Request<Body, ()> {
+	fn is_replay_safe(&self) -> bool {
+		true
+	}
+}
+
+/// The pauses a fresh retry policy sends `request` again after, when every attempt of it fails
+/// as `tag` tags it, until the policy gives up. For a test on a paused clock, where a pause is
+/// measured without being waited out.
+pub(crate) async fn pauses<Req, E>(
+	mut request: Req,
+	tag: impl Fn() -> RetryError<E>,
+) -> Vec<Duration>
+where
+	Req: Replayable + Clone,
+	E: std::fmt::Debug,
+{
+	let mut policy = RetryPolicy::new(TpsBudget::default());
+	let mut pauses = Vec::new();
+	loop {
+		let mut result: Result<(), RetryError<E>> = Err(tag());
+		let Some(delay) = policy.retry(&mut request, &mut result) else {
+			return pauses;
+		};
+		let before = tokio::time::Instant::now();
+		delay.await;
+		pauses.push(before.elapsed());
+	}
+}
 
 /// The placeholder API key test clients send.
 fn test_key() -> Arc<RwLock<APIKey<'static>>> {

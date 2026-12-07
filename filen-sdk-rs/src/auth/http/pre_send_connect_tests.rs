@@ -1,6 +1,6 @@
 use tokio::net::TcpListener;
 
-use super::{ClientConfig, is_attempt_retryable, is_pre_send_connect_failure, retry};
+use super::{ClientConfig, is_pre_send_connect_failure, retry, tag_failed_attempt};
 
 /// A connect that fails before any byte is sent must reach the retry layer as the backoff
 /// class. Modelled by a refused connect rather than the failed DNS lookup that motivated the
@@ -25,7 +25,15 @@ async fn refused_connect_is_classified_as_pre_send_connect() {
 	assert!(!err.is_timeout(), "it is refused, not stalled");
 	assert!(is_pre_send_connect_failure(&err));
 	assert!(
-		!is_attempt_retryable(err.status(), err.is_builder(), err.is_request(), false),
+		matches!(
+			tag_failed_attempt(
+				err.status(),
+				err.is_builder(),
+				err.is_request(),
+				crate::Error::from(err),
+			),
+			retry::RetryError::NoRetry(_)
+		),
 		"the general classifier still refuses it — which is exactly why this class exists"
 	);
 

@@ -1,16 +1,126 @@
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::io;
+use std::time::Duration;
 
-use reqwest::StatusCode;
+use filen_types::{
+	api::v3::{
+		chat, dir, item, notes, trash,
+		upload::{self, ENDPOINT as UPLOAD_ENDPOINT},
+		user::{self, lock::ENDPOINT as LOCK_ENDPOINT},
+	},
+	error::ResponseError,
+	fs::Uuid,
+};
+use reqwest::{StatusCode, Url};
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use super::dead_connection_in_chain;
-use super::{error_chain_mentions, is_attempt_retryable};
+use super::{
+	DeadConnection, Replay, Request, RequestMethod, deserialize::response_error_into_retry,
+	error_chain_mentions, retry::RetryError, tag_dead_connection, tag_failed_attempt,
+	test_support::pauses,
+};
+use crate::{
+	Error, ErrorKind,
+	consts::{gateway_url, random_egest_url, random_ingest_url},
+};
+
+fn failed() -> Error {
+	Error::custom(ErrorKind::Reqwest, "attempt failed")
+}
+
+/// A request of the gateway's `endpoint`, as the stacks hand one to the retry layer.
+fn api(method: RequestMethod<()>, endpoint: &str) -> Request<(), Url> {
+	let url = Url::parse(&gateway_url(endpoint)).unwrap();
+	Request::new(method, url, reqwest::Client::new())
+}
+
+/// The chunks of a transfer, down and up, with their URLs as `api::download` and
+/// `api::v3::upload` build them and marked as the calls that send them mark them.
+fn chunks() -> [Request<(), Url>; 2] {
+	let download = format!(
+		"{}/de-1/filen-1/{}/7",
+		random_egest_url(),
+		Uuid::from_u128(1)
+	);
+	let upload = format!(
+		"{}/{UPLOAD_ENDPOINT}?uuid={}&index=0&parent={}&uploadKey=k&hash=h",
+		random_ingest_url(),
+		Uuid::from_u128(1),
+		Uuid::from_u128(2)
+	);
+	[
+		(RequestMethod::Get, download),
+		(RequestMethod::Post(()), upload),
+	]
+	.map(|(method, url)| {
+		Request::new(method, Url::parse(&url).unwrap(), reqwest::Client::new())
+			.with_replay(Replay::Safe)
+	})
+}
+
+/// The other requests that can be sent a second time: a read by GET and one by POST, an
+/// idempotent write, the two that register an upload, and a lock Acquire, which its caller marks.
+fn replay_safe() -> [Request<(), Url>; 6] {
+	[
+		api(RequestMethod::Get, user::info::ENDPOINT),
+		api(RequestMethod::Post(()), dir::content::ENDPOINT),
+		api(RequestMethod::Post(()), dir::create::ENDPOINT),
+		api(RequestMethod::Post(()), upload::done::ENDPOINT),
+		api(RequestMethod::Post(()), upload::empty::ENDPOINT),
+		api(RequestMethod::Post(()), LOCK_ENDPOINT).with_replay(Replay::Safe),
+	]
+}
+
+/// Requests that cannot: a create a repeat of which makes a second item, a send a repeat of which
+/// answers an error, a wipe, a value set under no lock, and the lock operations other than
+/// Acquire, which share its path.
+fn not_replay_safe() -> [Request<(), Url>; 5] {
+	[
+		api(RequestMethod::Post(()), notes::tags::create::ENDPOINT),
+		api(RequestMethod::Post(()), chat::send::ENDPOINT),
+		api(RequestMethod::Post(()), trash::empty::ENDPOINT),
+		api(RequestMethod::Post(()), item::favorite::ENDPOINT),
+		api(RequestMethod::Post(()), LOCK_ENDPOINT),
+	]
+}
+
+/// The instant class's ten retries.
+const AT_ONCE: [Duration; 10] = [Duration::ZERO; 10];
+const NEVER: [Duration; 0] = [];
+const CONNECT_PAUSES: [Duration; 3] = [
+	Duration::from_millis(200),
+	Duration::from_millis(400),
+	Duration::from_millis(800),
+];
+
+/// Asserts the pauses the retry layer sends a request again after, until it gives up, when every
+/// attempt of it fails as `tag` tags it: `safe` for every request that can be sent a second
+/// time, `other` for every one that cannot.
+async fn assert_pauses(tag: impl Fn() -> RetryError<Error>, safe: &[Duration], other: &[Duration]) {
+	for request in chunks().into_iter().chain(replay_safe()) {
+		assert_eq!(pauses(request.clone(), &tag).await, safe, "{}", request.url);
+	}
+	for request in not_replay_safe() {
+		assert_eq!(
+			pauses(request.clone(), &tag).await,
+			other,
+			"{}",
+			request.url
+		);
+	}
+}
+
+/// How an attempt that failed with `status`, and is neither a builder nor a request error, is
+/// tagged: through the function `execute_request` calls.
+fn tagged(status: Option<StatusCode>) -> RetryError<Error> {
+	tag_failed_attempt(status, false, false, failed())
+}
 
 /// A permanent 4xx (the egest `404 Not Found` for a missing chunk) must NOT be retried — this
 /// is the regression that hung the nightly test job forever.
-#[test]
-fn permanent_4xx_status_is_not_retried() {
+#[tokio::test(start_paused = true)]
+async fn permanent_4xx_status_is_not_retried() {
 	for status in [
 		StatusCode::NOT_FOUND,
 		StatusCode::FORBIDDEN,
@@ -18,45 +128,83 @@ fn permanent_4xx_status_is_not_retried() {
 		StatusCode::UNAUTHORIZED,
 		StatusCode::GONE,
 	] {
-		assert!(
-			!is_attempt_retryable(Some(status), false, false, false),
-			"{status} should not be retried"
-		);
+		assert_pauses(|| tagged(Some(status)), &NEVER, &NEVER).await;
 	}
 }
 
-/// Transient statuses stay retryable.
-#[test]
-fn transient_statuses_are_retried() {
+/// Transient statuses stay retryable: a 429, which refused the request before it was processed,
+/// for every request, and a 5xx or 408, which says nothing of how far the request got, for a
+/// request that can be sent a second time.
+#[tokio::test(start_paused = true)]
+async fn transient_statuses_are_retried() {
 	for status in [
 		StatusCode::INTERNAL_SERVER_ERROR,
 		StatusCode::BAD_GATEWAY,
 		StatusCode::SERVICE_UNAVAILABLE,
 		StatusCode::GATEWAY_TIMEOUT,
 		StatusCode::REQUEST_TIMEOUT,
-		StatusCode::TOO_MANY_REQUESTS,
 	] {
-		assert!(
-			is_attempt_retryable(Some(status), false, false, false),
-			"{status} should be retried"
-		);
+		assert_pauses(|| tagged(Some(status)), &AT_ONCE, &NEVER).await;
 	}
+	assert_pauses(
+		|| tagged(Some(StatusCode::TOO_MANY_REQUESTS)),
+		&AT_ONCE,
+		&AT_ONCE,
+	)
+	.await;
 }
 
-/// Transport errors (no HTTP status) keep the prior behavior: a builder or request error may
-/// have been partially sent and is not retryable; any other transport error is.
-#[test]
-fn transport_errors_without_status_keep_prior_behavior() {
-	assert!(!is_attempt_retryable(None, true, false, false)); // builder error
-	assert!(!is_attempt_retryable(None, false, true, false)); // request error (maybe sent)
-	assert!(is_attempt_retryable(None, false, false, false)); // connect/decode error
+/// Transport errors (no HTTP status): a builder or request error may have been partially sent
+/// and is not retryable, a timeout included; any other transport error is, for a request that
+/// can be sent a second time.
+#[tokio::test(start_paused = true)]
+async fn transport_errors_without_status_keep_prior_behavior() {
+	let builder = || tag_failed_attempt(None, true, false, failed());
+	assert_pauses(builder, &NEVER, &NEVER).await;
+	let request_or_timeout = || tag_failed_attempt(None, false, true, failed());
+	assert_pauses(request_or_timeout, &NEVER, &NEVER).await;
+	assert_pauses(|| tagged(None), &AT_ONCE, &NEVER).await;
 }
 
 /// A dead pooled connection (`DispatchGone`) failed before the request was written, so it is
-/// retryable even though it surfaces as a request error.
-#[test]
-fn dispatch_gone_is_always_retryable() {
-	assert!(is_attempt_retryable(None, false, true, true));
+/// retryable whatever the request, even though it surfaces as a request error.
+#[tokio::test(start_paused = true)]
+async fn dispatch_gone_is_always_retryable() {
+	let gone = || tag_dead_connection(DeadConnection::BeforeSend, failed());
+	assert_pauses(gone, &AT_ONCE, &AT_ONCE).await;
+}
+
+/// A connection that died while or after the request was written (`IncompleteMessage`, a reset)
+/// leaves open whether it was processed: only a request that can be sent a second time is sent
+/// again, at once, as the next connection usually works.
+#[tokio::test(start_paused = true)]
+async fn a_connection_dead_after_the_send_is_retried_only_for_a_replay_safe_request() {
+	let died = || tag_dead_connection(DeadConnection::AfterSend, failed());
+	assert_pauses(died, &AT_ONCE, &NEVER).await;
+}
+
+/// The gateway's `internal_error` answer asks for the request again, whatever the request; any
+/// other error answer is final.
+#[tokio::test(start_paused = true)]
+async fn an_internal_error_answer_is_sent_again_whatever_the_request() {
+	let answer = |code: &'static str| {
+		move || {
+			response_error_into_retry(ResponseError::ApiError {
+				message: None,
+				code: Some(code.into()),
+			})
+		}
+	};
+	assert_pauses(answer("internal_error"), &AT_ONCE, &AT_ONCE).await;
+	assert_pauses(answer("folder_not_found"), &NEVER, &NEVER).await;
+}
+
+/// A connect that failed sent nothing, so every request tries again on the connect class's
+/// pauses, and gives up after their 1.4s.
+#[tokio::test(start_paused = true)]
+async fn a_failed_connect_is_retried_on_the_connect_backoff_whatever_the_request() {
+	let refused = || RetryError::RetryAfterBackoff(failed());
+	assert_pauses(refused, &CONNECT_PAUSES, &CONNECT_PAUSES).await;
 }
 
 #[derive(Debug)]

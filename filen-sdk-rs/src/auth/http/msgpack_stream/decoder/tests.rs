@@ -158,7 +158,9 @@ fn assert_matches_reference(decoded: &Decoded<Dir, Item>, body: &[u8]) {
 
 fn is_retried(e: &RetryError<Error>) -> bool {
 	match e {
-		RetryError::Retry(_) | RetryError::RetryAfterBackoff(_) => true,
+		RetryError::Retry(_)
+		| RetryError::RetryIfReplaySafe(_)
+		| RetryError::RetryAfterBackoff(_) => true,
 		RetryError::NoRetry(_) => false,
 	}
 }

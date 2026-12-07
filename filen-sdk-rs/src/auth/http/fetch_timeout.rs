@@ -23,7 +23,7 @@
 //! with a body waits for, can set one more for a first read due before the response deadline.
 //!
 //! Either timeout fails the request without a retry, as a timeout does on the other targets
-//! (see `is_attempt_retryable`): another attempt would wait out another timeout on what is most
+//! (see `tag_failed_attempt`): another attempt would wait out another timeout on what is most
 //! likely the same dead path. Dropping the request's future aborts its fetch, so an abort of the
 //! call works as before.
 

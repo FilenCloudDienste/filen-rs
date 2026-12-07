@@ -204,12 +204,7 @@ mod boxed {
 						// on timeouts and retries other transport loss) and no truncation
 						// check — the truncated-body class is intentionally unhandled on
 						// wasm; see full.rs's wasm arm.
-						Err(e) => {
-							if e.is_timeout() {
-								return Err(RetryError::Retry(e.into()));
-							}
-							return Err(RetryError::NoRetry(e.into()));
-						}
+						Err(e) => return Err(RetryError::replayable_if(e.is_timeout(), e.into())),
 					};
 					append_chunk(&mut collected, &chunk, max_body_len)?;
 					if last_update_time.elapsed() >= CALLBACK_INTERVAL
@@ -370,11 +365,12 @@ mod native {
 								// full read timeout per attempt. Every other mid-body failure
 								// (connection reset, incomplete framing — and, over-broadly but
 								// bounded by MAX_RETRIES, decompression errors) is classified as
-								// transient transport loss and redriven.
+								// transient transport loss and redriven, when the request can be
+								// sent a second time.
 								// A body error names no URL of its own (reqwest sets one only on errors
 								// before the response), so it gets the request's: what tells the sync
 								// engine which server it failed on (`sync_engine::apply::reach`).
-								return Poll::Ready(Err(RetryError::from_retryable(
+								return Poll::Ready(Err(RetryError::replayable_if(
 									!e.is_timeout(),
 									Error::from(e.with_url(url.clone())),
 								)));
@@ -387,13 +383,15 @@ mod native {
 								if let Some(expected) = *expected
 									&& (collected.len() as u64) < expected
 								{
-									return Poll::Ready(Err(RetryError::Retry(Error::custom(
-										ErrorKind::Response,
-										format!(
-											"response body truncated: got {} of {expected} bytes",
-											collected.len()
+									return Poll::Ready(Err(RetryError::RetryIfReplaySafe(
+										Error::custom(
+											ErrorKind::Response,
+											format!(
+												"response body truncated: got {} of {expected} bytes",
+												collected.len()
+											),
 										),
-									))));
+									)));
 								}
 								if let Some(callback) = this.callback {
 									callback(collected.len() as u64, *real_content_length);
@@ -438,9 +436,7 @@ mod tests {
 			None::<&NoCallback>,
 			max_body_len,
 		);
-		block_on(fut).map_err(|e| match e {
-			RetryError::Retry(e) | RetryError::RetryAfterBackoff(e) | RetryError::NoRetry(e) => e,
-		})
+		block_on(fut).map_err(RetryError::into_inner)
 	}
 
 	/// A streamed body larger than the cap must fail instead of being buffered unbounded — this is
@@ -500,9 +496,7 @@ mod tests {
 					"the allocator's error is kept as the source"
 				);
 			}
-			Err(RetryError::Retry(e) | RetryError::RetryAfterBackoff(e)) => {
-				panic!("a refused allocation must not be retried: {e}")
-			}
+			Err(tagged) => panic!("a refused allocation must not be retried: {tagged:?}"),
 			Ok(()) => panic!("reserving usize::MAX bytes must fail"),
 		}
 		assert_eq!(
@@ -520,9 +514,7 @@ mod tests {
 		collected.extend_from_slice(&[1u8; 8]);
 		match append_chunk(&mut collected, &[2u8; 4096], Some(100)) {
 			Err(RetryError::NoRetry(e)) => assert_eq!(e.kind(), ErrorKind::Response),
-			Err(RetryError::Retry(e) | RetryError::RetryAfterBackoff(e)) => {
-				panic!("a body over the cap must not be retried: {e}")
-			}
+			Err(tagged) => panic!("a body over the cap must not be retried: {tagged:?}"),
 			Ok(()) => panic!("a chunk past the cap must be refused"),
 		}
 		assert_eq!(collected, [1u8; 8]);
@@ -551,8 +543,8 @@ mod tests {
 
 	/// Same polarity pin as full.rs's connection-loss test, for THIS pipeline: the large-response
 	/// endpoints (v3/dir/content and friends) and chunk downloads flow through
-	/// `DownloadWithCallbackFuture`, so a truncated body here must classify Retry — this is the
-	/// pipeline the 2026-08-16 nightly failure actually took.
+	/// `DownloadWithCallbackFuture`, so a truncated body here must classify RetryIfReplaySafe —
+	/// this is the pipeline the 2026-08-16 nightly failure actually took.
 	#[tokio::test]
 	async fn mid_body_connection_loss_is_retryable() {
 		use tokio::{
@@ -584,12 +576,9 @@ mod tests {
 			None,
 		);
 		match fut.await {
-			Err(RetryError::Retry(_)) => {}
-			Err(RetryError::RetryAfterBackoff(e)) => {
-				panic!("a body-read failure is not a pre-send connect failure: {e}")
-			}
-			Err(RetryError::NoRetry(e)) => {
-				panic!("a connection lost mid-body must be Retry, but was NoRetry: {e}")
+			Err(RetryError::RetryIfReplaySafe(_)) => {}
+			Err(tagged) => {
+				panic!("a connection lost mid-body must be RetryIfReplaySafe, but was {tagged:?}")
 			}
 			Ok(body) => panic!(
 				"a body truncated by connection loss must not be accepted (got {} bytes)",

@@ -9,7 +9,6 @@ use std::{
 	time,
 };
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use filen_macros::js_type;
 use filen_types::{
@@ -822,7 +821,11 @@ impl SharedLease {
 				}
 				// Failed in transport: the server may still hold the lease, so it is asked again
 				// after a pause, unless a confirmation or the loss arrives first.
-				Ok(Err(error)) if error.kind().reached_no_server() => {
+				// So does an answer cut short on its way, which the request's stack does not
+				// send a Refresh again for.
+				Ok(Err(error))
+					if error.kind().reached_no_server() || error.kind() == ErrorKind::Response =>
+				{
 					let seen = *confirmations.borrow_and_update();
 					tokio::select! {
 						() = sleep(LOCK_RETRY_INTERVAL) => {}
@@ -1330,7 +1333,7 @@ async fn request_acquire(
 			|| {
 				// a second handle on this request's, for the hook every attempt reports to
 				let lost = Arc::clone(&lost);
-				send_acquire(&client, &url, payload.body(), move |error: &Error| {
+				send_acquire(&client, &url, &payload, move |error: &Error| {
 					lost.note(error)
 				})
 			},
@@ -1617,17 +1620,17 @@ where
 	}
 }
 
-/// One Acquire round-trip over HTTP with the serialized request `body`, sent to `url`. Each
+/// One Acquire round-trip over HTTP with the serialized request `payload`, sent to `url`. Each
 /// attempt that fails is handed to `on_failed_attempt`.
 pub(crate) async fn send_acquire(
 	client: &AuthClient,
 	url: &str,
-	body: Bytes,
+	payload: &LockPayload,
 	on_failed_attempt: impl Fn(&Error) + Clone + MaybeSendSync + 'static,
 ) -> Result<Response<'static>, Error> {
 	client
 		.post_raw_bytes_auth_lock_reporting(
-			body,
+			payload,
 			url,
 			api::v3::user::lock::ENDPOINT.into(),
 			on_failed_attempt,
