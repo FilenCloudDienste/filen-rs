@@ -1,10 +1,10 @@
-use std::sync::Arc;
 #[cfg(unix)]
 use std::{
 	io::Read as _,
 	process::{Command, Stdio},
-	time::{Duration, Instant},
+	time::Instant,
 };
+use std::{sync::Arc, time::Duration};
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use chrono::{TimeZone as _, Utc};
@@ -1971,6 +1971,41 @@ async fn a_trashed_item_named_by_uuid_is_not_in_the_drive() {
 	client.delete_file_permanently(file).await.unwrap();
 }
 
+/// How long the server may go on reporting the items in a directory as not trashed after it
+/// answered trashing the directory. It marks them only afterwards, usually within a fraction of a
+/// second. An item still not marked after a minute is taken as one the server does not mark.
+const TRASHED_CONTENTS_SETTLE: Duration = Duration::from_secs(60);
+
+/// The longest pause between two looks at the items in [`wait_until_contents_trashed`], which
+/// starts at 100 ms, to catch the usual lag, and doubles up to this.
+const TRASHED_CONTENTS_MAX_POLL: Duration = Duration::from_secs(2);
+
+/// Waits until the server reports both `dir` and `file`, which are in a directory that was
+/// trashed, as trashed themselves, and fails when it does not within [`TRASHED_CONTENTS_SETTLE`].
+async fn wait_until_contents_trashed(client: &Client, dir: &RemoteDirectory, file: &RemoteFile) {
+	let start = tokio::time::Instant::now();
+	let deadline = start + TRASHED_CONTENTS_SETTLE;
+	let mut pause = Duration::from_millis(100);
+	loop {
+		let found_dir = client.get_dir(dir.uuid()).await.unwrap();
+		let dir_trashed = matches!(found_dir.parent(), ParentUuid::Trash(_));
+		let file_trashed = client.get_file_with_info(file.uuid()).await.unwrap().trash;
+		if dir_trashed && file_trashed {
+			eprintln!("trashed contents showed after {:.1?}", start.elapsed());
+			return;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the contents of a trashed directory are still not trashed {:.1?} after it was \
+			 (directory trashed: {dir_trashed}, file trashed: {file_trashed}, budget \
+			 {TRASHED_CONTENTS_SETTLE:?})",
+			start.elapsed()
+		);
+		tokio::time::sleep(pause).await;
+		pause = (pause * 2).min(TRASHED_CONTENTS_MAX_POLL);
+	}
+}
+
 #[shared_test_runtime]
 async fn items_in_a_trashed_directory_named_by_uuid_are_not_in_the_drive() {
 	let resources = test_utils::RESOURCES.get_resources().await;
@@ -1983,8 +2018,10 @@ async fn items_in_a_trashed_directory_named_by_uuid_are_not_in_the_drive() {
 	let sub = client.create_dir(&(&trashed).into(), "sub").await.unwrap();
 	let file = upload(client, &sub, "a.txt", b"in the trash").await;
 	client.trash_dir(&mut trashed).await.unwrap();
+	// the server reports the items in a trashed directory as trashed themselves, at any depth, but
+	// not yet when it answers the request
+	wait_until_contents_trashed(client, &sub, &file).await;
 
-	// the server reports the items in a trashed directory as trashed themselves, at any depth
 	for (command, uuid) in [("ls", sub.uuid()), ("cat", file.uuid())] {
 		let operand = format!("uuid:{uuid}");
 		authenticated_cli_with_args!(command, &operand)

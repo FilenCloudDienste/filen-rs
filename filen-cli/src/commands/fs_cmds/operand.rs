@@ -75,8 +75,9 @@ impl fmt::Display for ItemOperand {
 }
 
 /// The item `operand` names, if there is one in the drive. An item named by its UUID that is in
-/// the trash (as the server reports every item in a trashed directory to be), or is an earlier
-/// version of a file, is not in the drive: that fails, saying where it is instead.
+/// the trash (as the server reports every item in a trashed directory to be, shortly after it
+/// answered trashing the directory), or is an earlier version of a file, is not in the drive: that
+/// fails, saying where it is instead.
 pub(crate) async fn find_item<'a>(
 	client: &'a Client,
 	operand: &ItemOperand,
