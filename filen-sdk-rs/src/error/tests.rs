@@ -369,3 +369,45 @@ fn reached_no_server_is_the_transport_and_an_unverified_certificate() {
 		assert!(!kind.reached_no_server(), "{kind:?}");
 	}
 }
+
+/// The text react-native reads as a thrown error's message.
+#[test]
+fn the_debug_text_names_the_kind_the_inner_error_and_the_context() {
+	let error = Error::from(InvalidNameError("a/b".to_string())).with_context("renaming");
+	assert_eq!(
+		format!("{error:?}"),
+		r#"FilenSdkError { kind: InvalidName, inner: Some(InvalidNameError("a/b")), context: Some("renaming") }"#
+	);
+	assert_eq!(
+		format!("{:?}", Error::custom(ErrorKind::IO, "gone")),
+		r#"FilenSdkError { kind: IO, inner: None, context: Some("gone") }"#
+	);
+}
+
+/// A typed error reads as one made of its message alone, through added context too, and still
+/// downcasts.
+#[cfg(feature = "sync-engine")]
+#[test]
+fn a_typed_error_reads_as_its_message_alone_and_downcasts() {
+	let typed = || Error::typed(ErrorKind::Internal, InvalidNameError("a/b".to_string()));
+	let plain = || Error::custom(ErrorKind::Internal, "Invalid Name 'a/b'");
+	assert_eq!(typed().kind(), ErrorKind::Internal);
+	assert_eq!(
+		typed().to_string(),
+		"Error of kind Internal: context: Invalid Name 'a/b'"
+	);
+	assert_eq!(typed().message(), plain().message());
+	assert_eq!(format!("{:?}", typed()), format!("{:?}", plain()));
+	assert_eq!(typed().inner_message(), None);
+	assert!(std::error::Error::source(&typed()).is_none());
+	assert_eq!(
+		typed().with_context("more").to_string(),
+		plain().with_context("more").to_string()
+	);
+
+	let error = typed();
+	let found = error.downcast_ref::<InvalidNameError>().map(|e| &*e.0);
+	assert_eq!(found, Some("a/b"));
+	let (reason, _) = error.downcast::<InvalidNameError>().unwrap();
+	assert_eq!(reason.0, "a/b");
+}

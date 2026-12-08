@@ -17,6 +17,7 @@ macro_rules! impl_from {
 					kind: $kind,
 					inner: Some(Box::new(e)),
 					context: None,
+					inner_is_context: false,
 				}
 			}
 		}
@@ -45,6 +46,7 @@ impl From<filen_types::error::ResponseError> for Error {
 			kind,
 			inner: Some(Box::new(e)),
 			context: None,
+			inner_is_context: false,
 		}
 	}
 }
@@ -65,6 +67,7 @@ impl From<reqwest::Error> for Error {
 			kind,
 			inner: Some(Box::new(e)),
 			context: None,
+			inner_is_context: false,
 		}
 	}
 }
@@ -83,6 +86,7 @@ impl From<crate::crypto::error::ConversionError> for Error {
 			kind,
 			inner: Some(Box::new(e)),
 			context: None,
+			inner_is_context: false,
 		}
 	}
 }
@@ -104,6 +108,7 @@ impl From<std::io::Error> for Error {
 					kind: ErrorKind::IO,
 					inner: Some(Box::new(e)),
 					context: None,
+					inner_is_context: false,
 				},
 			},
 		}
@@ -255,7 +260,6 @@ impl ErrorKind {
 }
 
 /// Custom error type for the SDK
-#[derive(Debug)]
 #[cfg_attr(
 	all(target_family = "wasm", target_os = "unknown"),
 	wasm_bindgen::prelude::wasm_bindgen
@@ -272,6 +276,9 @@ pub struct FilenSdkError {
 	kind: ErrorKind,
 	inner: Option<Box<dyn std::error::Error + Send + Sync>>,
 	context: Option<Cow<'static, str>>,
+	/// `inner` is what the context says, typed (see `Self::typed`): it is there for downcasting, and
+	/// no message repeats it.
+	inner_is_context: bool,
 }
 
 // The error type is called FilenSDKError internally, but we expose it as Error
@@ -347,7 +354,7 @@ impl FilenSdkError {
 		if let Some(shared) = self.stand_in_for() {
 			return shared.inner_message();
 		}
-		self.inner.as_ref().map(|inner| inner.to_string())
+		self.shown_inner().map(|inner| inner.to_string())
 	}
 }
 
@@ -389,6 +396,7 @@ impl FilenSdkError {
 			kind,
 			inner: None,
 			context: Some(message.into()),
+			inner_is_context: false,
 		}
 	}
 
@@ -401,6 +409,22 @@ impl FilenSdkError {
 			kind,
 			inner: Some(Box::new(source)),
 			context: context.map(Into::into),
+			inner_is_context: false,
+		}
+	}
+
+	/// Creates an error that reads as [`Self::custom`] with `reason`'s message does, its inner
+	/// message (none) included, and downcasts to `reason`.
+	#[cfg(feature = "sync-engine")]
+	pub(crate) fn typed(
+		kind: ErrorKind,
+		reason: impl std::error::Error + Send + Sync + 'static,
+	) -> Self {
+		Self {
+			kind,
+			context: Some(reason.to_string().into()),
+			inner: Some(Box::new(reason)),
+			inner_is_context: true,
 		}
 	}
 
@@ -430,6 +454,11 @@ impl FilenSdkError {
 		}
 		let shared = self.inner.as_deref()?.downcast_ref::<Arc<Self>>()?;
 		(shared.kind == self.kind).then_some(shared)
+	}
+
+	/// The inner error, unless the context already says what it does.
+	fn shown_inner(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+		self.inner.as_deref().filter(|_| !self.inner_is_context)
 	}
 
 	/// Tries to downcast the error to a specific type
@@ -509,6 +538,18 @@ impl FilenSdkError {
 	}
 }
 
+// Not derived: the react-native bindings build a thrown error's message from it (see
+// `FilenSdkError`), so it leaves out what no other message shows either.
+impl std::fmt::Debug for FilenSdkError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("FilenSdkError")
+			.field("kind", &self.kind)
+			.field("inner", &self.shown_inner())
+			.field("context", &self.context)
+			.finish()
+	}
+}
+
 impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		if let Some(shared) = self.stand_in_for() {
@@ -518,7 +559,7 @@ impl std::fmt::Display for Error {
 		if let Some(context) = &self.context {
 			write!(f, ": context: {}", context)?;
 		}
-		if let Some(inner) = &self.inner {
+		if let Some(inner) = self.shown_inner() {
 			if self.context.is_some() {
 				write!(f, ", ")?;
 			} else {
@@ -534,9 +575,9 @@ impl std::error::Error for Error {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		// Expose the wrapped error to standard tooling (tracing's `error`/`source` chain
 		// walking, anyhow, `{:?}` formatters). Without this the inner error is only reachable
-		// via the custom `downcast`, so the cause chain is invisible to everything else.
-		self.inner
-			.as_deref()
+		// via the custom `downcast`, so the cause chain is invisible to everything else. An inner
+		// error that only types the context is no cause: a chain would say the same twice.
+		self.shown_inner()
 			.map(|e| e as &(dyn std::error::Error + 'static))
 	}
 }

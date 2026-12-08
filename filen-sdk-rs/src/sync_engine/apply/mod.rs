@@ -14,6 +14,7 @@
 //! asked for) so the scanner's fast-path stays stable.
 
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
 	ffi::OsStr,
 	ops::ControlFlow,
@@ -92,6 +93,7 @@ use crate::{
 	util::{MaybeArc, MaybeSendCallback},
 };
 use reach::Reach;
+use refusal::Refusal;
 use room::LocalRoom;
 pub(super) use room::{FreeSpace, free_space};
 use tokio::{
@@ -772,9 +774,7 @@ fn confined_local_path(
 		.split('/')
 		.any(|c| c.is_empty() || c == "." || c == "..")
 	{
-		return Err(internal_owned(format!(
-			"refusing an unsafe relative path: {rel_path:?}"
-		)));
+		return Err(Refusal::UnsafePath(rel_path.to_string()).into());
 	}
 	let target = names::on_disk(root, rel_path, leaf);
 	let root_canon = std::fs::canonicalize(root).map_err(io_err)?;
@@ -792,9 +792,7 @@ fn confined_local_path(
 	};
 	let existing_canon = std::fs::canonicalize(existing).map_err(io_err)?;
 	let Ok(within) = existing_canon.strip_prefix(&root_canon) else {
-		return Err(internal_owned(format!(
-			"refusing to write outside the sync root via {rel_path:?}"
-		)));
+		return Err(Refusal::OutsideRoot(rel_path.to_string()).into());
 	};
 	// Nor into filen-sync's trash folder, which the plan never names (it is never scanned or
 	// viewed) but a path can still resolve into: a case variant of its name (see
@@ -808,9 +806,7 @@ fn confined_local_path(
 			.split('/')
 			.any(|component| is_legacy_trash(OsStr::new(component)))
 	{
-		return Err(internal_owned(format!(
-			"refusing to write into filen-sync's trash folder via {rel_path:?}"
-		)));
+		return Err(Refusal::IntoLegacyTrash(rel_path.to_string()).into());
 	}
 	// Nor into the account's data directory, which the plan never names either but a link can
 	// resolve into; its name is matched case-insensitively (see [`is_account_data`]), so a case
@@ -822,9 +818,7 @@ fn confined_local_path(
 			.and_then(|component| component.as_os_str().to_str())
 			.is_some_and(|name| is_account_data(name, pair_root))
 	{
-		return Err(internal_owned(format!(
-			"refusing to write into the account's data directory via {rel_path:?}"
-		)));
+		return Err(Refusal::IntoAccountData(rel_path.to_string()).into());
 	}
 	Ok(target)
 }
@@ -883,9 +877,7 @@ pub(super) fn aside_target(
 			return Ok((rel, dest));
 		}
 	}
-	Err(internal_owned(format!(
-		"no free `.old` name is available to keep the local copy of {rel_path:?} aside"
-	)))
+	Err(Refusal::NoAsideName(rel_path.to_string()).into())
 }
 
 fn millis_to_dt(millis: i64) -> DateTime<Utc> {
@@ -1762,9 +1754,7 @@ impl FailedDirMoves {
 		let Some(dir) = Self::above(&self.dirs, action) else {
 			return false;
 		};
-		let error = internal_owned(format!(
-			"skipped: the directory {dir:?} could not be renamed this pass"
-		));
+		let error = crate::Error::from(Refusal::UnderFailedDir(dir.to_string()));
 		observer(SyncEvent::ActionFailed {
 			rel_path: action.rel_path().to_string(),
 			error: error.to_string(),
@@ -2715,7 +2705,7 @@ fn compose_create<'c>(
 		Some(&index) => NewDirParent::Earlier(index),
 		None => NewDirParent::Existing(
 			plan.parent_of(rel_path, *parent_uuid)?
-				.ok_or_else(|| internal("remote parent dir not yet created"))?,
+				.ok_or(Refusal::CreateParentMissing)?,
 		),
 	};
 	let created = local
@@ -2800,15 +2790,12 @@ fn refuse_merges_into_legacy_trash(
 				.is_ok_and(|created| created.merged && folds_onto_legacy_trash(create.dir.name));
 			refused.push(under_refused || merged_into_trash);
 			match answer {
-				Ok(_) if merged_into_trash => Err(Failed::local(internal_owned(format!(
-					"refusing to record {:?}: the server merged it into filen-sync's trash folder, \
-					 which is never synced",
-					create.action.rel_path()
-				)))),
-				Ok(_) if under_refused => Err(Failed::local(internal_owned(format!(
-					"refusing to record {:?}: its parent was merged into filen-sync's trash folder",
-					create.action.rel_path()
-				)))),
+				Ok(_) if merged_into_trash => Err(Failed::local(
+					Refusal::MergedIntoLegacyTrash(create.action.rel_path().to_string()).into(),
+				)),
+				Ok(_) if under_refused => Err(Failed::local(
+					Refusal::UnderLegacyTrash(create.action.rel_path().to_string()).into(),
+				)),
 				answer => answer,
 			}
 		})
@@ -3102,9 +3089,7 @@ fn compose_trash<'c>(
 		return Err(unpaired());
 	};
 	if plan.pager.shields_remote(rel_path, *remote_uuid) {
-		return Err(internal_owned(format!(
-			"refusing to trash {rel_path:?}: this pass already wrote that item, or under that name"
-		)));
+		return Err(Refusal::TrashOfOwnWrite(rel_path.clone()).into());
 	}
 	// Read before the act, which nothing then stands between and its record.
 	let carried = plan.pager.carried(action);
@@ -3614,7 +3599,7 @@ async fn apply_transfer(
 					crate::runtime::spawn_blocking(move || hash_file(&landed))
 						.await
 						.map_err(|e| {
-							internal_owned(format!("hashing a downloaded file panicked: {e}"))
+							internal(format!("hashing a downloaded file panicked: {e}"))
 						})?
 						.inspect_err(|error| {
 							tracing::debug!(
@@ -3652,9 +3637,7 @@ async fn apply_transfer(
 				..
 			},
 		) => {
-			let parent = target
-				.parent
-				.ok_or_else(|| internal("remote parent dir for upload is missing"))?;
+			let parent = target.parent.ok_or(Refusal::UploadParentMissing)?;
 			// The remote keeps the file's own times, as filen-sync wrote them: an EXIF date would
 			// become the remote lastModified (a naive one read as UTC), skew what a pull writes
 			// back, and hide an edit that kept the date from devices that pull on a newer
@@ -3833,9 +3816,7 @@ async fn apply_one(
 		}
 		(SyncAction::DeleteLocal { rel_path, .. }, _) => {
 			if plan.pager.shields_local(rel_path) {
-				return Err(internal_owned(format!(
-					"refusing to quarantine {rel_path:?}: this pass already wrote there, under this or another spelling"
-				)));
+				return Err(Refusal::QuarantineOfOwnWrite(rel_path.clone()).into());
 			}
 			// Read before the act, which nothing then stands between and its record.
 			let carried = plan.pager.carried(action);
@@ -3883,7 +3864,7 @@ async fn apply_one(
 			if to_parent != from_parent {
 				let parent = plan
 					.parent_of(to_path, *parent_uuid)?
-					.ok_or_else(|| internal("move-target parent dir is missing"))?;
+					.ok_or(Refusal::MoveParentMissing)?;
 				ctx.client.inner_move_file(&mut remote_file, parent).await?;
 			}
 			if to_name != from_name {
@@ -4011,7 +3992,7 @@ async fn apply_one(
 			if reparented {
 				let parent = plan
 					.parent_of(to_path, *parent_uuid)?
-					.ok_or_else(|| internal("move-target parent dir is missing"))?;
+					.ok_or(Refusal::MoveParentMissing)?;
 				ctx.client.inner_move_dir(&mut dir, parent).await?;
 			}
 			if let Some(changes) = rename
@@ -4050,9 +4031,11 @@ async fn apply_one(
 			// for the exact name.
 			let case_only = collision_key(from_path) == collision_key(to_path);
 			if has_own_directory_entry(&to) || (!case_only && to.symlink_metadata().is_ok()) {
-				return Err(internal_owned(format!(
-					"refusing to rename {from_path:?} onto the existing {to_path:?}"
-				)));
+				return Err(Refusal::RenameOntoExisting {
+					from: from_path.clone(),
+					to: to_path.clone(),
+				}
+				.into());
 			}
 			std::fs::rename(&from, &to).map_err(io_err)?;
 			if !has_own_directory_entry(&to) {
@@ -4159,7 +4142,7 @@ async fn stash_local_target(
 	let unsynced =
 		crate::runtime::spawn_blocking(move || local_holds_unsynced_content(&path, base.as_ref()))
 			.await
-			.map_err(|e| internal_owned(format!("reading a local write target panicked: {e}")))?;
+			.map_err(|e| internal(format!("reading a local write target panicked: {e}")))?;
 	if unsynced {
 		return quarantine_local(local_root, rel_path, bin_day);
 	}
@@ -4704,15 +4687,12 @@ fn db_err(error: rusqlite::Error) -> crate::Error {
 	super::engine::db_error(error, "baseline")
 }
 
-fn internal(message: &'static str) -> crate::Error {
-	crate::Error::custom(crate::ErrorKind::Internal, message)
-}
-
-fn internal_owned(message: String) -> crate::Error {
+fn internal(message: impl Into<Cow<'static, str>>) -> crate::Error {
 	crate::Error::custom(crate::ErrorKind::Internal, message)
 }
 
 mod reach;
+mod refusal;
 mod room;
 
 /// A plan the tests stage for the apply without screening it, and entries with nothing read.

@@ -1213,11 +1213,14 @@ fn a_respelling_is_needed_only_for_another_unicode_form() {
 #[test]
 fn confine_rejects_lexical_traversal() {
 	let root = temp_dir();
-	assert!(
-		confined_local_target(&root, PairRoot::Directory, "../escape.txt").is_err(),
-		".. component must be refused"
-	);
-	assert!(confined_local_target(&root, PairRoot::Directory, "a/../../b").is_err());
+	for rel_path in ["../escape.txt", "a/../../b"] {
+		assert_eq!(
+			confined_local_target(&root, PairRoot::Directory, rel_path)
+				.unwrap_err()
+				.downcast_ref(),
+			Some(&Refusal::UnsafePath(rel_path.to_string()))
+		);
+	}
 	std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1229,10 +1232,14 @@ fn confine_rejects_writing_through_a_symlink_escaping_the_root() {
 	// `root/link` -> `outside`. Writing `root/link/x` would land in `outside` without confinement.
 	std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
 
-	let result = confined_local_target(&root, PairRoot::Directory, "link/x.txt");
-	assert!(
-		result.is_err(),
-		"writing through a symlink that escapes the root must be refused, got {result:?}"
+	let error = confined_local_target(&root, PairRoot::Directory, "link/x.txt").unwrap_err();
+	assert_eq!(
+		error.downcast_ref(),
+		Some(&Refusal::OutsideRoot("link/x.txt".to_string()))
+	);
+	assert_eq!(
+		error.to_string(),
+		r#"Error of kind Internal: context: refusing to write outside the sync root via "link/x.txt""#
 	);
 
 	std::fs::remove_dir_all(&root).ok();
