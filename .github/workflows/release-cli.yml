@@ -318,7 +318,7 @@ jobs:
           cp filen-cli/filen-cli-markdown-docs/*.md docs-repo/docs/cli-rs/
           cp filen-cli/README-for-docs.md docs-repo/docs/cli-rs/00-readme.md
           cd docs-repo
-          git add docs/cli-rs/*.md
+          git add -A docs/cli-rs # also stages the pages that were removed
           git config user.name "${{ env.FILEN_BOT_NAME }}"
           git config user.email "${{ env.FILEN_BOT_EMAIL }}"
           git commit -m "${{ format('update cli-rs docs for filen-cli v{0}', needs.tag.outputs.version) }}"
