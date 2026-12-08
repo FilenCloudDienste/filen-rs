@@ -275,6 +275,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v5
         with:
+          pattern: binaries-*
           path: artifacts
           merge-multiple: true
       - name: List artifacts
@@ -310,13 +311,63 @@ jobs:
           FILEN_BOT_EMAIL: 242448422+filen-bot@users.noreply.github.com
           # todo: make these repository env variables
 
-      # push markdown docs to filen-docs
+      # hand the docs pages to the jobs below
+      - name: Collect docs pages
+        run: |
+          mkdir docs-pages
+          cp filen-cli/filen-cli-markdown-docs/*.md docs-pages/
+          cp filen-cli/README-for-docs.md docs-pages/00-readme.md
+      - name: Upload docs pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-pages
+          path: docs-pages
+          if-no-files-found: error
+
+  # Builds the docs site with the new pages, as a push to filen-docs deploys it. The build runs
+  # the site's npm dependencies, so this job gets no secrets.
+  check-docs:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: FilenCloudDienste/filen-docs
+          persist-credentials: false
+      - name: Download docs pages
+        uses: actions/download-artifact@v5
+        with:
+          name: docs-pages
+          path: docs-pages
+      - name: Replace docs pages
+        run: |
+          rm docs/cli-rs/*.md
+          mv docs-pages/*.md docs/cli-rs/
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20 # as filen-docs' deploy.yaml
+      - name: Install dependencies
+        run: npm install --package-lock-only && npm ci # as filen-docs' deploy.yaml
+      - name: Build docs site
+        run: npm run build
+
+  # push markdown docs to filen-docs
+  push-docs:
+    needs: ['tag', 'check-docs']
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download docs pages
+        uses: actions/download-artifact@v5
+        with:
+          name: docs-pages
+          path: docs-pages
       - name: Copy markdown docs to target repository
         run: |
           git clone https://x-access-token:${{ secrets.FILEN_BOT_PAT }}@github.com/FilenCloudDienste/filen-docs.git docs-repo
           rm docs-repo/docs/cli-rs/*.md
-          cp filen-cli/filen-cli-markdown-docs/*.md docs-repo/docs/cli-rs/
-          cp filen-cli/README-for-docs.md docs-repo/docs/cli-rs/00-readme.md
+          cp docs-pages/*.md docs-repo/docs/cli-rs/
           cd docs-repo
           git add -A docs/cli-rs # also stages the pages that were removed
           git config user.name "${{ env.FILEN_BOT_NAME }}"
