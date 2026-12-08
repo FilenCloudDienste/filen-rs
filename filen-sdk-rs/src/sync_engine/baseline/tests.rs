@@ -782,6 +782,36 @@ fn a_hash_mismatch_is_recorded_with_its_version_and_forgotten_only_for_it() {
 	assert!(store.failures(pair).unwrap().is_empty());
 }
 
+/// A settled streak is forgotten, unless it has grown since it was read or marks a hash mismatch, and
+/// so is none of another pair's.
+#[test]
+fn a_settled_streak_is_forgotten_as_it_was_read() {
+	let store = BaselineStore::open_in_memory().unwrap();
+	let [(pair, _), (other, _)] = ["/root", "/other"].map(|root| {
+		store
+			.create_pair(root, Uuid::new_v4(), SyncMode::TwoWay)
+			.unwrap()
+	});
+	let fail = |store: &BaselineStore, pair, path, at| {
+		store.record_failure(pair, path, "no", at).unwrap();
+	};
+	for (pair, path) in [(pair, "settled"), (pair, "grown"), (other, "settled")] {
+		fail(&store, pair, path, 1_000);
+	}
+	store
+		.record_mismatch(pair, "marked", version(1, 1), "does not match", 1_000)
+		.unwrap();
+	let read: Vec<_> = store.failures(pair).unwrap().into_iter().collect();
+	fail(&store, pair, "grown", 1_000);
+
+	store.forget_settled(pair, &read).unwrap();
+
+	let mut left: Vec<_> = store.failures(pair).unwrap().into_keys().collect();
+	left.sort();
+	assert_eq!(left, ["grown", "marked"]);
+	assert_eq!(store.failures(other).unwrap().len(), 1);
+}
+
 /// A hash mismatch starts a streak of its own, of one version: neither the failures before it nor
 /// another version's mismatch carries its count over. An ordinary failure at a marked path, spaced
 /// or not, is an upload over that version that failed: it counts on and the mark stays, and only

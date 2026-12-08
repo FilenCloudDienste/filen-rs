@@ -458,33 +458,14 @@ fn the_carry_over_set_names_every_released_action_and_every_streak() {
 		remote: Some(PlannedNodeKind::File),
 		reason: ConflictReason::Diverged,
 	}];
-	let failures = HashMap::from([
-		(
-			"stuck.txt".to_owned(),
-			PathFailure {
-				attempts: 3,
-				last_error: "no".to_owned(),
-				last_failure_at: 0,
-				mismatched: None,
-			},
-		),
-		(
-			"flaky.txt".to_owned(),
-			PathFailure {
-				attempts: 1,
-				last_error: "no".to_owned(),
-				last_failure_at: 0,
-				mismatched: None,
-			},
-		),
-	]);
 
 	let midflight = BTreeSet::from(["midflight.txt".to_owned()]);
 	let ends = released.iter().flat_map(|action| {
 		let (from, to) = action.endpoints();
 		[from, to]
 	});
-	let owed: BTreeSet<&str> = carry_over(ends, &conflicts, &midflight, &failures).collect();
+	let owed: BTreeSet<&str> =
+		carry_over(ends, &conflicts, &midflight, ["flaky.txt", "stuck.txt"]).collect();
 
 	assert_eq!(
 		Vec::from_iter(owed),

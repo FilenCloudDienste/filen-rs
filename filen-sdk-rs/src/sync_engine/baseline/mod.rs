@@ -2415,8 +2415,8 @@ impl BaselineStore {
 	}
 
 	/// Count one failed attempt at `rel_path`, made at `at` (unix millis), remembering what went
-	/// wrong. Consecutive: a success or a [`clear_failure`](Self::clear_failure) resets the count to
-	/// nothing.
+	/// wrong. Consecutive: a success, a [`clear_failure`](Self::clear_failure) or a
+	/// [`forget_settled`](Self::forget_settled) resets the count to nothing.
 	///
 	/// A hash mismatch the streak recorded ([`record_mismatch`](Self::record_mismatch)) stays: a path
 	/// is planned with its mark standing only to upload over that version, and until that lands the
@@ -2499,6 +2499,32 @@ impl BaselineStore {
 					rel_path,
 					version.remote_uuid,
 					version.declared_hash.as_ref().as_slice()
+				])?;
+			}
+		}
+		tx.commit()
+	}
+
+	/// Forget each streak of `settled`, as it was read, in ONE transaction. One that has grown since, or
+	/// records a hash mismatch, is left alone.
+	pub(crate) fn forget_settled(
+		&self,
+		pair: PairId,
+		settled: &[(String, PathFailure)],
+	) -> rusqlite::Result<()> {
+		let tx = self.conn.unchecked_transaction()?;
+		{
+			let mut forget = self.conn.prepare(
+				"DELETE FROM path_failures
+				 WHERE pair_id = ?1 AND rel_path = ?2 AND attempts = ?3 AND last_failure_at = ?4
+				   AND mismatched_remote_uuid IS NULL",
+			)?;
+			for (rel_path, failure) in settled {
+				forget.execute(params![
+					pair,
+					rel_path,
+					failure.attempts,
+					failure.last_failure_at
 				])?;
 			}
 		}

@@ -652,12 +652,12 @@ fn an_interrupted_passs_remote_action_is_re_planned_from_both_halves() {
 
 	// It is cut short before applying it, so no row was written and the file is still on disk.
 	// What it owes is its plan's paths...
-	let (no_paths, no_failures) = (BTreeSet::new(), std::collections::HashMap::new());
+	let no_paths = BTreeSet::new();
 	let ends = planned.iter().flat_map(|action| {
 		let (from, to) = action.endpoints();
 		[from, to]
 	});
-	let owed: BTreeSet<String> = carry_over(ends, &[], &no_paths, &no_failures)
+	let owed: BTreeSet<String> = carry_over(ends, &[], &no_paths, [])
 		.map(str::to_owned)
 		.collect();
 	assert_eq!(owed, BTreeSet::from(["docs/Ärger.txt".to_string()]));

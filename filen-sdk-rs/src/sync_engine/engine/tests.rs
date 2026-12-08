@@ -657,6 +657,14 @@ fn screened_both(prep: &mut Prepared) -> ResidentScreened {
 	let (_dir, stage) = Stage::in_temp_dir();
 	let in_memory = reconcile_and_screen(prep, screen_state(prep), || Ok(stage)).unwrap();
 	assert_screened_as(in_memory, &resident, "reconciled in memory");
+	let (_plan_dir, windowed) = screened_in_windows(prep);
+	assert_screened_as(windowed, &resident, "reconciled window by window");
+	resident
+}
+
+/// What a whole pass makes of `prep`, whose two sides are whole maps, with those sides staged. `prep`
+/// is left with its maps.
+fn screened_in_windows(prep: &mut Prepared) -> (tempfile::TempDir, Screened) {
 	let (whole_local, whole_remote) = (
 		copied(&prep.local_scan.nodes),
 		copied(&prep.remote_view.nodes),
@@ -668,12 +676,11 @@ fn screened_both(prep: &mut Prepared) -> ResidentScreened {
 	);
 	prep.local_scan.nodes = local;
 	prep.remote_view.nodes = remote;
-	let (_plan_dir, plan_stage) = Stage::in_temp_dir();
+	let (plan_dir, plan_stage) = Stage::in_temp_dir();
 	let windowed = reconcile_and_screen(prep, screen_state(prep), || Ok(plan_stage)).unwrap();
 	prep.local_scan.nodes = whole_local;
 	prep.remote_view.nodes = whole_remote;
-	assert_screened_as(windowed, &resident, "reconciled window by window");
-	resident
+	(plan_dir, windowed)
 }
 
 /// Every action of `rows` a screened plan holds, in plan order.
@@ -1018,6 +1025,7 @@ fn a_held_batch_is_not_carried_over() {
 		pass_token: None,
 		deferred_paths: 0,
 		dropped: 0,
+		settled: Vec::new(),
 	};
 	assert_eq!(
 		released_paths(&screened).unwrap(),
@@ -1042,6 +1050,7 @@ fn the_released_paths_are_read_only_up_to_the_cap() {
 		pass_token: None,
 		deferred_paths: 0,
 		dropped: 0,
+		settled: Vec::new(),
 	};
 	assert_eq!(released_paths(&screened).unwrap().len(), DIRTY_CAP + 1);
 }
@@ -1159,6 +1168,7 @@ fn prepared(
 		remote_converged: true,
 		remote_emptied: false,
 		failures,
+		streaks: Vec::new(),
 		released_mismatches: Vec::new(),
 		edits_over_marks: Vec::new(),
 		facts: PairFacts {
@@ -3799,6 +3809,471 @@ fn mismatch(uuid: Uuid) -> PathFailure {
 	}
 }
 
+/// A two-way pass over a synced `keep.txt` and whatever else is given.
+fn pass_beside_a_synced_file(
+	rows: Vec<BaselineEntry>,
+	mut local: Vec<LocalNode>,
+	mut remote: RemoteView,
+) -> Prepared {
+	let keep = Uuid::from_u128(100);
+	local.push(local_file("keep.txt", hash(1)));
+	remote.nodes.insert(
+		"keep.txt".to_string(),
+		remote_file("keep.txt", keep, hash(1), 4),
+	);
+	let rows = rows
+		.into_iter()
+		.chain([file_row("keep.txt", keep, hash(1))])
+		.map(|row| (row.rel_path.clone(), row))
+		.collect();
+	prepared(SyncMode::TwoWay, rows, local, remote, HashMap::new())
+}
+
+/// The paths of the failure streaks a pass of `prep` forgets, where `streaked` have one each, however
+/// it reconciles.
+fn forgotten(prep: &mut Prepared, streaked: &[&str]) -> Vec<String> {
+	prep.streaks = streaked
+		.iter()
+		.map(|path| (path.to_string(), failure(3, 0)))
+		.collect();
+	let paths = |screened: Screened| -> Vec<String> {
+		screened.settled.into_iter().map(|(path, _)| path).collect()
+	};
+	let (_dir, stage) = Stage::in_temp_dir();
+	let in_memory = paths(reconcile_and_screen(prep, screen_state(prep), || Ok(stage)).unwrap());
+	if !prep.read.is_scoped() {
+		let (_plan_dir, windowed) = screened_in_windows(prep);
+		assert_eq!(paths(windowed), in_memory);
+	}
+	in_memory
+}
+
+/// A path neither side holds, or both hold alike, has nothing left to fail, whether or not it is
+/// blocked, and whether or not that is on record yet. Nor has one the ignore rules hide.
+#[test]
+fn a_path_that_needs_nothing_any_more_has_its_failures_forgotten() {
+	let streaked = [
+		"keep.txt",
+		"never synced.txt",
+		"deleted.txt",
+		"alike.txt",
+		"hidden/in.txt",
+	];
+	let alike = Uuid::from_u128(1);
+	let mut prep = pass_beside_a_synced_file(
+		vec![file_row("deleted.txt", Uuid::from_u128(2), hash(2))],
+		vec![local_file("alike.txt", hash(3))],
+		view(
+			vec![remote_file("alike.txt", alike, hash(3), 4)],
+			Vec::new(),
+			&[],
+		),
+	);
+	prep.facts
+		.ignored_local
+		.insert("hidden".to_string(), by_root_file("hidden"));
+	assert_eq!(forgotten(&mut prep, &streaked), streaked);
+
+	prep.failures = streaked
+		.map(|path| (path.to_string(), failure(3, i64::MAX)))
+		.into();
+	assert_eq!(forgotten(&mut prep, &streaked), streaked);
+}
+
+/// A path the pass plans anything for keeps its failures, though it may not run that: it is blocked
+/// for them, or the guard holds it, or it waits for a decision.
+#[test]
+fn a_path_the_pass_plans_anything_for_keeps_its_failures() {
+	let [file, dir] = [1, 2].map(Uuid::from_u128);
+	let none = || view(Vec::new(), Vec::new(), &[]);
+	let uploads = || pass_beside_a_synced_file(vec![], vec![local_file("a/x", hash(2))], none());
+	let blocked = |path: &str| {
+		let mut prep = uploads();
+		prep.failures.insert(path.to_string(), failure(3, i64::MAX));
+		prep
+	};
+	let deletion = || {
+		pass_beside_a_synced_file(
+			vec![dir_row("a", dir), file_row("a/x", file, hash(2))],
+			vec![],
+			view(
+				vec![remote_dir("a", dir), remote_file("a/x", file, hash(2), 4)],
+				Vec::new(),
+				&[],
+			),
+		)
+	};
+	let mut held = deletion();
+	held.record.first_pass_completed = false;
+	let mut trashed = deletion();
+	trashed.holds.trashed.extend([file, dir]);
+	let mut moved = pass_beside_a_synced_file(
+		vec![dir_row("a", dir), file_row("a/y", file, hash(2))],
+		vec![local_dir("b"), local_file("b/y", hash(2))],
+		view(
+			vec![remote_dir("a", dir), remote_file("a/y", file, hash(2), 4)],
+			Vec::new(),
+			&[],
+		),
+	);
+	moved.fold_dir_moves().unwrap();
+	assert_eq!(moved.dir_moves.len(), 1);
+	for (why, mut prep) in [
+		("an upload", uploads()),
+		("an upload its failures block", blocked("a/x")),
+		("an upload a failure above it blocks", blocked("a")),
+		("a deletion", deletion()),
+		("a held deletion", held),
+		("a deletion the cache has yet to show", trashed),
+		("a directory move", moved),
+		(
+			"a download",
+			pass_beside_a_synced_file(
+				vec![],
+				vec![],
+				view(
+					vec![remote_dir("a", dir), remote_file("a/x", file, hash(2), 4)],
+					Vec::new(),
+					&[],
+				),
+			),
+		),
+		(
+			"a conflict",
+			pass_beside_a_synced_file(
+				vec![],
+				vec![local_dir("a"), local_file("a/x", hash(2))],
+				view(
+					vec![remote_dir("a", dir), remote_file("a/x", file, hash(3), 4)],
+					Vec::new(),
+					&[],
+				),
+			),
+		),
+		(
+			"a conflict above it",
+			pass_beside_a_synced_file(
+				vec![],
+				vec![local_file("a", hash(2))],
+				view(
+					vec![remote_dir("a", dir), remote_file("a/x", file, hash(3), 4)],
+					Vec::new(),
+					&[],
+				),
+			),
+		),
+		(
+			"an upload under another case",
+			pass_beside_a_synced_file(vec![], vec![local_file("A/X", hash(2))], none()),
+		),
+	] {
+		assert_eq!(
+			forgotten(&mut prep, &["a/x", "gone.txt"]),
+			["gone.txt"],
+			"{why}"
+		);
+	}
+}
+
+/// What the pass left undecided may be at the path, so its failures stay.
+#[test]
+fn a_path_the_pass_leaves_alone_keeps_its_failures() {
+	let path = || "a".to_string();
+	let empty = || pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+	let with = |change: fn(&mut Prepared, String)| {
+		let mut prep = empty();
+		change(&mut prep, path());
+		prep
+	};
+	for (why, mut prep) in [
+		(
+			"a name the cloud rejects",
+			with(|prep, at| {
+				prep.facts.invalid_names.insert(at, "bad".to_string());
+			}),
+		),
+		(
+			"an alias",
+			with(|prep, at| {
+				prep.facts.aliased_dirs.insert(at, "other".to_string());
+			}),
+		),
+		(
+			"a synced item out of the view",
+			with(|prep, at| {
+				prep.facts
+					.unknown_remote
+					.insert(at, UnsyncableReason::RemoteUndecodable);
+			}),
+		),
+		(
+			"local rules not read",
+			with(|prep, at| {
+				prep.facts.ignore_blocked.insert(at);
+			}),
+		),
+		(
+			"the cloud's rules not read",
+			with(|prep, at| {
+				prep.remote_blocked.insert(at);
+			}),
+		),
+		(
+			"a local collision",
+			with(|prep, _| prep.local_scan.collisions.extend(["A".to_string()])),
+		),
+		(
+			"a cloud collision",
+			with(|prep, _| prep.remote_view.collisions.extend(["A".to_string()])),
+		),
+		(
+			"a name listed twice",
+			with(|prep, at| {
+				prep.holds.held_remote.insert(at);
+			}),
+		),
+	] {
+		assert_eq!(
+			forgotten(&mut prep, &["a/x", "gone.txt"]),
+			["gone.txt"],
+			"{why}"
+		);
+	}
+	let mut whole_pair = with(|prep, _| {
+		prep.remote_blocked.insert(String::new());
+	});
+	assert!(forgotten(&mut whole_pair, &["a/x"]).is_empty());
+}
+
+/// A pass over a synced file beside which the cloud holds an item that cannot be synced for `reason`,
+/// named by `rel_path`.
+fn pass_beside_a_skipped_item(rel_path: &str, reason: UnsyncableReason) -> Prepared {
+	let skipped = plan::SkippedRemote {
+		remote_uuid: Uuid::from_u128(1),
+		stable_uuid: None,
+		rel_path: rel_path.to_string(),
+		path_is_dir: true,
+		reason,
+	};
+	pass_beside_a_synced_file(vec![], vec![], view(vec![], vec![skipped], &[]))
+}
+
+/// An item of the cloud that cannot be decoded or placed may be at any path, for good, and so is none
+/// to wait for.
+#[test]
+fn an_item_that_may_be_anywhere_keeps_no_failures() {
+	for mut prep in [
+		pass_beside_a_skipped_item("", UnsyncableReason::RemoteUndecodable),
+		pass_beside_a_skipped_item("a", UnsyncableReason::RemoteUndecodable),
+		pass_beside_a_skipped_item("gone.txt", UnsyncableReason::RemoteBrokenParent),
+	] {
+		assert_eq!(prep.facts.never_synced_remote.len(), 1);
+		let streaked = ["a/x", "gone.txt"];
+		assert_eq!(forgotten(&mut prep, &streaked), streaked);
+	}
+}
+
+/// A side that is wholly empty is what becomes of one a pair backs up from, and says as much of its
+/// paths as any.
+#[test]
+fn an_emptied_backup_still_has_failures_to_forget() {
+	for mode in [SyncMode::LocalBackup, SyncMode::RemoteBackup] {
+		let mut prep = pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+		prep.record.mode = mode;
+		if mode == SyncMode::LocalBackup {
+			prep.local_scan.nodes = Vec::<(String, LocalNode)>::new().into_iter().collect();
+		} else {
+			prep.remote_view.nodes = Vec::<(String, RemoteNode)>::new().into_iter().collect();
+			prep.remote_emptied = true;
+		}
+		assert_eq!(forgotten(&mut prep, &["d/x"]), ["d/x"], "{mode:?}");
+	}
+}
+
+/// Only a read of everything that can be believed says that a path needs nothing.
+#[test]
+fn a_read_that_cannot_be_believed_forgets_no_failures() {
+	let with = |change: fn(&mut Prepared)| {
+		let mut prep = pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+		change(&mut prep);
+		prep
+	};
+	assert_eq!(forgotten(&mut with(|_| {}), &["d/x"]), ["d/x"]);
+	for (why, mut prep) in [
+		(
+			"change-scoped",
+			with(|prep| prep.read = PassRead::Scoped(BTreeSet::from(["d/x".to_string()]))),
+		),
+		("unconverged", with(|prep| prep.remote_converged = false)),
+		("an emptied cloud", with(|prep| prep.remote_emptied = true)),
+		(
+			"an emptied local root",
+			with(|prep| {
+				prep.local_scan.nodes = Vec::<(String, LocalNode)>::new().into_iter().collect()
+			}),
+		),
+		("cut short", with(|prep| prep.local_scan.complete = false)),
+	] {
+		assert!(forgotten(&mut prep, &["d/x"]).is_empty(), "{why}");
+	}
+	let read = || with(|_| {});
+	for (unread, expected) in [
+		("", vec![]),
+		("d", vec!["other/x"]),
+		("D/X", vec!["other/x"]),
+		("d/x/in", vec!["other/x"]),
+		("d/y", vec!["d/x", "other/x"]),
+	] {
+		assert_eq!(
+			forgotten(&mut incomplete(read(), &[unread]), &["d/x", "other/x"]),
+			expected,
+			"{unread:?}"
+		);
+	}
+}
+
+/// A pass that did not run to its end, or whose pair is paused, leaves every failure as it was.
+#[tokio::test]
+async fn a_pass_cut_short_forgets_no_failures() {
+	let (_root, engine, pair, path) = engine_with_pair("settled_cut_short").await;
+	let store = engine.pair_store(pair).await.unwrap();
+	locked(&store)
+		.record_failure(pair, "gone.txt", "boom", 1_000)
+		.unwrap();
+	let streaks: Vec<_> = locked(&store).failures(pair).unwrap().into_iter().collect();
+	let gate = engine.pass_gate(pair).await.unwrap();
+	let halted = SyncReport {
+		halted: Some(super::super::HaltReason::RemoteUnavailable),
+		..SyncReport::default()
+	};
+	let interrupted = SyncReport {
+		interrupted: 1,
+		..SyncReport::default()
+	};
+	let lock_failed = SyncReport {
+		lock_failed: Some(ErrorKind::RetryFailed),
+		..SyncReport::default()
+	};
+	for mut report in [halted, interrupted, lock_failed] {
+		engine
+			.forget_settled(pair, &store, &gate, streaks.clone(), &mut report)
+			.await;
+		assert_eq!(
+			locked(&store).failures(pair).unwrap().len(),
+			1,
+			"{report:?}"
+		);
+	}
+
+	engine.pause_pair(pair).await.unwrap();
+	let mut report = SyncReport::default();
+	engine
+		.forget_settled(pair, &store, &gate, streaks.clone(), &mut report)
+		.await;
+	assert_eq!(locked(&store).failures(pair).unwrap().len(), 1, "paused");
+
+	engine.resume_pair(pair).await.unwrap();
+	engine
+		.forget_settled(pair, &store, &gate, streaks, &mut report)
+		.await;
+	assert_eq!(locked(&store).failures(pair).unwrap(), HashMap::new());
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
+}
+
+/// A pair of a synced `reverted.txt`, which failed until it was blocked, as did `deleted.txt` and
+/// `never synced.txt`, which neither side holds. Only the cache's `converged` view can be believed.
+async fn pair_of_paths_that_failed(
+	dir: &Path,
+	converged: bool,
+) -> (SyncEngine, PairId, SharedStore, Arc<()>) {
+	let (engine, pair, cache, _reach, _catch_ups, registered) =
+		a_pair_whose_cache_socket_is_down(dir).await;
+	let [account, reverted] = [1, 2].map(Uuid::from_u128);
+	let synced = Blake3Hash::from(*blake3::hash(b"synced").as_bytes());
+	let mut state = CacheState::new_on_path(&cache, account);
+	let file = CacheableFile {
+		hash: Some(synced),
+		..cacheable_file(reverted, account, "reverted.txt")
+	};
+	state.upsert_files([&file].into_iter()).unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	if converged {
+		state.set_watermark(1).unwrap();
+	}
+	drop(state);
+	std::fs::write(dir.join("local").join("reverted.txt"), b"synced").unwrap();
+	let store = engine.pair_store(pair).await.unwrap();
+	{
+		let store = locked(&store);
+		store
+			.upsert_entry(pair, &file_row("reverted.txt", reverted, synced))
+			.unwrap();
+		let now = Utc::now().timestamp_millis();
+		for path in ["reverted.txt", "deleted.txt", "never synced.txt"] {
+			for _ in 0..3 {
+				store.record_failure(pair, path, "no", now).unwrap();
+			}
+		}
+	}
+	(engine, pair, store, registered)
+}
+
+/// A pair whose failed paths all need nothing any more is idle after the pass that finds so, with
+/// none of them on record or reported.
+#[tokio::test]
+async fn a_pair_whose_failed_paths_need_nothing_any_more_is_idle() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, store, _registered) = pair_of_paths_that_failed(dir.path(), true).await;
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(locked(&store).failures(pair).unwrap(), HashMap::new());
+	assert_eq!(report.unsyncable, []);
+	assert!(changes.is_idle());
+}
+
+/// A synced file that failed until it was blocked, and is gone from both sides, is no longer on record
+/// as synced either once its failures are forgotten.
+#[tokio::test]
+async fn a_blocked_file_deleted_on_both_sides_is_forgotten() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, store, _registered) = pair_of_paths_that_failed(dir.path(), true).await;
+	locked(&store)
+		.upsert_entry(pair, &file_row("deleted.txt", Uuid::from_u128(3), hash(1)))
+		.unwrap();
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+
+	engine.sync_once(pair).await.unwrap();
+	assert_eq!(locked(&store).failures(pair).unwrap(), HashMap::new());
+	engine.sync_once(pair).await.unwrap();
+	assert!(
+		!locked(&store)
+			.baseline(pair)
+			.unwrap()
+			.contains_key("deleted.txt")
+	);
+	// The pass after one that applied anything looks at that again.
+	engine.sync_once(pair).await.unwrap();
+	assert!(changes.is_idle());
+}
+
+/// The cloud's view has not converged yet, so what it lacks may still come.
+#[tokio::test]
+async fn failures_stay_while_the_cloud_view_is_not_to_be_believed() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, store, _registered) = pair_of_paths_that_failed(dir.path(), false).await;
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(locked(&store).failures(pair).unwrap().len(), 3);
+	assert_eq!(report.unsyncable.len(), 3);
+}
+
 /// A synced `a.txt` holding `[1; 32]` on both sides, whose remote file is now `remote`: the
 /// prepared pass, with `failures` as its marks.
 fn edited_remotely(
@@ -4858,7 +5333,13 @@ fn an_unreadable_versioning_setting_leaves_a_two_way_local_edit_skipped() {
 				}]
 			);
 			assert_eq!(
-				facts::carry_over([], &[], &BTreeSet::new(), &prep.failures).collect::<Vec<_>>(),
+				facts::carry_over(
+					[],
+					&[],
+					&BTreeSet::new(),
+					prep.failures.keys().map(String::as_str)
+				)
+				.collect::<Vec<_>>(),
 				["a.txt"]
 			);
 			let screened = screened_both(&mut prep);

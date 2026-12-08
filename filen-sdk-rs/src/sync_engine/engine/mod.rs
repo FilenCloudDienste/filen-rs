@@ -29,7 +29,7 @@ use uuid::Uuid;
 pub use self::prepare::{
 	PairParams, PairPreparation, PairRefusal, PairSurvey, PreparationRefused, RemoteRootCheck,
 };
-use self::{prepare::Preparations, unread::Unread};
+use self::{prepare::Preparations, settled::settled_streaks, unread::Unread};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, PlannedEntry, SyncReport},
@@ -106,8 +106,8 @@ const JOURNAL_SWEEP_EVERY: Duration = Duration::from_secs(45);
 /// Small on purpose: the point is to stop a permanently-broken path (a local file the OS will not
 /// let us read, a remote item the account may not write) from failing on every pass forever, while
 /// still riding out the transient failures a couple of retries cover. A path is unblocked by a
-/// success, by [`SyncEngine::retry_path`], or — for one more attempt — once its last failure is
-/// [`PATH_FAILURE_RETRY_INTERVAL`] old.
+/// success, by [`SyncEngine::retry_path`], by a pass that finds it needs nothing any more, or — for
+/// one more attempt — once its last failure is [`PATH_FAILURE_RETRY_INTERVAL`] old.
 const MAX_PATH_FAILURES: u32 = 3;
 
 /// How long a path whose failure streak ran out (see [`UnsyncableReason::RepeatedFailure`]) stays
@@ -2340,6 +2340,8 @@ struct PassInputs {
 	/// mismatch (see [`PathFailure::mismatched`]), which [`Prepared::release_changed_mismatches`]
 	/// weighs once the pass has read.
 	failures: HashMap<String, PathFailure>,
+	/// Every failure streak of the pair, blocking or not, but for the hash mismatches.
+	streaks: Vec<(String, PathFailure)>,
 	last_ignored: BTreeSet<String>,
 }
 
@@ -2601,6 +2603,10 @@ struct Prepared {
 	/// is, whatever its attempts, unless the pass let go of it (see
 	/// [`release_changed_mismatches`](Self::release_changed_mismatches)).
 	failures: HashMap<String, PathFailure>,
+	/// Every failure streak of the pair, blocking or not, but for the hash mismatches, each at the path
+	/// the store has it at, which the directory moves change nothing of. Those of paths that need
+	/// nothing any more a pass forgets (see [`settled_streaks`]).
+	streaks: Vec<(String, PathFailure)>,
 	/// The hash mismatches this pass let go of for good, each as the path and the version that did
 	/// not match: what a real pass forgets in the store (see
 	/// [`release_changed_mismatches`](Self::release_changed_mismatches)).
@@ -5233,19 +5239,25 @@ impl SyncEngine {
 		// table — a read transaction on a reader connection and the pair's counts, read nothing else
 		// (see [`BaselineStore::baseline`]); the other two ride along rather than paying for a hop
 		// each.
-		let (baseline, failures, last_ignored) = off_store(&store, move |store| {
+		let (baseline, failures, streaks, last_ignored) = off_store(&store, move |store| {
 			let baseline = store
 				.baseline(pair)
 				.map_err(|e| db_error(e, "loading the baseline"))?;
 			let mut failures = store
 				.failures(pair)
 				.map_err(|e| db_error(e, "loading the per-path failure counts"))?;
+			// Copies, of the pair's failing paths alone: those the pass plans may need nothing either.
+			let streaks: Vec<_> = failures
+				.iter()
+				.filter(|(_, failure)| failure.mismatched.is_none())
+				.map(|(path, failure)| (path.clone(), failure.clone()))
+				.collect();
 			failures
 				.retain(|_, failure| failure.mismatched.is_some() || streak_blocks(failure, now));
 			let last_ignored = store
 				.ignored_roots(pair)
 				.map_err(|e| db_error(e, "loading the recorded ignored paths"))?;
-			Ok::<_, Error>((baseline, failures, last_ignored))
+			Ok::<_, Error>((baseline, failures, streaks, last_ignored))
 		})
 		.await??;
 		Ok(PassInputs {
@@ -5254,6 +5266,7 @@ impl SyncEngine {
 			store,
 			baseline,
 			failures,
+			streaks,
 			last_ignored,
 		})
 	}
@@ -5805,6 +5818,7 @@ impl SyncEngine {
 			remote_emptied,
 			holds,
 			failures: inputs.failures,
+			streaks: inputs.streaks,
 			released_mismatches: Vec::new(),
 			edits_over_marks: Vec::new(),
 			facts,
@@ -5847,6 +5861,7 @@ impl SyncEngine {
 			store,
 			mut baseline,
 			failures,
+			streaks,
 			last_ignored,
 		} = inputs;
 		let pair = record.id;
@@ -6091,6 +6106,7 @@ impl SyncEngine {
 			remote_emptied,
 			holds,
 			failures,
+			streaks,
 			released_mismatches: Vec::new(),
 			edits_over_marks: Vec::new(),
 			facts,
@@ -6925,6 +6941,54 @@ impl SyncEngine {
 		}
 	}
 
+	/// Forget the failure streaks `settled`, whose paths the pass found to need nothing any more (see
+	/// [`settled_streaks`]), and report none of those paths as failing. A pass that was cut short or
+	/// failed as a whole, or whose pair is paused, leaves them to the next. So does one that could not
+	/// write to the store, which says so in `report`'s errors.
+	async fn forget_settled(
+		&self,
+		pair: PairId,
+		store: &SharedStore,
+		gate: &PassGate,
+		settled: Vec<(String, PathFailure)>,
+		report: &mut SyncReport,
+	) {
+		if settled.is_empty()
+			|| !gate.running()
+			|| report.interrupted > 0
+			|| report.pass_failure().is_some()
+		{
+			return;
+		}
+		let count = settled.len();
+		let forgotten = off_store_db(
+			store,
+			"forgetting the failure counts of paths that need nothing any more",
+			move |store| {
+				store.forget_settled(pair, &settled)?;
+				Ok(settled)
+			},
+		)
+		.await;
+		match forgotten {
+			Ok(settled) => {
+				tracing::debug!(
+					"sync_once[pair {pair}]: forgot the failures of {count} path(s) that need \
+					 nothing any more"
+				);
+				let settled: HashSet<&str> =
+					settled.iter().map(|(path, _)| path.as_str()).collect();
+				report.unsyncable.retain(|path| {
+					!(matches!(path.reason, UnsyncableReason::RepeatedFailure { .. })
+						&& settled.contains(path.rel_path.as_str()))
+				});
+			}
+			Err(error) => report.errors.push(format!(
+				"forgetting the failure count of {count} path(s) failed: {error}"
+			)),
+		}
+	}
+
 	/// Plan `rel_path` again on the next pass, whatever its failure history: it clears the
 	/// consecutive-failure count the engine stopped planning it on (see
 	/// [`UnsyncableReason::RepeatedFailure`]). Without it the engine tries such a path once per
@@ -7315,8 +7379,8 @@ impl SyncEngine {
 
 	/// What a pass that made a plan leaves the next one: the facts it blocked with, the two
 	/// whole-tree judgements only a whole read makes, and the paths its plan owes a second look at
-	/// (the optimization plan's section 3.4 step 7, and its carry-over set in 3.6). `streaks` is
-	/// every failure streak the pair has, not only the blocking ones.
+	/// (the optimization plan's section 3.4 step 7, and its carry-over set in 3.6). `failing` is
+	/// every path with a failure streak the pass leaves standing, not only a blocking one.
 	///
 	/// Not called by a pass that REFUSED: a refusal forces the next pass whole, which rebuilds all
 	/// of this from a read of both sides.
@@ -7328,14 +7392,14 @@ impl SyncEngine {
 		prep: &Prepared,
 		report: &SyncReport,
 		released: &BTreeSet<String>,
-		streaks: &HashMap<String, PathFailure>,
+		failing: &[&str],
 	) {
 		if let Some(changes) = self.existing_pair_changes(pair).await {
 			changes.note_owed(facts::carry_over(
 				released.iter().map(String::as_str),
 				&report.conflicts,
 				&prep.holds.held_remote,
-				streaks,
+				failing.iter().copied(),
 			));
 		}
 		self.carried.lock().await.insert(
@@ -8065,14 +8129,18 @@ impl SyncEngine {
 		})
 		.await?;
 		let released = released.map_err(|e| db_error(e, "reading the pass's screened plan"))?;
-		self.carry_forward(
-			pair,
-			&prep,
-			&report,
-			&released,
-			streaks.as_ref().unwrap_or(&HashMap::new()),
-		)
-		.await;
+		// Where the pass does not get to forget these after all, the next one reads whole anyway, or
+		// owes their paths again.
+		let settled = mem::take(&mut screened.settled);
+		let forgotten: HashSet<&str> = settled.iter().map(|(path, _)| path.as_str()).collect();
+		let failing: Vec<&str> = streaks
+			.iter()
+			.flat_map(HashMap::keys)
+			.map(String::as_str)
+			.filter(|path| !forgotten.contains(path))
+			.collect();
+		self.carry_forward(pair, &prep, &report, &released, &failing)
+			.await;
 		drop(released);
 		// After the guard counted every item the plan deletes and the carry-over owed each of their
 		// paths: what is left is what the apply runs.
@@ -8102,6 +8170,8 @@ impl SyncEngine {
 				report.conflicts.len(),
 				report.deferred_paths,
 			);
+			self.forget_settled(pair, &store, &gate, settled, &mut report)
+				.await;
 			self.untrack_ignored(pair, &prep, &mut report).await;
 			self.note_first_pass(pair, &prep, &state, &mut report).await;
 			self.note_restore_landed(pair, &prep, &state, &mut report)
@@ -8159,6 +8229,8 @@ impl SyncEngine {
 		// The pass let go of its hold of the drive lock; what it looked up during it goes too.
 		self.client.forget_ended_hold_targets();
 		self.note_path_outcomes(pair, ends, &mut report).await;
+		self.forget_settled(pair, &store, &gate, settled, &mut report)
+			.await;
 		// Cut short mid-apply: hand the next pass BOTH halves of what this one took. `carry_forward`
 		// above recorded the paths the plan named; this puts the announced changes back with them,
 		// and without them the next pass would derive those paths' remote side from baseline rows
@@ -8377,6 +8449,8 @@ struct Screened {
 	deferred_paths: usize,
 	/// Actions this pass planned and then dropped (see [`SyncReport::dropped_actions`]).
 	dropped: usize,
+	/// The failure streaks of paths that need nothing any more (see [`settled_streaks`]).
+	settled: Vec<(String, PathFailure)>,
 }
 
 impl Screened {
@@ -8572,6 +8646,8 @@ fn reconcile_and_screen(
 					pass_token: None,
 					deferred_paths: plan.deferred_paths,
 					dropped: 0,
+					settled: settled_streaks(prep, None)
+						.map_err(|e| db_error(e, "weighing the pass's failure streaks"))?,
 				});
 			}
 			let stage = new_stage()?;
@@ -8627,6 +8703,8 @@ fn screen_plan(
 	mut screen: Screen,
 	deferred: usize,
 ) -> Result<Screened, ScreenError> {
+	// Before anything is dropped: an action the pass may not run is one its path still needs.
+	let settled = settled_streaks(prep, Some(&screen))?;
 	// Both filters only ever REMOVE actions, and what they remove is what this pass planned and will
 	// not carry out. The next pass has to read everything to find those paths again: the evidence
 	// that planned them — a local observation, an announced remote change — was consumed here.
@@ -8705,6 +8783,7 @@ fn screen_plan(
 		pass_token,
 		deferred_paths,
 		dropped,
+		settled,
 	})
 }
 
@@ -9466,6 +9545,7 @@ impl LocalWalk {
 // Before a local folder becomes a pair: its refusal checks, its survey, and the tokens that
 // register it.
 mod prepare;
+mod settled;
 #[cfg(test)]
 pub(super) mod test_support;
 #[cfg(test)]

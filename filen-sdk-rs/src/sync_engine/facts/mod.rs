@@ -49,10 +49,10 @@
 //! the same re-keying: the fields here are `pub(super)` exactly so the fold can re-key them in
 //! place, as it already does for the loose fields they replace.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-	baseline::{PathFailure, SyncedPaths},
+	baseline::SyncedPaths,
 	ignore::IgnoreDecision,
 	observe::{LocalObservation, LocalObservations},
 	outcome::{PlannedConflict, UnsyncablePath, UnsyncableReason},
@@ -245,7 +245,7 @@ fn prune_map<V>(map: &mut BTreeMap<String, V>, at: &str) {
 }
 
 /// [`prune_map`] for a set of paths.
-fn prune_set(set: &mut BTreeSet<String>, at: &str) {
+pub(super) fn prune_set(set: &mut BTreeSet<String>, at: &str) {
 	if at.is_empty() {
 		set.clear();
 		return;
@@ -286,7 +286,8 @@ fn prune_reports(reports: &mut Vec<UnsyncablePath>, at: &str) {
 ///   it for a reason of its own: a pass whose baseline write did not land (`store_failed`) carried
 ///   the act out and has no row saying so, and only a fresh reading of that path corrects it.
 /// - every path this pass DEFERRED because the cache was mid-transition there (`held_remote`).
-/// - every path with a failure streak, expired or not. Not only the ones whose retry interval runs
+/// - every path with a failure streak the pass leaves standing (`failing`), expired or not (see the
+///   engine's `settled` module for those it ends). Not only the ones whose retry interval runs
 ///   out next: the set is rebuilt from each pass's own read, so a path filtered out here is one no
 ///   later pass would look at either, and its retry would never come. The set is bounded by the
 ///   failing paths, which is why keeping them all is cheap.
@@ -316,13 +317,13 @@ pub(super) fn carry_over<'a>(
 	released: impl IntoIterator<Item = &'a str>,
 	conflicts: &'a [PlannedConflict],
 	held_remote: &'a BTreeSet<String>,
-	failures: &'a HashMap<String, PathFailure>,
+	failing: impl IntoIterator<Item = &'a str>,
 ) -> impl Iterator<Item = &'a str> {
 	released
 		.into_iter()
 		.chain(conflicts.iter().map(|conflict| conflict.rel_path.as_str()))
 		.chain(held_remote.iter().map(String::as_str))
-		.chain(failures.keys().map(String::as_str))
+		.chain(failing)
 }
 
 #[cfg(test)]
