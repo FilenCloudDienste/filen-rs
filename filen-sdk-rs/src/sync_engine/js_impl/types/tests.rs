@@ -8,8 +8,8 @@ use crate::{
 	sync_engine::{
 		IgnoreLevel, LocalSurvey, PairParams, PairPreparation, PairSurvey, PlannedActionKind,
 		PlannedNodeKind, RemoteRootCheck, SurveyCollision, SurveyCounts, SurveyLoop,
-		SurveyOutsideDir, SurveyUnreadable, SyncEngine, UnsyncableReason,
-		engine::test_support::prepare_and_confirm,
+		SurveyOutsideDir, SurveyUnreadable, SyncEngine, SyncProblemOutlook, SyncProblemRetry,
+		SyncProblemSubject, SyncSide, UnsyncableReason, engine::test_support::prepare_and_confirm,
 	},
 };
 
@@ -163,6 +163,34 @@ fn a_report_carries_its_counts_and_why_its_pass_failed() {
 	assert_eq!(healthy.pass_error_kind, None);
 }
 
+/// The engine's own count, not how many it listed or how many cross.
+#[test]
+fn a_report_lists_the_first_problems_and_counts_them_all() {
+	let problem = |index: usize| SyncProblem {
+		cause: SyncProblemCause::FileInUse,
+		subject: SyncProblemSubject::File,
+		rel_path: format!("{index}"),
+		side: Some(SyncSide::Local),
+		line: None,
+		outlook: SyncProblemOutlook::KeepsTrying,
+		retry: SyncProblemRetry::Useful,
+		ignorable: true,
+		holds_deletions: false,
+		detail: "in use".to_owned(),
+	};
+	let mirrored = SyncPassReport::from(SyncReport {
+		problems: (0..1500).map(problem).collect(),
+		problems_total: 12_000,
+		..SyncReport::default()
+	});
+
+	assert_eq!(
+		mirrored.problems,
+		(0..1000).map(problem).collect::<Vec<_>>()
+	);
+	assert_eq!(mirrored.problems_total, 12_000);
+}
+
 #[test]
 fn a_report_names_the_paths_its_scan_could_not_read_and_why() {
 	let report = SyncReport {
@@ -172,6 +200,7 @@ fn a_report_names_the_paths_its_scan_could_not_read_and_why() {
 				rel_path: "locked".to_owned(),
 				cause: ScanGapCause::Unreadable {
 					kind: std::io::ErrorKind::PermissionDenied,
+					cause: SyncProblemCause::AccessDenied,
 				},
 			},
 			ScanGap {
@@ -195,6 +224,7 @@ fn a_report_names_the_paths_its_scan_could_not_read_and_why() {
 				rel_path: "locked".to_owned(),
 				cause: SyncScanGapCause::Unreadable {
 					kind: "PermissionDenied".to_owned(),
+					cause: SyncProblemCause::AccessDenied,
 				},
 			},
 			SyncScanGap {
@@ -327,10 +357,12 @@ fn events_map_with_their_payloads() {
 			SyncEvent::PassFailed {
 				error: "gone".to_owned(),
 				kind: ErrorKind::Unauthenticated,
+				cause: SyncProblemCause::SignedOut,
 			},
 			SyncEventMessage::PassFailed {
 				error: "gone".to_owned(),
 				kind: ErrorKind::Unauthenticated,
+				cause: SyncProblemCause::SignedOut,
 			},
 		),
 	];

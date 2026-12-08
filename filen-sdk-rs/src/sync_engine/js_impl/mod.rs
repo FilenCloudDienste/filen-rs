@@ -375,7 +375,7 @@ impl LiveState {
 					live.last_report = Some(report.clone());
 					return;
 				}
-				SyncEventMessage::PassFailed { error, kind } => {
+				SyncEventMessage::PassFailed { error, kind, .. } => {
 					live.pass_in_flight = None;
 					live.last_pass_error = Some(error.clone());
 					live.last_pass_error_kind = Some(*kind);

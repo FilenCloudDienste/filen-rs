@@ -895,7 +895,7 @@ fn a_file_whose_read_fails_while_still_a_file_is_an_io_error() {
 	assert!(
 		matches!(
 			window.errors.as_slice(),
-			[ScanError::Io { rel_path, source }]
+			[ScanError::Io { rel_path, source, .. }]
 				if rel_path == "denied" && source.kind() == ErrorKind::PermissionDenied
 		),
 		"{:?}",
@@ -1306,7 +1306,7 @@ fn a_root_that_vanishes_during_the_walk_leaves_the_scan_incomplete() {
 	assert!(
 		matches!(
 			scan.errors.as_slice(),
-			[ScanError::Io { rel_path, source }]
+			[ScanError::Io { rel_path, source, .. }]
 				if rel_path.is_empty() && source.kind() == ErrorKind::NotFound
 		),
 		"a missing pair root is a removed volume, and is reported: {:?}",
@@ -1327,10 +1327,14 @@ fn a_name_collision_is_not_reported_as_an_error_line() {
 		errors: vec![
 			ScanError::NonUtf8Name {
 				lossy_path: "bad\u{FFFD}".to_string(),
+				rel_path: "bad\u{FFFD}".to_string(),
 			},
 			ScanError::Io {
 				rel_path: String::new(),
 				source: std::io::Error::from(std::io::ErrorKind::NotFound),
+				failed: ReadFailure::Item {
+					kind: Some(NodeKind::Dir),
+				},
 			},
 		],
 		invalid_names: BTreeMap::new(),
@@ -1447,8 +1451,9 @@ fn a_link_back_onto_an_outside_directory_the_scan_walks_is_an_alias_and_not_reco
 		BTreeMap::from([("away/o/back".to_string(), "away".to_string())])
 	);
 	match scan.errors.as_slice() {
-		[ScanError::Io { rel_path, .. }] => {
+		[error @ ScanError::Io { rel_path, .. }] => {
 			assert_eq!(rel_path, &format!("away/{FILENIGNORE}"));
+			assert!(!error.missed(), "its directory is blocked instead");
 		}
 		errors => panic!("expected the one rule file, got {errors:?}"),
 	}
@@ -4011,6 +4016,7 @@ fn an_unreadable_directory_and_file_are_the_gaps_of_the_scan() {
 		rel_path: rel_path.to_owned(),
 		cause: ScanGapCause::Unreadable {
 			kind: ErrorKind::PermissionDenied,
+			cause: SyncProblemCause::AccessDenied,
 		},
 	};
 	assert_eq!(
@@ -4035,6 +4041,7 @@ fn a_missing_root_is_the_gap_of_its_scan() {
 				rel_path: String::new(),
 				cause: ScanGapCause::Unreadable {
 					kind: ErrorKind::NotFound,
+					cause: SyncProblemCause::Unknown,
 				},
 			}],
 			1
@@ -4057,6 +4064,7 @@ fn assert_not_a_directory_root(scan: &LocalScan) {
 				rel_path: String::new(),
 				cause: ScanGapCause::Unreadable {
 					kind: ErrorKind::NotADirectory,
+					cause: SyncProblemCause::Unknown,
 				},
 			}],
 			1
@@ -4064,7 +4072,7 @@ fn assert_not_a_directory_root(scan: &LocalScan) {
 	);
 	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
 	assert!(
-		matches!(&scan.errors[0], ScanError::Io { rel_path, source }
+		matches!(&scan.errors[0], ScanError::Io { rel_path, source, .. }
 			if rel_path.is_empty() && source.kind() == ErrorKind::NotADirectory),
 		"{:?}",
 		scan.errors
@@ -4144,7 +4152,7 @@ fn a_non_utf8_directory_is_reported_once() {
 	assert!(!scan.complete);
 	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
 	assert!(
-		matches!(&scan.errors[0], ScanError::NonUtf8Name { lossy_path } if lossy_path == "bad\u{fffd}"),
+		matches!(&scan.errors[0], ScanError::NonUtf8Name { lossy_path, .. } if lossy_path == "bad\u{fffd}"),
 		"{:?}",
 		scan.errors
 	);

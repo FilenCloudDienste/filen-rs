@@ -25,7 +25,7 @@ use crate::{
 	fs::file::cache::CacheableFile,
 	sync::lock::MAX_SLEEP_TIME_DEFAULT,
 	sync_engine::{
-		PauseMode, PlannedActionKind,
+		PauseMode, PlannedActionKind, ScanGapCause, SyncProblemCause, SyncProblemSubject,
 		apply::{LockFailure, MismatchedDownload, PassStart},
 		baseline::{BaselineChange, LegacyItem, LegacySide, NodeKind},
 		bin::{
@@ -53,6 +53,7 @@ fn failed_path(rel_path: &str, error: &str) -> FailedPath {
 	FailedPath {
 		rel_path: rel_path.to_string(),
 		error: error.to_string(),
+		problem: None,
 	}
 }
 
@@ -4203,7 +4204,7 @@ async fn pair_of_paths_that_failed(
 	converged: bool,
 ) -> (SyncEngine, PairId, SharedStore, Arc<()>) {
 	let (engine, pair, cache, _reach, _catch_ups, registered) =
-		a_pair_whose_cache_socket_is_down(dir).await;
+		a_pair_whose_cache_socket_is_down(dir, SyncMode::TwoWay).await;
 	let [account, reverted] = [1, 2].map(Uuid::from_u128);
 	let synced = Blake3Hash::from(*blake3::hash(b"synced").as_bytes());
 	let mut state = CacheState::new_on_path(&cache, account);
@@ -4247,6 +4248,7 @@ async fn a_pair_whose_failed_paths_need_nothing_any_more_is_idle() {
 
 	assert_eq!(locked(&store).failures(pair).unwrap(), HashMap::new());
 	assert_eq!(report.unsyncable, []);
+	assert_eq!(report.problems, []);
 	assert!(changes.is_idle());
 }
 
@@ -8333,7 +8335,7 @@ fn approving_an_incomplete_scan_keeps_what_it_did_not_read_where_the_cloud_moved
 async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, cache, _reach, _catch_ups, _registered) =
-		a_pair_whose_cache_socket_is_down(dir.path()).await;
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	let [account, locked_dir, in_locked, gone] = [1, 2, 3, 4].map(Uuid::from_u128);
 	let mut state = CacheState::new_on_path(&cache, account);
 	state
@@ -8416,7 +8418,7 @@ async fn a_pair_whose_cloud_lists_nothing(
 	converged: bool,
 ) -> (SyncEngine, PairId, PathBuf, Arc<()>) {
 	let (engine, pair, cache, _reach, _catch_ups, registered) =
-		a_pair_whose_cache_socket_is_down(dir).await;
+		a_pair_whose_cache_socket_is_down(dir, SyncMode::TwoWay).await;
 	let account = Uuid::from_u128(1);
 	let state = CacheState::new_on_path(&cache, account);
 	state.add_converged_roots(&[account]).unwrap();
@@ -9747,6 +9749,7 @@ async fn a_pass_that_fails_outright_reports_pass_failed() {
 		vec![SyncEvent::PassFailed {
 			error: error.to_string(),
 			kind: ErrorKind::InvalidState,
+			cause: SyncProblemCause::Unknown,
 		}]
 	);
 
@@ -15107,6 +15110,7 @@ async fn a_live_subscription_is_not_asked_for_again() {
 /// path, the cache's socket liveness, and the registration the stand-in subscription lives by.
 async fn a_pair_whose_cache_socket_is_down(
 	dir: &Path,
+	mode: SyncMode,
 ) -> (
 	SyncEngine,
 	PairId,
@@ -15127,7 +15131,7 @@ async fn a_pair_whose_cache_socket_is_down(
 	client.configure_cache(cache.clone(), |_| {}).await.unwrap();
 	let engine = SyncEngine::open(client, dir.join("sync.db")).await.unwrap();
 	let (pair, _) = locked(&engine.control)
-		.create_pair(local.to_str().unwrap(), account, SyncMode::TwoWay)
+		.create_pair(local.to_str().unwrap(), account, mode)
 		.unwrap();
 	let reach = Arc::new(crate::cache::ResyncReach::default());
 	let (catch_up, catch_ups) = tokio::sync::mpsc::unbounded_channel();
@@ -15160,7 +15164,7 @@ async fn a_safety_net_pass_has_a_disconnected_cache_catch_up_and_finds_the_cloud
 	tokio::time::timeout(Duration::from_secs(60), async move {
 		let dir = tempfile::tempdir().unwrap();
 		let (engine, pair, cache, reach, mut catch_ups, _registered) =
-			a_pair_whose_cache_socket_is_down(dir.path()).await;
+			a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 
 		let first = engine.sync_once(pair).await.unwrap();
 		assert_ne!(
@@ -15258,7 +15262,7 @@ async fn a_safety_net_pass_has_a_disconnected_cache_catch_up_and_finds_the_cloud
 async fn a_requested_pass_whose_catch_up_cannot_reach_the_server_fails_offline() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, _cache, _reach, mut catch_ups, _registered) =
-		a_pair_whose_cache_socket_is_down(dir.path()).await;
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	engine.sync_once(pair).await.unwrap();
 
 	let answering = tokio::spawn(async move {
@@ -15304,7 +15308,7 @@ async fn a_requested_pass_whose_catch_up_cannot_reach_the_server_fails_offline()
 async fn a_catch_up_the_server_answered_with_an_error_fails_the_pass() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, _cache, _reach, mut catch_ups, _registered) =
-		a_pair_whose_cache_socket_is_down(dir.path()).await;
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	engine.sync_once(pair).await.unwrap();
 
 	let answering = tokio::spawn(async move {
@@ -15352,7 +15356,7 @@ async fn a_catch_up_the_server_answered_with_an_error_fails_the_pass() {
 async fn a_pass_waiting_for_a_catch_up_ends_at_a_stop_or_a_pause() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, _cache, _reach, mut catch_ups, _registered) =
-		a_pair_whose_cache_socket_is_down(dir.path()).await;
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	let engine = Arc::new(engine);
 	engine.sync_once(pair).await.unwrap();
 	let pass = |engine: &Arc<SyncEngine>| {
@@ -15396,7 +15400,7 @@ async fn a_pass_waiting_for_a_catch_up_ends_at_a_stop_or_a_pause() {
 async fn a_catch_up_the_cache_never_answers_fails_the_pass_in_time() {
 	let dir = tempfile::tempdir().unwrap();
 	let (engine, pair, _cache, _reach, mut catch_ups, _registered) =
-		a_pair_whose_cache_socket_is_down(dir.path()).await;
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	engine.sync_once(pair).await.unwrap();
 
 	engine
@@ -16335,5 +16339,121 @@ async fn a_root_replaced_during_the_observation_abandons_the_narrowed_read() {
 	assert_eq!(
 		health.borrow().local_events_degraded.as_deref(),
 		Some("the watch root itself was renamed or removed")
+	);
+}
+
+/// A pass lists what is wrong with the pair, each thing once, and its gaps say the same causes. In
+/// the mode a pair backs up in there are no deletions to hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_lists_what_is_wrong_with_its_pair() {
+	for (mode, holds_deletions) in [
+		(SyncMode::RemoteToLocal, true),
+		(SyncMode::RemoteBackup, false),
+	] {
+		let dir = tempfile::tempdir().unwrap();
+		let (engine, pair, _cache, _reach, _catch_ups, _registered) =
+			a_pair_whose_cache_socket_is_down(dir.path(), mode).await;
+		let local = dir.path().join("local");
+		let healthy = engine.sync_once(pair).await.unwrap();
+		assert_eq!((healthy.problems, healthy.problems_total), (vec![], 0));
+
+		let locked_dir = local.join("locked");
+		std::fs::create_dir(&locked_dir).unwrap();
+		std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+		std::os::unix::fs::symlink(local.join("nowhere"), local.join("dangling")).unwrap();
+		let mut completed = None;
+		let report = engine
+			.sync_once_observed(pair, &mut |event| {
+				if let SyncEvent::PassCompleted { report } = event {
+					completed = Some(report);
+				}
+			})
+			.await
+			.unwrap();
+		std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+		let seen: Vec<_> = report
+			.problems
+			.iter()
+			.map(|problem| {
+				(
+					problem.rel_path.as_str(),
+					problem.subject,
+					problem.cause,
+					problem.holds_deletions,
+				)
+			})
+			.collect();
+		let mut expected = vec![
+			(
+				"locked",
+				SyncProblemSubject::Directory,
+				SyncProblemCause::AccessDenied,
+				holds_deletions,
+			),
+			(
+				"dangling",
+				SyncProblemSubject::Item,
+				SyncProblemCause::LinkUnusable,
+				false,
+			),
+		];
+		if !holds_deletions {
+			// Neither before the other but by its path.
+			expected.reverse();
+		}
+		assert_eq!(seen, expected, "{mode:?}: {:?}", report.errors);
+		assert_eq!(report.problems_total, 2);
+		assert!(matches!(
+			report.scan_gaps.as_slice(),
+			[gap] if gap.rel_path == "locked"
+				&& matches!(
+					gap.cause,
+					ScanGapCause::Unreadable { cause: SyncProblemCause::AccessDenied, .. }
+				)
+		));
+		assert_eq!(completed, Some(report), "the event says what the call does");
+	}
+}
+
+/// A pass that cannot plan yet, as the cache has not listed the cloud, fails for that.
+#[test]
+fn a_cloud_not_listed_yet_is_one_that_is_loading() {
+	let error = remote_not_converged(PAIR, Uuid::from_u128(1));
+	assert_eq!(problem::of_pass(&error), SyncProblemCause::CloudLoading);
+	assert_eq!(
+		problem::of_pass(&error.with_context("preparing")),
+		SyncProblemCause::CloudLoading
+	);
+}
+
+/// A local folder that is gone is one problem of the pair, which holds its deletions.
+#[tokio::test]
+async fn a_missing_local_folder_is_a_problem_of_the_pair() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	std::fs::remove_dir(dir.path().join("local")).unwrap();
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(report.problems_total, 1, "{:?}", report.problems);
+	let [problem] = report.problems.as_slice() else {
+		panic!("{:?}", report.problems);
+	};
+	assert_eq!(problem.cause, SyncProblemCause::SyncFolderUnavailable);
+	assert_eq!(problem.subject, SyncProblemSubject::Pair);
+	assert!(problem.holds_deletions);
+	assert!(
+		report.scan_gaps.iter().any(|gap| matches!(
+			gap.cause,
+			ScanGapCause::Unreadable {
+				cause: SyncProblemCause::SyncFolderUnavailable,
+				..
+			}
+		)),
+		"{:?}",
+		report.scan_gaps
 	);
 }

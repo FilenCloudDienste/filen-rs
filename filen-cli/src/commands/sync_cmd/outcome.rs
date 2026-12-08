@@ -172,7 +172,9 @@ mod tests {
 
 	use filen_sdk_rs::{
 		ErrorKind,
-		sync_engine::{ConflictReason, PlannedConflict, SyncEvent, SyncMode, SyncReport},
+		sync_engine::{
+			ConflictReason, PlannedConflict, SyncEvent, SyncMode, SyncProblemCause, SyncReport,
+		},
 	};
 
 	use super::{LastPasses, pass_problems, problems_summary};
@@ -260,6 +262,7 @@ mod tests {
 			&SyncEvent::PassFailed {
 				error: "offline".to_owned(),
 				kind: ErrorKind::IO,
+				cause: SyncProblemCause::Unknown,
 			},
 		);
 		passes.note(
@@ -298,6 +301,7 @@ mod tests {
 		SyncEvent::PassFailed {
 			error: "the remote listing did not finish".to_owned(),
 			kind: ErrorKind::StaleState,
+			cause: SyncProblemCause::CloudLoading,
 		}
 	}
 
@@ -353,6 +357,7 @@ mod tests {
 			&SyncEvent::PassFailed {
 				error: "offline".to_owned(),
 				kind: ErrorKind::IO,
+				cause: SyncProblemCause::Unknown,
 			},
 		);
 

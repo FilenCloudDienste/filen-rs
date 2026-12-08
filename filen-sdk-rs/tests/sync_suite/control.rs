@@ -29,7 +29,8 @@ use filen_sdk_rs::fs::{HasName, HasParent, HasUUID};
 use filen_sdk_rs::io::client_impl::IoSharedClientExt;
 use filen_sdk_rs::sync_engine::{
 	Backlog, CONFIRM_TENURE, IgnoreLevel, IgnoredPath, PairParams, PairPreparation, PauseMode,
-	PauseOptions, SyncEngine, SyncEvent, SyncMode, TransferDirection, WatchConfig, WatchState,
+	PauseOptions, SyncEngine, SyncEvent, SyncMode, SyncProblemCause, TransferDirection,
+	WatchConfig, WatchState,
 };
 use filen_types::crypto::EncryptedString;
 use filen_types::fs::ParentUuid;
@@ -1144,6 +1145,7 @@ async fn control_05_remove_pair_leaves_both_sides_intact() {
 			vec![SyncEvent::PassFailed {
 				error: error.to_string(),
 				kind: error.kind(),
+				cause: SyncProblemCause::Unknown,
 			}],
 			"a pass that fails outright must report it"
 		);

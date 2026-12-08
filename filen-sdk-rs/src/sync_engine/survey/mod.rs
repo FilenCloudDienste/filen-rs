@@ -499,15 +499,19 @@ impl Observer {
 		let mut loop_links = 0u64;
 		for error in scan.errors {
 			match error {
-				ScanError::Loop { rel_path, ancestor } => {
+				ScanError::Loop {
+					rel_path, ancestor, ..
+				} => {
 					loop_links = loop_links.saturating_add(u64::from(is_link(&rel_path)));
 					survey.loops.push(SurveyLoop { rel_path, ancestor });
 				}
-				ScanError::Io { rel_path, source } => survey.unreadable.push(SurveyUnreadable {
+				ScanError::Io {
+					rel_path, source, ..
+				} => survey.unreadable.push(SurveyUnreadable {
 					rel_path,
 					error: source.to_string(),
 				}),
-				ScanError::NonUtf8Name { lossy_path } => {
+				ScanError::NonUtf8Name { lossy_path, .. } => {
 					survey.invalid_names.push(UnsyncablePath {
 						rel_path: lossy_path,
 						reason: UnsyncableReason::InvalidName {

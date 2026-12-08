@@ -74,7 +74,7 @@ use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},
 	io::ErrorKind,
 	mem,
-	path::Path,
+	path::{Path, PathBuf},
 };
 
 use filen_types::crypto::Blake3Hash;
@@ -86,13 +86,14 @@ use super::{
 	ignore::{FILENIGNORE, IgnoreDecision, IgnoreRules, rule_file_dir},
 	names::{self, Leaf},
 	plan::{ancestors, is_at_or_under, is_under, subtree_bounds},
+	problem::SyncProblemCause,
 	relpath::parent_path,
 	rows::Baseline,
 	scan::{
-		CarriedOutside, LocalNode, LocalScan, PairRoot, RuleFiles, ScanError, ScanGapCause,
-		ScanGaps, ScanRoot, SubtreeCut, SubtreeHooks, TargetId, collision_key, fast_path_hash,
-		hash_file, load_rule_file, mtime_nanos, name_rejection, record, scan_subtree,
-		stat_pair_root,
+		CarriedOutside, LocalNode, LocalScan, PairRoot, ReadFailure, RuleFiles, ScanError,
+		ScanGapCause, ScanGaps, ScanRoot, SubtreeCut, SubtreeHooks, TargetId, collision_key,
+		fast_path_hash, hash_file, load_rule_file, mtime_nanos, name_rejection, record,
+		scan_subtree, stat_pair_root, unread_entry,
 	},
 	side::{Nodes, NodesAt},
 	walk::{RootAncestors, WalkError},
@@ -192,7 +193,14 @@ pub(super) struct LocalObservations {
 
 impl LocalObservations {
 	/// `rel_path` could not be read: the observation is incomplete there, and the error is reported.
-	fn io_failure(&mut self, root: &Path, rel_path: &str, source: std::io::Error) {
+	/// `failed` is what is there.
+	fn io_failure(
+		&mut self,
+		root: &Path,
+		rel_path: &str,
+		source: std::io::Error,
+		failed: ReadFailure,
+	) {
 		self.complete = false;
 		self.gaps.unreadable(rel_path, &source);
 		record(
@@ -201,10 +209,19 @@ impl LocalObservations {
 			ScanError::Io {
 				rel_path: rel_path.to_owned(),
 				source,
+				failed,
 			},
 		);
 	}
 }
+
+const UNREAD_DIR: ReadFailure = ReadFailure::Item {
+	kind: Some(NodeKind::Dir),
+};
+
+const UNREAD_FILE: ReadFailure = ReadFailure::Item {
+	kind: Some(NodeKind::File),
+};
 
 /// What the ancestors of one dirty path said.
 enum Ancestors<'p> {
@@ -218,9 +235,9 @@ enum Ancestors<'p> {
 	/// back onto an ancestor of the pair root: no evidence for this path.
 	Unreadable,
 	/// This ancestor, reached through a symlink, is a real ancestor of the pair root, or the root
-	/// under another spelling (the error says which): no evidence for anything under it, and the
+	/// under another spelling (the path says which): no evidence for anything under it, and the
 	/// loop is to be reported here.
-	Loop(&'p str, WalkError),
+	Loop(&'p str, PathBuf),
 }
 
 /// How an ancestor of a dirty path is reached from the pair root.
@@ -547,7 +564,7 @@ pub(super) fn observe_local(
 	// reading that as a tree of deletions is what the walk's own closing stat guards against. A root
 	// that is no longer a directory holds none of the tree either.
 	if let Err(source) = stat_pair_root(root) {
-		out.io_failure(root, "", source);
+		out.io_failure(root, "", source, UNREAD_DIR);
 		return Ok((out, rules));
 	}
 	if rule_files.reads("") {
@@ -616,19 +633,29 @@ pub(super) fn observe_local(
 				continue;
 			}
 			Ancestors::Unreadable => continue,
-			Ancestors::Loop(at, err) => {
+			Ancestors::Loop(at, ancestor) => {
 				// As a whole walk reports a link that loops (`scan::Window::walk_error`): what a
 				// pass synced through it is not read as deleted.
-				if rows.get(at).is_some_and(|row| row.kind == NodeKind::Dir) {
+				let missed = rows.get(at).is_some_and(|row| row.kind == NodeKind::Dir);
+				if missed {
 					out.complete = false;
 					out.gaps.note(
 						at,
 						ScanGapCause::Unreadable {
 							kind: ErrorKind::Other,
+							cause: SyncProblemCause::LinkUnusable,
 						},
 					);
 				}
-				record(&mut out.errors, root, ScanError::walk(at.to_owned(), err));
+				record(
+					&mut out.errors,
+					root,
+					ScanError::Loop {
+						rel_path: at.to_owned(),
+						ancestor,
+						missed,
+					},
+				);
 				continue;
 			}
 		}
@@ -744,7 +771,7 @@ pub(super) fn observe_local(
 							continue;
 						}
 						Err(source) => {
-							out.io_failure(root, path, source);
+							out.io_failure(root, path, source, UNREAD_FILE);
 							continue;
 						}
 					},
@@ -787,7 +814,7 @@ pub(super) fn observe_local(
 				changed_under_observation(&mut out, root, path, &source);
 			}
 			Err(source) => {
-				out.io_failure(root, path, source);
+				out.io_failure(root, path, source, unread_entry(&path_buf));
 			}
 		}
 	}
@@ -796,7 +823,7 @@ pub(super) fn observe_local(
 	// for every path under it, and each of those answers would otherwise stand as an absence. What
 	// was observed present is still true; what was observed absent is not evidence any more.
 	if let Err(source) = stat_pair_root(root) {
-		out.io_failure(root, "", source);
+		out.io_failure(root, "", source, UNREAD_DIR);
 		out.observed
 			.retain(|_, observation| !matches!(observation, LocalObservation::Absent(_)));
 	}
@@ -953,7 +980,12 @@ fn walk_ancestors<'p>(
 				return Ancestors::Unreadable;
 			}
 			Err(source) => {
-				out.io_failure(root, ancestor, source);
+				let failed = match unread_entry(&dir_path) {
+					// The dirty path is under it.
+					ReadFailure::Item { kind: None } => UNREAD_DIR,
+					failed => failed,
+				};
+				out.io_failure(root, ancestor, source, failed);
 				return Ancestors::Unreadable;
 			}
 		}
@@ -967,12 +999,12 @@ fn walk_ancestors<'p>(
 		if through_link {
 			match walked.check(&dir_path) {
 				Ok(()) => {}
-				Err(err @ WalkError::Loop { .. }) => {
+				Err(WalkError::Loop { ancestor: onto, .. }) => {
 					walked.reached.insert(ancestor.to_owned(), Reached::Loop);
-					return Ancestors::Loop(ancestor, err);
+					return Ancestors::Loop(ancestor, onto);
 				}
 				Err(WalkError::Io { source, .. }) => {
-					out.io_failure(root, ancestor, source);
+					out.io_failure(root, ancestor, source, UNREAD_DIR);
 					return Ancestors::Unreadable;
 				}
 			}
@@ -1068,7 +1100,7 @@ fn read_siblings(root: &Path, dir: &str, out: &mut LocalObservations) -> Option<
 			return None;
 		}
 		Err(source) => {
-			out.io_failure(root, dir, source);
+			out.io_failure(root, dir, source, UNREAD_DIR);
 			return None;
 		}
 	};
@@ -1077,7 +1109,7 @@ fn read_siblings(root: &Path, dir: &str, out: &mut LocalObservations) -> Option<
 		let entry = match entry {
 			Ok(entry) => entry,
 			Err(source) => {
-				out.io_failure(root, dir, source);
+				out.io_failure(root, dir, source, UNREAD_DIR);
 				return None;
 			}
 		};
@@ -1095,6 +1127,7 @@ fn read_siblings(root: &Path, dir: &str, out: &mut LocalObservations) -> Option<
 				root,
 				ScanError::NonUtf8Name {
 					lossy_path: entry.path().to_string_lossy().into_owned(),
+					rel_path,
 				},
 			);
 			continue;

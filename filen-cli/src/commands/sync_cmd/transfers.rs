@@ -159,7 +159,9 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
-	use filen_sdk_rs::sync_engine::{SyncEvent, SyncMode, SyncReport, TransferDirection};
+	use filen_sdk_rs::sync_engine::{
+		SyncEvent, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
+	};
 
 	use super::{Running, Transfers};
 
@@ -221,6 +223,7 @@ mod tests {
 			&SyncEvent::ActionFailed {
 				rel_path: "a".to_string(),
 				error: "gone".to_string(),
+				cause: SyncProblemCause::Unknown,
 			},
 		);
 

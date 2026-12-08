@@ -3,6 +3,8 @@
 
 use std::io;
 
+use super::super::problem::{self, SyncProblemCause};
+
 /// A path the local read could not vouch for, which made it incomplete: every deletion of the pass
 /// is held while any is reported (see [`SyncReport::scan_gaps`](super::super::SyncReport::scan_gaps)).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +19,13 @@ pub struct ScanGap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanGapCause {
 	/// Reading it, or listing it, failed with an error of this kind: a permission denial above all.
-	/// A dangling symlink where the last pass synced a directory is one too, as `NotFound`.
-	Unreadable { kind: io::ErrorKind },
+	/// A dangling symlink where the last pass synced a directory is one too, as `NotFound`. `cause`
+	/// is what the error says is wrong, which its kind alone may not: a file another program holds
+	/// locked on Windows has no kind of its own.
+	Unreadable {
+		kind: io::ErrorKind,
+		cause: SyncProblemCause,
+	},
 	/// It changed while the read was looking at it: a directory removed or replaced under the walk,
 	/// or an entry whose type changed between the listing and the read. The next pass reads it as
 	/// it settled.
@@ -56,6 +63,7 @@ impl ScanGaps {
 			rel_path,
 			ScanGapCause::Unreadable {
 				kind: source.kind(),
+				cause: problem::of_read(source),
 			},
 		);
 	}
@@ -92,6 +100,7 @@ mod tests {
 			rel_path: format!("dir/{at}"),
 			cause: ScanGapCause::Unreadable {
 				kind: io::ErrorKind::PermissionDenied,
+				cause: SyncProblemCause::AccessDenied,
 			},
 		}
 	}
@@ -118,6 +127,7 @@ mod tests {
 				&format!("dir/{at}"),
 				ScanGapCause::Unreadable {
 					kind: io::ErrorKind::PermissionDenied,
+					cause: SyncProblemCause::AccessDenied,
 				},
 			);
 		}

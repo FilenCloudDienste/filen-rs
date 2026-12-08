@@ -98,6 +98,7 @@ use super::{
 	},
 	names::{self, Leaf},
 	plan::RemoteView,
+	problem::{self, SyncProblemCause},
 	relpath::parent_path,
 	rows::{Baseline, Cursor},
 	side::{NodesAt, Side},
@@ -219,33 +220,64 @@ pub(crate) enum ScanError {
 	Io {
 		rel_path: String,
 		source: std::io::Error,
+		failed: ReadFailure,
 	},
 	/// A directory reached through a symlink that leads back onto `ancestor`: a directory the walk
 	/// is inside, a real ancestor of the pair root, or the root under another spelling (see the
-	/// module docs). Nothing under it is walked.
-	Loop { rel_path: String, ancestor: PathBuf },
+	/// module docs). Nothing under it is walked. `missed` as
+	/// [`DanglingLink`](ReadFailure::DanglingLink) has it.
+	Loop {
+		rel_path: String,
+		ancestor: PathBuf,
+		missed: bool,
+	},
 	/// An entry whose name is not valid UTF-8 — Filen names are UTF-8, so it cannot be synced.
-	NonUtf8Name { lossy_path: String },
+	/// `lossy_path` is how it is reported, and `rel_path` where it is below the root, as lossy.
+	NonUtf8Name {
+		lossy_path: String,
+		rel_path: String,
+	},
 	/// A `.filenignore` line that was skipped, or a whole file that did not compile.
 	IgnoreRules(IgnoreParseError),
+}
+
+/// What a scan failed to read (see [`ScanError::Io`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+	/// An entry, or the root: the scan is incomplete without it. `kind` is what it was listed as, if
+	/// it was.
+	Item { kind: Option<NodeKind> },
+	/// The target of a symlink, which is there: the scan is incomplete without it.
+	LinkTarget,
+	/// The target of a symlink, which does not resolve. `missed` says the link was synced as a
+	/// directory, and so left the scan incomplete (see [`LocalScan::complete`]).
+	DanglingLink { missed: bool },
+	/// A `.filenignore`, whose directory is blocked instead.
+	RuleFile,
 }
 
 impl fmt::Display for ScanError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			// An error on the root itself (a missing root) has no relative path.
-			Self::Io { rel_path, source } if rel_path.is_empty() => {
+			Self::Io {
+				rel_path, source, ..
+			} if rel_path.is_empty() => {
 				write!(f, "local root: {source}")
 			}
-			Self::Io { rel_path, source } => write!(f, "{rel_path}: {source}"),
-			Self::Loop { rel_path, ancestor } => {
+			Self::Io {
+				rel_path, source, ..
+			} => write!(f, "{rel_path}: {source}"),
+			Self::Loop {
+				rel_path, ancestor, ..
+			} => {
 				write!(
 					f,
 					"{rel_path}: symlink loops back onto {}",
 					ancestor.display()
 				)
 			}
-			Self::NonUtf8Name { lossy_path } => {
+			Self::NonUtf8Name { lossy_path, .. } => {
 				write!(f, "{lossy_path}: the name is not valid UTF-8")
 			}
 			Self::IgnoreRules(error) => error.fmt(f),
@@ -254,11 +286,17 @@ impl fmt::Display for ScanError {
 }
 
 impl ScanError {
-	/// What the walk could not read at `rel_path`, as the scan records it: a loop keeps its type.
-	pub(super) fn walk(rel_path: String, err: WalkError) -> Self {
-		match err {
-			WalkError::Loop { ancestor, .. } => Self::Loop { rel_path, ancestor },
-			WalkError::Io { source, .. } => Self::Io { rel_path, source },
+	/// Whether it left the scan incomplete.
+	pub(super) fn missed(&self) -> bool {
+		match self {
+			Self::Io { failed, .. } => match failed {
+				ReadFailure::Item { .. } | ReadFailure::LinkTarget => true,
+				ReadFailure::DanglingLink { missed } => *missed,
+				ReadFailure::RuleFile => false,
+			},
+			Self::Loop { missed, .. } => *missed,
+			Self::NonUtf8Name { .. } => true,
+			Self::IgnoreRules(_) => false,
 		}
 	}
 }
@@ -536,6 +574,12 @@ pub(super) fn stat_pair_root(root: &Path) -> std::io::Result<()> {
 	}
 }
 
+/// [`stat_pair_root`], and whether the root can be listed.
+pub(super) fn read_pair_root(root: &Path) -> std::io::Result<()> {
+	stat_pair_root(root)?;
+	std::fs::read_dir(root).map(drop)
+}
+
 /// Whether a walk error is a symlink that cannot be followed: one leading back onto an ancestor, or
 /// one whose target does not resolve (dangling, or a link to itself). Only a target that does not
 /// resolve counts: a link whose target cannot be stat-ed for another reason (a denied directory on
@@ -550,6 +594,29 @@ fn unfollowable_symlink(err: &WalkError) -> bool {
 		std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 			&& std::fs::metadata(path).is_err_and(|e| target_does_not_resolve(&e))
 	})
+}
+
+/// What an entry of `file_type` is synced as, if it is.
+fn node_kind(file_type: std::fs::FileType) -> Option<NodeKind> {
+	if file_type.is_dir() {
+		Some(NodeKind::Dir)
+	} else {
+		file_type.is_file().then_some(NodeKind::File)
+	}
+}
+
+/// What the walk failed to read at `path`, which is no symlink it cannot follow (see
+/// [`unfollowable_symlink`]).
+pub(super) fn unread_entry(path: &Path) -> ReadFailure {
+	match std::fs::metadata(path) {
+		Ok(metadata) => ReadFailure::Item {
+			kind: node_kind(metadata.file_type()),
+		},
+		Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+			ReadFailure::LinkTarget
+		}
+		Err(_) => ReadFailure::Item { kind: None },
+	}
 }
 
 /// Whether following a symlink failed because its target does not exist or the link chain loops.
@@ -889,7 +956,15 @@ pub(super) fn load_rule_file(
 		Err(_) if std::fs::read_dir(dir_path).is_err() => return,
 		Err(source) => {
 			blocked.insert(dir.to_owned());
-			record(errors, root, ScanError::Io { rel_path, source });
+			record(
+				errors,
+				root,
+				ScanError::Io {
+					rel_path,
+					source,
+					failed: ReadFailure::RuleFile,
+				},
+			);
 			return;
 		}
 	};
@@ -1415,7 +1490,7 @@ impl<S: ScanSink> Window<'_, S> {
 				return None;
 			}
 			Err(source) => {
-				self.io_failure(rel_path, source);
+				self.io_failure(rel_path, source, node_kind(listed_type));
 				return None;
 			}
 		};
@@ -1451,7 +1526,7 @@ impl<S: ScanSink> Window<'_, S> {
 			}
 			Some(Err(source)) => {
 				// The claim keeps the path as well as the error.
-				self.io_failure(rel_path.clone(), source);
+				self.io_failure(rel_path.clone(), source, Some(kind));
 				return Some(Found::Claim(rel_path));
 			}
 		};
@@ -1466,13 +1541,18 @@ impl<S: ScanSink> Window<'_, S> {
 	}
 
 	/// `rel_path` could not be read: the scan is partial there, and the error is reported.
-	fn io_failure(&mut self, rel_path: String, source: std::io::Error) {
+	/// `kind` is what the entry there is, if that is known.
+	fn io_failure(&mut self, rel_path: String, source: std::io::Error, kind: Option<NodeKind>) {
 		self.complete = false;
 		self.gaps.unreadable(&rel_path, &source);
 		record(
 			&mut self.errors,
 			self.root,
-			ScanError::Io { rel_path, source },
+			ScanError::Io {
+				rel_path,
+				source,
+				failed: ReadFailure::Item { kind },
+			},
 		);
 	}
 
@@ -1511,9 +1591,17 @@ impl<S: ScanSink> Window<'_, S> {
 				.is_some_and(|entry| entry.kind == NodeKind::Dir);
 		let below_root = err.path().is_some_and(|path| path != root);
 		// No read failed at a loop: its gap is an error of no particular kind.
-		let (changed, kind) = match &err {
-			WalkError::Io { source, .. } => (changed_under_walk(source), source.kind()),
-			WalkError::Loop { .. } => (false, ErrorKind::Other),
+		let (changed, kind, cause) = match &err {
+			WalkError::Io { source, .. } => (
+				changed_under_walk(source),
+				source.kind(),
+				if unfollowable {
+					SyncProblemCause::LinkUnusable
+				} else {
+					problem::of_read(source)
+				},
+			),
+			WalkError::Loop { .. } => (false, ErrorKind::Other, SyncProblemCause::LinkUnusable),
 		};
 		// An entry gone or replaced since its directory was listed, or a directory gone or replaced
 		// by a file before its listing was read, changed under the walk: partial as above, but
@@ -1530,9 +1618,26 @@ impl<S: ScanSink> Window<'_, S> {
 		}
 		if incomplete {
 			self.complete = false;
-			self.gaps.note(&rel_path, ScanGapCause::Unreadable { kind });
+			self.gaps
+				.note(&rel_path, ScanGapCause::Unreadable { kind, cause });
 		}
-		self.push(Listed::Error(ScanError::walk(rel_path, err)))?;
+		self.push(Listed::Error(match err {
+			WalkError::Loop { ancestor, .. } => ScanError::Loop {
+				rel_path,
+				ancestor,
+				missed: incomplete,
+			},
+			WalkError::Io { path, source } => ScanError::Io {
+				rel_path,
+				source,
+				failed: if unfollowable {
+					ReadFailure::DanglingLink { missed: incomplete }
+				} else {
+					path.as_deref()
+						.map_or(ReadFailure::Item { kind: None }, unread_entry)
+				},
+			},
+		}))?;
 		Ok(())
 	}
 
@@ -1886,7 +1991,10 @@ fn scan_local_watched<S: ScanSink>(
 				let lossy_path = rel.to_string_lossy().into_owned();
 				window.complete = false;
 				window.gaps.note(&lossy_path, ScanGapCause::NonUtf8Name);
-				window.push(Listed::Error(ScanError::NonUtf8Name { lossy_path }))?;
+				window.push(Listed::Error(ScanError::NonUtf8Name {
+					rel_path: lossy_path.clone(),
+					lossy_path,
+				}))?;
 				// Every name under it is just as unrepresentable, and the gap covers them already:
 				// listing them would report each one again.
 				if is_dir {
@@ -2058,6 +2166,9 @@ fn scan_local_watched<S: ScanSink>(
 				ScanError::Io {
 					rel_path: start.to_owned(),
 					source,
+					failed: ReadFailure::Item {
+						kind: Some(NodeKind::Dir),
+					},
 				},
 			);
 		}

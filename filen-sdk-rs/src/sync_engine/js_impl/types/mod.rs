@@ -28,8 +28,9 @@ use crate::{
 		ConflictResolved, DeleteGuard, GuardReason, HaltReason, IgnoredPath, LocalScanProgress,
 		PairId, PairOverlap, PairRecord, PairRefusal, PauseMode, PauseOptions, PlanOutcome,
 		PlannedAction, PlannedActionKind, PlannedConflict, PreparationRefused, RefuseReason,
-		ResolutionRefused, ScanGap, ScanGapCause, SyncEvent, SyncMode, SyncReport,
-		TransferDirection, UnsyncablePath, UnsyncableReason, WatchConfig, WatchStatus,
+		ResolutionRefused, ScanGap, ScanGapCause, SyncEvent, SyncMode, SyncProblem,
+		SyncProblemCause, SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
+		WatchConfig, WatchStatus,
 	},
 };
 
@@ -367,6 +368,11 @@ pub struct SyncPassReport {
 	pub scan_gaps: Vec<SyncScanGap>,
 	/// How many such paths the read met.
 	pub scan_gaps_total: u64,
+	/// What is wrong with the pair as far as the pass saw, each thing once. The pair's own problems
+	/// and those that hold its deletions come first.
+	pub problems: Vec<SyncProblem>,
+	/// How many such things there are.
+	pub problems_total: u64,
 }
 
 /// Mirror of [`ScanGap`]: a path the local read could not vouch for.
@@ -381,8 +387,11 @@ pub struct SyncScanGap {
 #[js_type(export, no_deser, tagged, napi)]
 pub enum SyncScanGapCause {
 	/// Reading or listing it failed. `kind` names the `std::io::ErrorKind`, as in
-	/// `PermissionDenied`.
-	Unreadable { kind: String },
+	/// `PermissionDenied`; `cause` is what the error says is wrong.
+	Unreadable {
+		kind: String,
+		cause: SyncProblemCause,
+	},
 	/// It changed while the read was looking at it; the next pass reads it as it settled.
 	ChangedDuringScan,
 	/// Its name is not valid UTF-8.
@@ -395,8 +404,9 @@ impl From<ScanGap> for SyncScanGap {
 		Self {
 			rel_path,
 			cause: match cause {
-				ScanGapCause::Unreadable { kind } => SyncScanGapCause::Unreadable {
+				ScanGapCause::Unreadable { kind, cause } => SyncScanGapCause::Unreadable {
 					kind: format!("{kind:?}"),
+					cause,
 				},
 				ScanGapCause::ChangedDuringScan => SyncScanGapCause::ChangedDuringScan,
 				ScanGapCause::NonUtf8Name => SyncScanGapCause::NonUtf8Name,
@@ -429,6 +439,8 @@ impl From<SyncReport> for SyncPassReport {
 			guard,
 			deletion_token,
 			errors,
+			problems,
+			problems_total,
 			scan_gaps,
 			scan_gaps_total,
 			quarantined,
@@ -446,6 +458,9 @@ impl From<SyncReport> for SyncPassReport {
 			transient_failures: _,
 			landed: _,
 			mismatched: _,
+			// What `problems` was listed from.
+			pair_wide: _,
+			failed_twice: _,
 		} = report;
 		let (conflicts, conflicts_total) = capped(conflicts);
 		let (held, held_total) = capped(held);
@@ -457,6 +472,8 @@ impl From<SyncReport> for SyncPassReport {
 		let (ignored, ignored_total) = capped(ignored);
 		let (errors, errors_total) = capped(errors);
 		let (quarantined, quarantined_total) = capped(quarantined);
+		// The engine's own total, as its list may be cut short already.
+		let (problems, _) = capped(problems);
 		Self {
 			downloaded: downloaded as u64,
 			uploaded: uploaded as u64,
@@ -493,6 +510,8 @@ impl From<SyncReport> for SyncPassReport {
 			// Capped at the source already.
 			scan_gaps: scan_gaps.into_iter().map(Into::into).collect(),
 			scan_gaps_total: scan_gaps_total as u64,
+			problems,
+			problems_total: problems_total as u64,
 		}
 	}
 }
@@ -564,6 +583,7 @@ pub enum SyncEventMessage {
 	ActionFailed {
 		rel_path: String,
 		error: String,
+		cause: SyncProblemCause,
 	},
 	Interrupted {
 		actions: u64,
@@ -577,6 +597,7 @@ pub enum SyncEventMessage {
 	PassFailed {
 		error: String,
 		kind: ErrorKind,
+		cause: SyncProblemCause,
 	},
 	/// The pass waits for the cache to finish listing the pair's remote folder; sent before its
 	/// `PassStarted`, under a pass id of its own.
@@ -629,7 +650,15 @@ impl From<SyncEvent> for SyncEventMessage {
 				rel_path,
 				bin_path: path_string(bin_path),
 			},
-			SyncEvent::ActionFailed { rel_path, error } => Self::ActionFailed { rel_path, error },
+			SyncEvent::ActionFailed {
+				rel_path,
+				error,
+				cause,
+			} => Self::ActionFailed {
+				rel_path,
+				error,
+				cause,
+			},
 			SyncEvent::Interrupted { actions } => Self::Interrupted {
 				actions: actions as u64,
 			},
@@ -637,7 +666,7 @@ impl From<SyncEvent> for SyncEventMessage {
 			SyncEvent::PassCompleted { report } => Self::PassCompleted {
 				report: report.into(),
 			},
-			SyncEvent::PassFailed { error, kind } => Self::PassFailed { error, kind },
+			SyncEvent::PassFailed { error, kind, cause } => Self::PassFailed { error, kind, cause },
 			SyncEvent::AwaitingRemote => Self::AwaitingRemote,
 			SyncEvent::Scanning { progress } => Self::Scanning { progress },
 		}

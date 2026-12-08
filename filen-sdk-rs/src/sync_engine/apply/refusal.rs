@@ -6,7 +6,7 @@ use crate::ErrorKind;
 /// which neither the disk nor the server was asked for. Each is an error of kind
 /// [`ErrorKind::Internal`] that downcasts to this.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(super) enum Refusal {
+pub(in crate::sync_engine) enum Refusal {
 	/// A path that holds an empty, `.` or `..` component.
 	#[error("refusing an unsafe relative path: {0:?}")]
 	UnsafePath(String),

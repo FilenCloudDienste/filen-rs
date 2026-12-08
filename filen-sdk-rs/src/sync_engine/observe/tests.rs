@@ -214,7 +214,7 @@ fn a_pair_root_that_is_a_file_is_not_observed_as_complete() {
 	assert!(out.observed.is_empty(), "{:?}", out.observed);
 	assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
 	assert!(
-		matches!(&out.errors[0], ScanError::Io { rel_path, source }
+		matches!(&out.errors[0], ScanError::Io { rel_path, source, .. }
 			if rel_path.is_empty() && source.kind() == ErrorKind::NotADirectory),
 		"{:?}",
 		out.errors
@@ -577,6 +577,7 @@ fn a_permission_denial_is_missing_evidence_not_an_absence() {
 		rel_path: rel_path.to_owned(),
 		cause: ScanGapCause::Unreadable {
 			kind: ErrorKind::PermissionDenied,
+			cause: SyncProblemCause::AccessDenied,
 		},
 	};
 	assert_eq!(
@@ -584,6 +585,38 @@ fn a_permission_denial_is_missing_evidence_not_an_absence() {
 		(vec![denied("locked/a.txt"), denied("locked/sub")], 2),
 		"each read the locked directory refused names its path"
 	);
+
+	fs::remove_dir_all(&root).ok();
+}
+
+/// A link whose target cannot be read is met as one, as the walk meets it.
+#[cfg(unix)]
+#[test]
+fn a_link_whose_target_is_denied_fails_as_a_link() {
+	let root = temp_root();
+	let outside = tempfile::tempdir().unwrap();
+	let locked = outside.path().join("locked");
+	fs::create_dir_all(locked.join("sub")).unwrap();
+	std::os::unix::fs::symlink(locked.join("sub"), root.join("link")).unwrap();
+	let set_mode = |mode| {
+		fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+	};
+	set_mode(0o000);
+	let at_link = observe(&root, &["link"]);
+	let under_link = observe(&root, &["link/a.txt"]);
+	set_mode(0o755);
+
+	for out in [at_link, under_link] {
+		assert!(!out.complete);
+		assert!(
+			matches!(
+				out.errors.as_slice(),
+				[ScanError::Io { rel_path, failed: ReadFailure::LinkTarget, .. }] if rel_path == "link"
+			),
+			"{:?}",
+			out.errors
+		);
+	}
 
 	fs::remove_dir_all(&root).ok();
 }

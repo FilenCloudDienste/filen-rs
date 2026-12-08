@@ -44,8 +44,8 @@ use super::{
 	bin::quarantine_local,
 	changes::FullPassReason,
 	engine::{
-		LockBudget, Observations, PASS_LOCK_MAX_SLEEP, PendingKind, PendingWrites, SYNC_BULK_CHUNK,
-		SharedStore, locked, off_store,
+		CaughtPanic, LockBudget, Observations, PASS_LOCK_MAX_SLEEP, PendingKind, PendingWrites,
+		SYNC_BULK_CHUNK, SharedStore, locked, off_store,
 	},
 	events::{SyncEvent, TransferDirection},
 	guard::GuardReason,
@@ -57,6 +57,7 @@ use super::{
 	},
 	pause::PassGate,
 	plan::{RemoteNode, SyncAction, is_under},
+	problem::{self, ActionProblem, PairWide, SyncProblem, SyncProblemCause},
 	relpath::{leaf, parent_path, split_parent},
 	rows::{Baseline, Cursor},
 	scan::{
@@ -93,7 +94,7 @@ use crate::{
 	util::{MaybeArc, MaybeSendCallback},
 };
 use reach::Reach;
-use refusal::Refusal;
+pub(super) use refusal::Refusal;
 use room::LocalRoom;
 pub(super) use room::{FreeSpace, free_space};
 use tokio::{
@@ -152,6 +153,20 @@ pub struct SyncReport {
 	/// Per-action failures (the pass continues past them; one that ran out of room or found the
 	/// remote out of reach also holds back the actions behind it, see [`halted`](Self::halted)).
 	pub errors: Vec<String>,
+	/// What is wrong with the pair as far as this pass saw, each thing once: what it failed at, its
+	/// [`unsyncable`](Self::unsyncable) paths and its [`scan_gaps`](Self::scan_gaps). A condition that
+	/// stopped the pass is one problem of the pair, whatever it caught, and a directory's failure
+	/// covers what failed for want of it. [`conflicts`](Self::conflicts), [`held`](Self::held)
+	/// deletions, [`ignored`](Self::ignored) paths and a
+	/// [`LocalAlias`](UnsyncableReason::LocalAlias) are no problems.
+	///
+	/// At most 10,000: the pair's own and those of the ignore rules that apply to all of it come first,
+	/// then those that hold its deletions, then the rest, each in path order. A pass that read only
+	/// what changed since the last one lists only what it looked at, and of what an earlier pass could
+	/// not read only the `scan_gaps` it carries on, so a problem this does not list need not be fixed.
+	pub problems: Vec<SyncProblem>,
+	/// How many there are, of which `problems` lists at most 10,000.
+	pub problems_total: usize,
 	/// The paths that left the local read incomplete, and why: the first 100 the read met, in the
 	/// order it met them. Every deletion of a pass whose read was incomplete is held as
 	/// [`GuardReason::ScanIncomplete`](super::GuardReason::ScanIncomplete), and these are what a
@@ -280,6 +295,12 @@ pub struct SyncReport {
 	/// changes (see [`UnsyncableReason::RemoteContentHashMismatch`]). Not in
 	/// [`failed_paths`](Self::failed_paths): such a version is not retried at all.
 	pub(super) mismatched: Vec<MismatchedDownload>,
+	/// What this pass met that is wrong with the pair as a whole, one per cause, for
+	/// [`problems`](Self::problems).
+	pub(super) pair_wide: Vec<PairWide>,
+	/// The paths that failed the two passes before this one, or more, where a file that changes under
+	/// its transfer again is one that keeps changing ([`SyncProblemCause::FileChanging`]).
+	pub(super) failed_twice: HashSet<String>,
 }
 
 /// An action that failed (see [`SyncReport::failed_paths`]).
@@ -288,13 +309,16 @@ pub(super) struct FailedPath {
 	pub(super) rel_path: String,
 	/// The action's own error.
 	pub(super) error: String,
+	/// What it is as a problem of its path; `None` where it is none, or the whole pair's.
+	pub(super) problem: Option<ActionProblem>,
 }
 
 impl FailedPath {
-	fn new(rel_path: &str, error: &crate::Error) -> Self {
+	fn new(rel_path: &str, error: &crate::Error, problem: Option<ActionProblem>) -> Self {
 		Self {
 			rel_path: rel_path.to_string(),
 			error: error.to_string(),
+			problem,
 		}
 	}
 }
@@ -306,6 +330,8 @@ pub(super) struct LockFailure {
 	line: String,
 	/// The kind of the lock's own error.
 	kind: ErrorKind,
+	/// What that error says is wrong.
+	cause: SyncProblemCause,
 }
 
 impl LockFailure {
@@ -313,6 +339,7 @@ impl LockFailure {
 		Self {
 			line: format!("{LOCK_FAILURE}: {error}"),
 			kind: error.kind(),
+			cause: problem::of_lock(error),
 		}
 	}
 }
@@ -357,7 +384,7 @@ impl SyncReport {
 	/// [`pass_error`](Self::pass_error) and the [`ErrorKind`] of what failed the pass: the lock's
 	/// own error, the halt's kind ([`HaltReason::error_kind`]), or the store's own error.
 	pub(super) fn pass_failure(&self) -> Option<(String, ErrorKind)> {
-		if let Some(LockFailure { line, kind }) = &self.lock_failed {
+		if let Some(LockFailure { line, kind, .. }) = &self.lock_failed {
 			// Owned by the caller, like the other lines.
 			return Some((line.clone(), *kind));
 		}
@@ -367,6 +394,38 @@ impl SyncReport {
 				self.store_failed
 					.map(|failure| (failure.line().into(), failure.kind()))
 			})
+	}
+
+	/// Add a failure that is no one path's: `line` in [`errors`](Self::errors), and `cause` as a
+	/// problem of the whole pair.
+	pub(super) fn fail_pair(&mut self, line: String, cause: SyncProblemCause) {
+		self.note_pair_wide(cause, &line);
+		self.errors.push(line);
+	}
+
+	/// Add `cause` as a problem of the whole pair, which `detail` tells of, unless it is one already.
+	fn note_pair_wide(&mut self, cause: SyncProblemCause, detail: &dyn std::fmt::Display) {
+		if self.pair_wide.iter().all(|noted| noted.cause != cause) {
+			self.pair_wide.push(PairWide {
+				cause,
+				detail: detail.to_string(),
+			});
+		}
+	}
+
+	/// The cause of `error`, the failure of `action` that counts as `verdict`.
+	fn cause_of(
+		&self,
+		action: &SyncAction,
+		error: &crate::Error,
+		verdict: Verdict,
+	) -> SyncProblemCause {
+		let halt = match verdict {
+			Verdict::Own | Verdict::Spaced => None,
+			Verdict::Halts(reason) => Some(reason),
+		};
+		let failed_twice = self.failed_twice.contains(action.rel_path());
+		problem::of_action(error, action, halt, failed_twice)
 	}
 }
 
@@ -1168,7 +1227,7 @@ async fn apply_plan(
 						rel_path: conflict.rel_path.clone(),
 						reason: conflict.reason,
 					});
-					note_overwrote(report, action.rel_path(), *conflict, unrecorded);
+					note_overwrote(report, &action, *conflict, unrecorded);
 				}
 				Err(Failed { error, verdict }) => {
 					applied += 1;
@@ -1318,7 +1377,13 @@ async fn fits(
 		entry.action.describe()
 	);
 	room.short = true;
-	note_halted(report, HaltReason::LocalStorageFull);
+	let reason = HaltReason::LocalStorageFull;
+	note_halted(
+		report,
+		reason,
+		SyncProblemCause::DeviceFull,
+		&reason.held_line(),
+	);
 	false
 }
 
@@ -1455,12 +1520,14 @@ fn note_action_failed(
 		);
 		report
 			.failed_paths
-			.push(FailedPath::new(action.rel_path(), error));
+			.push(FailedPath::new(action.rel_path(), error, None));
 		return;
 	}
+	let cause = report.cause_of(action, error, verdict);
 	observer(SyncEvent::ActionFailed {
 		rel_path: action.rel_path().to_string(),
 		error: error.to_string(),
+		cause,
 	});
 	if let SyncAction::DownloadFile {
 		rel_path,
@@ -1475,7 +1542,7 @@ fn note_action_failed(
 		note_mismatched(report, rel_path, version, error);
 		return;
 	}
-	if let Some(reason) = note_failure(report, action.rel_path(), error, verdict) {
+	if let Some(reason) = note_failure(report, action, error, verdict, cause) {
 		full.note(reason);
 	}
 }
@@ -1755,11 +1822,13 @@ impl FailedDirMoves {
 			return false;
 		};
 		let error = crate::Error::from(Refusal::UnderFailedDir(dir.to_string()));
+		let cause = report.cause_of(action, &error, Verdict::Own);
 		observer(SyncEvent::ActionFailed {
 			rel_path: action.rel_path().to_string(),
 			error: error.to_string(),
+			cause,
 		});
-		note_failure(report, action.rel_path(), &error, Verdict::Own);
+		note_failure(report, action, &error, Verdict::Own, cause);
 		true
 	}
 }
@@ -1827,7 +1896,7 @@ pub(super) fn note_lock_failure(
 ) {
 	let failure = LockFailure::new(error);
 	// Owned by `errors` and by the failure, which is what the pass's own error is read from.
-	report.errors.push(failure.line.clone());
+	report.fail_pair(failure.line.clone(), failure.cause);
 	report.lock_failed = Some(failure);
 	note_interrupted(report, remaining, observer);
 }
@@ -2106,7 +2175,7 @@ fn unless_unread<T>(read: Result<Option<T>, crate::Error>, report: &mut SyncRepo
 /// pass, which plans afresh ([`SyncReport::interrupted`]).
 fn note_unread_plan(report: &mut SyncReport, error: &crate::Error) {
 	tracing::error!("apply: {error}; the pass starts nothing more");
-	report.errors.push(error.to_string());
+	report.fail_pair(error.to_string(), problem::of_pass(error));
 	report
 		.store_failed
 		.get_or_insert(StoreFailure::UnreadPlan(error.kind()));
@@ -3180,9 +3249,10 @@ fn note_written(
 			"apply: {} landed, but {error}; the pass starts nothing more",
 			action.describe()
 		);
-		report
-			.errors
-			.push(format!("{}: {error}", action.rel_path()));
+		report.fail_pair(
+			format!("{}: {error}", action.rel_path()),
+			problem::of_pass(&error),
+		);
 		report.store_failed = Some(StoreFailure::RecordNotWritten(error.kind()));
 	}
 }
@@ -3199,25 +3269,39 @@ fn note_written(
 /// full side counts against no streak; a remote outage, and a failure that is only
 /// [`Spaced`](Verdict::Spaced), go to [`transient_failures`](SyncReport::transient_failures),
 /// which the engine counts only spaced out.
+///
+/// `cause` is what it is as a problem (see [`SyncReport::cause_of`]): the path's, or the whole pair's
+/// where no action can get past it, and then once, however many actions met it.
 fn note_failure(
 	report: &mut SyncReport,
-	rel_path: &str,
+	action: &SyncAction,
 	error: &crate::Error,
 	verdict: Verdict,
+	cause: SyncProblemCause,
 ) -> Option<HaltReason> {
+	let rel_path = action.rel_path();
 	report.errors.push(format!("{rel_path}: {error}"));
-	if record_not_written(error) {
+	let unrecorded = record_not_written(error);
+	if unrecorded {
 		report.store_failed = Some(StoreFailure::RecordNotWritten(error.kind()));
 	}
+	let problem = if unrecorded || cause.is_pair_wide() {
+		report.note_pair_wide(cause, error);
+		None
+	} else {
+		Some(ActionProblem::new(action, cause))
+	};
 	let reason = match verdict {
 		Verdict::Own => {
-			report.failed_paths.push(FailedPath::new(rel_path, error));
+			report
+				.failed_paths
+				.push(FailedPath::new(rel_path, error, problem));
 			return None;
 		}
 		Verdict::Spaced => {
 			report
 				.transient_failures
-				.push(FailedPath::new(rel_path, error));
+				.push(FailedPath::new(rel_path, error, problem));
 			return None;
 		}
 		Verdict::Halts(reason) => reason,
@@ -3225,15 +3309,21 @@ fn note_failure(
 	if reason.is_remote_outage() {
 		report
 			.transient_failures
-			.push(FailedPath::new(rel_path, error));
+			.push(FailedPath::new(rel_path, error, None));
 	}
-	note_halted(report, reason);
+	note_halted(report, reason, cause, error);
 	Some(reason)
 }
 
 /// Halt the pass on `reason` (see [`SyncReport::halted`]), if nothing did yet, with one line saying
-/// so per condition.
-fn note_halted(report: &mut SyncReport, reason: HaltReason) {
+/// so per condition. `cause` is what it is as a problem of the pair, which `detail` tells of.
+fn note_halted(
+	report: &mut SyncReport,
+	reason: HaltReason,
+	cause: SyncProblemCause,
+	detail: &dyn std::fmt::Display,
+) {
+	report.note_pair_wide(cause, detail);
 	let line = reason.held_line();
 	if !report.errors.contains(&line) {
 		report.errors.push(line);
@@ -3253,7 +3343,7 @@ fn note_halted(report: &mut SyncReport, reason: HaltReason) {
 /// the answer itself still makes the pass a failed one, through [`note_failure`].
 fn note_overwrote(
 	report: &mut SyncReport,
-	rel_path: &str,
+	action: &SyncAction,
 	conflict: PlannedConflict,
 	unrecorded: Option<crate::Error>,
 ) {
@@ -3261,11 +3351,14 @@ fn note_overwrote(
 	report.conflicts.push(conflict);
 	if let Some(error) = unrecorded {
 		tracing::error!(
-			"apply: the conflict over {rel_path:?} is REPORTED but not held — the row holding the \
+			"apply: the conflict over {:?} is REPORTED but not held — the row holding the \
 			 buried version could not be written ({error}), so unless the caller resolves it from \
-			 this report, the next pass reads both sides holding our bytes and adopts them"
+			 this report, the next pass reads both sides holding our bytes and adopts them",
+			action.rel_path()
 		);
-		note_failure(report, rel_path, &error, Verdict::local(&error));
+		let verdict = Verdict::local(&error);
+		let cause = report.cause_of(action, &error, verdict);
+		note_failure(report, action, &error, verdict, cause);
 	}
 }
 
@@ -3329,7 +3422,7 @@ impl FullSides {
 /// [`remote_outage`]). Looked for along the whole error chain, including inside an `io::Error`
 /// wrapping another error — which is how the upload writer hands on a server refusal. A full side
 /// found anywhere in the chain wins over an outage found above it.
-fn pass_halt(error: &crate::Error) -> Option<HaltReason> {
+pub(super) fn pass_halt(error: &crate::Error) -> Option<HaltReason> {
 	let mut outage = None;
 	for link in links(error) {
 		if link
@@ -3353,7 +3446,9 @@ fn pass_halt(error: &crate::Error) -> Option<HaltReason> {
 }
 
 /// `error` and the errors under it, including the one inside an `io::Error` wrapping another.
-fn links(error: &crate::Error) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+pub(super) fn links(
+	error: &crate::Error,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
 	std::iter::successors(
 		Some(error as &(dyn std::error::Error + 'static)),
 		|current| match current.downcast_ref::<std::io::Error>() {
@@ -3599,7 +3694,7 @@ async fn apply_transfer(
 					crate::runtime::spawn_blocking(move || hash_file(&landed))
 						.await
 						.map_err(|e| {
-							internal(format!("hashing a downloaded file panicked: {e}"))
+							CaughtPanic::new("hashing a downloaded file", &e)
 						})?
 						.inspect_err(|error| {
 							tracing::debug!(
@@ -4142,7 +4237,7 @@ async fn stash_local_target(
 	let unsynced =
 		crate::runtime::spawn_blocking(move || local_holds_unsynced_content(&path, base.as_ref()))
 			.await
-			.map_err(|e| internal(format!("reading a local write target panicked: {e}")))?;
+			.map_err(|e| CaughtPanic::new("reading a local write target", &e))?;
 	if unsynced {
 		return quarantine_local(local_root, rel_path, bin_day);
 	}
@@ -4697,7 +4792,7 @@ mod room;
 
 /// A plan the tests stage for the apply without screening it, and entries with nothing read.
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 
 #[cfg(test)]
 mod tests;

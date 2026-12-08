@@ -28,7 +28,9 @@ impl Failures {
 				self.repeated.remove(&pair);
 				false
 			}
-			SyncEvent::ActionFailed { rel_path, error } => {
+			SyncEvent::ActionFailed {
+				rel_path, error, ..
+			} => {
 				let printed = self.printed.entry(pair).or_default();
 				let failure = format!("{rel_path}: {error}");
 				if printed.contains(&failure) {
@@ -54,7 +56,7 @@ impl Failures {
 
 #[cfg(test)]
 mod tests {
-	use filen_sdk_rs::sync_engine::{SyncEvent, SyncMode};
+	use filen_sdk_rs::sync_engine::{SyncEvent, SyncMode, SyncProblemCause};
 
 	use super::{Failures, MAX_REMEMBERED};
 
@@ -62,6 +64,7 @@ mod tests {
 		SyncEvent::ActionFailed {
 			rel_path: rel_path.to_owned(),
 			error: error.to_owned(),
+			cause: SyncProblemCause::Unknown,
 		}
 	}
 

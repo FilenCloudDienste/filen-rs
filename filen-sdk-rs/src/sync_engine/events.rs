@@ -14,7 +14,7 @@ use std::{
 
 use filen_macros::js_type;
 
-use super::{ConflictReason, SyncMode, apply::SyncReport};
+use super::{ConflictReason, SyncMode, apply::SyncReport, problem::SyncProblemCause};
 use crate::ErrorKind;
 
 /// A single event from a sync pass, delivered to a [`SyncObserver`] in the order it happens.
@@ -138,8 +138,15 @@ pub enum SyncEvent {
 	/// An individual action failed; the pass continues past it (the failure is also in the report),
 	/// and a failure no transfer to that side can get past — a full disk or a full account — also
 	/// holds back the transfers that write there (see
-	/// [`SyncReport::halted`](super::SyncReport::halted)).
-	ActionFailed { rel_path: String, error: String },
+	/// [`SyncReport::halted`](super::SyncReport::halted)). `cause` is what the error says is wrong, as
+	/// the pass's [`SyncReport::problems`](super::SyncReport::problems) have it; one that stops the
+	/// pass, or that a directory's failure brings on everything under it, is one problem there and an
+	/// event per action here.
+	ActionFailed {
+		rel_path: String,
+		error: String,
+		cause: SyncProblemCause,
+	},
 	/// The pass was cut short: the pair was paused with
 	/// [`PauseMode::Cancel`](super::PauseMode::Cancel) while it ran, so `actions` of its planned
 	/// actions were not carried out — the transfer dropped in flight plus everything behind it — or
@@ -158,8 +165,12 @@ pub enum SyncEvent {
 	/// of that pass; no [`PassCompleted`](Self::PassCompleted) follows. Failures of single actions
 	/// are [`ActionFailed`](Self::ActionFailed) instead. `kind` is that error's [`ErrorKind`], so a
 	/// caller can tell a session the server no longer accepts (`Unauthenticated`) from the rest
-	/// without reading `error`.
-	PassFailed { error: String, kind: ErrorKind },
+	/// without reading `error`, and `cause` is what it says is wrong.
+	PassFailed {
+		error: String,
+		kind: ErrorKind,
+		cause: SyncProblemCause,
+	},
 	/// The cache has not finished listing the pair's remote folder — its first listing, or a
 	/// relist after it lost track of the drive or after a change its events do not carry whole (a
 	/// folder moved in from outside or restored from the trash, a file version restored, an event

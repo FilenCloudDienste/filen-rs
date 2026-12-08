@@ -37,7 +37,8 @@ use crate::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, GuardReason,
 		LegacyImport, LocalScanProgress, LocalSurvey, PairPreparation, PairSurvey, PauseMode,
 		PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict, PlannedNodeKind,
-		SurveyLoop, SyncEvent, SyncMode, SyncReport, TransferDirection, WatchState, WatchStatus,
+		SurveyLoop, SyncEvent, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
+		WatchState, WatchStatus,
 		baseline::{BaselineEntry, BaselineState, BaselineStore, NodeKind},
 		engine::closing,
 	},
@@ -487,6 +488,7 @@ fn failed() -> SyncEvent {
 	SyncEvent::PassFailed {
 		error: "offline".to_owned(),
 		kind: ErrorKind::Reqwest,
+		cause: SyncProblemCause::ServerUnreachable,
 	}
 }
 

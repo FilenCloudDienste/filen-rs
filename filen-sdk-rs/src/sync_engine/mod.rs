@@ -52,6 +52,8 @@ mod page;
 mod pause;
 mod plan;
 mod relpath;
+// What is wrong with a pair, each thing once, with its cause.
+mod problem;
 // The remote half: apply the announced changes to the derived remote view.
 mod remote;
 mod rows;
@@ -123,6 +125,10 @@ pub use outcome::{
 	PlannedNodeKind, PlannedTransfer, RefuseReason, UnsyncablePath, UnsyncableReason,
 };
 pub use pause::{DEFAULT_CANCEL_AFTER, PauseMode, PauseOptions};
+pub use problem::{
+	SyncProblem, SyncProblemCause, SyncProblemOutlook, SyncProblemRetry, SyncProblemSubject,
+	SyncSide,
+};
 pub use scan::{ScanGap, ScanGapCause};
 pub use survey::{
 	LocalSurvey, SurveyCollision, SurveyCounts, SurveyLoop, SurveyOutsideDir, SurveyUnreadable,

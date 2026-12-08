@@ -293,7 +293,12 @@ fn note_failure_unshown(
 	rel_path: &str,
 	error: &crate::Error,
 ) -> Option<HaltReason> {
-	note_failure(report, rel_path, error, Verdict::local(error))
+	let action = SyncAction::UploadFile {
+		rel_path: rel_path.to_string(),
+	};
+	let verdict = Verdict::local(error);
+	let cause = report.cause_of(&action, error, verdict);
+	note_failure(report, &action, error, verdict, cause)
 }
 
 fn over_quota() -> crate::Error {
@@ -534,7 +539,7 @@ fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 	);
 	assert!(matches!(
 		events.as_slice(),
-		[SyncEvent::ActionFailed { rel_path, error }] if rel_path == "b.txt" && *error == line
+		[SyncEvent::ActionFailed { rel_path, error, .. }] if rel_path == "b.txt" && *error == line
 	));
 	assert_eq!(report.errors, vec![format!("b.txt: {line}")]);
 	assert_eq!(
@@ -638,7 +643,7 @@ fn a_buried_version_whose_row_could_not_be_written_is_still_reported() {
 	let mut report = SyncReport::default();
 	note_overwrote(
 		&mut report,
-		"a.txt",
+		&upload("a.txt"),
 		conflict("a.txt"),
 		Some(contended_write_error()),
 	);
@@ -666,7 +671,7 @@ fn a_buried_version_whose_row_could_not_be_written_is_still_reported() {
 	);
 
 	let mut recorded = SyncReport::default();
-	note_overwrote(&mut recorded, "b.txt", conflict("b.txt"), None);
+	note_overwrote(&mut recorded, &upload("b.txt"), conflict("b.txt"), None);
 	assert_eq!(recorded.conflicts.len(), 1);
 	assert!(
 		recorded.store_failed.is_none() && recorded.errors.is_empty(),
@@ -2442,7 +2447,7 @@ async fn a_download_that_does_not_match_its_hash_leaves_the_local_copy_in_place(
 	assert!(
 		events.iter().any(|event| matches!(
 			event,
-			SyncEvent::ActionFailed { rel_path, error } if rel_path == "a.txt" && *error == line
+			SyncEvent::ActionFailed { rel_path, error, .. } if rel_path == "a.txt" && *error == line
 		)),
 		"{events:?}"
 	);
@@ -4585,4 +4590,142 @@ fn the_free_space_of_a_real_volume_is_read() {
 	let dir = tempfile::tempdir().unwrap();
 	free_space(dir.path()).unwrap();
 	assert!(free_space(&dir.path().join("missing")).is_err());
+}
+
+/// Every action an outage caught is the one problem of the pair, though its errors and events name
+/// each; the same error is each item's own where the server was shown answering.
+#[tokio::test]
+async fn an_outage_is_one_problem_whatever_it_caught_and_an_answered_failure_is_each_items() {
+	for (verdict, cause) in [
+		(
+			Verdict::Halts(HaltReason::RemoteUnavailable),
+			SyncProblemCause::ServerUnreachable,
+		),
+		(Verdict::Own, SyncProblemCause::ServerError),
+		(Verdict::Spaced, SyncProblemCause::ServerError),
+	] {
+		let mut report = SyncReport::default();
+		let mut causes = Vec::new();
+		for path in ["a", "b", "c"] {
+			note_action_failed(
+				&upload(path),
+				&refused_error().await.into(),
+				verdict,
+				&FullSides::default(),
+				&mut report,
+				&mut |event| {
+					if let SyncEvent::ActionFailed { cause, .. } = event {
+						causes.push(cause);
+					}
+				},
+			);
+		}
+		assert_eq!(causes, [cause; 3]);
+		let of_paths = report
+			.failed_paths
+			.iter()
+			.chain(&report.transient_failures)
+			.filter(|failed| failed.problem.is_some())
+			.count();
+		let of_pair: Vec<_> = report.pair_wide.iter().map(|wide| wide.cause).collect();
+		if verdict == Verdict::Halts(HaltReason::RemoteUnavailable) {
+			assert_eq!((of_paths, of_pair), (0, vec![cause]));
+		} else {
+			assert_eq!((of_paths, of_pair), (3, vec![]));
+		}
+	}
+}
+
+/// A database that fails under one action fails under the next, and is the pair's problem.
+#[test]
+fn a_record_that_could_not_be_written_is_a_problem_of_the_pair() {
+	for (code, cause) in [
+		(rusqlite::ffi::SQLITE_BUSY, SyncProblemCause::Internal),
+		(rusqlite::ffi::SQLITE_FULL, SyncProblemCause::DeviceFull),
+	] {
+		let mut report = SyncReport::default();
+		for path in ["a", "b"] {
+			let error = db_err(rusqlite::Error::SqliteFailure(
+				rusqlite::ffi::Error::new(code),
+				None,
+			));
+			note_failure_unshown(&mut report, path, &error);
+		}
+		assert_eq!(report.errors.len(), 2);
+		let of_pair: Vec<_> = report.pair_wide.iter().map(|wide| wide.cause).collect();
+		assert_eq!(of_pair, [cause]);
+		assert!(
+			report
+				.failed_paths
+				.iter()
+				.all(|failed| failed.problem.is_none())
+		);
+	}
+}
+
+/// What a newer version of the file made moot is no problem, and neither is the drive lock's failure
+/// any path's.
+#[test]
+fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
+	let mut report = SyncReport::default();
+	let superseded: crate::Error = filen_types::error::ResponseError::ApiError {
+		message: None,
+		code: Some("file_is_versioned".to_string()),
+	}
+	.into();
+	note_action_failed(
+		&upload("a"),
+		&superseded,
+		Verdict::Own,
+		&FullSides::default(),
+		&mut report,
+		&mut |_| {},
+	);
+	assert_eq!(report.failed_paths.len(), 1);
+	assert_eq!(report.failed_paths[0].problem, None);
+	assert!(report.pair_wide.is_empty());
+
+	note_lock_failure(
+		&mut report,
+		1,
+		&crate::Error::custom(ErrorKind::RetryFailed, "held elsewhere"),
+		&mut |_| {},
+	);
+	assert_eq!(
+		report.pair_wide,
+		[PairWide {
+			cause: SyncProblemCause::DriveBusy,
+			detail: report.errors[0].clone(),
+		}]
+	);
+}
+
+/// A file that changed under its transfer is one that keeps changing once its path failed the two
+/// passes before, which the pass's event says as well.
+#[test]
+fn a_file_that_changed_again_after_two_failed_passes_keeps_changing() {
+	let changed = crate::Error::custom(ErrorKind::FileChangedDuringSync, "changed");
+	let mut report = SyncReport {
+		failed_twice: HashSet::from(["b".to_string()]),
+		..SyncReport::default()
+	};
+	let mut causes = Vec::new();
+	for path in ["a", "b"] {
+		note_action_failed(
+			&upload(path),
+			&changed,
+			Verdict::Own,
+			&FullSides::default(),
+			&mut report,
+			&mut |event| {
+				if let SyncEvent::ActionFailed { cause, .. } = event {
+					causes.push(cause);
+				}
+			},
+		);
+	}
+	assert_eq!(
+		causes,
+		[SyncProblemCause::Unknown, SyncProblemCause::FileChanging]
+	);
 }

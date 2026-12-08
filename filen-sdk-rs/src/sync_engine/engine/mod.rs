@@ -57,6 +57,7 @@ use super::{
 	},
 	pause::{PassControl, PassGate, PauseOptions, cancel_suspension},
 	plan::{self, RemoteNode, RemoteView, SyncAction},
+	problem::{self, ItemOn, ReadProblems, SyncSide},
 	relpath::leaf,
 	remote::{
 		RemoteObserved, cache_ancestry, cached_chain_to_root, delta_uuids, observe_remote,
@@ -1698,6 +1699,30 @@ pub(super) fn locked(store: &SharedStore) -> MutexGuard<'_, BaselineStore> {
 	store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A panic caught in something the engine ran, as an error of kind [`ErrorKind::Internal`] that
+/// downcasts to this.
+#[derive(Debug, thiserror::Error)]
+#[error("{what} panicked: {message}")]
+pub(super) struct CaughtPanic {
+	what: String,
+	message: String,
+}
+
+impl CaughtPanic {
+	pub(super) fn new(what: &str, message: &dyn std::fmt::Display) -> Self {
+		Self {
+			what: what.to_owned(),
+			message: message.to_string(),
+		}
+	}
+}
+
+impl From<CaughtPanic> for Error {
+	fn from(panic: CaughtPanic) -> Self {
+		Self::typed(ErrorKind::Internal, panic)
+	}
+}
+
 /// Run `work` against `store` on a blocking thread, for everything whose cost scales with the
 /// tree: the baseline read, the untrack delete, a subtree move, the conflict read, the failure
 /// read.
@@ -1741,7 +1766,7 @@ where
 {
 	crate::runtime::spawn_blocking(work)
 		.await
-		.map_err(|e| Error::custom(ErrorKind::Internal, format!("{what} panicked: {e}")))
+		.map_err(|e| CaughtPanic::new(what, &e).into())
 }
 
 /// Remove the download temp files `pair`'s scan found left behind by a killed download (see
@@ -3208,6 +3233,24 @@ impl Prepared {
 		all
 	}
 
+	/// What is at each path the pass plans nothing for because it failed there (see
+	/// [`ReadProblems::blocked`]).
+	fn blocked_items(&self) -> HashMap<String, ItemOn> {
+		let local = self.local_scan.nodes.of(&self.baseline);
+		let remote = self.remote_view.nodes.of(&self.baseline);
+		self.failures
+			.keys()
+			.filter_map(|path| {
+				let (kind, side) = match local.at(path) {
+					Some(node) => (node.kind, SyncSide::Local),
+					None => (remote.at(path)?.kind, SyncSide::Remote),
+				};
+				// Owned past the pass's reading, which the list at its end outlives.
+				Some((path.clone(), ItemOn { kind, side }))
+			})
+			.collect()
+	}
+
 	/// Every path this pass must not plan an action for: a name the remote would reject, a local
 	/// symlink to a directory inside the root or to one outside it that another link syncs, a path
 	/// whose failure streak ran out or whose remote file is still the version that did not match
@@ -3446,9 +3489,10 @@ async fn forget_released_mismatches(
 	)
 	.await;
 	if let Err(error) = forgotten {
-		report.errors.push(format!(
-			"forgetting the hash mismatch of {count} remote file(s) failed: {error}"
-		));
+		report.fail_pair(
+			format!("forgetting the hash mismatch of {count} remote file(s) failed: {error}"),
+			problem::of_pass(&error),
+		);
 	}
 }
 
@@ -6885,9 +6929,10 @@ impl SyncEngine {
 		let store = match self.pair_store(pair).await {
 			Ok(store) => store,
 			Err(error) => {
-				report
-					.errors
-					.push(format!("recording this pass's path outcomes: {error}"));
+				report.fail_pair(
+					format!("recording this pass's path outcomes: {error}"),
+					problem::of_pass(&error),
+				);
 				return;
 			}
 		};
@@ -6896,17 +6941,25 @@ impl SyncEngine {
 		// Off the runtime thread, with the paths owned by the closure that writes them.
 		let outcome = off_store(&store, move |store| {
 			let mut problems = Vec::new();
-			for FailedPath { rel_path, error } in &recorded {
+			for FailedPath {
+				rel_path, error, ..
+			} in &recorded
+			{
 				if let Err(e) = store.record_failure(pair, rel_path, error, now) {
-					problems.push(format!(
-						"{rel_path}: recording the failure count failed: {e}"
+					problems.push((
+						format!("{rel_path}: recording the failure count failed: {e}"),
+						problem::of_database(&e),
 					));
 				}
 			}
-			for FailedPath { rel_path, error } in &transient {
+			for FailedPath {
+				rel_path, error, ..
+			} in &transient
+			{
 				if let Err(e) = store.record_spaced_failure(pair, rel_path, error, now, spacing) {
-					problems.push(format!(
-						"{rel_path}: recording the failure count failed: {e}"
+					problems.push((
+						format!("{rel_path}: recording the failure count failed: {e}"),
+						problem::of_database(&e),
 					));
 				}
 			}
@@ -6918,18 +6971,24 @@ impl SyncEngine {
 					&download.error,
 					now,
 				) {
-					problems.push(format!(
-						"{}: recording that its remote content does not match its hash failed: {e}",
-						download.rel_path
+					problems.push((
+						format!(
+							"{}: recording that its remote content does not match its hash failed: {e}",
+							download.rel_path
+						),
+						problem::of_database(&e),
 					));
 				}
 			}
 			if !cleared.is_empty() {
 				let cleared: Vec<&str> = cleared.iter().map(String::as_str).collect();
 				if let Err(e) = store.clear_failures(pair, &cleared) {
-					problems.push(format!(
-						"clearing the failure count of {} applied path(s) failed: {e}",
-						cleared.len()
+					problems.push((
+						format!(
+							"clearing the failure count of {} applied path(s) failed: {e}",
+							cleared.len()
+						),
+						problem::of_database(&e),
 					));
 				}
 			}
@@ -6937,10 +6996,15 @@ impl SyncEngine {
 		})
 		.await;
 		match outcome {
-			Ok(problems) => report.errors.extend(problems),
-			Err(error) => report
-				.errors
-				.push(format!("recording this pass's path outcomes: {error}")),
+			Ok(problems) => {
+				for (line, cause) in problems {
+					report.fail_pair(line, cause);
+				}
+			}
+			Err(error) => report.fail_pair(
+				format!("recording this pass's path outcomes: {error}"),
+				problem::of_pass(&error),
+			),
 		}
 	}
 
@@ -6986,9 +7050,10 @@ impl SyncEngine {
 						&& settled.contains(path.rel_path.as_str()))
 				});
 			}
-			Err(error) => report.errors.push(format!(
-				"forgetting the failure count of {count} path(s) failed: {error}"
-			)),
+			Err(error) => report.fail_pair(
+				format!("forgetting the failure count of {count} path(s) failed: {error}"),
+				problem::of_pass(&error),
+			),
 		}
 	}
 
@@ -7233,6 +7298,7 @@ impl SyncEngine {
 			observer(SyncEvent::PassFailed {
 				error: error.to_string(),
 				kind: error.kind(),
+				cause: problem::of_pass(error),
 			});
 		}
 		result
@@ -7288,7 +7354,7 @@ impl SyncEngine {
 		};
 		if let Err(error) = recorded.await {
 			tracing::warn!("sync pair {pair}: {error}");
-			report.errors.push(error.to_string());
+			report.fail_pair(error.to_string(), problem::of_pass(&error));
 		}
 	}
 
@@ -7329,7 +7395,7 @@ impl SyncEngine {
 		}
 		if let Err(error) = self.note_restoring(pair, false).await {
 			tracing::warn!("sync pair {pair}: {error}");
-			report.errors.push(error.to_string());
+			report.fail_pair(error.to_string(), problem::of_pass(&error));
 		}
 	}
 
@@ -7348,9 +7414,10 @@ impl SyncEngine {
 		let store = match self.pair_store(pair).await {
 			Ok(store) => store,
 			Err(error) => {
-				report
-					.errors
-					.push(format!("untracking ignored paths: {error}"));
+				report.fail_pair(
+					format!("untracking ignored paths: {error}"),
+					problem::of_pass(&error),
+				);
 				return;
 			}
 		};
@@ -7362,21 +7429,32 @@ impl SyncEngine {
 			if !roots.is_empty()
 				&& let Err(error) = store.delete_subtrees(pair, &roots)
 			{
-				problems.push(format!("untracking ignored paths: {error}"));
+				problems.push((
+					format!("untracking ignored paths: {error}"),
+					problem::of_database(&error),
+				));
 			}
 			if let Some(record) = record
 				&& let Err(error) = store.set_ignored_roots(pair, &record)
 			{
-				problems.push(format!("recording the ignored paths: {error}"));
+				problems.push((
+					format!("recording the ignored paths: {error}"),
+					problem::of_database(&error),
+				));
 			}
 			problems
 		})
 		.await;
 		match outcome {
-			Ok(problems) => report.errors.extend(problems),
-			Err(error) => report
-				.errors
-				.push(format!("untracking ignored paths: {error}")),
+			Ok(problems) => {
+				for (line, cause) in problems {
+					report.fail_pair(line, cause);
+				}
+			}
+			Err(error) => report.fail_pair(
+				format!("untracking ignored paths: {error}"),
+				problem::of_pass(&error),
+			),
 		}
 	}
 
@@ -7910,6 +7988,28 @@ impl SyncEngine {
 		report
 			.errors
 			.extend(prep.remote_rule_errors.iter().map(RuleError::to_string));
+		// Kept to the pass's end, when what is wrong with the pair is listed.
+		let mut read_problems = ReadProblems {
+			scan: mem::take(&mut prep.local_scan.errors),
+			rules: mem::take(&mut prep.remote_rule_errors),
+			root_unavailable: false,
+			blocked: HashMap::new(),
+			mode: prep.record.mode,
+		};
+		if read_problems.may_be_the_root(&report.scan_gaps) {
+			let root = PathBuf::from(&prep.record.local_root);
+			read_problems.root_unavailable = off_runtime("checking the local root", move || {
+				scan::read_pair_root(&root).is_err()
+			})
+			.await
+			.unwrap_or_else(|error| {
+				tracing::warn!("sync pair {pair}: {error}");
+				false
+			});
+			if read_problems.root_unavailable {
+				problem::name_the_root(&mut report.scan_gaps);
+			}
+		}
 
 		// A root that is missing or unmounted has no bin under it, and the prune creates none (see
 		// `bin::prune_bin`).
@@ -7930,11 +8030,13 @@ impl SyncEngine {
 		// Every read and write of the plan's stage from here to the apply scales with the plan, so
 		// each runs on a blocking thread, handed what it reads and handing it back.
 		let screened;
-		(prep, screened) = off_runtime("screening the pass's plan", move || {
-			let screened = reconcile_and_screen(&prep, state, || Stage::create(at));
-			(prep, screened)
-		})
-		.await?;
+		(prep, screened, read_problems.blocked) =
+			off_runtime("screening the pass's plan", move || {
+				let screened = reconcile_and_screen(&prep, state, || Stage::create(at));
+				let blocked = prep.blocked_items();
+				(prep, screened, blocked)
+			})
+			.await?;
 		let mut screened = screened?;
 		// A one-shot approval releases the held batch it names — and only that batch; a one-shot
 		// restoration undoes it instead.
@@ -7990,7 +8092,7 @@ impl SyncEngine {
 								));
 							} else if let Err(error) = self.note_restoring(pair, false).await {
 								tracing::warn!("sync pair {pair}: {error}");
-								report.errors.push(error.to_string());
+								report.fail_pair(error.to_string(), problem::of_pass(&error));
 							}
 						}
 					}
@@ -8007,9 +8109,12 @@ impl SyncEngine {
 					// cut short, crashed, a transfer failed — leaves the rest held, not deleted.
 					} else if let Err(error) = self.note_restoring(pair, true).await {
 						tracing::warn!("sync pair {pair}: {error}");
-						report.errors.push(format!(
-							"the held deletions were not restored, since {error}; they stay held"
-						));
+						report.fail_pair(
+							format!(
+								"the held deletions were not restored, since {error}; they stay held"
+							),
+							problem::of_pass(&error),
+						);
 					} else {
 						let bin = (
 							PathBuf::from(&prep.record.local_root),
@@ -8045,7 +8150,9 @@ impl SyncEngine {
 		report.deferred_paths = screened.deferred_paths;
 		report.dropped_actions = screened.dropped;
 
-		for conflict in &report.conflicts {
+		// Out of the report while it takes the failures to record them.
+		let conflicts = mem::take(&mut report.conflicts);
+		for conflict in &conflicts {
 			let rel_path = &conflict.rel_path;
 			// A row held because THIS engine's push buried a concurrent edit is the one kind the
 			// current view cannot describe: the remote head is our own upload, and the version the
@@ -8081,7 +8188,7 @@ impl SyncEngine {
 			{
 				// The conflict is not held, so the next pass surfaces it again — but a pass whose
 				// record did not land is a failed pass, not a healthy one that mentions a problem.
-				report.errors.push(format!("{rel_path}: {error}"));
+				report.fail_pair(format!("{rel_path}: {error}"), problem::of_pass(&error));
 				if apply::record_not_written(&error) {
 					report.store_failed = Some(apply::StoreFailure::RecordNotWritten(error.kind()));
 				}
@@ -8091,6 +8198,7 @@ impl SyncEngine {
 				reason: conflict.reason,
 			});
 		}
+		report.conflicts = conflicts;
 		// Every conflict row this pass will write is written: a resolution may land from here on.
 		drop(recording);
 		if report.held_deletions() > 0 {
@@ -8181,6 +8289,7 @@ impl SyncEngine {
 			self.note_first_pass(pair, &prep, &state, &mut report).await;
 			self.note_restore_landed(pair, &prep, &state, &mut report)
 				.await;
+			(report.problems, report.problems_total) = read_problems.list(&report);
 			observer(SyncEvent::PassCompleted {
 				report: report.clone(),
 			});
@@ -8196,6 +8305,13 @@ impl SyncEngine {
 			)),
 		};
 
+		report.failed_twice = streaks
+			.iter()
+			.flatten()
+			.filter(|(_, streak)| streak.attempts >= MAX_PATH_FAILURES - 1)
+			// Owned past the streaks, which the plan is read with.
+			.map(|(path, _)| path.clone())
+			.collect();
 		let (screen, ends) = off_runtime("reading the pass's screened plan", move || {
 			let ends = endable_streaks(&screen, streaks.as_ref());
 			(screen, ends)
@@ -8230,6 +8346,7 @@ impl SyncEngine {
 		// Boxed: the apply's state is the largest of the pass, and held inline it is copied into
 		// the poll frame of every future above it (see `sync_pass`).
 		let local_full = Box::pin(apply::apply(ctx, plan, &mut report, observer)).await;
+		report.failed_twice = HashSet::new();
 		self.note_local_full(pair, local_full).await;
 		// The pass let go of its hold of the drive lock; what it looked up during it goes too.
 		self.client.forget_ended_hold_targets();
@@ -8252,6 +8369,7 @@ impl SyncEngine {
 		self.note_first_pass(pair, &prep, &state, &mut report).await;
 		self.note_restore_landed(pair, &prep, &state, &mut report)
 			.await;
+		(report.problems, report.problems_total) = read_problems.list(&report);
 		tracing::debug!(
 			"sync_once[pair {pair}]: done — {} uploaded, {} downloaded, {} remote dir(s), {} local dir(s), {} trashed, {} locally deleted, {} moved remote, {} moved local, {} conflict(s), {} held, {} deferred, {} interrupted, {} error(s)",
 			report.uploaded,
@@ -8292,10 +8410,7 @@ async fn pass_panics_as_errors<T>(
 				.or_else(|| panic.downcast_ref::<String>().cloned())
 				.unwrap_or_else(|| "a panic with no message".to_string());
 			tracing::error!("sync pair {pair}: {what} panicked: {message}");
-			Err(Error::custom(
-				ErrorKind::Internal,
-				format!("{what} panicked: {message}"),
-			))
+			Err(CaughtPanic::new(what, &message).into())
 		})
 }
 
@@ -9399,13 +9514,21 @@ fn wait_given_up<'a>(
 /// `remote_root`: it plans nothing against a partial view. Stale state, as the view is: the next pass
 /// reads it again.
 fn remote_not_converged(pair: PairId, remote_root: Uuid) -> Error {
-	Error::custom(
+	Error::typed(
 		ErrorKind::StaleState,
-		format!(
-			"sync pair {pair}: the cache has not finished listing the remote folder {remote_root}, \
-			 so no pass plans against it yet"
-		),
+		RemoteNotConverged { pair, remote_root },
 	)
+}
+
+/// What a [`remote_not_converged`] error downcasts to.
+#[derive(Debug, thiserror::Error)]
+#[error(
+	"sync pair {pair}: the cache has not finished listing the remote folder {remote_root}, so no \
+	 pass plans against it yet"
+)]
+pub(super) struct RemoteNotConverged {
+	pair: PairId,
+	remote_root: Uuid,
 }
 
 /// The error of a pass that found the cache could not reach the server to finish listing `pair`'s
@@ -9527,7 +9650,7 @@ impl LocalWalk {
 	async fn finish(mut self) -> Result<(LocalScan, IgnoreRules), Error> {
 		(&mut self.handle)
 			.await
-			.map_err(|e| Error::custom(ErrorKind::Internal, format!("local scan panicked: {e}")))?
+			.map_err(|e| CaughtPanic::new("local scan", &e))?
 			.map_err(|e| db_error(e, &format!("staging the local scan in {}", self.at)))
 	}
 

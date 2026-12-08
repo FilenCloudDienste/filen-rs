@@ -236,12 +236,22 @@ describe("exports", () => {
 			"SyncModeNapi",
 			"SyncPairActivity",
 			"SyncPairActivityNapi",
+			"SyncProblemCause",
+			"SyncProblemCauseNapi",
+			"SyncProblemOutlook",
+			"SyncProblemOutlookNapi",
+			"SyncProblemRetry",
+			"SyncProblemRetryNapi",
+			"SyncProblemSubject",
+			"SyncProblemSubjectNapi",
 			"SyncRefusalTags",
 			"SyncRefusal_Tags",
 			"SyncRemoteRootCheckTags",
 			"SyncRemoteRootCheck_Tags",
 			"SyncScanGapCauseTags",
 			"SyncScanGapCause_Tags",
+			"SyncSide",
+			"SyncSideNapi",
 			"TransferDirection",
 			"TransferDirectionNapi",
 			"UnauthJsClient",
@@ -369,6 +379,44 @@ describe("exports", () => {
 		assert.deepEqual({ ...sdk.PlannedTransfer }, { Create: 0, Replace: 1 })
 		assert.deepEqual({ ...WatchState }, { Running: 0, Paused: 1, Stopped: 2, PairRemoved: 3 })
 		assert.deepEqual({ ...SyncPairActivity }, { Idle: 0, Starting: 1, Watching: 2, Stopping: 3, SyncingOnce: 4 })
+		assert.deepEqual(
+			{ ...sdk.SyncProblemCause },
+			{
+				AccessDenied: 0,
+				FileInUse: 1,
+				WriteRefused: 2,
+				ReadOnlyDisk: 3,
+				FileChanging: 4,
+				LinkUnusable: 5,
+				OutsideLink: 6,
+				NameNotAllowed: 7,
+				NameCollision: 8,
+				NameUnusableHere: 9,
+				RemoteItemUnreadable: 10,
+				ContentMismatch: 11,
+				ServerError: 12,
+				IgnoreLineInvalid: 13,
+				IgnoreFileUnusable: 14,
+				SyncFolderUnavailable: 15,
+				CloudFolderMissing: 16,
+				DeviceFull: 17,
+				AccountFull: 18,
+				ServerUnreachable: 19,
+				CertificateRejected: 20,
+				SignedOut: 21,
+				DriveBusy: 22,
+				CloudLoading: 23,
+				Internal: 24,
+				Unknown: 25
+			}
+		)
+		assert.deepEqual(
+			{ ...sdk.SyncProblemSubject },
+			{ Pair: 0, File: 1, Directory: 2, Item: 3, IgnoreFile: 4, UserIgnore: 5 }
+		)
+		assert.deepEqual({ ...sdk.SyncSide }, { Local: 0, Remote: 1 })
+		assert.deepEqual({ ...sdk.SyncProblemOutlook }, { KeepsTrying: 0, NeedsUser: 1, Unclear: 2 })
+		assert.deepEqual({ ...sdk.SyncProblemRetry }, { Pointless: 0, AfterFix: 1, Useful: 2 })
 	})
 
 	test("name the sync engine's data enums' tags as strings", () => {

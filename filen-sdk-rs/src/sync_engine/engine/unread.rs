@@ -182,7 +182,10 @@ impl UnreadPaths {
 mod tests {
 	use std::io;
 
-	use super::{super::super::baseline::NodeKind, *};
+	use super::{
+		super::super::{baseline::NodeKind, problem::SyncProblemCause},
+		*,
+	};
 
 	fn unread_paths(gaps: &[ScanGap], dir_moves: &[SyncAction]) -> Option<UnreadPaths> {
 		UnreadPaths::new(gaps, dir_moves, &Baseline::from_rows([]))
@@ -190,6 +193,7 @@ mod tests {
 
 	const DENIED: ScanGapCause = ScanGapCause::Unreadable {
 		kind: io::ErrorKind::PermissionDenied,
+		cause: SyncProblemCause::AccessDenied,
 	};
 
 	fn gap(rel_path: &str, cause: ScanGapCause) -> ScanGap {

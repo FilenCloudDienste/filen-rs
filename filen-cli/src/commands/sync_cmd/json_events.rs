@@ -173,9 +173,11 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 			"moved_aside",
 			json!({ "path": rel_path, "to": bin_path.display().to_string() }),
 		),
-		SyncEvent::ActionFailed { rel_path, error } => {
-			("action_failed", json!({ "path": rel_path, "error": error }))
-		}
+		SyncEvent::ActionFailed {
+			rel_path,
+			error,
+			cause: _,
+		} => ("action_failed", json!({ "path": rel_path, "error": error })),
 		SyncEvent::Interrupted { actions } => ("interrupted", json!({ "actions": actions })),
 		SyncEvent::AdoptedBaseline { rel_path } => ("already_in_sync", json!({ "path": rel_path })),
 		SyncEvent::PassCompleted { report } => (
@@ -207,7 +209,11 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 				"paused": report.paused,
 			}),
 		),
-		SyncEvent::PassFailed { error, kind: _ } => ("pass_failed", json!({ "error": error })),
+		SyncEvent::PassFailed {
+			error,
+			kind: _,
+			cause: _,
+		} => ("pass_failed", json!({ "error": error })),
 		SyncEvent::AwaitingRemote => ("awaiting_remote", json!({})),
 		SyncEvent::Scanning { progress } => (
 			"scanning",

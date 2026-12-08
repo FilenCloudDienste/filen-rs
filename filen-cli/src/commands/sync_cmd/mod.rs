@@ -1541,7 +1541,9 @@ fn format_sync_event(event: &SyncEvent) -> Option<String> {
 			"Moved the local copy of {rel_path} aside to {}",
 			bin_path.display()
 		),
-		SyncEvent::ActionFailed { rel_path, error } => {
+		SyncEvent::ActionFailed {
+			rel_path, error, ..
+		} => {
 			format!("Failed to sync {rel_path}: {error}")
 		}
 		SyncEvent::Interrupted { actions } => {
@@ -1591,8 +1593,8 @@ mod tests {
 		Error, ErrorKind,
 		sync_engine::{
 			BaselineInUse, ConflictReason, ConflictResolution, GuardReason, PlannedAction,
-			PlannedActionKind, PlannedNodeKind, ResolutionRefused, SyncMode, SyncReport,
-			TransferDirection, UnsyncablePath, UnsyncableReason,
+			PlannedActionKind, PlannedNodeKind, ResolutionRefused, SyncMode, SyncProblemCause,
+			SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
 		},
 	};
 	use serde_json::{Value, json};
@@ -1929,6 +1931,7 @@ mod tests {
 			SyncEvent::ActionFailed {
 				rel_path: "b".to_string(),
 				error: "denied".to_string(),
+				cause: SyncProblemCause::Unknown,
 			},
 			SyncEvent::PassCompleted {
 				report: SyncReport::default(),
@@ -1968,6 +1971,7 @@ mod tests {
 		let failed = || SyncEvent::ActionFailed {
 			rel_path: "b".to_string(),
 			error: "denied".to_string(),
+			cause: SyncProblemCause::Unknown,
 		};
 		let pass = || {
 			[
@@ -2168,10 +2172,12 @@ mod tests {
 			SyncEvent::ActionFailed {
 				rel_path: "b".to_string(),
 				error: "denied".to_string(),
+				cause: SyncProblemCause::Unknown,
 			},
 			SyncEvent::PassFailed {
 				error: "offline".to_string(),
 				kind: ErrorKind::IO,
+				cause: SyncProblemCause::Unknown,
 			},
 		] {
 			let _ = log.print(&mut ui, 1, &event);
@@ -2225,6 +2231,7 @@ mod tests {
 		SyncEvent::PassFailed {
 			error: "offline".to_string(),
 			kind: ErrorKind::IO,
+			cause: SyncProblemCause::Unknown,
 		}
 	}
 
