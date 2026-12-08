@@ -251,6 +251,11 @@ pub(super) fn prune_set(set: &mut BTreeSet<String>, at: &str) {
 		return;
 	}
 	set.remove(at);
+	prune_under(set, at);
+}
+
+/// [`prune_set`], but for `at` itself.
+pub(super) fn prune_under(set: &mut BTreeSet<String>, at: &str) {
 	let under: Vec<String> = set.range(plan::subtree_bounds(at)).cloned().collect();
 	for path in under {
 		set.remove(&path);

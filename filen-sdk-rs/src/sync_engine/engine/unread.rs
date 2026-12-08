@@ -15,7 +15,7 @@ use super::{
 		plan::{self, SyncAction},
 		relpath::{leaf, parent_path},
 		rows::Baseline,
-		scan::{ScanGap, ScanGapCause, collision_key},
+		scan::{ScanError, ScanGap, ScanGapCause, collision_key},
 	},
 	Prepared,
 };
@@ -51,6 +51,48 @@ impl Unread {
 			.filter(|gaps| !gaps.is_empty())
 			.and_then(|gaps| UnreadPaths::new(gaps, &prep.dir_moves, &prep.baseline))
 			.map_or(Self::Unknown, Self::Paths)
+	}
+
+	/// What the local read of `prep`, which met `errors`, did not see, for a pass to tell which
+	/// remembered problems it can speak of. It asks for no row, and knows every path also of a read that
+	/// met more gaps than it keeps, where the errors name the rest. Nothing is to be deleted by it.
+	pub(super) fn by_errors(prep: &Prepared, errors: &[ScanError]) -> Self {
+		if prep.local_scan.complete {
+			return Self::Nothing;
+		}
+		if prep.read.is_scoped() {
+			return Self::Unknown;
+		}
+		// Owned: the errors make more of them.
+		let (mut gaps, total) = prep.local_scan.gaps.clone().into_parts();
+		if gaps.len() < total {
+			// Only what changed under the read is a gap with no error of its own.
+			gaps.retain(|gap| matches!(gap.cause, ScanGapCause::ChangedDuringScan));
+			gaps.extend(errors.iter().filter_map(ScanError::gap));
+		}
+		if gaps.is_empty() || gaps.len() < total {
+			return Self::Unknown;
+		}
+		UnreadPaths::new(&gaps, &prep.dir_moves, &Baseline::default())
+			.map_or(Self::Unknown, Self::Paths)
+	}
+
+	/// Whether `path` may be there unread.
+	pub(super) fn hides(&self, path: &str) -> bool {
+		match self {
+			Self::Nothing => false,
+			Self::Paths(unread) => unread.hides(path),
+			Self::Unknown => true,
+		}
+	}
+
+	/// Whether `path`, or what is under it, may be there unread.
+	pub(super) fn reaches(&self, path: &str) -> bool {
+		match self {
+			Self::Nothing => false,
+			Self::Paths(unread) => unread.reached_by_deleting(path),
+			Self::Unknown => true,
+		}
 	}
 }
 
@@ -159,22 +201,26 @@ impl UnreadPaths {
 		}
 	}
 
-	/// Whether the read may have invented the deletion of `path`, or not seen all that deleting it
-	/// deletes: an unread path is at it, above it or, since a directory's deletion takes its subtree
-	/// with it, under it.
-	pub(super) fn reached_by_deleting(&self, path: &str) -> bool {
-		let folded = collision_key(path);
-		plan::at_or_under_root(&self.paths, &folded)
-			|| self
-				.paths
-				.range(plan::subtree_bounds(&folded))
-				.next()
-				.is_some()
+	/// Whether `path` may be there unread: an unread path is at it or above it.
+	fn hides(&self, path: &str) -> bool {
+		plan::at_or_under_root(&self.paths, &collision_key(path))
 			|| (!self.misnamed_in.is_empty()
 				&& plan::ancestors(path).chain([path]).any(|at| {
 					!leaf(at).is_ascii()
 						&& self.misnamed_in.contains(&collision_key(parent_path(at)))
 				}))
+	}
+
+	/// Whether the read may have invented the deletion of `path`, or not seen all that deleting it
+	/// deletes: an unread path is at it, above it or, since a directory's deletion takes its subtree
+	/// with it, under it.
+	pub(super) fn reached_by_deleting(&self, path: &str) -> bool {
+		self.hides(path)
+			|| self
+				.paths
+				.range(plan::subtree_bounds(&collision_key(path)))
+				.next()
+				.is_some()
 	}
 }
 

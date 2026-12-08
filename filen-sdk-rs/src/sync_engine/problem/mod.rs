@@ -8,20 +8,26 @@ use std::{
 
 use filen_macros::js_type;
 
-pub(super) use self::cause::{of_action, of_database, of_lock, of_pass, of_read};
+pub use self::known::{SyncKnownProblem, SyncProblemGroup, SyncProblemPage};
+pub(super) use self::{
+	cause::{of_action, of_database, of_lock, of_pass, of_read},
+	known::{KnownProblems, Landed, PairEvidence, PassEnd, PassProblems, Ran, Remembered},
+};
 use super::{
 	SyncMode,
 	apply::{FailedPath, SyncReport},
 	baseline::NodeKind,
 	ignore::{FILENIGNORE, IgnoreLevel, IgnoreParseError, RuleError},
 	outcome::{UnsyncablePath, UnsyncableReason},
-	plan::{SyncAction, ancestors},
+	plan::{SyncAction, ancestors, moved_path},
 	scan::{ReadFailure, ScanError, ScanGap, ScanGapCause},
 };
 
 mod cause;
+pub(super) mod known;
 
-/// How many problems a pass lists at most (see [`SyncReport::problems`](super::SyncReport::problems)).
+/// How many problems a pass lists at most (see [`SyncReport::problems`](super::SyncReport::problems)),
+/// and how many are remembered of a pair (see [`known`]).
 pub(super) const MAX_PROBLEMS: usize = 10_000;
 
 /// One thing that is wrong with a pair.
@@ -401,6 +407,9 @@ pub(super) struct ActionProblem {
 	subject: SyncProblemSubject,
 	/// The side that holds the item at the action's path, where the action was to carry it from.
 	side: SyncSide,
+	effect: Option<Effect>,
+	/// How many times running it has failed at its path now.
+	attempts: u32,
 }
 
 impl ActionProblem {
@@ -424,6 +433,43 @@ impl ActionProblem {
 			cause,
 			subject,
 			side,
+			effect: Effect::of(action),
+			attempts: 1,
+		}
+	}
+
+	/// The same, of a path that had failed `failures` times running before.
+	pub(super) fn after(self, failures: u32) -> Self {
+		Self {
+			attempts: failures.saturating_add(1),
+			..self
+		}
+	}
+}
+
+/// What an action does to a side: what a failed one is remembered by, as a later pass may plan the
+/// same for its path in another way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Effect {
+	WritesLocal,
+	WritesRemote,
+	DeletesLocal,
+	DeletesRemote,
+}
+
+impl Effect {
+	/// What `action` does; `None` for one that does nothing to either side.
+	pub(super) fn of(action: &SyncAction) -> Option<Self> {
+		match action {
+			SyncAction::CreateLocalDir { .. }
+			| SyncAction::DownloadFile { .. }
+			| SyncAction::MoveLocal { .. } => Some(Self::WritesLocal),
+			SyncAction::CreateRemoteDir { .. }
+			| SyncAction::UploadFile { .. }
+			| SyncAction::MoveRemote { .. } => Some(Self::WritesRemote),
+			SyncAction::DeleteLocal { .. } => Some(Self::DeletesLocal),
+			SyncAction::TrashRemote { .. } => Some(Self::DeletesRemote),
+			SyncAction::Conflict { .. } | SyncAction::AdoptBaseline { .. } => None,
 		}
 	}
 }
@@ -476,7 +522,7 @@ impl ReadProblems {
 	/// What was wrong in the pass that read this and ended with `report`, and how many things that is.
 	/// [`MAX_PROBLEMS`] of them at most: the pair's own and those of the ignore rules that apply to all
 	/// of it, then those that hold its deletions, then the rest, each in path order.
-	pub(super) fn list(&self, report: &SyncReport) -> (Vec<SyncProblem>, usize) {
+	pub(super) fn list(&self, report: &SyncReport) -> Listed {
 		if self.scan.is_empty()
 			&& self.rules.is_empty()
 			&& report.pair_wide.is_empty()
@@ -485,18 +531,18 @@ impl ReadProblems {
 			&& report.transient_failures.is_empty()
 			&& report.unsyncable.is_empty()
 		{
-			return (Vec::new(), 0);
+			return Listed::default();
 		}
 		let mut list = Listing::default();
 		// What is listed first is what the cap keeps, and what an item is listed as.
 		for PairWide { cause, detail } in &report.pair_wide {
-			list.add(Key::Pair(*cause), || {
+			list.add(Key::Pair(*cause), Kind::Pair, || {
 				SyncProblem::pair_wide(*cause, detail.clone())
 			});
 		}
 		for error in &self.rules {
 			if let Some(cause) = pair_wide_rule_error(error) {
-				list.add(Key::Pair(cause), || {
+				list.add(Key::Pair(cause), Kind::Pair, || {
 					SyncProblem::pair_wide(cause, error.to_string())
 				});
 			}
@@ -528,7 +574,7 @@ impl ReadProblems {
 			return;
 		}
 		let cause = SyncProblemCause::SyncFolderUnavailable;
-		list.add(Key::Pair(cause), || SyncProblem {
+		list.add(Key::Pair(cause), Kind::Root, || SyncProblem {
 			holds_deletions: self.mode.propagates_deletes(),
 			..SyncProblem::pair_wide(
 				cause,
@@ -584,7 +630,8 @@ impl ReadProblems {
 			if !at(&gap.rel_path) || self.root_unavailable && gap.rel_path.is_empty() {
 				continue;
 			}
-			list.add(Key::At(Cow::Borrowed(&gap.rel_path)), || SyncProblem {
+			let key = Key::At(Cow::Borrowed(&gap.rel_path));
+			list.add(key, Kind::Unread, || SyncProblem {
 				holds_deletions,
 				..of_gap(gap)
 			});
@@ -615,7 +662,13 @@ impl ReadProblems {
 		// They failed in no order, and the cap would keep others every pass.
 		own.sort_by(|(a, _), (b, _)| a.rel_path.cmp(&b.rel_path));
 		for (failed, problem) in own {
-			list.add(Key::At(Cow::Borrowed(&failed.rel_path)), || {
+			let tried = Tried {
+				effect: problem.effect,
+				attempts: Some(problem.attempts),
+				retries_at_ms: None,
+				in_this_pass: true,
+			};
+			list.add_tried(Key::At(Cow::Borrowed(&failed.rel_path)), tried, || {
 				SyncProblem::new(
 					problem.cause,
 					problem.subject,
@@ -625,24 +678,52 @@ impl ReadProblems {
 				.on(problem.side)
 			});
 		}
+		let mismatched: HashSet<&str> = report
+			.mismatched
+			.iter()
+			.map(|download| download.rel_path.as_str())
+			.collect();
 		for path in &report.unsyncable {
-			let key = match path.reason {
-				UnsyncableReason::RepeatedFailure { .. } if under_failed(&path.rel_path) => {
+			let rel_path = Cow::Borrowed(path.rel_path.as_str());
+			let (key, kind) = match path.reason {
+				UnsyncableReason::RepeatedFailure {
+					attempts,
+					retries_at_ms,
+					..
+				} => {
+					if !under_failed(&path.rel_path) {
+						let tried = Tried {
+							effect: None,
+							attempts: Some(attempts),
+							retries_at_ms: Some(retries_at_ms),
+							in_this_pass: false,
+						};
+						list.add_tried(Key::At(rel_path), tried, || self.of_unsyncable(path));
+					}
+					continue;
+				}
+				UnsyncableReason::RemoteContentHashMismatch { .. } => {
+					let tried = Tried {
+						effect: None,
+						attempts: None,
+						retries_at_ms: None,
+						in_this_pass: mismatched.contains(path.rel_path.as_str()),
+					};
+					list.add_tried(Key::At(rel_path), tried, || self.of_unsyncable(path));
 					continue;
 				}
 				// Synced, under its other path.
 				UnsyncableReason::LocalAlias { .. } => continue,
-				UnsyncableReason::RemoteUndecodable => Key::Undecodable(&path.rel_path),
-				UnsyncableReason::RemoteBrokenParent => Key::Misplaced(&path.rel_path),
-				UnsyncableReason::RepeatedFailure { .. }
-				| UnsyncableReason::InvalidName { .. }
-				| UnsyncableReason::RemoteInvalidName { .. }
+				UnsyncableReason::RemoteUndecodable => (Key::Undecodable(rel_path), Kind::Cloud),
+				UnsyncableReason::RemoteBrokenParent => (Key::Misplaced(rel_path), Kind::Cloud),
+				UnsyncableReason::InvalidName { .. } | UnsyncableReason::LocalNameCollision => {
+					(Key::At(rel_path), Kind::Checked)
+				}
+				UnsyncableReason::RemoteInvalidName { .. }
 				| UnsyncableReason::RemoteNameNotStorable { .. }
-				| UnsyncableReason::LocalNameCollision
-				| UnsyncableReason::RemoteNameCollision
-				| UnsyncableReason::RemoteContentHashMismatch { .. } => Key::At(Cow::Borrowed(&path.rel_path)),
+				| UnsyncableReason::RemoteNameCollision => (Key::At(rel_path), Kind::Cloud),
 			};
-			list.add(key, || self.of_unsyncable(path));
+			list.add(key, kind, || self.of_unsyncable(path));
 		}
 	}
 
@@ -746,6 +827,11 @@ fn path_of(error: &ScanError) -> Option<&str> {
 }
 
 fn list_scan_error<'a>(error: &'a ScanError, holds_deletions: bool, list: &mut Listing<'a>) {
+	let ends_as = if error.missed() {
+		Kind::Unread
+	} else {
+		Kind::Checked
+	};
 	let item = |cause, subject, rel_path: &String| {
 		SyncProblem {
 			holds_deletions,
@@ -758,7 +844,7 @@ fn list_scan_error<'a>(error: &'a ScanError, holds_deletions: bool, list: &mut L
 			rel_path,
 			source,
 			failed,
-		} => list.add(Key::At(Cow::Borrowed(rel_path)), || match failed {
+		} => list.add(Key::At(Cow::Borrowed(rel_path)), ends_as, || match failed {
 			// A path that may be anywhere, as the root itself was found to be readable.
 			ReadFailure::Item { .. } if rel_path.is_empty() => SyncProblem {
 				side: None,
@@ -781,21 +867,25 @@ fn list_scan_error<'a>(error: &'a ScanError, holds_deletions: bool, list: &mut L
 				rel_path,
 			),
 		}),
-		ScanError::Loop { rel_path, .. } => list.add(Key::At(Cow::Borrowed(rel_path)), || {
-			item(
-				SyncProblemCause::LinkUnusable,
-				SyncProblemSubject::Directory,
-				rel_path,
-			)
-		}),
+		ScanError::Loop { rel_path, .. } => {
+			list.add(Key::At(Cow::Borrowed(rel_path)), ends_as, || {
+				item(
+					SyncProblemCause::LinkUnusable,
+					SyncProblemSubject::Directory,
+					rel_path,
+				)
+			})
+		}
 		ScanError::NonUtf8Name { rel_path, .. } => {
-			list.add(Key::At(Cow::Borrowed(rel_path)), || SyncProblem {
+			list.add(Key::At(Cow::Borrowed(rel_path)), ends_as, || SyncProblem {
 				holds_deletions,
 				..of_non_utf8_name(rel_path, error.to_string())
 			});
 		}
 		ScanError::IgnoreRules(parse) => {
-			list.add_rules(parse, Some(SyncSide::Local), || error.to_string());
+			list.add_rules(parse, Kind::Checked, Some(SyncSide::Local), || {
+				error.to_string()
+			});
 		}
 	}
 }
@@ -893,16 +983,21 @@ fn pair_wide_rule_error(error: &RuleError) -> Option<SyncProblemCause> {
 
 fn list_rule_error(error: &RuleError, list: &mut Listing<'_>) {
 	match error {
-		RuleError::User(parse) => list.add_rules(parse, None, || error.to_string()),
+		RuleError::User(parse) => {
+			list.add_rules(parse, Kind::UserIgnore, None, || error.to_string());
+		}
 		RuleError::Remote(parse) => {
-			list.add_rules(parse, Some(SyncSide::Remote), || error.to_string());
+			list.add_rules(parse, Kind::Cloud, Some(SyncSide::Remote), || {
+				error.to_string()
+			});
 		}
 		RuleError::NotDownloaded {
 			level,
 			error: download,
 		} => {
-			// Listed as the pair's.
+			// Listed as the pair's, which says nothing of what was wrong with the file before.
 			if pair_wide_rule_error(error).is_some() {
+				list.unanswered.push((rule_key(level), Kind::Cloud));
 				return;
 			}
 			let cause = match of_pass(download) {
@@ -918,44 +1013,188 @@ fn list_rule_error(error: &RuleError, list: &mut Listing<'_>) {
 }
 
 /// What a problem is one of: the list holds one of each.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key<'a> {
 	Pair(SyncProblemCause),
 	UserIgnore,
 	At(Cow<'a, str>),
 	/// An item in the cloud that cannot be decoded, by its directory's path if it was never synced. It
 	/// is none of that directory's own problems.
-	Undecodable(&'a str),
+	Undecodable(Cow<'a, str>),
 	/// An item in the cloud that cannot be placed, by its bare name if it was never synced. It is none
 	/// of the problems of what is at that path.
-	Misplaced(&'a str),
+	Misplaced(Cow<'a, str>),
+}
+
+impl Key<'_> {
+	fn into_owned(self) -> Key<'static> {
+		let owned = |path: Cow<'_, str>| Cow::Owned(path.into_owned());
+		match self {
+			Key::Pair(cause) => Key::Pair(cause),
+			Key::UserIgnore => Key::UserIgnore,
+			Key::At(path) => Key::At(owned(path)),
+			Key::Undecodable(path) => Key::Undecodable(owned(path)),
+			Key::Misplaced(path) => Key::Misplaced(owned(path)),
+		}
+	}
+
+	/// What it is called outside the engine, which keeps it: no two are called the same, and none is
+	/// ever called otherwise.
+	fn name(&self) -> String {
+		match self {
+			Key::Pair(cause) => format!("pair:{}", cause.code()),
+			Key::UserIgnore => "ignore-patterns".to_owned(),
+			Key::At(path) => format!("at:{path}"),
+			Key::Undecodable(path) => format!("undecodable:{path}"),
+			Key::Misplaced(path) => format!("misplaced:{path}"),
+		}
+	}
+
+	/// The same thing once the directory at `from` is at `to`; `None` where that changes nothing.
+	fn moved(&self, from: &str, to: &str) -> Option<Key<'static>> {
+		let moved = |path: &str| moved_path(path, from, to).map(Cow::Owned);
+		match self {
+			Key::Pair(_) | Key::UserIgnore => None,
+			Key::At(path) => moved(path).map(Key::At),
+			Key::Undecodable(path) => moved(path).map(Key::Undecodable),
+			Key::Misplaced(path) => moved(path).map(Key::Misplaced),
+		}
+	}
+}
+
+/// What ends a remembered problem (see [`known`]). Several can be wrong at one path, and the first
+/// of these is what the path's problem is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Kind {
+	/// A condition of the whole pair: what ends it is its cause's to say (see [`PairEvidence`]).
+	Pair,
+	/// The local root could not be read: until it is.
+	Root,
+	/// A local item that could not be read, which left the scan incomplete: until a whole read does.
+	Unread,
+	/// The device-wide ignore patterns, which every pass reads.
+	UserIgnore,
+	/// A local name, link or ignore file: until a pass looks at it again.
+	Checked,
+	/// An item of the cloud: until a whole read of the cloud that can be believed has it no more.
+	Cloud,
+	/// A failed action: until it lands, or a whole read plans no such thing for its path any more.
+	Action,
+}
+
+/// What a listed problem says of the action that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tried {
+	effect: Option<Effect>,
+	/// How many times running it has failed, where that is known.
+	attempts: Option<u32>,
+	/// When its path may be tried again, where the engine has stopped trying.
+	retries_at_ms: Option<u64>,
+	/// Whether it was this pass that failed at it.
+	in_this_pass: bool,
+}
+
+/// A problem of a pass's list, and what it is remembered by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedProblem {
+	key: Key<'static>,
+	kind: Kind,
+	tried: Option<Tried>,
+	problem: SyncProblem,
+}
+
+/// What was wrong in a pass (see [`ReadProblems::list`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Listed {
+	problems: Vec<ListedProblem>,
+	total: usize,
+	/// All that was wrong, by the [name](Key::name) of what it is wrong with: what is listed, what that
+	/// stands in front of, and what is past the cap. With it, what the pass could not ask about.
+	standing: HashSet<(String, Kind)>,
+}
+
+impl Listed {
+	/// Name what the local scan met under the directory at `from` by where that moves, `to`.
+	fn rename_local(&mut self, from: &str, to: &str) {
+		for listed in &mut self.problems {
+			if matches!(listed.kind, Kind::Unread | Kind::Checked)
+				&& let Some(key) = listed.key.moved(from, to)
+			{
+				self.standing.remove(&(listed.key.name(), listed.kind));
+				self.standing.insert((key.name(), listed.kind));
+				listed.key = key;
+				if let Some(rel_path) = moved_path(&listed.problem.rel_path, from, to) {
+					listed.problem.rel_path = rel_path;
+				}
+			}
+		}
+	}
+
+	/// The list as a report has it, and how many problems there are.
+	pub(super) fn into_report(self) -> (Vec<SyncProblem>, usize) {
+		let problems = self
+			.problems
+			.into_iter()
+			.map(|listed| listed.problem)
+			.collect();
+		(problems, self.total)
+	}
+}
+
+/// What a [`Listing`] has of one key.
+struct Slot {
+	/// Where its problem is; `None` for one past the cap, which is only counted.
+	at: Option<usize>,
+	/// All it was added as.
+	kinds: Vec<Kind>,
 }
 
 /// A list of problems as it is put together.
 #[derive(Default)]
 struct Listing<'a> {
-	/// Where each is in `problems`; `None` for one past the cap, which is only counted.
-	at: HashMap<Key<'a>, Option<usize>>,
-	problems: Vec<SyncProblem>,
+	at: HashMap<Key<'a>, Slot>,
+	problems: Vec<(Option<Tried>, SyncProblem)>,
+	/// What the pass had no way to ask about, which is not listed.
+	unanswered: Vec<(Key<'a>, Kind)>,
 }
 
 impl<'a> Listing<'a> {
 	/// Add `problem` as the one of `key`, unless there is one.
-	fn add(&mut self, key: Key<'a>, problem: impl FnOnce() -> SyncProblem) {
-		let Entry::Vacant(entry) = self.at.entry(key) else {
-			return;
-		};
-		let at = (self.problems.len() < MAX_PROBLEMS).then_some(self.problems.len());
-		entry.insert(at);
-		if at.is_some() {
-			self.problems.push(problem());
+	fn add(&mut self, key: Key<'a>, kind: Kind, problem: impl FnOnce() -> SyncProblem) {
+		self.insert(key, kind, None, problem);
+	}
+
+	/// [`add`](Self::add) a failed action's.
+	fn add_tried(&mut self, key: Key<'a>, tried: Tried, problem: impl FnOnce() -> SyncProblem) {
+		self.insert(key, Kind::Action, Some(tried), problem);
+	}
+
+	fn insert(
+		&mut self,
+		key: Key<'a>,
+		kind: Kind,
+		tried: Option<Tried>,
+		problem: impl FnOnce() -> SyncProblem,
+	) {
+		match self.at.entry(key) {
+			Entry::Occupied(entry) => entry.into_mut().note(kind),
+			Entry::Vacant(entry) => {
+				let at = (self.problems.len() < MAX_PROBLEMS).then_some(self.problems.len());
+				entry.insert(Slot {
+					at,
+					kinds: vec![kind],
+				});
+				if at.is_some() {
+					self.problems.push((tried, problem()));
+				}
+			}
 		}
 	}
 
 	/// The problem of `key`, if it is listed.
 	fn get_mut(&mut self, key: &Key<'a>) -> Option<&mut SyncProblem> {
-		let at = (*self.at.get(key)?)?;
-		self.problems.get_mut(at)
+		let at = self.at.get(key)?.at?;
+		self.problems.get_mut(at).map(|(_, problem)| problem)
 	}
 
 	/// Add that the ignore patterns `error` is of could not be read whole, where they are kept on
@@ -963,6 +1202,7 @@ impl<'a> Listing<'a> {
 	fn add_rules(
 		&mut self,
 		error: &IgnoreParseError,
+		kind: Kind,
 		side: Option<SyncSide>,
 		detail: impl FnOnce() -> String,
 	) {
@@ -982,7 +1222,7 @@ impl<'a> Listing<'a> {
 			),
 		};
 		let line = error.line.and_then(|line| u32::try_from(line).ok());
-		self.add_rule_problem(&error.level, || SyncProblem {
+		self.add_rule_problem(&error.level, kind, || SyncProblem {
 			side,
 			line,
 			..SyncProblem::new(cause, subject, rule_path(&error.level), detail())
@@ -996,7 +1236,7 @@ impl<'a> Listing<'a> {
 		cause: SyncProblemCause,
 		detail: impl FnOnce() -> String,
 	) {
-		self.add_rule_problem(level, || {
+		self.add_rule_problem(level, Kind::Cloud, || {
 			SyncProblem::new(
 				cause,
 				SyncProblemSubject::IgnoreFile,
@@ -1007,14 +1247,17 @@ impl<'a> Listing<'a> {
 		});
 	}
 
-	fn add_rule_problem(&mut self, level: &IgnoreLevel, problem: impl FnOnce() -> SyncProblem) {
-		let key = match level {
-			IgnoreLevel::File { .. } => Key::At(Cow::Owned(rule_path(level))),
-			IgnoreLevel::User | IgnoreLevel::Default => Key::UserIgnore,
+	fn add_rule_problem(
+		&mut self,
+		level: &IgnoreLevel,
+		kind: Kind,
+		problem: impl FnOnce() -> SyncProblem,
+	) {
+		let key = rule_key(level);
+		let Some(slot) = self.at.get_mut(&key) else {
+			return self.add(key, kind, problem);
 		};
-		if !self.at.contains_key(&key) {
-			return self.add(key, problem);
-		}
+		slot.note(kind);
 		let Some(listed) = self.get_mut(&key) else {
 			return;
 		};
@@ -1038,34 +1281,89 @@ impl<'a> Listing<'a> {
 		}
 	}
 
-	fn finish(self) -> (Vec<SyncProblem>, usize) {
-		let Self { at, mut problems } = self;
+	fn finish(self) -> Listed {
+		let Self {
+			at,
+			problems,
+			unanswered,
+		} = self;
+		let total = at.len();
+		let mut standing: HashSet<(String, Kind)> = unanswered
+			.into_iter()
+			.map(|(key, kind)| (key.name(), kind))
+			.collect();
+		let mut keys: Vec<Option<(Key<'static>, Kind)>> = vec![None; problems.len()];
+		for (key, Slot { at, kinds }) in at {
+			let name = key.name();
+			// A name for each of them, of which there is mostly one.
+			standing.extend(kinds.iter().map(|kind| (name.clone(), *kind)));
+			if let Some(listed) = at.and_then(|at| keys.get_mut(at)) {
+				*listed = kinds.first().map(|kind| (key.into_owned(), *kind));
+			}
+		}
+		let mut problems: Vec<ListedProblem> = keys
+			.into_iter()
+			.zip(problems)
+			.filter_map(|(key, (tried, problem))| {
+				let (key, kind) = key?;
+				Some(ListedProblem {
+					key,
+					kind,
+					tried,
+					problem,
+				})
+			})
+			.collect();
 		problems.sort_by(|a, b| {
-			let rank = |problem: &SyncProblem| match problem.subject {
-				SyncProblemSubject::Pair => 0,
-				SyncProblemSubject::UserIgnore => 1,
-				SyncProblemSubject::IgnoreFile
-					if problem.rel_path == FILENIGNORE
-						&& problem.cause != SyncProblemCause::IgnoreLineInvalid =>
-				{
-					1
-				}
-				SyncProblemSubject::File
-				| SyncProblemSubject::Directory
-				| SyncProblemSubject::Item
-				| SyncProblemSubject::IgnoreFile => {
-					if problem.holds_deletions {
-						2
-					} else {
-						3
-					}
-				}
-			};
-			rank(a)
-				.cmp(&rank(b))
+			let (a, b) = (&a.problem, &b.problem);
+			rank(a, a.holds_deletions)
+				.cmp(&rank(b, b.holds_deletions))
 				.then_with(|| a.rel_path.cmp(&b.rel_path))
 		});
-		(problems, at.len())
+		Listed {
+			problems,
+			total,
+			standing,
+		}
+	}
+}
+
+impl Slot {
+	fn note(&mut self, kind: Kind) {
+		if !self.kinds.contains(&kind) {
+			self.kinds.push(kind);
+		}
+	}
+}
+
+/// Where in the list `problem` goes: before every one of a higher rank.
+fn rank(problem: &SyncProblem, holds_deletions: bool) -> u8 {
+	match problem.subject {
+		SyncProblemSubject::Pair => 0,
+		SyncProblemSubject::UserIgnore => 1,
+		SyncProblemSubject::IgnoreFile
+			if problem.rel_path == FILENIGNORE
+				&& problem.cause != SyncProblemCause::IgnoreLineInvalid =>
+		{
+			1
+		}
+		SyncProblemSubject::File
+		| SyncProblemSubject::Directory
+		| SyncProblemSubject::Item
+		| SyncProblemSubject::IgnoreFile => {
+			if holds_deletions {
+				2
+			} else {
+				3
+			}
+		}
+	}
+}
+
+fn rule_key(level: &IgnoreLevel) -> Key<'static> {
+	match level {
+		IgnoreLevel::File { .. } => Key::At(Cow::Owned(rule_path(level))),
+		IgnoreLevel::User | IgnoreLevel::Default => Key::UserIgnore,
 	}
 }
 

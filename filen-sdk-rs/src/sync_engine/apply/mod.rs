@@ -287,8 +287,8 @@ pub struct SyncReport {
 	/// `failed_paths` instead (see the apply's `reach` module).
 	pub(super) transient_failures: Vec<FailedPath>,
 	/// The paths of the actions that landed this pass, among those whose success ends a failure
-	/// streak ([`ApplyContext::streaked`]): what the engine clears the streaks of. Only those, so a
-	/// pass of a million actions keeps a list as long as its paths with a streak, not its actions.
+	/// streak or a remembered problem ([`ApplyContext::streaked`]). Only those, so a pass of a million
+	/// actions keeps a list as long as its paths that failed before, not its actions.
 	pub(super) landed: Vec<String>,
 	/// Every download this pass ran whose content did not hash to the BLAKE3 its metadata
 	/// declares: what the engine records so that the path is skipped until the remote file there
@@ -522,7 +522,8 @@ pub(super) struct ApplyContext<'a> {
 	/// (see [`quarantine_local`]): taken once, when the pass starts applying.
 	pub(super) bin_day: NaiveDate,
 	/// The paths of the pass's actions whose success ends a failure streak (the engine's
-	/// `endable_streaks`): which of them landed is recorded in [`SyncReport::landed`].
+	/// `endable_streaks`) or a remembered problem: which of them landed is recorded in
+	/// [`SyncReport::landed`], and that is all they are read for.
 	pub(super) streaked: &'a HashSet<&'a str>,
 	/// How the local volume's free space is read before the first download, on a retry after a
 	/// pass that found the local disk full; `None` on a first attempt, which measures nothing (see
@@ -3344,7 +3345,16 @@ fn note_failure(
 		report.note_pair_wide(cause, error);
 		None
 	} else {
-		Some(ActionProblem::new(action, cause))
+		let streak = report
+			.streaks
+			.get(rel_path)
+			.map_or(0, |streak| streak.attempts);
+		let failures = match verdict {
+			Verdict::Own | Verdict::Halts(_) => streak,
+			// It may not count, so it is one of those that did.
+			Verdict::Spaced => streak.saturating_sub(1),
+		};
+		Some(ActionProblem::new(action, cause).after(failures))
 	};
 	let reason = match verdict {
 		Verdict::Own => {

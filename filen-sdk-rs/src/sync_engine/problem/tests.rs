@@ -24,13 +24,13 @@ use crate::{
 	},
 };
 
-fn upload(rel_path: &str) -> SyncAction {
+pub(super) fn upload(rel_path: &str) -> SyncAction {
 	SyncAction::UploadFile {
 		rel_path: rel_path.to_owned(),
 	}
 }
 
-fn download(rel_path: &str) -> SyncAction {
+pub(super) fn download(rel_path: &str) -> SyncAction {
 	SyncAction::DownloadFile {
 		rel_path: rel_path.to_owned(),
 		remote_uuid: Uuid::from_u128(1),
@@ -41,7 +41,7 @@ fn denied() -> io::Error {
 	io::ErrorKind::PermissionDenied.into()
 }
 
-fn read(scan: Vec<ScanError>) -> ReadProblems {
+pub(super) fn read(scan: Vec<ScanError>) -> ReadProblems {
 	ReadProblems {
 		scan,
 		rules: Vec::new(),
@@ -52,7 +52,7 @@ fn read(scan: Vec<ScanError>) -> ReadProblems {
 	}
 }
 
-fn unread(rel_path: &str, kind: NodeKind) -> ScanError {
+pub(super) fn unread(rel_path: &str, kind: NodeKind) -> ScanError {
 	ScanError::Io {
 		rel_path: rel_path.to_owned(),
 		source: denied(),
@@ -72,7 +72,7 @@ const DENIED: ScanGapCause = ScanGapCause::Unreadable {
 	cause: SyncProblemCause::AccessDenied,
 };
 
-fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
+pub(super) fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
 	FailedPath {
 		rel_path: action.rel_path().to_owned(),
 		error: "no".to_owned(),
@@ -81,14 +81,14 @@ fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
 	}
 }
 
-fn unsyncable(rel_path: &str, reason: UnsyncableReason) -> UnsyncablePath {
+pub(super) fn unsyncable(rel_path: &str, reason: UnsyncableReason) -> UnsyncablePath {
 	UnsyncablePath {
 		rel_path: rel_path.to_owned(),
 		reason,
 	}
 }
 
-fn blocked(rel_path: &str) -> UnsyncablePath {
+pub(super) fn blocked(rel_path: &str) -> UnsyncablePath {
 	blocked_for(rel_path, SyncProblemCause::AccessDenied)
 }
 
@@ -285,7 +285,10 @@ fn a_failed_pass_is_named_by_what_failed_it() {
 
 #[test]
 fn a_healthy_pass_has_no_problems() {
-	assert_eq!(read(Vec::new()).list(&SyncReport::default()), (vec![], 0));
+	assert_eq!(
+		read(Vec::new()).list(&SyncReport::default()),
+		Listed::default()
+	);
 }
 
 /// An item that could not be read, that an action failed at and that is not tried any more is one
@@ -299,7 +302,9 @@ fn a_path_in_three_lists_is_one_problem_and_the_read_failure_names_it() {
 		unsyncable: vec![blocked("docs")],
 		..SyncReport::default()
 	};
-	let (problems, total) = read(vec![unread("docs", NodeKind::Dir)]).list(&report);
+	let (problems, total) = read(vec![unread("docs", NodeKind::Dir)])
+		.list(&report)
+		.into_report();
 
 	assert_eq!(total, 1);
 	assert_eq!(
@@ -319,7 +324,7 @@ fn a_path_in_three_lists_is_one_problem_and_the_read_failure_names_it() {
 	);
 
 	// Without its error, as a change-scoped pass carries it on.
-	let (problems, total) = read(Vec::new()).list(&report);
+	let (problems, total) = read(Vec::new()).list(&report).into_report();
 	assert_eq!(total, 1);
 	assert_eq!(causes(&problems), [SyncProblemCause::AccessDenied]);
 	assert!(problems[0].holds_deletions);
@@ -345,7 +350,7 @@ fn only_a_mode_that_propagates_deletions_has_any_to_hold() {
 			mode,
 			..read(vec![unread("docs", NodeKind::Dir)])
 		};
-		let (problems, _) = read.list(&report);
+		let (problems, _) = read.list(&report).into_report();
 		assert_eq!(paths(&problems), ["docs", "gone"]);
 		for problem in problems {
 			assert_eq!(problem.holds_deletions, holds, "{mode:?}");
@@ -354,7 +359,7 @@ fn only_a_mode_that_propagates_deletions_has_any_to_hold() {
 			root_unavailable: true,
 			..read
 		};
-		let (problems, _) = unavailable.list(&report);
+		let (problems, _) = unavailable.list(&report).into_report();
 		assert_eq!(problems[0].cause, SyncProblemCause::SyncFolderUnavailable);
 		assert_eq!(problems[0].holds_deletions, holds, "{mode:?}");
 	}
@@ -383,7 +388,8 @@ fn a_link_that_cannot_be_followed_holds_deletions_only_where_it_was_synced() {
 			failed: ReadFailure::LinkTarget,
 		},
 	])
-	.list(&SyncReport::default());
+	.list(&SyncReport::default())
+	.into_report();
 
 	let seen: Vec<_> = problems
 		.iter()
@@ -417,7 +423,7 @@ fn an_error_at_no_path_is_the_roots_only_where_the_root_fails_again() {
 	};
 	assert!(read.may_be_the_root(&report.scan_gaps));
 
-	let (problems, total) = read.list(&report);
+	let (problems, total) = read.list(&report).into_report();
 	assert_eq!(total, 1);
 	assert_eq!(problems[0].cause, SyncProblemCause::AccessDenied);
 	assert_eq!(problems[0].subject, SyncProblemSubject::Item);
@@ -427,7 +433,7 @@ fn an_error_at_no_path_is_the_roots_only_where_the_root_fails_again() {
 
 	read.root_unavailable = true;
 	name_the_root(&mut report.scan_gaps);
-	let (problems, total) = read.list(&report);
+	let (problems, total) = read.list(&report).into_report();
 	assert_eq!(total, 1);
 	assert_eq!(problems[0].cause, SyncProblemCause::SyncFolderUnavailable);
 	assert_eq!(problems[0].subject, SyncProblemSubject::Pair);
@@ -486,7 +492,7 @@ fn an_ignore_file_is_one_problem_with_all_that_is_wrong_with_it() {
 			ScanError::IgnoreRules(parse("b", Some(4))),
 		])
 	};
-	let (problems, total) = read.list(&SyncReport::default());
+	let (problems, total) = read.list(&SyncReport::default()).into_report();
 
 	assert_eq!(total, 6);
 	let seen: Vec<_> = problems
@@ -585,7 +591,7 @@ fn a_directorys_problem_covers_what_is_under_it() {
 		],
 		..SyncReport::default()
 	};
-	let (problems, total) = read(Vec::new()).list(&report);
+	let (problems, total) = read(Vec::new()).list(&report).into_report();
 
 	assert_eq!(total, 4);
 	assert_eq!(paths(&problems), ["new", "newer", "old", "old/b."]);
@@ -621,7 +627,7 @@ fn a_path_not_tried_any_more_is_the_item_a_side_holds_there() {
 		unsyncable: vec![blocked("dir"), blocked("file"), blocked("gone")],
 		..SyncReport::default()
 	};
-	let (problems, _) = read.list(&report);
+	let (problems, _) = read.list(&report).into_report();
 	let seen: Vec<_> = problems
 		.iter()
 		.map(|problem| (problem.subject, problem.side))
@@ -657,7 +663,7 @@ fn a_path_not_tried_any_more_is_not_said_to_wait_for_the_pairs_problem() {
 		],
 		..SyncReport::default()
 	};
-	let (problems, total) = read.list(&report);
+	let (problems, total) = read.list(&report).into_report();
 	assert_eq!(total, 3);
 	for problem in problems {
 		assert_eq!(problem.cause, SyncProblemCause::Unknown);
@@ -681,7 +687,7 @@ fn a_cloud_item_with_no_path_of_its_own_is_no_problem_of_the_path_it_is_reported
 		],
 		..SyncReport::default()
 	};
-	let (problems, total) = read(Vec::new()).list(&report);
+	let (problems, total) = read(Vec::new()).list(&report).into_report();
 	assert_eq!(total, 4);
 	assert_eq!(paths(&problems), ["docs", "docs", "photos", "photos"]);
 	assert_eq!(
@@ -709,7 +715,7 @@ fn an_ignore_file_out_of_reach_is_the_connections_problem() {
 			.into(),
 		..read(Vec::new())
 	};
-	let (problems, total) = read.list(&SyncReport::default());
+	let (problems, total) = read.list(&SyncReport::default()).into_report();
 	assert_eq!(total, 1);
 	assert_eq!(problems[0].cause, SyncProblemCause::ServerUnreachable);
 	assert_eq!(problems[0].subject, SyncProblemSubject::Pair);
@@ -746,7 +752,7 @@ fn ignore_rules_that_block_the_whole_pair_are_listed_before_what_holds_its_delet
 		}],
 		..SyncReport::default()
 	};
-	let (problems, total) = remote.list(&report);
+	let (problems, total) = remote.list(&report).into_report();
 	assert_eq!(total, 12_004);
 	assert_eq!(problems.len(), 10_000);
 	assert_eq!(paths(&problems[..4]), ["", "", ".filenignore", "00000"]);
@@ -757,7 +763,7 @@ fn ignore_rules_that_block_the_whole_pair_are_listed_before_what_holds_its_delet
 		.map(|at| unread(&format!("{at:05}"), NodeKind::File))
 		.collect();
 	scan.push(ScanError::IgnoreRules(whole(root())));
-	let (problems, total) = read(scan).list(&SyncReport::default());
+	let (problems, total) = read(scan).list(&SyncReport::default()).into_report();
 	assert_eq!(total, 12_001);
 	assert_eq!(paths(&problems[..2]), [".filenignore", "00000"]);
 	assert_eq!(problems[0].detail, ".filenignore: bad");
@@ -805,7 +811,7 @@ fn a_rule_file_the_scan_missed_holds_the_deletions() {
 		SyncReport::default(),
 	);
 	for (read, report) in [in_gaps, in_errors] {
-		let (problems, total) = read.list(&report);
+		let (problems, total) = read.list(&report).into_report();
 		assert_eq!(total, 2, "{problems:?}");
 		assert_eq!(paths(&problems), [".filenignore", "dir/.filenignore"]);
 		for problem in &problems {
@@ -825,7 +831,7 @@ fn the_failures_kept_are_the_first_in_path_order() {
 			.collect(),
 		..SyncReport::default()
 	};
-	let (problems, total) = read(Vec::new()).list(&report);
+	let (problems, total) = read(Vec::new()).list(&report).into_report();
 	assert_eq!(total, 12_000);
 	assert_eq!(problems.len(), 10_000);
 	assert_eq!(problems[9_999].rel_path, "09999");
@@ -886,7 +892,7 @@ fn every_unsyncable_path_but_an_alias_is_a_problem() {
 			unsyncable: vec![unsyncable("a", reason.clone())],
 			..SyncReport::default()
 		};
-		let (problems, _) = read(Vec::new()).list(&report);
+		let (problems, _) = read(Vec::new()).list(&report).into_report();
 		let seen = problems
 			.first()
 			.map(|problem| (problem.cause, problem.side, problem.ignorable));
@@ -910,7 +916,7 @@ fn twelve_thousand_failures_are_counted_and_the_ones_that_matter_most_are_kept()
 		scan_gaps: vec![gap("11999", DENIED), gap("zzz", ScanGapCause::NonUtf8Name)],
 		..SyncReport::default()
 	};
-	let (problems, total) = read(Vec::new()).list(&report);
+	let (problems, total) = read(Vec::new()).list(&report).into_report();
 
 	assert_eq!(total, 12_002);
 	assert_eq!(problems.len(), 10_000);

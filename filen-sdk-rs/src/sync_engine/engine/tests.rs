@@ -44,7 +44,11 @@ use crate::{
 			RemoteNode,
 			test_support::{first_dir_deletion, folded},
 		},
-		scan::{LocalNode, QUARANTINE_DIR},
+		problem::{
+			Effect, Kind, Listed, Remembered,
+			known::test_support::{LONG_AGO_MS, backdate, remembered},
+		},
+		scan::{LocalNode, QUARANTINE_DIR, ReadFailure, ScanError},
 		side::test_support::copied,
 		watch::{WatchStatus, WatchedRoot},
 	},
@@ -1196,6 +1200,7 @@ fn prepared(
 		remote_blocked: BTreeSet::new(),
 		remote_rule_errors: Vec::new(),
 		last_ignored: BTreeSet::new(),
+		rechecked: Rechecked::default(),
 		confirmed: Confirmed::default(),
 	}
 }
@@ -4098,6 +4103,8 @@ fn an_item_that_may_be_anywhere_keeps_no_failures() {
 		assert_eq!(prep.facts.never_synced_remote.len(), 1);
 		let streaked = ["a/x", "gone.txt"];
 		assert_eq!(forgotten(&mut prep, &streaked), streaked);
+		let failed = streaked.map(|path| problem_of(Kind::Action, path));
+		assert_eq!(found_ended(&prep, &[], &failed).len(), 2);
 	}
 }
 
@@ -4115,6 +4122,12 @@ fn an_emptied_backup_still_has_failures_to_forget() {
 			prep.remote_emptied = true;
 		}
 		assert_eq!(forgotten(&mut prep, &["d/x"]), ["d/x"], "{mode:?}");
+		let failed = [
+			problem_of(Kind::Unread, "d/x"),
+			problem_of(Kind::Cloud, "e"),
+		];
+		assert_eq!(found_ended(&prep, &[], &failed).len(), 2, "{mode:?}");
+		assert!(read_extent(&prep).checked_at_ms.is_some(), "{mode:?}");
 	}
 }
 
@@ -15298,6 +15311,7 @@ async fn a_pair_whose_cache_socket_is_down(
 	let (pair, _) = locked(&engine.control)
 		.create_pair(local.to_str().unwrap(), account, mode)
 		.unwrap();
+	engine.problems.add_pair(pair, mode);
 	let reach = Arc::new(crate::cache::ResyncReach::default());
 	let (catch_up, catch_ups) = tokio::sync::mpsc::unbounded_channel();
 	let registered = Arc::new(());
@@ -16629,4 +16643,949 @@ async fn a_missing_local_folder_is_a_problem_of_the_pair() {
 		"{:?}",
 		report.scan_gaps
 	);
+}
+
+/// Which of `remembered` a pass of `prep` finds ended, however it reconciles, each as its kind and
+/// path.
+fn found_ended(
+	prep: &Prepared,
+	errors: &[ScanError],
+	remembered: &[Remembered],
+) -> Vec<(Kind, String)> {
+	let (_dir, stage) = Stage::in_temp_dir();
+	let questions = Questions {
+		remembered: remembered.to_vec(),
+		unread: Unread::by_errors(prep, errors),
+		root_unavailable: false,
+	};
+	let (_, evidence) = reconcile_screen_and_show(
+		prep,
+		screen_state(prep),
+		|| Ok(stage),
+		|plan| questions.weigh(prep, plan).unwrap(),
+	)
+	.unwrap();
+	evidence
+		.ended
+		.into_iter()
+		.map(|ended| (ended.kind, ended.rel_path))
+		.collect()
+}
+
+fn read_extent(prep: &Prepared) -> ReadExtent {
+	ReadExtent::of(prep, false, Utc::now())
+}
+
+fn problem_of(kind: Kind, rel_path: &str) -> Remembered {
+	remembered(kind, rel_path, SyncProblemCause::Unknown, None)
+}
+
+/// A pass that read everything, and can be believed, ends all that it did not meet again.
+#[test]
+fn a_whole_read_ends_what_it_covers() {
+	let read = || pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+	let items = [Kind::Unread, Kind::Checked, Kind::Cloud, Kind::Action];
+	let mut problems: Vec<Remembered> = items
+		.iter()
+		.flat_map(|kind| ["d", "d/x", "e"].map(|path| problem_of(*kind, path)))
+		.collect();
+	problems.push(remembered(
+		Kind::Root,
+		"",
+		SyncProblemCause::SyncFolderUnavailable,
+		None,
+	));
+	problems.push(problem_of(Kind::UserIgnore, ""));
+
+	let stays = |prep: &Prepared| -> Vec<(Kind, String)> {
+		let ended = found_ended(prep, &[], &problems);
+		problems
+			.iter()
+			.map(|problem| (problem.kind, problem.rel_path.clone()))
+			.filter(|problem| !ended.contains(problem))
+			.collect()
+	};
+	let at = |kinds: &[Kind], paths: &[&str]| -> Vec<(Kind, String)> {
+		kinds
+			.iter()
+			.flat_map(|kind| paths.iter().map(|path| (*kind, path.to_string())))
+			.collect()
+	};
+	let everywhere = ["d", "d/x", "e"];
+	let with_root = |mut stays: Vec<(Kind, String)>| {
+		stays.push((Kind::Root, String::new()));
+		stays
+	};
+	assert_eq!(stays(&read()), []);
+
+	// What it could not read it says nothing of, nor of what is in there.
+	assert_eq!(
+		stays(&incomplete(read(), &["d"])),
+		at(&[Kind::Unread, Kind::Checked, Kind::Action], &["d", "d/x"])
+	);
+	// A directory it read is read, though not all that is in it.
+	let mut in_d = at(&[Kind::Unread, Kind::Checked], &["d/x"]);
+	in_d.extend(at(&[Kind::Action], &["d", "d/x"]));
+	assert_eq!(stays(&incomplete(read(), &["d/x"])), in_d);
+	// The root, or no telling what.
+	for unread in [&[""] as &[&str], &[]] {
+		assert_eq!(
+			stays(&incomplete(read(), unread)),
+			at(&[Kind::Unread, Kind::Checked, Kind::Action], &everywhere)
+		);
+	}
+
+	let mut scoped = read();
+	scoped.read = PassRead::Scoped(BTreeSet::from(["d".to_string()]));
+	assert_eq!(stays(&scoped), with_root(at(&items, &everywhere)));
+
+	for change in [
+		(|prep| prep.remote_converged = false) as fn(&mut Prepared),
+		|prep| prep.remote_emptied = true,
+	] {
+		let mut prep = read();
+		change(&mut prep);
+		assert_eq!(stays(&prep), at(&[Kind::Cloud, Kind::Action], &everywhere));
+	}
+
+	// As on a volume that is not mounted.
+	let mut emptied = read();
+	emptied.local_scan.nodes = Vec::<(String, LocalNode)>::new().into_iter().collect();
+	assert_eq!(
+		stays(&emptied),
+		with_root(at(
+			&[Kind::Unread, Kind::Checked, Kind::Action],
+			&everywhere
+		))
+	);
+}
+
+/// What is ignored is nobody's problem any more, whatever else the read could not see.
+#[test]
+fn an_ignored_path_is_no_problem() {
+	let mut prep = incomplete(
+		pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[])),
+		&[""],
+	);
+	prep.remote_converged = false;
+	prep.facts
+		.ignored_local
+		.insert("hidden".to_string(), by_root_file("hidden"));
+	let kinds = [Kind::Unread, Kind::Checked, Kind::Cloud, Kind::Action];
+	let problems: Vec<Remembered> = kinds
+		.iter()
+		.flat_map(|kind| ["hidden", "hidden/x", "hid"].map(|path| problem_of(*kind, path)))
+		.collect();
+	let mut ended = found_ended(&prep, &[], &problems);
+	ended.sort();
+	let expected: Vec<(Kind, String)> = kinds
+		.iter()
+		.flat_map(|kind| ["hidden", "hidden/x"].map(|path| (*kind, path.to_string())))
+		.collect();
+	assert_eq!(ended, expected);
+}
+
+/// A change-scoped pass ends the local problems it looked at again. One that finds nothing at a path
+/// may have found a link that still leads nowhere.
+#[test]
+fn a_change_scoped_pass_ends_what_it_looked_at_again() {
+	let mut prep = pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+	prep.read = PassRead::Scoped(BTreeSet::new());
+	let walked = |complete| {
+		let walk = pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+		LocalObservation::Dir(Box::new(LocalScan {
+			complete,
+			..walk.local_scan
+		}))
+	};
+	prep.rechecked = Rechecked::of(&LocalObservations {
+		observed: [
+			("walked".to_string(), walked(true)),
+			("half".to_string(), walked(false)),
+			(
+				"hidden".to_string(),
+				LocalObservation::Hidden(by_root_file("hidden")),
+			),
+		]
+		.into(),
+		siblings: BTreeMap::new(),
+		ignore_blocked: BTreeSet::new(),
+		complete: false,
+		gaps: ScanGaps::default(),
+		errors: Vec::new(),
+	});
+	let problems = ["walked", "walked/x", "half/x", "hidden", "other"]
+		.map(|path| problem_of(Kind::Checked, path));
+	assert_eq!(
+		found_ended(&prep, &[], &problems),
+		["walked", "walked/x", "hidden"].map(|path| (Kind::Checked, path.to_string()))
+	);
+}
+
+/// What a change-scoped pass knows of the cloud it carries from a whole read, and loses where anything
+/// changes. The rule files it has rows of it reads again.
+#[test]
+fn a_change_scoped_pass_ends_no_problem_of_the_cloud_but_a_rule_files() {
+	let mut prep = pass_beside_a_synced_file(
+		vec![file_row("d/.filenignore", Uuid::from_u128(1), hash(2))],
+		vec![],
+		view(Vec::new(), Vec::new(), &[]),
+	);
+	prep.read = PassRead::Scoped(BTreeSet::new());
+	let rule_file = |path| {
+		let mut problem = problem_of(Kind::Cloud, path);
+		problem.subject = SyncProblemSubject::IgnoreFile;
+		problem
+	};
+	let problems = [
+		problem_of(Kind::Cloud, "d"),
+		// An item that cannot be decoded, say.
+		problem_of(Kind::Cloud, "d/.filenignore"),
+		rule_file("d/.filenignore"),
+		rule_file("e/.filenignore"),
+	];
+	assert_eq!(
+		found_ended(&prep, &[], &problems),
+		[(Kind::Cloud, "d/.filenignore".to_string())]
+	);
+	prep.remote_converged = false;
+	assert_eq!(found_ended(&prep, &[], &problems), []);
+}
+
+/// Only a pass that could read everything has checked it, and one that looked at what changed says
+/// nothing of the rest of the local folder.
+#[test]
+fn a_pass_says_how_far_it_read() {
+	let read = || pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+	let scoped = |mut prep: Prepared| {
+		prep.read = PassRead::Scoped(BTreeSet::new());
+		prep
+	};
+	let says = |prep: &Prepared| {
+		let extent = read_extent(prep);
+		(extent.checked_at_ms.is_some(), extent.scan_incomplete)
+	};
+	assert_eq!(says(&read()), (true, Some(false)));
+	assert_eq!(says(&incomplete(read(), &["d"])), (true, Some(true)));
+	assert_eq!(says(&incomplete(read(), &[])), (true, Some(true)));
+	assert_eq!(says(&scoped(read())), (false, Some(false)));
+	assert_eq!(
+		says(&scoped(incomplete(read(), &["d"]))),
+		(false, Some(true))
+	);
+	// As where a whole read is due.
+	assert_eq!(says(&scoped(incomplete(read(), &[]))), (false, None));
+
+	assert_eq!(
+		ReadExtent::of(&read(), true, Utc::now()).checked_at_ms,
+		None
+	);
+	for change in [
+		(|prep| prep.remote_converged = false) as fn(&mut Prepared),
+		|prep| prep.remote_emptied = true,
+		|prep| prep.local_scan.nodes = Vec::<(String, LocalNode)>::new().into_iter().collect(),
+	] {
+		let mut prep = read();
+		change(&mut prep);
+		assert_eq!(says(&prep), (false, Some(false)));
+	}
+}
+
+/// What cannot be weighed ends nothing, and fails no pass.
+#[test]
+fn a_problem_that_cannot_be_weighed_is_none_of_the_passs() {
+	assert_eq!(weighed(PAIR, || Ok(1)), Some(1));
+	assert_eq!(
+		weighed::<()>(PAIR, || Err(rusqlite::Error::QueryReturnedNoRows)),
+		None
+	);
+	assert_eq!(weighed::<()>(PAIR, || panic!("a bug")), None);
+}
+
+/// More than a read keeps the gaps of, all of which its errors name.
+#[test]
+fn a_read_with_many_gaps_still_covers_the_rest() {
+	let paths: Vec<String> = (0..150).map(|n| format!("d/{n}")).collect();
+	let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+	let mut prep = incomplete(
+		pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[])),
+		&paths,
+	);
+	let errors: Vec<ScanError> = paths
+		.iter()
+		.map(|path| ScanError::Io {
+			rel_path: path.to_string(),
+			source: std::io::ErrorKind::PermissionDenied.into(),
+			failed: ReadFailure::Item { kind: None },
+		})
+		.collect();
+	let problems = ["d/149", "d/150"].map(|path| problem_of(Kind::Unread, path));
+	let covered = [(Kind::Unread, "d/150".to_string())];
+	assert_eq!(found_ended(&prep, &errors, &problems), covered);
+
+	// One it does not name.
+	prep.local_scan
+		.gaps
+		.note("e", ScanGapCause::ChangedDuringScan);
+	assert_eq!(found_ended(&prep, &errors, &problems), []);
+}
+
+/// A failed action is over once no such thing is planned for its path, whatever else is.
+#[test]
+fn a_failed_action_is_over_once_its_like_is_not_planned() {
+	let [file, dir] = [1, 2].map(Uuid::from_u128);
+	let none = || view(Vec::new(), Vec::new(), &[]);
+	let in_cloud = |hash| {
+		view(
+			vec![remote_dir("a", dir), remote_file("a/x", file, hash, 4)],
+			Vec::new(),
+			&[],
+		)
+	};
+	let here = || vec![local_dir("a"), local_file("a/x", hash(2))];
+	let rows = || vec![dir_row("a", dir), file_row("a/x", file, hash(2))];
+	let effects = [
+		None,
+		Some(Effect::WritesLocal),
+		Some(Effect::WritesRemote),
+		Some(Effect::DeletesLocal),
+		Some(Effect::DeletesRemote),
+	];
+	let problems =
+		effects.map(|effect| remembered(Kind::Action, "a/x", SyncProblemCause::Unknown, effect));
+	for (what, prep, stay) in [
+		(
+			"an upload",
+			pass_beside_a_synced_file(vec![], here(), none()),
+			vec![None, Some(Effect::WritesRemote)],
+		),
+		(
+			"a download",
+			pass_beside_a_synced_file(vec![], vec![], in_cloud(hash(2))),
+			vec![None, Some(Effect::WritesLocal)],
+		),
+		(
+			"a deletion in the cloud",
+			pass_beside_a_synced_file(rows(), vec![], in_cloud(hash(2))),
+			vec![None, Some(Effect::DeletesRemote)],
+		),
+		(
+			"a local deletion",
+			pass_beside_a_synced_file(rows(), here(), none()),
+			vec![None, Some(Effect::DeletesLocal)],
+		),
+		(
+			"a conflict",
+			pass_beside_a_synced_file(vec![], here(), in_cloud(hash(3))),
+			vec![None],
+		),
+		(
+			"a conflict above it",
+			pass_beside_a_synced_file(vec![], vec![local_file("a", hash(2))], in_cloud(hash(3))),
+			effects.to_vec(),
+		),
+		(
+			"nothing",
+			pass_beside_a_synced_file(rows(), here(), in_cloud(hash(2))),
+			vec![],
+		),
+	] {
+		let (_dir, stage) = Stage::in_temp_dir();
+		let questions = Questions {
+			remembered: problems.to_vec(),
+			unread: Unread::Nothing,
+			root_unavailable: false,
+		};
+		let (_, evidence) = reconcile_screen_and_show(
+			&prep,
+			screen_state(&prep),
+			|| Ok(stage),
+			|plan| questions.weigh(&prep, plan).unwrap(),
+		)
+		.unwrap();
+		let ended: Vec<Option<Effect>> = evidence.ended.iter().map(|ended| ended.effect).collect();
+		let stayed: Vec<Option<Effect>> = effects
+			.into_iter()
+			.filter(|effect| !ended.contains(effect))
+			.collect();
+		assert_eq!(stayed, stay, "{what}");
+	}
+}
+
+/// A pass that was cancelled, or whose pair is paused, says nothing of what ended. One that could not
+/// get all its work done does, but not that all is well.
+#[tokio::test]
+async fn only_a_pass_that_ran_to_its_end_says_what_ended() {
+	let (_root, engine, pair, path) = engine_with_pair("pass_end").await;
+	let gate = engine.pass_gate(pair).await.unwrap();
+	let prep = pass_beside_a_synced_file(vec![], vec![], view(Vec::new(), Vec::new(), &[]));
+	let end = |report: &SyncReport| {
+		let evidence = ReadEvidence {
+			ended: vec![problem_of(Kind::Unread, "a")],
+			both_sides: true,
+		};
+		let mended = vec!["b".to_string()];
+		pass_end(read_extent(&prep), &gate, report, Some(evidence), mended)
+			.ran
+			.map(|ran| (ran.ended.len(), ran.settled, ran.pair.clean))
+	};
+	let all_well = Some((1, vec!["b".to_string()], true));
+	let not_all_well = Some((1, vec!["b".to_string()], false));
+	let interrupted = SyncReport {
+		interrupted: 1,
+		..SyncReport::default()
+	};
+	let locked_out = SyncReport {
+		lock_failed: Some(lock_failure()),
+		..interrupted.clone()
+	};
+	let halted = SyncReport {
+		halted: Some(super::super::HaltReason::RemoteUnavailable),
+		..SyncReport::default()
+	};
+	let failed_again = SyncReport {
+		transient_failures: vec![failed_path("b", "no")],
+		..halted.clone()
+	};
+	assert_eq!(end(&SyncReport::default()), all_well);
+	assert_eq!(end(&halted), not_all_well);
+	assert_eq!(end(&locked_out), not_all_well);
+	assert_eq!(end(&failed_again), Some((1, vec![], false)));
+	assert_eq!(end(&interrupted), None);
+	engine.pause_pair(pair).await.unwrap();
+	assert_eq!(end(&SyncReport::default()), None);
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
+}
+
+/// The keys of `pair`'s problems, in the order they are listed.
+fn problem_keys(engine: &SyncEngine, pair: PairId) -> Vec<String> {
+	engine
+		.list_problems(pair, None, 0, usize::MAX)
+		.unwrap()
+		.problems
+		.into_iter()
+		.map(|known| known.key)
+		.collect()
+}
+
+/// Those of `pair`'s problems that are as old as [`backdate`] made them.
+#[cfg(unix)]
+fn old_problem_keys(engine: &SyncEngine, pair: PairId) -> Vec<String> {
+	engine
+		.list_problems(pair, None, 0, usize::MAX)
+		.unwrap()
+		.problems
+		.into_iter()
+		.filter(|known| known.first_seen_ms == LONG_AGO_MS)
+		.map(|known| known.key)
+		.collect()
+}
+
+fn backdate_problems(engine: &SyncEngine, pair: PairId) {
+	backdate(&engine.problems.of(pair).unwrap());
+}
+
+/// Have `pair`'s account found full.
+fn fill_account(engine: &SyncEngine, pair: PairId) {
+	engine
+		.problems
+		.begin_pass(pair)
+		.fail(&Error::custom(ErrorKind::MaxStorageReached, "full"));
+}
+
+/// A pair of a synced `keep.txt` and a problem of each kind, none of which any pass acts on.
+#[cfg(unix)]
+async fn pair_with_problems(dir: &Path) -> (SyncEngine, PairId, PathBuf, Arc<()>) {
+	let (engine, pair, cache, _reach, _catch_ups, registered) =
+		a_pair_whose_cache_socket_is_down(dir, SyncMode::TwoWay).await;
+	let [account, keep, bad, unreadable] = [1, 2, 3, 4].map(Uuid::from_u128);
+	let synced = Blake3Hash::from(*blake3::hash(b"synced").as_bytes());
+	let mut state = CacheState::new_on_path(&cache, account);
+	// Synced, or the pass would create it in the cloud.
+	state
+		.upsert_dirs([&cacheable_dir(unreadable, account, "locked")].into_iter())
+		.unwrap();
+	let file = CacheableFile {
+		hash: Some(synced),
+		..cacheable_file(keep, account, "keep.txt")
+	};
+	let misnamed = cacheable_file(bad, account, "not/a name");
+	state.upsert_files([&file, &misnamed].into_iter()).unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	drop(state);
+	let local = dir.join("local");
+	std::fs::write(local.join("keep.txt"), b"synced").unwrap();
+	std::fs::write(local.join("blocked.txt"), b"blocked").unwrap();
+	std::fs::write(local.join("a?b"), b"misnamed").unwrap();
+	std::os::unix::fs::symlink("nowhere", local.join("link")).unwrap();
+	std::fs::create_dir(local.join("locked")).unwrap();
+	std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+	// No pass of a test deletes anything from the cloud.
+	engine
+		.set_delete_guard(pair, DeleteGuard::new(0, 0.0).unwrap())
+		.await
+		.unwrap();
+	let store = engine.pair_store(pair).await.unwrap();
+	{
+		let store = locked(&store);
+		for row in [
+			file_row("keep.txt", keep, synced),
+			dir_row("locked", unreadable),
+		] {
+			store.upsert_entry(pair, &row).unwrap();
+		}
+		let now = Utc::now().timestamp_millis();
+		for _ in 0..3 {
+			store
+				.record_failure(
+					pair,
+					"blocked.txt",
+					"no",
+					SyncProblemCause::AccessDenied,
+					now,
+				)
+				.unwrap();
+		}
+	}
+	engine.sync_once(pair).await.unwrap();
+	assert_eq!(problem_keys(&engine, pair), PROBLEMS);
+	backdate_problems(&engine, pair);
+	(engine, pair, local, registered)
+}
+
+/// The keys of the problems of [`pair_with_problems`].
+#[cfg(unix)]
+const PROBLEMS: [&str; 5] = [
+	"at:locked",
+	"at:a?b",
+	"at:blocked.txt",
+	"at:link",
+	"at:not/a name",
+];
+
+/// Let the directory of `local` nobody can read be removed with the rest.
+#[cfg(unix)]
+fn unlock(local: &Path) {
+	std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A drive unplugged for a pass, and for one that finds the bare mount point, takes no problem along,
+/// nor its age.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unplugged_root_keeps_every_problem_and_its_age() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, _registered) = pair_with_problems(dir.path()).await;
+	fill_account(&engine, pair);
+	backdate_problems(&engine, pair);
+	let mut every = vec!["pair:account_full".to_string()];
+	every.extend(PROBLEMS.map(str::to_string));
+	let checked_at = || {
+		engine
+			.list_problems(pair, None, 0, 0)
+			.unwrap()
+			.checked_at_ms
+	};
+	let checked = checked_at();
+	assert!(checked.is_some());
+
+	let unplugged = dir.path().join("unplugged");
+	std::fs::rename(&local, &unplugged).unwrap();
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.held_deletions(), 2);
+	assert_eq!(old_problem_keys(&engine, pair), every);
+	let page = engine.list_problems(pair, None, 0, 2).unwrap();
+	assert_eq!(page.problems[1].key, "pair:sync_folder_unavailable");
+	assert!(page.problems[1].problem.holds_deletions);
+	assert!(page.deletions_on_hold);
+
+	// With no local side, nothing is asked of the server either.
+	engine
+		.problems
+		.begin_pass(pair)
+		.fail(&Error::custom(ErrorKind::Reqwest, "offline"));
+	engine.sync_once(pair).await.unwrap();
+	assert!(
+		engine
+			.get_problem(pair, "pair:server_unreachable")
+			.unwrap()
+			.is_some()
+	);
+
+	std::fs::create_dir(&local).unwrap();
+	// Nothing the local side has any say in.
+	engine
+		.problems
+		.begin_pass(pair)
+		.fail(&Error::custom(ErrorKind::Reqwest, "offline"));
+	assert_eq!(problem_keys(&engine, pair)[1], "pair:server_unreachable");
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.held_deletions(), 2);
+	assert_eq!(old_problem_keys(&engine, pair), every);
+	assert!(
+		engine
+			.get_problem(pair, "pair:server_unreachable")
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(checked_at(), checked);
+
+	std::fs::remove_dir(&local).unwrap();
+	std::fs::rename(&unplugged, &local).unwrap();
+	engine.sync_once(pair).await.unwrap();
+	unlock(&local);
+	assert_eq!(problem_keys(&engine, pair), PROBLEMS);
+	assert_eq!(old_problem_keys(&engine, pair), PROBLEMS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_partial_pass_elsewhere_ends_no_problem() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, _registered) = pair_with_problems(dir.path()).await;
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+	std::fs::write(local.join("x?y"), b"misnamed too").unwrap();
+	// Not as announced, which so few paths are too many to be.
+	// The link is looked at again, which finds nothing there, as it leads nowhere.
+	changes.note_owed(["x?y", "link"]);
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(report.full_pass, None);
+	assert_eq!(old_problem_keys(&engine, pair), PROBLEMS);
+	let mut every = PROBLEMS.map(str::to_string).to_vec();
+	every.push("at:x?y".to_string());
+	assert_eq!(problem_keys(&engine, pair), every);
+
+	// And one that looks at it again does. What the last one left undone would have it read all.
+	let _left = changes.take();
+	std::fs::rename(local.join("x?y"), local.join("keep.txt")).unwrap();
+	std::fs::write(local.join("keep.txt"), b"synced").unwrap();
+	changes.note_owed(["x?y", "keep.txt"]);
+	let report = engine.sync_once(pair).await.unwrap();
+	unlock(&local);
+	assert_eq!(report.full_pass, None);
+	assert_eq!(problem_keys(&engine, pair), PROBLEMS);
+	assert_eq!(old_problem_keys(&engine, pair), PROBLEMS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_fixed_or_newly_ignored_is_listed_no_more() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, _registered) = pair_with_problems(dir.path()).await;
+	std::fs::remove_file(local.join("link")).unwrap();
+	engine
+		.set_user_ignore("locked\na[?]b\nblocked.txt")
+		.await
+		.unwrap();
+	engine.sync_once(pair).await.unwrap();
+	unlock(&local);
+	assert_eq!(problem_keys(&engine, pair), ["at:not/a name"]);
+	assert_eq!(old_problem_keys(&engine, pair), ["at:not/a name"]);
+}
+
+/// A wake with nothing to look at reports what a pass that found all well does.
+#[tokio::test]
+async fn an_idle_wake_ends_no_problem() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	{
+		let account = Uuid::from_u128(1);
+		let state = CacheState::new_on_path(&cache, account);
+		state.add_converged_roots(&[account]).unwrap();
+		state.set_watermark(1).unwrap();
+	}
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+	assert!(changes.is_idle());
+	fill_account(&engine, pair);
+	let before = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert_eq!(before.total, 1);
+
+	engine
+		.sync_pass(pair, &mut |_| {}, WhenIdle::Skip)
+		.await
+		.unwrap();
+	engine.plan_pair(pair).await.unwrap();
+	engine.pause_pair(pair).await.unwrap();
+	engine.sync_once(pair).await.unwrap();
+	assert_eq!(engine.list_problems(pair, None, 0, 9).unwrap(), before);
+
+	engine.resume_pair(pair).await.unwrap();
+	engine.sync_once(pair).await.unwrap();
+	let after = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert_eq!(after.total, 0);
+	assert!(after.checked_at_ms.is_some());
+	assert!(after.revision > before.revision);
+
+	// A healthy pass has nothing to weigh, and changes nothing.
+	let weighs = engine.problems.begin_pass(pair);
+	assert!(weighs.remembered().is_none());
+	assert!(weighs.failing().is_empty());
+	engine.sync_once(pair).await.unwrap();
+	let healthy = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert_eq!(healthy.revision, after.revision);
+}
+
+/// A folder that was backed up and then emptied is as it should be, whatever was wrong before.
+#[tokio::test]
+async fn a_backup_whose_folder_was_emptied_is_well_again() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::LocalBackup).await;
+	let [account, file] = [1, 2].map(Uuid::from_u128);
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_files([&cacheable_file(file, account, "a.txt")].into_iter())
+		.unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	drop(state);
+	let store = engine.pair_store(pair).await.unwrap();
+	locked(&store)
+		.upsert_entry(pair, &file_row("a.txt", file, hash(1)))
+		.unwrap();
+	fill_account(&engine, pair);
+	engine
+		.problems
+		.begin_pass(pair)
+		.fail(&Error::custom(ErrorKind::Reqwest, "offline"));
+	assert_eq!(
+		problem_keys(&engine, pair),
+		["pair:account_full", "pair:server_unreachable"]
+	);
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(report.held_deletions(), 0);
+	assert!(locked(&store).baseline(pair).unwrap().contains_key("a.txt"));
+	assert_eq!(problem_keys(&engine, pair), [""; 0]);
+	let page = engine.list_problems(pair, None, 0, 0).unwrap();
+	assert!(page.checked_at_ms.is_some());
+}
+
+/// A directory renamed in the cloud is renamed here by the pass, which met what is wrong in it before
+/// that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directorys_rename_keeps_the_age_of_the_problems_in_it() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	let [account, docs, file] = [1, 2, 3].map(Uuid::from_u128);
+	let synced = Blake3Hash::from(*blake3::hash(b"synced").as_bytes());
+	let mut state = CacheState::new_on_path(&cache, account);
+	let cached = CacheableFile {
+		hash: Some(synced),
+		..cacheable_file(file, docs, "a.txt")
+	};
+	state
+		.upsert_dirs([&cacheable_dir(docs, account, "docs")].into_iter())
+		.unwrap();
+	state.upsert_files([&cached].into_iter()).unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	let local = dir.path().join("local");
+	std::fs::create_dir(local.join("docs")).unwrap();
+	std::fs::write(local.join("docs/a.txt"), b"synced").unwrap();
+	std::os::unix::fs::symlink("nowhere", local.join("docs/link")).unwrap();
+	{
+		let store = engine.pair_store(pair).await.unwrap();
+		let store = locked(&store);
+		for row in [dir_row("docs", docs), file_row("docs/a.txt", file, synced)] {
+			store.upsert_entry(pair, &row).unwrap();
+		}
+	}
+	engine.sync_once(pair).await.unwrap();
+	assert_eq!(problem_keys(&engine, pair), ["at:docs/link"]);
+	backdate_problems(&engine, pair);
+
+	state
+		.upsert_dirs([&cacheable_dir(docs, account, "notes")].into_iter())
+		.unwrap();
+	drop(state);
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.moved_local, 1, "{:?}", report.errors);
+	assert!(local.join("notes/a.txt").exists());
+	for _ in 0..2 {
+		assert_eq!(problem_keys(&engine, pair), ["at:notes/link"]);
+		assert_eq!(old_problem_keys(&engine, pair), ["at:notes/link"]);
+		engine.sync_once(pair).await.unwrap();
+	}
+}
+
+/// A pass that could not try it, as a directory above it is blocked, has not got to it.
+#[tokio::test]
+async fn a_retry_under_a_blocked_directory_is_neither_fixed_nor_over() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	let [account, parent] = [1, 2].map(Uuid::from_u128);
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_dirs([&cacheable_dir(parent, account, "d")].into_iter())
+		.unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	drop(state);
+	let local = dir.path().join("local");
+	std::fs::create_dir(local.join("d")).unwrap();
+	std::fs::write(local.join("d/x"), b"new").unwrap();
+	let store = engine.pair_store(pair).await.unwrap();
+	let block = |path: &str| {
+		let now = Utc::now().timestamp_millis();
+		for _ in 0..3 {
+			locked(&store)
+				.record_failure(pair, path, "no", SyncProblemCause::AccessDenied, now)
+				.unwrap();
+		}
+	};
+	locked(&store)
+		.upsert_entry(pair, &dir_row("d", parent))
+		.unwrap();
+	block("d/x");
+	engine.sync_once(pair).await.unwrap();
+	let known = engine.get_problem(pair, "at:d/x").unwrap().unwrap();
+	assert_eq!(known.problem.subject, SyncProblemSubject::File);
+	assert_eq!(known.attempts, 3);
+	assert!(known.next_try_ms.is_some());
+	backdate_problems(&engine, pair);
+
+	block("d");
+	engine.retry_path(pair, "d/x").await.unwrap();
+	// Asks for the cloud as it is now, which nothing here answers. The pass reads whole anyway.
+	let _asked = engine.pair_changes(pair).await.take();
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!((report.uploaded, report.interrupted), (0, 0));
+	let known = engine.get_problem(pair, "at:d/x").unwrap().unwrap();
+	assert!(known.retry_pending);
+	assert_eq!(known.first_seen_ms, LONG_AGO_MS);
+}
+
+/// What a pass met is listed by the time it says what it is going to do, what it fails at by the time
+/// it says so, and that is over once it lands, though a retry has cleared the count of its failures.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_action_is_a_problem_from_when_it_fails_until_it_lands() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	let [account, new] = [1, 2].map(Uuid::from_u128);
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_dirs([&cacheable_dir(new, account, "new")].into_iter())
+		.unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	drop(state);
+	let local = dir.path().join("local");
+	std::os::unix::fs::symlink("nowhere", local.join("link")).unwrap();
+	let set_mode = |mode| {
+		std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode)).unwrap();
+	};
+
+	set_mode(0o555);
+	let mut heard = Vec::new();
+	let failed = engine
+		.sync_once_observed(pair, &mut |event| {
+			if let SyncEvent::Planned { .. }
+			| SyncEvent::ActionFailed { .. }
+			| SyncEvent::PassCompleted { .. } = event
+			{
+				heard.push(problem_keys(&engine, pair));
+			}
+		})
+		.await;
+	set_mode(0o755);
+	assert_eq!(failed.unwrap().local_dirs_created, 0);
+	assert_eq!(
+		heard,
+		[
+			vec!["at:link"],
+			vec!["at:link", "at:new"],
+			vec!["at:link", "at:new"]
+		]
+	);
+	let known = engine.get_problem(pair, "at:new").unwrap().unwrap();
+	assert_eq!(known.problem.subject, SyncProblemSubject::Directory);
+	assert_eq!(known.problem.cause, SyncProblemCause::AccessDenied);
+	assert_eq!(known.attempts, 1);
+
+	engine.retry_path(pair, "new").await.unwrap();
+	// Asks for the cloud as it is now, which nothing here answers. The pass reads whole anyway.
+	let _asked = engine.pair_changes(pair).await.take();
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.local_dirs_created, 1, "{:?}", report.errors);
+	assert_eq!(problem_keys(&engine, pair), ["at:link"]);
+}
+
+/// The list names what failed a pass by the time anybody hears of it, and only a registered pair has
+/// one.
+#[tokio::test]
+async fn a_pairs_problems_come_and_go_with_it() {
+	let (_root, engine, pair, path) = engine_with_pair("known_problems").await;
+	assert!(engine.list_problems(pair, None, 0, 9).is_err());
+	drop(engine);
+	let engine = SyncEngine::open(Arc::new(offline_client()), path.clone())
+		.await
+		.unwrap();
+	let page = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert_eq!((page.total, page.checked_at_ms), (0, None));
+
+	let mut heard = None;
+	engine
+		.sync_once_observed(pair, &mut |event| {
+			if let SyncEvent::PassFailed { error, cause, .. } = event {
+				heard = Some((
+					error,
+					cause,
+					engine.list_problems(pair, None, 0, 9).unwrap(),
+				));
+			}
+		})
+		.await
+		.expect_err("an offline pass reads no remote side");
+	let (error, cause, page) = heard.unwrap();
+	let [known] = page.problems.as_slice() else {
+		panic!("{page:?}");
+	};
+	assert_eq!(known.problem.cause, cause);
+	assert_eq!(known.problem.detail, error);
+	assert_eq!(known.problem.subject, SyncProblemSubject::Pair);
+
+	engine.retry_all(pair).await.unwrap();
+	let key = known.key.as_str();
+	let shown = || engine.get_problem(pair, key).unwrap().unwrap();
+	assert!(shown().retry_pending);
+
+	let running = engine.problems.begin_pass(pair);
+	running.add(&Listed::default(), true, true);
+	let on_hold = || {
+		engine
+			.list_problems(pair, None, 0, 0)
+			.unwrap()
+			.deletions_on_hold
+	};
+	assert!(on_hold());
+	engine
+		.reconfigure_pair(pair, SyncMode::LocalBackup, Backlog::Propagate)
+		.await
+		.unwrap();
+	assert!(!on_hold());
+	assert!(shown().retry_pending);
+
+	engine.remove_pair(pair).await.unwrap();
+	running.fail(&Error::custom(ErrorKind::Internal, "no"));
+	assert!(engine.list_problems(pair, None, 0, 9).is_err());
+	assert!(engine.get_problem(pair, key).is_err());
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
 }

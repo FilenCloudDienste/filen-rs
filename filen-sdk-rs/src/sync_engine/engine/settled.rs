@@ -36,27 +36,11 @@ pub(super) fn settled_streaks(
 	prep: &Prepared,
 	plan: Option<&Screen>,
 ) -> rusqlite::Result<Vec<(String, PathFailure)>> {
-	if prep.streaks.is_empty()
-		|| prep.read.is_scoped()
-		|| !cloud_listed(prep)
-		|| local_emptied(prep)
-	{
+	if prep.streaks.is_empty() {
 		return Ok(Vec::new());
 	}
-	let unread = Unread::of(prep);
-	let undecided = undecided(prep);
-	let remote = prep.remote_view.nodes.of(&prep.baseline);
-	let believed = |path: &str, folded: &str| {
-		let read = match &unread {
-			Unread::Nothing => true,
-			Unread::Paths(unread) => !unread.reached_by_deleting(path),
-			Unread::Unknown => false,
-		};
-		read && !touches(&undecided, folded)
-			&& remote
-				.at(path)
-				// One this engine trashed, which the cache has yet to show.
-				.is_none_or(|node| !prep.holds.trashed.contains(&node.remote_uuid))
+	let Some(believed) = Believed::of(prep, Unread::of(prep)) else {
+		return Ok(Vec::new());
 	};
 	let folded: Vec<String> = prep
 		.streaks
@@ -66,7 +50,7 @@ pub(super) fn settled_streaks(
 	// Owned, as the plan takes paths out of it.
 	let mut settled: BTreeSet<String> = folded.iter().cloned().collect();
 	for ((path, _), folded) in prep.streaks.iter().zip(&folded) {
-		if !believed(path, folded) {
+		if !believed.at(path, folded) {
 			settled.remove(folded);
 		}
 	}
@@ -94,10 +78,47 @@ pub(super) fn settled_streaks(
 		.collect())
 }
 
+/// What a pass that read both sides whole can be believed about: that what its plan leaves out needs
+/// nothing.
+pub(super) struct Believed<'p> {
+	prep: &'p Prepared,
+	unread: Unread,
+	undecided: BTreeSet<String>,
+}
+
+impl<'p> Believed<'p> {
+	/// What `prep`, which left `unread` unseen, can be believed about; `None` where that is nothing.
+	pub(super) fn of(prep: &'p Prepared, unread: Unread) -> Option<Self> {
+		if prep.read.is_scoped() || !cloud_listed(prep) || local_emptied(prep) {
+			return None;
+		}
+		Some(Self {
+			prep,
+			unread,
+			undecided: undecided(prep),
+		})
+	}
+
+	/// Whether it can be of `path`, which folds to `folded`: the read left nothing unread or undecided
+	/// at, above or under it.
+	pub(super) fn at(&self, path: &str, folded: &str) -> bool {
+		let prep = self.prep;
+		!self.unread.reaches(path)
+			&& !touches(&self.undecided, folded)
+			&& prep
+				.remote_view
+				.nodes
+				.of(&prep.baseline)
+				.at(path)
+				// One this engine trashed, which the cache has yet to show.
+				.is_none_or(|node| !prep.holds.trashed.contains(&node.remote_uuid))
+	}
+}
+
 /// Whether the local side is wholly empty though the pair has synced items, as it is where the
 /// volume it is on is not mounted. Of a pair that propagates no deletions that says nothing: one that
 /// backs up a folder stays so once the folder is emptied.
-fn local_emptied(prep: &Prepared) -> bool {
+pub(super) fn local_emptied(prep: &Prepared) -> bool {
 	prep.record.mode.propagates_deletes()
 		&& !prep.baseline.is_empty()
 		&& prep.local_scan.nodes.of(&prep.baseline).is_empty()
@@ -105,7 +126,7 @@ fn local_emptied(prep: &Prepared) -> bool {
 
 /// Whether the view of the cloud can be believed: it converged, and is not wholly empty where that
 /// would be as odd as it is of the local side (see [`local_emptied`]).
-fn cloud_listed(prep: &Prepared) -> bool {
+pub(super) fn cloud_listed(prep: &Prepared) -> bool {
 	prep.remote_converged && !(prep.remote_emptied && prep.record.mode.propagates_deletes())
 }
 

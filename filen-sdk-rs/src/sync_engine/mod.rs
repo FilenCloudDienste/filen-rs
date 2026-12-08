@@ -126,8 +126,8 @@ pub use outcome::{
 };
 pub use pause::{DEFAULT_CANCEL_AFTER, PauseMode, PauseOptions};
 pub use problem::{
-	SyncProblem, SyncProblemCause, SyncProblemOutlook, SyncProblemRetry, SyncProblemSubject,
-	SyncSide,
+	SyncKnownProblem, SyncProblem, SyncProblemCause, SyncProblemGroup, SyncProblemOutlook,
+	SyncProblemPage, SyncProblemRetry, SyncProblemSubject, SyncSide,
 };
 pub use scan::{ScanGap, ScanGapCause};
 pub use survey::{

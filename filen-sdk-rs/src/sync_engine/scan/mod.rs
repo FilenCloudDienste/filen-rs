@@ -299,6 +299,37 @@ impl ScanError {
 			Self::IgnoreRules(_) => false,
 		}
 	}
+
+	/// The gap it left, if it left the scan incomplete.
+	pub(super) fn gap(&self) -> Option<ScanGap> {
+		if !self.missed() {
+			return None;
+		}
+		let (rel_path, cause) = match self {
+			Self::Io {
+				rel_path, source, ..
+			} => (
+				rel_path,
+				ScanGapCause::Unreadable {
+					kind: source.kind(),
+					cause: problem::of_read(source),
+				},
+			),
+			Self::Loop { rel_path, .. } => (
+				rel_path,
+				ScanGapCause::Unreadable {
+					kind: ErrorKind::Other,
+					cause: SyncProblemCause::LinkUnusable,
+				},
+			),
+			Self::NonUtf8Name { rel_path, .. } => (rel_path, ScanGapCause::NonUtf8Name),
+			Self::IgnoreRules(_) => return None,
+		};
+		Some(ScanGap {
+			rel_path: rel_path.clone(),
+			cause,
+		})
+	}
 }
 
 /// What the walk found at one path, handed to a [`ScanSink`].

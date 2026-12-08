@@ -29,7 +29,12 @@ use uuid::Uuid;
 pub use self::prepare::{
 	PairParams, PairPreparation, PairRefusal, PairSurvey, PreparationRefused, RemoteRootCheck,
 };
-use self::{prepare::Preparations, settled::settled_streaks, unread::Unread};
+use self::{
+	evidence::{Questions, ReadEvidence, ReadExtent, Rechecked, weighed},
+	prepare::Preparations,
+	settled::settled_streaks,
+	unread::Unread,
+};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, FailedPath, PlannedEntry, SyncReport},
@@ -57,7 +62,10 @@ use super::{
 	},
 	pause::{PassControl, PassGate, PauseOptions, cancel_suspension},
 	plan::{self, RemoteNode, RemoteView, SyncAction},
-	problem::{self, ItemOn, ReadProblems, SyncProblemCause, SyncSide},
+	problem::{
+		self, ItemOn, KnownProblems, Landed, PairEvidence, PassEnd, PassProblems, Ran,
+		ReadProblems, SyncKnownProblem, SyncProblemCause, SyncProblemPage, SyncSide,
+	},
 	relpath::leaf,
 	remote::{
 		RemoteObserved, cache_ancestry, cached_chain_to_root, delta_uuids, observe_remote,
@@ -1910,6 +1918,10 @@ pub struct SyncEngine {
 	/// pair has rows by then, until the move lands or the folder is gone. Empty once nothing is
 	/// owed.
 	legacy_trash_looked: Mutex<HashMap<PairId, Vec<String>>>,
+	/// What is wrong with each pair, as far as its passes have met (see
+	/// [`list_problems`](SyncEngine::list_problems)). Only to be told: nothing that plans or applies a
+	/// pass reads it. Every registered pair has an entry, which goes with its pair.
+	problems: KnownProblems,
 	/// Bumped once [`set_user_ignore`](SyncEngine::set_user_ignore) has COMMITTED new patterns, so
 	/// every running watch loop runs a pass with them instead of waiting out its safety net. A
 	/// [`watch`](tokio::sync::watch) channel rather than a [`Notify`](tokio::sync::Notify): every
@@ -2007,6 +2019,7 @@ impl SyncEngine {
 		let (pair, _) = locked(&self.control)
 			.create_pair(local_root, remote_root, mode)
 			.map_err(|e| db_error(e, "registering the benchmark pair"))?;
+		self.problems.add_pair(pair, mode);
 		Ok(pair)
 	}
 
@@ -2656,6 +2669,9 @@ struct Prepared {
 	/// The ignored roots the pair's previous pass recorded (see
 	/// [`ignored_roots_to_record`](Self::ignored_roots_to_record)).
 	last_ignored: BTreeSet<String>,
+	/// What a change-scoped pass looked at again on the local side. Only the problems remembered of the
+	/// pair are weighed against it.
+	rechecked: Rechecked,
 	/// Baseline rows whose agreed-content marker this pass advanced (see
 	/// [`SyncEngine::confirm`]). Already applied to `baseline`, so planning reads them either way;
 	/// a real pass persists them, a dry run writes nothing.
@@ -3332,6 +3348,13 @@ impl Prepared {
 			})
 	}
 
+	/// Whether `path` is at or under a root this pass ignores.
+	fn ignores(&self, path: &str) -> bool {
+		plan::ancestors(path).chain([path]).any(|at| {
+			self.facts.ignored_local.contains_key(at) || self.facts.ignored_remote.contains_key(at)
+		})
+	}
+
 	/// The roots the pair's previous pass ignored that nothing hides any more, neither a rule nor
 	/// rules this pass could not read. What sits there has no row (the pass that ignored it dropped
 	/// them), so it syncs like a first sync.
@@ -3575,20 +3598,96 @@ fn endable_streaks(
 	if streaks.is_some_and(HashMap::is_empty) {
 		return Ok(Vec::new());
 	}
-	let has_streak = |path: &str| streaks.is_none_or(|streaks| streaks.contains_key(path));
+	ends_at(plan, |path| {
+		streaks.is_none_or(|streaks| streaks.contains_key(path))
+	})
+}
+
+/// The paths `failed` picks that applying the screened plan `plan` carries anything out at, each
+/// with the path of the action that does (see [`endable_streaks`]).
+fn ends_at(
+	plan: &Screen,
+	failed: impl Fn(&str) -> bool,
+) -> rusqlite::Result<Vec<(String, String)>> {
 	let mut ends = Vec::new();
 	plan.each(Rows::Safe, |action| {
 		let path = action.rel_path();
-		if has_streak(path) {
+		if failed(path) {
 			ends.push((path.to_owned(), path.to_owned()));
 		}
 	})?;
 	plan.each_carried(|dir, path| {
-		if has_streak(path) {
+		if failed(path) {
 			ends.push((dir.to_owned(), path.to_owned()));
 		}
 	})?;
 	Ok(ends)
+}
+
+/// What a pass that read as `extent` says, and ends with `report`, says of the problems remembered of
+/// its pair: `evidence` is what its read showed, if there were any, and `mended` the paths whose
+/// failed action landed, or needs nothing any more.
+///
+/// A pass that was cancelled, or whose pair is paused, says nothing of what ended. One that a side's
+/// want of room, the lock or the server stopped does: what it read, and what it carried out until
+/// then, is as true.
+fn pass_end(
+	extent: ReadExtent,
+	gate: &PassGate,
+	report: &SyncReport,
+	evidence: Option<ReadEvidence>,
+	mended: Vec<String>,
+) -> PassEnd {
+	let ReadExtent {
+		whole,
+		checked_at_ms,
+		scan_incomplete,
+		cloud_converged,
+	} = extent;
+	let cancelled = report.interrupted > 0 && report.pass_failure().is_none();
+	let ran = (gate.running() && !cancelled).then(|| {
+		let ReadEvidence { ended, both_sides } = evidence.unwrap_or_default();
+		let ended_well = report.interrupted == 0 && report.pass_failure().is_none();
+		let transient: HashSet<&str> = report
+			.transient_failures
+			.iter()
+			.map(|failed| failed.rel_path.as_str())
+			.collect();
+		Ran {
+			ended,
+			settled: mended
+				.into_iter()
+				.filter(|path| !transient.contains(path.as_str()))
+				.collect(),
+			pair: PairEvidence {
+				clean: ended_well && both_sides,
+				served: ended_well && cloud_converged,
+				cloud_listed: cloud_converged,
+				landed: Landed {
+					uploads: report.uploaded > 0,
+					downloads: report.downloaded > 0,
+					remote: report.uploaded > 0
+						|| report.downloaded > 0
+						|| report.remote_dirs_created > 0
+						|| report.remotely_trashed > 0
+						|| report.moved_remote > 0,
+				},
+			},
+		}
+	});
+	PassEnd {
+		whole,
+		checked_at_ms,
+		scan_incomplete,
+		ran,
+	}
+}
+
+/// List in `report` what was wrong in a pass that ends as `end` says, and have it remembered.
+fn list_problems(read: &ReadProblems, known: &PassProblems, end: PassEnd, report: &mut SyncReport) {
+	let listed = read.list(report);
+	known.finish(&listed, end);
+	(report.problems, report.problems_total) = listed.into_report();
 }
 
 /// Which side wins when a caller resolves a held conflict via [`SyncEngine::resolve_conflict`].
@@ -3974,6 +4073,7 @@ impl SyncEngine {
 			bin_pruned: Mutex::new(HashMap::new()),
 			local_full: Mutex::new(HashSet::new()),
 			legacy_trash_looked: Mutex::new(HashMap::new()),
+			problems: KnownProblems::default(),
 			user_ignore_changed: tokio::sync::watch::channel(0).0,
 			stages: AtomicU64::new(0),
 			_lock: lock,
@@ -3981,6 +4081,7 @@ impl SyncEngine {
 		// Pairs registered by an earlier session are live again from here on, so they need their
 		// cache subscription back too.
 		for record in engine.list_pairs().await? {
+			engine.problems.add_pair(record.id, record.mode);
 			// Nothing was announced to THIS process yet, so its first pass has no changelist to
 			// narrow itself with.
 			engine
@@ -4390,10 +4491,14 @@ impl SyncEngine {
 			// network. Add-versus-add is what `registrations` above covers.
 			let _registry = self.registry.lock().await;
 			// Off the runtime thread for the reason the paused flag is (see `set_control`).
-			off_store_db(&self.control, "registering a sync pair", move |store| {
-				store.create_pair(&local, remote_root, mode)
-			})
-			.await?
+			let (pair, stored_mode) =
+				off_store_db(&self.control, "registering a sync pair", move |store| {
+					store.create_pair(&local, remote_root, mode)
+				})
+				.await?;
+			// Under the lock a removal takes them out under.
+			self.problems.add_pair(pair, stored_mode);
+			(pair, stored_mode)
 		};
 		if stored_mode != mode {
 			return Err(PairRefusal::RegisteredWithMode {
@@ -4586,10 +4691,14 @@ impl SyncEngine {
 		// whole tree.
 		let changed = {
 			let _registry = self.registry.lock().await;
-			off_store_db(&store, "reconfiguring a sync pair", move |store| {
+			let changed = off_store_db(&store, "reconfiguring a sync pair", move |store| {
 				store.set_mode(pair, mode, &adopted)
 			})
-			.await?
+			.await?;
+			if let Some(problems) = self.problems.of(pair) {
+				problems.set_mode(mode);
+			}
+			changed
 		};
 		if changed == 0 {
 			return Err(unknown_pair());
@@ -5826,6 +5935,7 @@ impl SyncEngine {
 		self.observed.prune_before(self.pending.oldest_stamp());
 
 		let collisions = scoped_collisions(&observations, &derived.local.of(&inputs.baseline));
+		let rechecked = Rechecked::of(&observations);
 		let LocalObservations {
 			errors,
 			complete,
@@ -5890,6 +6000,7 @@ impl SyncEngine {
 			remote_blocked: remote_rules.blocked,
 			remote_rule_errors: remote_rules.errors,
 			last_ignored: inputs.last_ignored,
+			rechecked,
 			confirmed,
 		};
 		super::step("local_scan_assembly");
@@ -6178,6 +6289,7 @@ impl SyncEngine {
 			remote_blocked,
 			remote_rule_errors: remote_rules.errors,
 			last_ignored,
+			rechecked: Rechecked::default(),
 			confirmed,
 		};
 		// Before the fold, whose layers a fresh snapshot of the rows would lose.
@@ -6452,6 +6564,7 @@ impl SyncEngine {
 		self.bin_pruned.lock().await.remove(&pair);
 		self.local_full.lock().await.remove(&pair);
 		self.legacy_trash_looked.lock().await.remove(&pair);
+		self.problems.remove_pair(pair);
 		// The pair's connection goes with the pair. Last, so nothing above can reopen it, and the
 		// file handle closes as soon as the cascade above lets this function's own handle go.
 		self.stores.lock().await.remove(&pair);
@@ -7105,10 +7218,15 @@ impl SyncEngine {
 		// One row, so the statement itself is microseconds — but the pair it names may be in the
 		// middle of a pass, whose baseline read holds this lock for as long as the tree takes. Off
 		// the runtime thread, so a caller retrying a path cannot block one.
-		off_store_db(&store, "clearing a path's failure count", move |store| {
-			store.clear_failure(pair, &rel_path)
+		let retried = off_store_db(&store, "clearing a path's failure count", move |store| {
+			store.clear_failure(pair, &rel_path)?;
+			Ok(rel_path)
 		})
 		.await?;
+		// Not before its count is gone: a pass that begins until then may not try it again.
+		if let Some(problems) = self.problems.of(pair) {
+			problems.retry(Some(&retried));
+		}
 		self.note_failures_cleared(pair).await;
 		Ok(())
 	}
@@ -7131,6 +7249,10 @@ impl SyncEngine {
 			store.clear_all_failures(pair)
 		})
 		.await?;
+		// After the counts are gone, as `retry_path` has it.
+		if let Some(problems) = self.problems.of(pair) {
+			problems.retry(None);
+		}
 		self.note_failures_cleared(pair).await;
 		Ok(())
 	}
@@ -7221,6 +7343,41 @@ impl SyncEngine {
 		)
 	}
 
+	/// What is wrong with `pair`, as far as its passes have met: the problems of `cause`, or all of
+	/// them, from the `offset`th on and `limit` at most.
+	///
+	/// Unlike a pass's own list ([`SyncReport::problems`]) this is all that is known: a pass that looked
+	/// at part of the pair, or did not run to its end, adds what it met and leaves the rest. A problem
+	/// goes once a pass has seen that it ended. Until that pass, which may be hours later for what
+	/// nothing announces (a permission granted, say), it stays listed.
+	///
+	/// A pass's problems are listed by the time it reports [`SyncEvent::Planned`], as far as its read
+	/// met them, an action that failed by [`SyncEvent::ActionFailed`], and all of them, with those that
+	/// ended taken off, by [`SyncEvent::PassCompleted`] or [`SyncEvent::PassFailed`].
+	///
+	/// Reads what the engine holds in memory: it waits for no pass. Errors only if the pair is unknown.
+	pub fn list_problems(
+		&self,
+		pair: PairId,
+		cause: Option<SyncProblemCause>,
+		offset: usize,
+		limit: usize,
+	) -> Result<SyncProblemPage, Error> {
+		let problems = self.problems.of(pair).ok_or_else(unknown_pair)?;
+		Ok(problems.page(cause, offset, limit))
+	}
+
+	/// The problem of `pair` called `key` ([`SyncKnownProblem::key`]), or `None` once it ended. After a
+	/// retry ([`retry_path`](Self::retry_path), then [`request_pass`](Self::request_pass)) that is
+	/// what tells whether it helped, as soon as the problem is no longer
+	/// [`retry_pending`](SyncKnownProblem::retry_pending).
+	///
+	/// Waits for nothing, and errors, as [`list_problems`](Self::list_problems) does.
+	pub fn get_problem(&self, pair: PairId, key: &str) -> Result<Option<SyncKnownProblem>, Error> {
+		let problems = self.problems.of(pair).ok_or_else(unknown_pair)?;
+		Ok(problems.get(key))
+	}
+
 	/// Run one full sync pass: plan, screen, and apply against the remote and local tree. A
 	/// [`paused`](Self::pause_pair) pair returns a report marked
 	/// [`paused`](SyncReport::paused) instead, having read neither side.
@@ -7287,8 +7444,13 @@ impl SyncEngine {
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
 		when_idle: WhenIdle,
 	) -> Result<SyncReport, Error> {
+		let known = self.problems.begin_pass(pair);
 		let mut contained = super::events::contain_panics(observer);
-		let observer: &mut (dyn FnMut(SyncEvent) + Send) = &mut contained;
+		let mut noting = |event: SyncEvent| {
+			known.note_event(&event);
+			contained(event);
+		};
+		let observer: &mut (dyn FnMut(SyncEvent) + Send) = &mut noting;
 		// A pass that panics — a baseline read that failed, which is a panic on purpose so that it is
 		// never read as an absent row, or any broken invariant — fails as a PASS: the error goes to
 		// the caller, and a watch loop backs off and runs the next one instead of dying with the
@@ -7301,7 +7463,7 @@ impl SyncEngine {
 		let result = pass_panics_as_errors(
 			pair,
 			"the pass",
-			Box::pin(self.run_pass(pair, observer, when_idle)),
+			Box::pin(self.run_pass(pair, observer, when_idle, &known)),
 		)
 		.await;
 		// What this pass's outcome means for the NEXT one's scope, wherever it ended. A pass that
@@ -7323,6 +7485,16 @@ impl SyncEngine {
 			None => {}
 		}
 		if let Err(error) = &result {
+			// A pass cut off by the pair's removal is no problem of the pair, should that fail.
+			let retired = self
+				.paused
+				.lock()
+				.await
+				.get(&pair)
+				.is_some_and(|control| *control.borrow() == PassControl::Retired);
+			if !retired {
+				known.fail(error);
+			}
 			observer(SyncEvent::PassFailed {
 				error: error.to_string(),
 				kind: error.kind(),
@@ -7749,6 +7921,7 @@ impl SyncEngine {
 		pair: PairId,
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
 		when_idle: WhenIdle,
+		known: &PassProblems,
 	) -> Result<SyncReport, Error> {
 		if self.is_paused(pair).await {
 			tracing::debug!("sync_once[pair {pair}]: paused — neither side was read");
@@ -7792,7 +7965,7 @@ impl SyncEngine {
 		let ran = pass_panics_as_errors(
 			pair,
 			"the pass",
-			self.run_started_pass(pair, observer, gate, reading, changes),
+			self.run_started_pass(pair, observer, gate, reading, changes, known),
 		)
 		.await;
 		self.release_pair_cache(pair).await;
@@ -7854,6 +8027,7 @@ impl SyncEngine {
 		gate: PassGate,
 		reading: Arc<Mutex<()>>,
 		changes: Arc<PairChanges>,
+		known: &PassProblems,
 	) -> Result<SyncReport, Error> {
 		// The remote view this pass may plan against, waited for BEFORE the changelists are taken:
 		// a change-scoped read checks that the cache still holds the root at this generation once
@@ -7944,6 +8118,7 @@ impl SyncEngine {
 		// The read ends here: everything above it is the baseline, the scan, the snapshot and the
 		// view; everything below writes something.
 		let read_cost = read_started.elapsed().saturating_sub(migration);
+		let read_at = Utc::now();
 		let mut prep = prepared?;
 		// A pair the cache refused to subscribe asks again, so a refusal while offline lasts until
 		// the first pass after the cache can be reached; this pass read whole either way. After a
@@ -8058,15 +8233,26 @@ impl SyncEngine {
 		let at = self.stage_at(pair);
 		// Every read and write of the plan's stage from here to the apply scales with the plan, so
 		// each runs on a blocking thread, handed what it reads and handing it back.
+		known.follow(&prep.dir_moves);
+		let extent = ReadExtent::of(&prep, read_problems.root_unavailable, read_at);
+		let questions = known.remembered().map(|remembered| Questions {
+			remembered,
+			unread: Unread::by_errors(&prep, &read_problems.scan),
+			root_unavailable: read_problems.root_unavailable,
+		});
 		let screened;
 		(prep, screened, read_problems.blocked) =
 			off_runtime("screening the pass's plan", move || {
-				let screened = reconcile_and_screen(&prep, state, || Stage::create(at));
+				let new_stage = || Stage::create(at);
+				let screened = reconcile_screen_and_show(&prep, state, new_stage, |plan| {
+					let questions = questions?;
+					weighed(pair, || questions.weigh(&prep, plan))
+				});
 				let blocked = prep.blocked_items();
 				(prep, screened, blocked)
 			})
 			.await?;
-		let mut screened = screened?;
+		let (mut screened, evidence) = screened?;
 		// A one-shot approval releases the held batch it names — and only that batch; a one-shot
 		// restoration undoes it instead.
 		let scoped_and_incomplete = prep.read.is_scoped() && !prep.local_scan.complete;
@@ -8274,6 +8460,8 @@ impl SyncEngine {
 		// Where the pass does not get to forget these after all, the next one reads whole anyway, or
 		// owes their paths again.
 		let settled = mem::take(&mut screened.settled);
+		// Owned past the streaks, which the store is handed.
+		let mut mended: Vec<String> = settled.iter().map(|(path, _)| path.clone()).collect();
 		let forgotten: HashSet<&str> = settled.iter().map(|(path, _)| path.as_str()).collect();
 		let failing: Vec<&str> = streaks
 			.iter()
@@ -8295,6 +8483,11 @@ impl SyncEngine {
 		})
 		.await?;
 		let applies = applies?;
+		known.add(
+			&read_problems.list(&report),
+			extent.whole,
+			extent.scan_incomplete == Some(true),
+		);
 		observer(SyncEvent::Planned { actions: applies });
 
 		// The return below hands back the LOCAL half alone: `note_owed_remote` sits after the
@@ -8318,7 +8511,8 @@ impl SyncEngine {
 			self.note_first_pass(pair, &prep, &state, &mut report).await;
 			self.note_restore_landed(pair, &prep, &state, &mut report)
 				.await;
-			(report.problems, report.problems_total) = read_problems.list(&report);
+			let end = pass_end(extent, &gate, &report, evidence, mended);
+			list_problems(&read_problems, known, end, &mut report);
 			observer(SyncEvent::PassCompleted {
 				report: report.clone(),
 			});
@@ -8340,9 +8534,16 @@ impl SyncEngine {
 			// Owned past the streaks, which the plan is read with.
 			.map(|(path, failure)| (path.clone(), failure.into()))
 			.collect();
-		let (screen, ends) = off_runtime("reading the pass's screened plan", move || {
+		let failing = known.failing();
+		let (screen, ends, mends) = off_runtime("reading the pass's screened plan", move || {
 			let ends = endable_streaks(&screen, streaks.as_ref());
-			(screen, ends)
+			let mends = if failing.is_empty() {
+				Vec::new()
+			} else {
+				weighed(pair, || ends_at(&screen, |path| failing.contains(path)))
+					.unwrap_or_default()
+			};
+			(screen, ends, mends)
 		})
 		.await?;
 		let ends = ends.map_err(|e| db_error(e, "reading the pass's screened plan"))?;
@@ -8352,7 +8553,11 @@ impl SyncEngine {
 		// upload (see `Baseline::close`).
 		let plan = prep.stage_plan(screen).await?;
 		let local_root = PathBuf::from(&prep.record.local_root);
-		let streaked: HashSet<&str> = ends.iter().map(|(by, _)| by.as_str()).collect();
+		let streaked: HashSet<&str> = ends
+			.iter()
+			.chain(&mends)
+			.map(|(by, _)| by.as_str())
+			.collect();
 		let ctx = ApplyContext {
 			client: &self.client,
 			// Before the first action, and never again this pass (see `ApplyContext::cache_db`).
@@ -8397,7 +8602,9 @@ impl SyncEngine {
 		self.note_first_pass(pair, &prep, &state, &mut report).await;
 		self.note_restore_landed(pair, &prep, &state, &mut report)
 			.await;
-		(report.problems, report.problems_total) = read_problems.list(&report);
+		mended.extend(cleared_streaks(mends, &report));
+		let end = pass_end(extent, &gate, &report, evidence, mended);
+		list_problems(&read_problems, known, end, &mut report);
 		tracing::debug!(
 			"sync_once[pair {pair}]: done — {} uploaded, {} downloaded, {} remote dir(s), {} local dir(s), {} trashed, {} locally deleted, {} moved remote, {} moved local, {} conflict(s), {} held, {} deferred, {} interrupted, {} error(s)",
 			report.uploaded,
@@ -8755,6 +8962,19 @@ fn reconcile_and_screen(
 	state: guard::ScreenState,
 	new_stage: impl FnOnce() -> Result<Stage, Error>,
 ) -> Result<Screened, Error> {
+	let (screened, ()) = reconcile_screen_and_show(prep, state, new_stage, |_| ())?;
+	Ok(screened)
+}
+
+/// [`reconcile_and_screen`], which also shows `to` the plan before anything is screened out of it, or
+/// `None` where it is not staged, as there is nothing in it. What `to` makes of it is handed back, and
+/// is no part of what is planned.
+fn reconcile_screen_and_show<T>(
+	prep: &Prepared,
+	state: guard::ScreenState,
+	new_stage: impl FnOnce() -> Result<Stage, Error>,
+	to: impl FnOnce(Option<&Screen>) -> T,
+) -> Result<(Screened, T), Error> {
 	let (screen, deferred) = match (
 		prep.read.paths(),
 		&prep.local_scan.nodes,
@@ -8787,7 +9007,7 @@ fn reconcile_and_screen(
 				prep.read.paths(),
 			);
 			if plan.actions.is_empty() && prep.dir_moves.is_empty() {
-				return Ok(Screened {
+				let screened = Screened {
 					conflicts: Vec::new(),
 					plan: None,
 					reason: None,
@@ -8796,7 +9016,8 @@ fn reconcile_and_screen(
 					dropped: 0,
 					settled: settled_streaks(prep, None)
 						.map_err(|e| db_error(e, "weighing the pass's failure streaks"))?,
-				});
+				};
+				return Ok((screened, to(None)));
 			}
 			let stage = new_stage()?;
 			let at = stage.path().display().to_string();
@@ -8806,10 +9027,12 @@ fn reconcile_and_screen(
 		}
 	};
 	let context = format!("screening the pass's plan in {}", screen.path().display());
-	screen_plan(prep, state, screen, deferred).map_err(|e| match e {
+	let shown = to(Some(&screen));
+	let screened = screen_plan(prep, state, screen, deferred).map_err(|e| match e {
 		ScreenError::Sql(e) => db_error(e, &context),
 		invariant => Error::custom_with_source(ErrorKind::Internal, invariant, Some(context)),
-	})
+	})?;
+	Ok((screened, shown))
 }
 
 /// The public view of the conflict `prep`'s pass holds at `rel_path`, with what `local` and `remote`
@@ -9698,6 +9921,7 @@ impl LocalWalk {
 	}
 }
 
+mod evidence;
 // Before a local folder becomes a pair: its refusal checks, its survey, and the tokens that
 // register it.
 mod prepare;

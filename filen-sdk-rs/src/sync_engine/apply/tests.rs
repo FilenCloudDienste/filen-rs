@@ -4647,6 +4647,38 @@ async fn an_outage_is_one_problem_whatever_it_caught_and_an_answered_failure_is_
 	}
 }
 
+/// A failure that counts only spaced out may not have counted.
+#[test]
+fn a_spaced_failure_is_no_more_attempts_than_its_path_has_on_record() {
+	for (on_record, own, spaced) in [(0, 1, 1), (1, 2, 1), (2, 3, 2)] {
+		for (verdict, attempts) in [(Verdict::Own, own), (Verdict::Spaced, spaced)] {
+			let streak = PathFailure {
+				attempts: on_record,
+				last_error: "no".to_string(),
+				last_failure_at: 0,
+				cause: SyncProblemCause::ServerError,
+				mismatched: None,
+			};
+			let mut report = SyncReport {
+				streaks: [("a".to_string(), (&streak).into())].into(),
+				..SyncReport::default()
+			};
+			let error = crate::Error::custom(crate::ErrorKind::Internal, "no");
+			let action = upload("a");
+			let cause = report.cause_of(&action, &error, verdict);
+			note_failure(&mut report, &action, &error, verdict, cause);
+			let problems: Vec<_> = report
+				.failed_paths
+				.iter()
+				.chain(&report.transient_failures)
+				.map(|failed| failed.problem)
+				.collect();
+			let expected = ActionProblem::new(&action, cause.shown).after(attempts - 1);
+			assert_eq!(problems, [Some(expected)], "{verdict:?} after {on_record}");
+		}
+	}
+}
+
 /// A database that fails under one action fails under the next, and is the pair's problem.
 #[test]
 fn a_record_that_could_not_be_written_is_a_problem_of_the_pair() {
@@ -4762,9 +4794,10 @@ fn a_file_that_changed_three_times_running_keeps_changing() {
 			let [failed] = report.failed_paths.as_slice() else {
 				panic!("{:?}", report.failed_paths);
 			};
+			let failures = streak.as_ref().map_or(0, |streak| streak.attempts);
 			assert_eq!(
 				failed.problem,
-				Some(ActionProblem::new(&upload("a"), cause))
+				Some(ActionProblem::new(&upload("a"), cause).after(failures))
 			);
 			streak = Some(PathFailure {
 				attempts: streak.map_or(0, |streak| streak.attempts) + 1,
