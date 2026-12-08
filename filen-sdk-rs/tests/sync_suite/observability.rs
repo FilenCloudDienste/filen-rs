@@ -23,6 +23,8 @@ use filen_sdk_rs::sync_engine::{
 	PauseOptions, PlannedActionKind, PlannedConflict, PlannedNodeKind, SyncEngine, SyncEvent,
 	SyncMode, SyncReport, TransferDirection,
 };
+#[cfg(unix)]
+use filen_sdk_rs::sync_engine::{SyncProblemCause, SyncSide};
 use uuid::Uuid;
 
 use crate::harness::*;
@@ -1872,4 +1874,94 @@ async fn observ_add_list_conflicts_reads_held_conflicts() {
 	);
 
 	sc.cleanup();
+}
+
+/// A directory that cannot be read is a problem of the pair's until a pass has read it: it stays
+/// listed over a restart, as old as it was, and what is in it stays in the cloud all the while.
+#[cfg(unix)]
+#[shared_test_runtime]
+async fn observ_add_a_problem_is_listed_over_a_restart_until_it_is_fixed() {
+	if !permissions_enforced() {
+		eprintln!(
+			"skipping observ_add_a_problem_is_listed_over_a_restart_until_it_is_fixed: this process can read a mode-000 directory (running as root?)"
+		);
+		return;
+	}
+
+	let resources = test_utils::RESOURCES.get_resources().await;
+	let remote: Uuid = resources.dir.uuid();
+	let cache = TestCache::new(&resources.client, remote).await;
+	settle_cache(&cache, remote, CACHE_CONVERGE_TIMEOUT).await;
+	let local = fresh_local_dir("problems");
+	write_file(&local, "locked/a.txt", b"synced before");
+	let db = temp_cache_path();
+	let open = async || {
+		SyncEngine::open(cache.client.clone(), db.clone())
+			.await
+			.unwrap()
+	};
+	let engine = open().await;
+	let pair = prepare_and_confirm(&engine, local.clone(), remote, SyncMode::TwoWay)
+		.await
+		.unwrap();
+	let before = engine.list_problems(pair, None, 0, 10).unwrap();
+	assert_eq!((before.total, before.checked_at_ms), (0, None));
+	let seed = engine.sync_once(pair).await.unwrap();
+	assert_eq!(seed.uploaded, 1, "{seed:?}");
+	let seeded = engine.list_problems(pair, None, 0, 10).unwrap();
+	assert_eq!(seeded.total, 0, "{seeded:?}");
+	assert!(seeded.checked_at_ms.is_some(), "{seeded:?}");
+
+	let locked = ModeGuard::new(local.join("locked"), 0o000);
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.remotely_trashed, 0, "{report:?}");
+	let met = engine.list_problems(pair, None, 0, 10).unwrap();
+	assert!(met.deletions_on_hold, "{met:?}");
+	let [known] = met.problems.as_slice() else {
+		panic!("the directory alone is wrong: {met:?}");
+	};
+	assert_eq!(known.problem.rel_path, "locked");
+	assert_eq!(known.problem.cause, SyncProblemCause::AccessDenied);
+	assert_eq!(known.problem.side, Some(SyncSide::Local));
+	assert!(known.problem.holds_deletions, "{known:?}");
+	drop(engine);
+
+	let engine = open().await;
+	let restored = engine.list_problems(pair, None, 0, 10).unwrap();
+	assert_eq!(restored.problems, met.problems);
+	assert_eq!(restored.checked_at_ms, None);
+	let report = engine.sync_once(pair).await.unwrap();
+	assert_eq!(report.remotely_trashed, 0, "{report:?}");
+	assert_eq!(
+		engine.get_problem(pair, &known.key).unwrap().as_ref(),
+		Some(known)
+	);
+
+	drop(locked);
+	engine.retry_path(pair, "locked").await.unwrap();
+	let pending = engine.get_problem(pair, &known.key).unwrap().unwrap();
+	assert!(pending.retry_pending, "{pending:?}");
+	engine.request_pass(pair).await.unwrap();
+	let fixed = engine.sync_once(pair).await.unwrap();
+	assert!(fixed.errors.is_empty(), "{fixed:?}");
+	assert_eq!(engine.get_problem(pair, &known.key).unwrap(), None);
+	let page = engine.list_problems(pair, None, 0, 10).unwrap();
+	assert_eq!((page.total, page.deletions_on_hold), (0, false), "{page:?}");
+	assert!(page.checked_at_ms.is_some(), "{page:?}");
+	drop(engine);
+
+	// And does not come back.
+	let engine = open().await;
+	assert_eq!(engine.list_problems(pair, None, 0, 10).unwrap().total, 0);
+	let (dirs, _files) = list_dir(&resources.client, &resources.dir).await;
+	let [dir] = dirs.as_slice() else {
+		panic!("{dirs:?}");
+	};
+	let (_dirs, files) = list_dir(&resources.client, dir).await;
+	assert_eq!(
+		files.iter().map(HasName::name).collect::<Vec<_>>(),
+		[Some("a.txt")]
+	);
+
+	std::fs::remove_dir_all(&local).ok();
 }

@@ -64,16 +64,19 @@ fn capped<T>(mut list: Vec<T>) -> (Vec<T>, u64) {
 /// The entries of `list` from `offset` on, at most `limit` of them and never more than
 /// [`REPORT_LIST_LIMIT`]; none past the end.
 pub(super) fn page<T: Clone>(list: &[T], offset: u64, limit: u64) -> Vec<T> {
-	let limit =
-		usize::try_from(limit).map_or(REPORT_LIST_LIMIT, |limit| limit.min(REPORT_LIST_LIMIT));
 	usize::try_from(offset)
 		.ok()
 		.and_then(|offset| list.get(offset..))
 		.unwrap_or_default()
 		.iter()
-		.take(limit)
+		.take(page_limit(limit))
 		.cloned()
 		.collect()
+}
+
+/// How many entries a page asked for with `limit` holds at most.
+pub(super) fn page_limit(limit: u64) -> usize {
+	usize::try_from(limit).map_or(REPORT_LIST_LIMIT, |limit| limit.min(REPORT_LIST_LIMIT))
 }
 
 /// `path` as JS gets it: lossy UTF-8.

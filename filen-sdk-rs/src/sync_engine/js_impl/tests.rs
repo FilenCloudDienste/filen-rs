@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	net::SocketAddr,
 	sync::{Arc, Mutex, mpsc},
 	time::{Duration, Instant},
@@ -37,10 +38,12 @@ use crate::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, GuardReason,
 		LegacyImport, LocalScanProgress, LocalSurvey, PairPreparation, PairSurvey, PauseMode,
 		PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict, PlannedNodeKind,
-		SurveyLoop, SyncEvent, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
-		WatchState, WatchStatus,
+		SurveyLoop, SyncEvent, SyncMode, SyncProblem, SyncProblemCause, SyncProblemGroup,
+		SyncProblemPage, SyncProblemSubject, SyncReport, TransferDirection, WatchState,
+		WatchStatus,
 		baseline::{BaselineEntry, BaselineState, BaselineStore, NodeKind},
 		engine::closing,
+		problem::{Kind, ProblemChange, StoredProblem},
 	},
 };
 
@@ -1071,6 +1074,105 @@ async fn a_pair_without_conflicts_lists_an_empty_page() {
 	);
 }
 
+/// Have an earlier engine have left `count` unreadable directories of `pair`, and a file it was
+/// denied, in the baseline `scene` has closed.
+fn leave_problems(scene: &Scene, pair: u64, count: usize) {
+	let problem = |kind, cause, subject, rel_path: String| {
+		ProblemChange::Put(StoredProblem {
+			name: format!("at:{rel_path}").into(),
+			kind,
+			first_seen_ms: 7,
+			problem: Cow::Owned(SyncProblem::new(cause, subject, rel_path, "no".to_owned())),
+			effect: None,
+		})
+	};
+	let mut problems: Vec<ProblemChange> = (0..count)
+		.map(|n| {
+			problem(
+				Kind::Unread,
+				SyncProblemCause::AccessDenied,
+				SyncProblemSubject::Directory,
+				format!("{n:04}"),
+			)
+		})
+		.collect();
+	problems.push(problem(
+		Kind::Action,
+		SyncProblemCause::FileInUse,
+		SyncProblemSubject::File,
+		"file".to_owned(),
+	));
+	BaselineStore::open(&scene.db())
+		.unwrap()
+		.save_problems(super::pair_id_in(pair).unwrap(), &problems)
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_problem_page_holds_a_thousand_at_most_and_counts_them_all() {
+	let scene = Scene::new();
+	let (core, pair) = scene.with_pair().await;
+	Arc::clone(&core).close().await.unwrap();
+	drop(core);
+	leave_problems(&scene, pair, 1001);
+	let core = scene.open(offline_client()).await.unwrap();
+	let page = |cause, offset, limit| core.list_problems(pair, cause, offset, limit).unwrap();
+	let keys = |page: &SyncProblemPage| -> Vec<String> {
+		page.problems
+			.iter()
+			.map(|known| known.key.clone())
+			.collect()
+	};
+
+	let first = page(None, 0, u64::MAX);
+	assert_eq!(first.problems.len(), 1000);
+	assert_eq!(first.total, 1002);
+	assert_eq!(first.checked_at_ms, None);
+	assert_eq!(
+		first.groups,
+		[
+			SyncProblemGroup {
+				cause: SyncProblemCause::AccessDenied,
+				count: 1001,
+			},
+			SyncProblemGroup {
+				cause: SyncProblemCause::FileInUse,
+				count: 1,
+			}
+		]
+	);
+	assert_eq!(keys(&page(None, 1000, 10)), ["at:1000", "at:file"]);
+	assert_eq!(keys(&page(None, 1, 1)), ["at:0001"]);
+	let in_use = page(Some(SyncProblemCause::FileInUse), 0, 10);
+	assert_eq!(
+		(keys(&in_use), in_use.total),
+		(vec!["at:file".to_owned()], 1)
+	);
+	for (offset, limit) in [(0, 0), (1002, 10), (u64::MAX, 10)] {
+		let none = page(None, offset, limit);
+		assert_eq!((none.problems.len(), none.total), (0, 1002));
+	}
+
+	let file = core.get_problem(pair, "at:file").unwrap().unwrap();
+	assert_eq!(in_use.problems, [file]);
+	assert_eq!(core.get_problem(pair, "at:gone").unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_problems_of_an_unknown_pair_are_refused() {
+	let scene = Scene::new();
+	let (core, pair) = scene.with_pair().await;
+
+	for pair in [pair + 1, u64::MAX] {
+		for refused in [
+			refusal_message(core.list_problems(pair, None, 0, 10)),
+			refusal_message(core.get_problem(pair, "at:a")),
+		] {
+			assert!(refused.contains("unknown sync pair"), "{refused}");
+		}
+	}
+}
+
 /// A filen-sync state directory whose two trees list one file alike.
 fn filen_sync_state() -> tempfile::TempDir {
 	let dir = tempfile::tempdir().unwrap();
@@ -1159,6 +1261,8 @@ async fn every_control_verb_is_refused_once_the_engine_is_closed() {
 		refusal_message(core.approve_deletions(pair, "token").await),
 		refusal_message(core.restore_deletions(pair, "token").await),
 		refusal_message(core.list_conflicts(pair, 0, 10).await),
+		refusal_message(core.list_problems(pair, None, 0, 10)),
+		refusal_message(core.get_problem(pair, "at:a")),
 		refusal_message(
 			core.resolve_conflict(pair, "a", ConflictResolution::KeepLocal)
 				.await,

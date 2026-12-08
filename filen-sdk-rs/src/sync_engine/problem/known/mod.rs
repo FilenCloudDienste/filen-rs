@@ -19,6 +19,7 @@ use std::{
 };
 
 use chrono::Utc;
+use filen_macros::js_type;
 
 use self::stored::Saved;
 pub(in crate::sync_engine) use self::stored::{
@@ -42,7 +43,7 @@ mod stored;
 
 /// A problem the engine remembers of a pair (see
 /// [`SyncEngine::list_problems`](crate::sync_engine::SyncEngine::list_problems)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[js_type(export, no_deser, napi)]
 pub struct SyncKnownProblem {
 	/// What the problem is called, for
 	/// [`SyncEngine::get_problem`](crate::sync_engine::SyncEngine::get_problem): the same on every pass
@@ -66,6 +67,7 @@ pub struct SyncKnownProblem {
 
 /// How many problems of a pair have one cause (see [`SyncProblemPage::groups`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[js_type(export, no_deser, no_default, napi)]
 pub struct SyncProblemGroup {
 	/// The cause.
 	pub cause: SyncProblemCause,
@@ -75,7 +77,7 @@ pub struct SyncProblemGroup {
 
 /// A page of a pair's problems (see
 /// [`SyncEngine::list_problems`](crate::sync_engine::SyncEngine::list_problems)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[js_type(export, no_deser, napi)]
 pub struct SyncProblemPage {
 	/// The problems of the page: those of the pair as a whole and of the ignore rules that apply to
 	/// all of it first, then those that hold its deletions, then the rest, each in path order.

@@ -533,10 +533,12 @@ describe("exports", () => {
 			"close",
 			"confirmPair",
 			"conflictResolutions",
+			"getProblem",
 			"importLegacyState",
 			"lastReport",
 			"listConflicts",
 			"listPairs",
+			"listProblems",
 			"pausePair",
 			"planPair",
 			"preparePair",
@@ -1939,6 +1941,28 @@ describe("sync engine, offline", () => {
 		})
 	})
 
+	test("problems start empty, and not checked", async () => {
+		for (const cause of [undefined, sdk.SyncProblemCause.AccessDenied]) {
+			const { revision, ...page } = await engine.listProblems(id, cause, 0n, 10n)
+			assert.equal(typeof revision, "bigint")
+			assert.deepEqual(page, { problems: [], total: 0n, more: false, groups: [], deletionsOnHold: false })
+		}
+		assert.equal(await engine.getProblem(id, "at:a.txt"), undefined)
+		for (const [offset, limit] of [
+			[-1n, 10n],
+			[0n, 1n << 64n]
+		]) {
+			await assert.rejects(engine.listProblems(id, undefined, offset, limit), e => {
+				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion)
+				return true
+			})
+		}
+		await assert.rejects(engine.listProblems(id + 1n, undefined, 0n, 10n), e => {
+			assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.InvalidState)
+			return true
+		})
+	})
+
 	test("importLegacyState reads a filen-sync state directory", async () => {
 		const state = join(dir, "filen-sync-state")
 		mkdirSync(state)
@@ -2042,13 +2066,63 @@ describe("sync engine, offline", () => {
 		await engine.close()
 		await engine.close()
 		for (const handle of [engine, attached]) {
-			await assert.rejects(handle.listPairs(), e => {
-				const inner = assertThrownLikeUbrn(e)
-				assert.equal(inner.kind(), ErrorKind.InvalidState)
-				assert.match(inner.toDebugString(), /the sync engine is closed/)
-				return true
-			})
+			for (const call of [
+				() => handle.listPairs(),
+				() => handle.listProblems(id, undefined, 0n, 10n),
+				() => handle.getProblem(id, "at:a.txt")
+			]) {
+				await assert.rejects(call, e => {
+					const inner = assertThrownLikeUbrn(e)
+					assert.equal(inner.kind(), ErrorKind.InvalidState)
+					assert.match(inner.toDebugString(), /the sync engine is closed/)
+					return true
+				})
+			}
 		}
+	})
+
+	test("problems an earlier engine met are listed again", async () => {
+		// What a pass that could not read a directory leaves in the baseline; this suite can run none.
+		const db = new DatabaseSync(dbPath)
+		db.prepare(
+			`INSERT INTO known_problems
+			 (pair_id, name, kind, rel_path, first_seen_at, cause, subject, side, line, retry, ignorable, effect, detail)
+			 VALUES (?, 'at:docs', 'unread', 'docs', 1700000000123, 'access_denied', 'directory', 'local', NULL, 'after_fix', 1, NULL, 'no')`
+		).run(id)
+		db.close()
+		engine = await client.openSyncEngine(dbPath, listener)
+		const known = {
+			key: "at:docs",
+			problem: {
+				cause: sdk.SyncProblemCause.AccessDenied,
+				subject: sdk.SyncProblemSubject.Directory,
+				relPath: "docs",
+				side: sdk.SyncSide.Local,
+				outlook: sdk.SyncProblemOutlook.NeedsUser,
+				retry: sdk.SyncProblemRetry.AfterFix,
+				ignorable: true,
+				holdsDeletions: true,
+				detail: "no"
+			},
+			firstSeenMs: 1700000000123n,
+			attempts: 0,
+			retryPending: false
+		}
+		const { revision, ...page } = await engine.listProblems(id, sdk.SyncProblemCause.AccessDenied, 0n, 10n)
+		assert.equal(typeof revision, "bigint")
+		assert.deepEqual(page, {
+			problems: [known],
+			total: 1n,
+			more: false,
+			groups: [{ cause: sdk.SyncProblemCause.AccessDenied, count: 1n }],
+			deletionsOnHold: false
+		})
+		assert.deepEqual(await engine.getProblem(id, "at:docs"), known)
+		const other = await engine.listProblems(id, sdk.SyncProblemCause.FileInUse, 0n, 10n)
+		assert.deepEqual([other.problems, other.total, other.groups], [[], 0n, page.groups])
+		await engine.retryPath(id, "docs")
+		assert.equal((await engine.getProblem(id, "at:docs")).retryPending, true)
+		await engine.close()
 	})
 })
 

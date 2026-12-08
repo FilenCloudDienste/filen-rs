@@ -65,7 +65,7 @@ pub struct SyncProblem {
 /// Why something is wrong.
 // New causes go last: the bindings number them by position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[js_type(export, no_deser, no_default, napi)]
+#[js_type(import, export, no_default, napi)]
 pub enum SyncProblemCause {
 	/// The operating system denies access to the item.
 	AccessDenied,

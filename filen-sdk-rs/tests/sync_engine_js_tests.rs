@@ -843,6 +843,14 @@ async fn a_closed_engine_refuses_every_verb() {
 	);
 	assert_closed("list_conflicts", engine.list_conflicts(pair, 0, 10).await);
 	assert_closed(
+		"list_problems",
+		engine.list_problems(pair, None, 0, 10).await,
+	);
+	assert_closed(
+		"get_problem",
+		engine.get_problem(pair, "at:a.txt".to_owned()).await,
+	);
+	assert_closed(
 		"resolve_conflict",
 		engine
 			.resolve_conflict(pair, "a.txt".to_owned(), ConflictResolution::KeepLocal)

@@ -61,7 +61,7 @@ use self::{
 	delivery::{Delivery, Listener, ListenerSlot, spawn_delivery},
 	types::{
 		SurveyLists, SyncConflictPage, SyncConflictResolved, SyncPairActivity, SyncPauseOptions,
-		SyncPlanSummary, SyncWatchConfig, page, split_preparation,
+		SyncPlanSummary, SyncWatchConfig, page, page_limit, split_preparation,
 	},
 };
 use crate::{
@@ -74,8 +74,9 @@ use crate::{
 	sync_engine::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, IgnoredPath,
 		LegacyImport, LocalScanProgress, PairId, PairParams, PairPreparation, PauseMode,
-		PauseOptions, PlanOutcome, PlannedAction, PlannedConflict, SyncEngine, SyncEvent, SyncMode,
-		SyncObserver, UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
+		PauseOptions, PlanOutcome, PlannedAction, PlannedConflict, SyncEngine, SyncEvent,
+		SyncKnownProblem, SyncMode, SyncObserver, SyncProblemCause, SyncProblemPage,
+		UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
 		engine::{closing, unknown_pair},
 	},
 };
@@ -947,6 +948,26 @@ impl SyncEngineCore {
 		})
 	}
 
+	fn list_problems(
+		&self,
+		pair_id: u64,
+		cause: Option<SyncProblemCause>,
+		offset: u64,
+		limit: u64,
+	) -> Result<SyncProblemPage, Error> {
+		let pair = pair_id_in(pair_id)?;
+		// Past the end of any list either way.
+		let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+		self.engine()?
+			.engine
+			.list_problems(pair, cause, offset, page_limit(limit))
+	}
+
+	fn get_problem(&self, pair_id: u64, key: &str) -> Result<Option<SyncKnownProblem>, Error> {
+		let pair = pair_id_in(pair_id)?;
+		self.engine()?.engine.get_problem(pair, key)
+	}
+
 	async fn resolve_conflict(
 		&self,
 		pair_id: u64,
@@ -1453,6 +1474,40 @@ impl JsSyncEngine {
 			core.list_conflicts(pair_id, offset, limit).await
 		})
 		.await
+	}
+
+	/// A page of what is wrong with the pair, as far as its passes have met: the problems of `cause`,
+	/// or all of them, at most `limit` and never more than 1000, from `offset` on. `limit` 0 gives
+	/// only the counts. A problem stays listed, over a restart too if it is one item's, until a pass
+	/// has seen that it ended; a report's `problems` are only what that pass met.
+	///
+	/// Read from memory, so it waits for no pass. What a pass meets is listed by the time the
+	/// listener gets its `Planned` and `ActionFailed`, and what ended is gone by its `PassCompleted`
+	/// or `PassFailed`: ask again on those.
+	#[napi_export]
+	pub async fn list_problems(
+		&self,
+		pair_id: u64,
+		cause: Option<SyncProblemCause>,
+		offset: u64,
+		limit: u64,
+	) -> Result<SyncProblemPage, Error> {
+		// Detached: the list is sorted on every call, which the JS thread should not wait for.
+		detached(Arc::clone(&self.core), move |core| async move {
+			core.list_problems(pair_id, cause, offset, limit)
+		})
+		.await
+	}
+
+	/// The problem `key` names (`SyncKnownProblem.key`), or nothing once it ended. After `retryPath`
+	/// and `requestPass`: gone is fixed, and there with `retryPending` false is still failing.
+	#[napi_export]
+	pub async fn get_problem(
+		&self,
+		pair_id: u64,
+		key: String,
+	) -> Result<Option<SyncKnownProblem>, Error> {
+		self.core.get_problem(pair_id, &key)
 	}
 
 	/// Resolve the conflict held at `rel_path`, from the next pass on. Returns where the copy that
