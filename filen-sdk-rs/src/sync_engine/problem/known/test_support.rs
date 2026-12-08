@@ -2,7 +2,6 @@
 
 use super::{
 	Effect, Key, Kind, PairProblems, Remembered, SyncProblemCause, SyncProblemSubject, at_path,
-	lock,
 };
 
 /// When [`backdate`] has everything first met.
@@ -11,9 +10,12 @@ pub(in crate::sync_engine) const LONG_AGO_MS: u64 = 1;
 /// Have all that is remembered first met [long ago](LONG_AGO_MS), so that what is forgotten and met
 /// again is told from what stayed.
 pub(in crate::sync_engine) fn backdate(problems: &PairProblems) {
-	for entry in lock(&problems.known).entries.values_mut() {
-		entry.first_seen_ms = LONG_AGO_MS;
-	}
+	problems.change(|known| {
+		for entry in known.entries.values_mut() {
+			entry.first_seen_ms = LONG_AGO_MS;
+		}
+		true
+	});
 }
 
 /// A problem of `kind` remembered at `rel_path`.

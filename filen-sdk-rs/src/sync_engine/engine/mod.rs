@@ -4082,6 +4082,7 @@ impl SyncEngine {
 		// cache subscription back too.
 		for record in engine.list_pairs().await? {
 			engine.problems.add_pair(record.id, record.mode);
+			engine.restore_problems(record.id).await;
 			// Nothing was announced to THIS process yet, so its first pass has no changelist to
 			// narrow itself with.
 			engine
@@ -6470,7 +6471,7 @@ impl SyncEngine {
 	/// gate closes, which it holds for every read and write it makes — up to
 	/// [`REMOVE_CANCEL_GRACE`], after which the removal proceeds regardless and a straggler's write
 	/// fails on its foreign key. The pass's task may still be running its tail when this returns:
-	/// giving back its page cache and reporting how it ended, neither of which writes a row. A pass
+	/// reporting how it ended, which writes no row. A pass
 	/// still READING the two sides is reached too, and waited for:
 	/// it takes its gate before its scan, so the cancel drops the read where it stands and the pass
 	/// ends without planning anything. A control verb made while this waits cannot take that cancel
@@ -7504,6 +7505,53 @@ impl SyncEngine {
 		result
 	}
 
+	/// List the problems an earlier engine kept of `pair`. Without them, where they cannot be read, the
+	/// pair's passes meet again what is still wrong.
+	async fn restore_problems(&self, pair: PairId) {
+		let loaded = off_store_db(
+			&self.control,
+			"loading the pair's known problems",
+			move |store| store.problems(pair),
+		);
+		match loaded.await {
+			Ok(loaded) => {
+				if let Some(problems) = self.problems.of(pair) {
+					problems.restore(loaded);
+				}
+			}
+			Err(error) => tracing::warn!("sync pair {pair}: {error}"),
+		}
+	}
+
+	/// Keep the problems of `pair` for the engine that opens the database next, where they changed. What
+	/// cannot be written is left to the pair's next pass, and fails nothing: the list in memory is
+	/// right.
+	async fn save_problems(&self, pair: PairId, known: &PassProblems) {
+		let problems = known.of_pair();
+		if !problems.unsaved() {
+			return;
+		}
+		// Open since the pass that met anything. One removed since has nothing to keep.
+		let Some(store) = self.stores.lock().await.get(&pair).map(Arc::clone) else {
+			return;
+		};
+		loop {
+			let problems = Arc::clone(problems);
+			// A batch at a time, so that whoever else wants the store gets it in between.
+			let saved = off_store_db(&store, "keeping the pair's known problems", move |store| {
+				problems.save(pair, store)
+			});
+			match saved.await {
+				Ok(true) => {}
+				Ok(false) => return,
+				Err(error) => {
+					tracing::warn!("sync pair {pair}: {error}; tried again after its next pass");
+					return;
+				}
+			}
+		}
+	}
+
 	/// Give back the page caches a finished pass left on `pair`'s writing connection and its parked
 	/// reader (see [`BaselineStore::release_page_caches`]), wherever the pass ended — and those a dry
 	/// run ([`plan_pair`](Self::plan_pair)), an adoption
@@ -7958,8 +8006,13 @@ impl SyncEngine {
 			tracing::debug!(
 				"sync_once[pair {pair}]: nothing announced since the last pass — no pass run"
 			);
+			// What an earlier pass could not.
+			self.save_problems(pair, known).await;
 			return Ok(SyncReport::default());
 		}
+		// Until the pass has written its last, the problems it keeps included: a removal of the pair
+		// waits for the gate before it deletes what the pass writes to.
+		let _held = gate.clone();
 		// From here the pass reads: whichever way it ends — a panic included, which is how a failed
 		// baseline read ends — it gives back what that read cached.
 		let ran = pass_panics_as_errors(
@@ -7968,6 +8021,7 @@ impl SyncEngine {
 			self.run_started_pass(pair, observer, gate, reading, changes, known),
 		)
 		.await;
+		self.save_problems(pair, known).await;
 		self.release_pair_cache(pair).await;
 		ran
 	}

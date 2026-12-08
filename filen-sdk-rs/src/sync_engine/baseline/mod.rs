@@ -14,6 +14,7 @@ use std::{
 	fmt::Display,
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex, PoisonError},
+	time::Duration,
 };
 
 use filen_types::{crypto::Blake3Hash, fs::StableUuid};
@@ -34,6 +35,8 @@ use super::{
 	rows::{Baseline, Snapshot},
 	scan::collision_key,
 };
+
+mod problems;
 
 /// The schema version this build writes and understands, stamped into `PRAGMA user_version`.
 ///
@@ -291,6 +294,11 @@ CREATE TABLE IF NOT EXISTS upload_journal (
 /// then: an older build counts a failure on without writing here, and a cause whose two no longer
 /// match the row's is of a failure before its last. The foreign key has every build, older ones too,
 /// move and delete a cause with its row.
+///
+/// `known_problems` holds the problems the engine remembers of a pair's items, to list them again
+/// after a restart (see [`problem::known`](super::problem)): `name` and `kind` say what is wrong
+/// with which, and the rest what is listed of it, by the codes of its types. An older build leaves
+/// them as they are, and deletes them with their pair.
 const ADDITIVE_SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS baseline_state ON baseline (pair_id, state, rel_path);
 CREATE INDEX IF NOT EXISTS baseline_remote_uuid ON baseline (pair_id, remote_uuid);
@@ -308,6 +316,22 @@ CREATE TABLE IF NOT EXISTS path_failure_causes (
 	FOREIGN KEY (pair_id, rel_path) REFERENCES path_failures (pair_id, rel_path)
 		ON UPDATE CASCADE ON DELETE CASCADE
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS known_problems (
+	pair_id INTEGER NOT NULL REFERENCES sync_pairs (id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	rel_path TEXT NOT NULL,
+	first_seen_at INTEGER NOT NULL,
+	cause TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	side TEXT,
+	line INTEGER,
+	retry TEXT NOT NULL,
+	ignorable INTEGER NOT NULL,
+	effect TEXT,
+	detail TEXT NOT NULL,
+	PRIMARY KEY (pair_id, name, kind)
+);
 ";
 
 /// The columns [`BaselineStore::row_to_entry`] reads, named once so the statements that hand back
@@ -1012,6 +1036,10 @@ pub(crate) struct BaselineStore {
 /// [`SCHEMA`]).
 const PAGE_SIZE: usize = 8192;
 
+/// How long a statement waits for another connection's write before it fails (see
+/// [`BaselineStore::init`], which says why that long).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The page cache a READER connection keeps, in KiB (a negative `cache_size` is KiB, not pages).
 ///
 /// Chosen, not defaulted, because this is now the one place a pair's rows are held in the process:
@@ -1553,8 +1581,7 @@ impl BaselineStore {
 		// pause, and a tree well past a million rows would need more than 30 s. Waiting is the
 		// right direction for every one of these callers:
 		// the flag a pause fails to persist is the one that protects the pair on the next open.
-		conn.busy_timeout(std::time::Duration::from_millis(30_000))
-			.map_err(open_error)?;
+		conn.busy_timeout(BUSY_TIMEOUT).map_err(open_error)?;
 		// No bound value can choose a better plan on this DB, here or on the readers: it is never
 		// `ANALYZE`d, every secondary index a read relies on is named (`INDEXED BY`), and the
 		// partial indexes' conditions are literals in the statements that use them (see
@@ -2647,7 +2674,9 @@ impl BaselineStore {
 					row.get::<_, Option<[u8; 32]>>("mismatched_declared_hash")?,
 				)?;
 				let cause = match row.get_ref("cause")?.as_str() {
-					Ok(code) => SyncProblemCause::from_code(code),
+					Ok(code) => {
+						SyncProblemCause::from_code(code).unwrap_or(SyncProblemCause::Unknown)
+					}
 					// A mismatch starts a streak of its own, so the first failure of one is that.
 					Err(_) if mismatched.is_some() && attempts == 1 => {
 						SyncProblemCause::ContentMismatch

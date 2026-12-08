@@ -11,7 +11,10 @@ use filen_macros::js_type;
 pub use self::known::{SyncKnownProblem, SyncProblemGroup, SyncProblemPage};
 pub(super) use self::{
 	cause::{of_action, of_database, of_lock, of_pass, of_read},
-	known::{KnownProblems, Landed, PairEvidence, PassEnd, PassProblems, Ran, Remembered},
+	known::{
+		KnownProblems, Landed, LoadedProblem, MAX_STORED, PairEvidence, PassEnd, PassProblems,
+		ProblemChange, Ran, Remembered, StoredProblem, Streak,
+	},
 };
 use super::{
 	SyncMode,
@@ -31,6 +34,7 @@ pub(super) mod known;
 pub(super) const MAX_PROBLEMS: usize = 10_000;
 
 /// One thing that is wrong with a pair.
+#[derive(Hash)]
 #[js_type(export, no_deser, napi)]
 pub struct SyncProblem {
 	/// Why it is wrong.
@@ -246,30 +250,30 @@ impl SyncProblemCause {
 	}
 }
 
-/// Name each [`SyncProblemCause`] as the engine's database stores it. A name once given stays, and
-/// stays that cause's.
-macro_rules! stored_causes {
-	($($cause:ident = $code:literal,)+) => {
-		impl SyncProblemCause {
+/// Name each variant of an enum as the engine's database stores it. A name once given stays, and
+/// stays that variant's.
+macro_rules! stored_codes {
+	($type:ident { $($variant:ident = $code:literal,)+ }) => {
+		impl $type {
 			/// What the engine's database stores it as.
 			pub(super) fn code(self) -> &'static str {
 				match self {
-					$(Self::$cause => $code,)+
+					$(Self::$variant => $code,)+
 				}
 			}
 
-			/// The cause stored as `code`; [`Unknown`](Self::Unknown) for one this build does not know.
-			pub(super) fn from_code(code: &str) -> Self {
+			/// The one stored as `code`; `None` for one this build does not know.
+			pub(super) fn from_code(code: &str) -> Option<Self> {
 				match code {
-					$($code => Self::$cause,)+
-					_ => Self::Unknown,
+					$($code => Some(Self::$variant),)+
+					_ => None,
 				}
 			}
 		}
 	};
 }
 
-stored_causes! {
+stored_codes! { SyncProblemCause {
 	AccessDenied = "access_denied",
 	FileInUse = "file_in_use",
 	WriteRefused = "write_refused",
@@ -296,10 +300,47 @@ stored_causes! {
 	CloudLoading = "cloud_loading",
 	Internal = "internal",
 	Unknown = "unknown",
-}
+} }
+
+stored_codes! { SyncProblemSubject {
+	Pair = "pair",
+	File = "file",
+	Directory = "directory",
+	Item = "item",
+	IgnoreFile = "ignore_file",
+	UserIgnore = "user_ignore",
+} }
+
+stored_codes! { SyncSide {
+	Local = "local",
+	Remote = "remote",
+} }
+
+stored_codes! { SyncProblemRetry {
+	Pointless = "pointless",
+	AfterFix = "after_fix",
+	Useful = "useful",
+} }
+
+stored_codes! { Effect {
+	WritesLocal = "writes_local",
+	WritesRemote = "writes_remote",
+	DeletesLocal = "deletes_local",
+	DeletesRemote = "deletes_remote",
+} }
+
+stored_codes! { Kind {
+	Pair = "pair",
+	Root = "root",
+	Unread = "unread",
+	UserIgnore = "user_ignore",
+	Checked = "checked",
+	Cloud = "cloud",
+	Action = "action",
+} }
 
 /// What a [`SyncProblem`] is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[js_type(export, no_deser, no_default, napi)]
 pub enum SyncProblemSubject {
 	/// The pair as a whole.
@@ -317,7 +358,7 @@ pub enum SyncProblemSubject {
 }
 
 /// One side of a pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[js_type(export, no_deser, no_default, napi)]
 pub enum SyncSide {
 	/// The folder on this device.
@@ -327,7 +368,7 @@ pub enum SyncSide {
 }
 
 /// Whether a [`SyncProblem`] may end by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[js_type(export, no_deser, no_default, napi)]
 pub enum SyncProblemOutlook {
 	/// It may: the engine keeps trying.
@@ -340,7 +381,7 @@ pub enum SyncProblemOutlook {
 
 /// Whether trying again at once (see [`SyncEngine::retry_path`](super::SyncEngine::retry_path) and
 /// [`SyncEngine::request_pass`](super::SyncEngine::request_pass)) may end a [`SyncProblem`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[js_type(export, no_deser, no_default, napi)]
 pub enum SyncProblemRetry {
 	/// It cannot: the engine tries again by itself once there is a point.
@@ -352,7 +393,7 @@ pub enum SyncProblemRetry {
 }
 
 impl SyncProblem {
-	fn new(
+	pub(super) fn new(
 		cause: SyncProblemCause,
 		subject: SyncProblemSubject,
 		rel_path: String,
@@ -449,7 +490,7 @@ impl ActionProblem {
 
 /// What an action does to a side: what a failed one is remembered by, as a later pass may plan the
 /// same for its path in another way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Effect {
 	WritesLocal,
 	WritesRemote,
@@ -1050,6 +1091,18 @@ impl Key<'_> {
 		}
 	}
 
+	/// What is [called](Self::name) `name`, if that is an item.
+	fn of_item(name: &str) -> Option<Key<'static>> {
+		let (what, path) = name.split_once(':')?;
+		let path = Cow::Owned(path.to_owned());
+		match what {
+			"at" => Some(Key::At(path)),
+			"undecodable" => Some(Key::Undecodable(path)),
+			"misplaced" => Some(Key::Misplaced(path)),
+			_ => None,
+		}
+	}
+
 	/// The same thing once the directory at `from` is at `to`; `None` where that changes nothing.
 	fn moved(&self, from: &str, to: &str) -> Option<Key<'static>> {
 		let moved = |path: &str| moved_path(path, from, to).map(Cow::Owned);
@@ -1080,6 +1133,16 @@ pub(super) enum Kind {
 	Cloud,
 	/// A failed action: until it lands, or a whole read plans no such thing for its path any more.
 	Action,
+}
+
+impl Kind {
+	/// Whether what is wrong is wrong with one item of the pair.
+	fn is_of_an_item(self) -> bool {
+		match self {
+			Self::Unread | Self::Checked | Self::Cloud | Self::Action => true,
+			Self::Pair | Self::Root | Self::UserIgnore => false,
+		}
+	}
 }
 
 /// What a listed problem says of the action that failed.

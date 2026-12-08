@@ -9,7 +9,7 @@
 //!
 //! The list only tells. Nothing that plans or applies a sync reads it, so one that is wrong shows the
 //! wrong thing and does no harm. It is kept in memory, behind a lock nothing waits under, so asking
-//! for it waits for no pass.
+//! for it waits for no pass. The database keeps a copy of it, for a restart (see [`stored`]).
 
 use std::{
 	borrow::Cow,
@@ -20,6 +20,10 @@ use std::{
 
 use chrono::Utc;
 
+use self::stored::Saved;
+pub(in crate::sync_engine) use self::stored::{
+	LoadedProblem, MAX_STORED, ProblemChange, StoredProblem, Streak,
+};
 use super::{
 	Effect, Key, Kind, Listed, ListedProblem, MAX_PROBLEMS, SyncProblem, SyncProblemCause,
 	SyncProblemSubject, Tried, of_pass, rank,
@@ -33,6 +37,8 @@ use crate::{
 		plan::{SyncAction, ancestors, moved_path},
 	},
 };
+
+mod stored;
 
 /// A problem the engine remembers of a pair (see
 /// [`SyncEngine::list_problems`](crate::sync_engine::SyncEngine::list_problems)).
@@ -54,6 +60,7 @@ pub struct SyncKnownProblem {
 	pub next_try_ms: Option<u64>,
 	/// Whether a retry was asked for ([`retry_path`](crate::sync_engine::SyncEngine::retry_path) or
 	/// [`retry_all`](crate::sync_engine::SyncEngine::retry_all)) that no pass begun since has got to.
+	/// Not kept over a restart.
 	pub retry_pending: bool,
 }
 
@@ -146,6 +153,10 @@ fn now_ms() -> u64 {
 	u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
+fn retry_interval_ms() -> u64 {
+	u64::try_from(PATH_FAILURE_RETRY_INTERVAL.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The problems remembered of one pair.
 #[derive(Debug)]
 pub(in crate::sync_engine) struct PairProblems {
@@ -154,6 +165,7 @@ pub(in crate::sync_engine) struct PairProblems {
 
 impl PairProblems {
 	fn new(mode: SyncMode) -> Self {
+		let revision = 1;
 		Self {
 			known: Mutex::new(Known {
 				entries: BTreeMap::new(),
@@ -161,8 +173,9 @@ impl PairProblems {
 				mode,
 				scan_incomplete: false,
 				checked_at_ms: None,
-				revision: 1,
+				revision,
 				passes: 0,
+				saved: Saved::at(revision),
 			}),
 		}
 	}
@@ -272,6 +285,7 @@ struct Known {
 	revision: u64,
 	/// How many passes have begun, which is also the last one's number.
 	passes: u64,
+	saved: Saved,
 }
 
 /// One thing that is wrong.
@@ -343,9 +357,7 @@ impl Part {
 			let blocked = tried
 				.attempts
 				.is_some_and(|attempts| attempts >= MAX_PATH_FAILURES);
-			let interval =
-				u64::try_from(PATH_FAILURE_RETRY_INTERVAL.as_millis()).unwrap_or(u64::MAX);
-			blocked.then(|| now_ms.saturating_add(interval))
+			blocked.then(|| now_ms.saturating_add(retry_interval_ms()))
 		});
 		if tried.in_this_pass {
 			self.failed_in = pass;
@@ -801,6 +813,11 @@ impl PairEvidence {
 }
 
 impl PassProblems {
+	/// Those of the pair.
+	pub(in crate::sync_engine) fn of_pair(&self) -> &Arc<PairProblems> {
+		&self.problems
+	}
+
 	/// The pass reports `event`: what it failed at is listed before anybody hears of it.
 	pub(in crate::sync_engine) fn note_event(&self, event: &SyncEvent) {
 		if let SyncEvent::ActionFailed {

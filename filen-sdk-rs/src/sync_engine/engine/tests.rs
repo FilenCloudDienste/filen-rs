@@ -15312,21 +15312,32 @@ async fn a_pair_whose_cache_socket_is_down(
 		.create_pair(local.to_str().unwrap(), account, mode)
 		.unwrap();
 	engine.problems.add_pair(pair, mode);
+	let (reach, catch_ups, registered) = stand_in_subscription(&engine, pair, account).await;
+	(engine, pair, cache, reach, catch_ups, registered)
+}
+
+/// Have `pair`, rooted at `root`, subscribed to a cache whose socket is down, with what the cache is
+/// asked. The subscription lasts as long as the last of these.
+async fn stand_in_subscription(
+	engine: &SyncEngine,
+	pair: PairId,
+	root: Uuid,
+) -> (
+	Arc<crate::cache::ResyncReach>,
+	tokio::sync::mpsc::UnboundedReceiver<crate::cache::CatchUpRequest>,
+	Arc<()>,
+) {
 	let reach = Arc::new(crate::cache::ResyncReach::default());
 	let (catch_up, catch_ups) = tokio::sync::mpsc::unbounded_channel();
 	let registered = Arc::new(());
 	engine.roots.lock().await.insert(
 		pair,
 		Subscription {
-			handle: SyncRootHandle::unregistered_for_test_with(
-				account,
-				Arc::clone(&reach),
-				catch_up,
-			),
+			handle: SyncRootHandle::unregistered_for_test_with(root, Arc::clone(&reach), catch_up),
 			registered: Arc::downgrade(&registered),
 		},
 	);
-	(engine, pair, cache, reach, catch_ups, registered)
+	(reach, catch_ups, registered)
 }
 
 /// While the cache's socket is not connected nothing announces a cloud change, so the cache holds
@@ -17172,6 +17183,146 @@ fn unlock(local: &Path) {
 	std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The engine of `pair` under `dir` (see [`a_pair_whose_cache_socket_is_down`]), dropped and opened
+/// again.
+#[cfg(unix)]
+async fn reopened(dir: &Path, pair: PairId) -> (SyncEngine, Arc<()>) {
+	let account = Uuid::from_u128(1);
+	let client = Arc::new(offline_client_with_root(&account.to_string()));
+	// Without its cache, which the pair would subscribe to, and that would ask the server.
+	let engine = SyncEngine::open(Arc::clone(&client), dir.join("sync.db"))
+		.await
+		.unwrap();
+	client
+		.configure_cache(dir.join("cache.db"), |_| {})
+		.await
+		.unwrap();
+	let (_, _, registered) = stand_in_subscription(&engine, pair, account).await;
+	(engine, registered)
+}
+
+/// The rows the database of the engine under `dir` keeps of problems.
+#[cfg(unix)]
+fn kept_problems(dir: &Path) -> usize {
+	BaselineStore::open(&dir.join("sync.db"))
+		.unwrap()
+		.writer()
+		.query_row("SELECT COUNT(*) FROM known_problems", [], |row| row.get(0))
+		.unwrap()
+}
+
+/// What is wrong with a pair is listed again after a restart, as it was, and what was fixed meanwhile
+/// goes as soon as a pass has looked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restart_keeps_every_problem_until_a_pass_has_looked() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, registered) = pair_with_problems(dir.path()).await;
+	fill_account(&engine, pair);
+	engine.sync_once(pair).await.unwrap();
+	fill_account(&engine, pair);
+	let before = engine.list_problems(pair, None, 1, 9).unwrap();
+	assert_eq!((before.total, before.problems.len()), (6, 5));
+	drop((engine, registered));
+
+	let (engine, _registered) = reopened(dir.path(), pair).await;
+	let after = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert_eq!(after.problems, before.problems);
+	assert_eq!(after.checked_at_ms, None);
+	assert_eq!(old_problem_keys(&engine, pair), PROBLEMS);
+
+	unlock(&local);
+	std::fs::remove_file(local.join("link")).unwrap();
+	engine.sync_once(pair).await.unwrap();
+	let left = ["at:a?b", "at:blocked.txt", "at:not/a name"];
+	assert_eq!(problem_keys(&engine, pair), left);
+	assert_eq!(old_problem_keys(&engine, pair), left);
+	let page = engine.list_problems(pair, None, 0, 9).unwrap();
+	assert!(page.checked_at_ms.is_some());
+	assert_eq!(kept_problems(dir.path()), 3);
+
+	engine.remove_pair(pair).await.unwrap();
+	assert_eq!(kept_problems(dir.path()), 0);
+}
+
+/// An older build neither reads what is kept nor minds it: what it did meanwhile shows as soon as a
+/// pass of this one has looked.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_older_build_in_between_leaves_the_problems_to_the_next_pass() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, registered) = pair_with_problems(dir.path()).await;
+	engine.sync_once(pair).await.unwrap();
+	// As it would on a retry of a file that is then deleted.
+	{
+		let store = engine.pair_store(pair).await.unwrap();
+		locked(&store).clear_all_failures(pair).unwrap();
+	}
+	std::fs::remove_file(local.join("blocked.txt")).unwrap();
+	std::fs::rename(local.join("a?b"), local.join("c?d")).unwrap();
+	drop((engine, registered));
+
+	let (engine, _registered) = reopened(dir.path(), pair).await;
+	assert_eq!(old_problem_keys(&engine, pair), PROBLEMS);
+	let blocked = engine.get_problem(pair, "at:blocked.txt").unwrap().unwrap();
+	assert_eq!(blocked.problem.cause, SyncProblemCause::AccessDenied);
+	assert_eq!((blocked.attempts, blocked.next_try_ms), (1, None));
+
+	engine.sync_once(pair).await.unwrap();
+	unlock(&local);
+	assert_eq!(
+		problem_keys(&engine, pair),
+		["at:locked", "at:c?d", "at:link", "at:not/a name"]
+	);
+	assert_eq!(
+		old_problem_keys(&engine, pair),
+		["at:locked", "at:link", "at:not/a name"]
+	);
+}
+
+/// A list that cannot be kept is none of the pass's failures.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_whose_problems_cannot_be_kept_is_as_good() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, registered) = pair_with_problems(dir.path()).await;
+	let store = engine.pair_store(pair).await.unwrap();
+	let refuse = "CREATE TRIGGER refuse BEFORE DELETE ON known_problems
+		 BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+	locked(&store).writer().execute_batch(refuse).unwrap();
+	std::fs::remove_file(local.join("link")).unwrap();
+	let expected = ["at:locked", "at:a?b", "at:blocked.txt", "at:not/a name"];
+
+	for _ in 0..2 {
+		let report = engine.sync_once(pair).await.unwrap();
+		let [unread] = report.errors.as_slice() else {
+			panic!("{:?}", report.errors);
+		};
+		assert!(unread.starts_with("local scan: locked: "), "{unread}");
+		assert_eq!(report.pass_failure(), None);
+		assert_eq!(problem_keys(&engine, pair), expected);
+		assert_eq!(kept_problems(dir.path()), 5);
+	}
+
+	locked(&store)
+		.writer()
+		.execute_batch("DROP TRIGGER refuse")
+		.unwrap();
+	// A wake with nothing to do is as good a time.
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+	let _left = changes.take();
+	engine
+		.sync_pass(pair, &mut |_| {}, WhenIdle::Skip)
+		.await
+		.unwrap();
+	unlock(&local);
+	assert_eq!(kept_problems(dir.path()), 4);
+	drop((engine, registered, store));
+	let (engine, _registered) = reopened(dir.path(), pair).await;
+	assert_eq!(problem_keys(&engine, pair), expected);
+}
+
 /// A drive unplugged for a pass, and for one that finds the bare mount point, takes no problem along,
 /// nor its age.
 #[cfg(unix)]
@@ -17331,6 +17482,8 @@ async fn an_idle_wake_ends_no_problem() {
 	engine.sync_once(pair).await.unwrap();
 	let healthy = engine.list_problems(pair, None, 0, 9).unwrap();
 	assert_eq!(healthy.revision, after.revision);
+	// Nor does it have anything to keep.
+	assert!(!engine.problems.of(pair).unwrap().unsaved());
 }
 
 /// A folder that was backed up and then emptied is as it should be, whatever was wrong before.
@@ -17370,13 +17523,66 @@ async fn a_backup_whose_folder_was_emptied_is_well_again() {
 	assert!(page.checked_at_ms.is_some());
 }
 
+/// A removal of the pair waits for a pass to have kept its problems, and so deletes them too.
+#[tokio::test]
+async fn a_pass_is_not_over_until_its_problems_are_kept() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	let changes = engine.pair_changes(pair).await;
+	watched(&changes);
+	assert!(changes.is_idle());
+	let store = engine.pair_store(pair).await.unwrap();
+	fill_account(&engine, pair);
+	let control = engine.control_channel(pair).await;
+
+	let mut observer = |_| {};
+	let mut pass = Box::pin(engine.sync_pass(pair, &mut observer, WhenIdle::Skip));
+	{
+		let _busy = locked(&store);
+		assert!(pass.as_mut().now_or_never().is_none());
+		assert!(!control.is_closed());
+	}
+	pass.await.unwrap();
+	assert!(control.is_closed());
+	assert!(!engine.problems.of(pair).unwrap().unsaved());
+}
+
+/// As above, for a pass that reads the pair.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_that_ran_is_not_over_until_its_problems_are_kept() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, local, _registered) = pair_with_problems(dir.path()).await;
+	std::fs::remove_file(local.join("link")).unwrap();
+	let problems = engine.problems.of(pair).unwrap();
+	let store = engine.pair_store(pair).await.unwrap();
+	problems.save(pair, &locked(&store)).unwrap();
+	assert!(!problems.unsaved());
+	let control = engine.control_channel(pair).await;
+
+	let mut pass = Box::pin(engine.sync_once(pair));
+	let mut saved_late = false;
+	std::future::poll_fn(|cx| {
+		let polled = pass.as_mut().poll(cx);
+		saved_late |= problems.unsaved();
+		assert!(!problems.unsaved() || !control.is_closed());
+		polled
+	})
+	.await
+	.unwrap();
+	unlock(&local);
+	assert!(saved_late);
+	assert!(!problems.unsaved());
+}
+
 /// A directory renamed in the cloud is renamed here by the pass, which met what is wrong in it before
 /// that.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_directorys_rename_keeps_the_age_of_the_problems_in_it() {
 	let dir = tempfile::tempdir().unwrap();
-	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+	let (engine, pair, cache, _reach, _catch_ups, registered) =
 		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
 	let [account, docs, file] = [1, 2, 3].map(Uuid::from_u128);
 	let synced = Blake3Hash::from(*blake3::hash(b"synced").as_bytes());
@@ -17418,6 +17624,14 @@ async fn a_directorys_rename_keeps_the_age_of_the_problems_in_it() {
 		assert_eq!(old_problem_keys(&engine, pair), ["at:notes/link"]);
 		engine.sync_once(pair).await.unwrap();
 	}
+
+	drop((engine, registered));
+	let (engine, _registered) = reopened(dir.path(), pair).await;
+	assert_eq!(old_problem_keys(&engine, pair), ["at:notes/link"]);
+	let known = engine.get_problem(pair, "at:notes/link").unwrap().unwrap();
+	assert_eq!(known.problem.cause, SyncProblemCause::LinkUnusable);
+	assert_eq!(known.problem.rel_path, "notes/link");
+	assert_eq!(kept_problems(dir.path()), 1);
 }
 
 /// A pass that could not try it, as a directory above it is blocked, has not got to it.
