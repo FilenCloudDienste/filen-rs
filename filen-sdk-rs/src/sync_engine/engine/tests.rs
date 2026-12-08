@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
 	collections::HashSet,
 	sync::{
@@ -12,7 +14,10 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use super::*;
 use crate::{
 	alloc_meter,
-	auth::{test_support::offline_client, unauth},
+	auth::{
+		test_support::{offline_client, offline_client_with_root},
+		unauth,
+	},
 	cache::{
 		CacheError, CacheSlot, CacheState, RemoteItem, ResyncReach, open_sqlite,
 		open_sqlite_in_memory, open_sqlite_with_flags, test_support::rewrite_behind_sqlite,
@@ -723,7 +728,7 @@ fn assert_screened_as(mut staged: Screened, resident: &ResidentScreened, how: &s
 		"{how}: the dropped actions"
 	);
 	let released = if staged.reason.is_some() {
-		staged.approve().unwrap();
+		staged.approve(Unread::Nothing).unwrap();
 		assert_eq!(
 			read(&staged, Rows::Safe),
 			resident.all,
@@ -7315,7 +7320,7 @@ async fn an_approval_makes_the_next_pass_due_and_wakes_the_watch() {
 		"and reads whole, the only read that reproduces the batch"
 	);
 	assert_eq!(
-		engine.take_approval(pair, "0123456789abcdef").await,
+		engine.take_approval(pair, "0123456789abcdef", false).await,
 		Some(HeldBatch::Apply),
 		"the approval itself is stored for that pass"
 	);
@@ -7354,7 +7359,7 @@ async fn a_restoration_names_one_batch_and_wakes_the_watch() {
 		"and reads whole, the only read that reproduces the batch"
 	);
 	assert_eq!(
-		engine.take_approval(pair, "current").await,
+		engine.take_approval(pair, "current", false).await,
 		None,
 		"a stale token restores nothing the pass holds now"
 	);
@@ -7362,12 +7367,12 @@ async fn a_restoration_names_one_batch_and_wakes_the_watch() {
 	engine.approve_deletions(pair, "current").await;
 	engine.restore_deletions(pair, "current").await;
 	assert_eq!(
-		engine.take_approval(pair, "current").await,
+		engine.take_approval(pair, "current", false).await,
 		Some(HeldBatch::Restore),
 		"the later decision on the batch is the one the pass acts on"
 	);
 	assert_eq!(
-		engine.take_approval(pair, "current").await,
+		engine.take_approval(pair, "current", false).await,
 		None,
 		"and it is one-shot"
 	);
@@ -7422,6 +7427,510 @@ fn download(rel_path: &str, n: u128) -> SyncAction {
 fn create_local_dir(rel_path: &str) -> SyncAction {
 	SyncAction::CreateLocalDir {
 		rel_path: rel_path.to_string(),
+	}
+}
+
+/// A change-scoped pass whose local scan is incomplete leaves an approval for the whole pass the
+/// approval makes next, rather than consume it with nothing to release; a restoration, which such
+/// a pass refuses, it takes.
+#[tokio::test]
+async fn an_approval_waits_out_a_change_scoped_pass_whose_scan_is_incomplete() {
+	let path = std::env::temp_dir().join(format!("filen_sync_approve_{}.db", Uuid::new_v4()));
+	let engine = SyncEngine::open(Arc::new(offline_client()), path.clone())
+		.await
+		.unwrap();
+	let (pair, _) = locked(&engine.control)
+		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
+		.unwrap();
+
+	engine.approve_deletions(pair, "batch").await;
+	assert_eq!(engine.take_approval(pair, "batch", true).await, None);
+	assert_eq!(
+		engine.take_approval(pair, "batch", false).await,
+		Some(HeldBatch::Apply)
+	);
+
+	engine.restore_deletions(pair, "batch").await;
+	assert_eq!(
+		engine.take_approval(pair, "batch", true).await,
+		Some(HeldBatch::Restore)
+	);
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
+}
+
+/// `prep` with a local scan that could not read `unread`.
+fn incomplete(mut prep: Prepared, unread: &[&str]) -> Prepared {
+	prep.local_scan.complete = false;
+	for path in unread {
+		prep.local_scan.gaps.unreadable(
+			path,
+			&std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+		);
+	}
+	prep
+}
+
+/// `prep` screened and held for its incomplete scan, then approved as its pass approves it: what
+/// that releases past the guard, and what it leaves held, each sorted by path.
+fn approved_incomplete(prep: &Prepared) -> (Vec<SyncAction>, Vec<SyncAction>, Screened) {
+	let (_dir, stage) = Stage::in_temp_dir();
+	let mut screened = reconcile_and_screen(prep, screen_state(prep), || Ok(stage)).unwrap();
+	assert_eq!(screened.reason, Some(GuardReason::ScanIncomplete));
+	let (safe, held) = (
+		screened.count(Rows::Safe).unwrap(),
+		screened.count(Rows::Held).unwrap(),
+	);
+	let released = screened.approve(Unread::of(prep)).unwrap();
+	assert_eq!(screened.count(Rows::Safe).unwrap(), safe + released);
+	assert_eq!(screened.count(Rows::Held).unwrap(), held - released);
+	let sorted = |rows| {
+		let mut actions = read(&screened, rows);
+		actions.sort_by(|a, b| a.rel_path().cmp(b.rel_path()));
+		actions
+	};
+	let (safe, held) = (sorted(Rows::Safe), sorted(Rows::Held));
+	// What is left is a batch of its own, held for the same reason; with nothing left there is none.
+	let reason = (!held.is_empty()).then_some(GuardReason::ScanIncomplete);
+	assert_eq!(
+		screened.pass_token,
+		reason
+			.as_ref()
+			.map(|reason| deletion_batch_token(&held, reason))
+	);
+	assert_eq!(screened.reason, reason);
+	(safe, held, screened)
+}
+
+fn trash(rel_path: &str, kind: NodeKind, n: u128) -> SyncAction {
+	SyncAction::TrashRemote {
+		rel_path: rel_path.to_string(),
+		kind,
+		remote_uuid: Uuid::from_u128(n),
+	}
+}
+
+fn delete_local(rel_path: &str, kind: NodeKind) -> SyncAction {
+	SyncAction::DeleteLocal {
+		rel_path: rel_path.to_string(),
+		kind,
+	}
+}
+
+/// [`synced_tree`] with `d/sub` unreadable, `top.txt` deleted locally and `keep.txt` in the cloud.
+fn unreadable_sub_and_real_deletions() -> Prepared {
+	let (rows, mut remote) = synced_tree(hash(1), 4);
+	remote.retain(|node| node.rel_path != "keep.txt");
+	prepared(
+		SyncMode::TwoWay,
+		rows,
+		vec![
+			local_dir("d"),
+			local_file("d/a.txt", hash(1)),
+			local_file("keep.txt", hash(1)),
+		],
+		view(remote, Vec::new(), &[]),
+		HashMap::new(),
+	)
+}
+
+/// An unreadable directory reads as deleted along with everything in it. Approving the batch held
+/// for it applies the real deletions beside it, on either side, and leaves the rest held under the
+/// token the next pass holds it under too.
+#[test]
+fn approving_an_incomplete_scan_applies_only_the_deletions_away_from_what_it_did_not_read() {
+	let prep = incomplete(unreadable_sub_and_real_deletions(), &["d/sub"]);
+	let (safe, held, screened) = approved_incomplete(&prep);
+
+	assert_eq!(
+		safe,
+		[
+			delete_local("keep.txt", NodeKind::File),
+			trash("top.txt", NodeKind::File, 5),
+		]
+	);
+	assert_eq!(
+		held,
+		[
+			trash("d/sub", NodeKind::Dir, 2),
+			trash("d/sub/b.txt", NodeKind::File, 4),
+		]
+	);
+
+	// The next pass: both real deletions landed, and the directory is still unreadable.
+	let (mut rows, mut remote) = synced_tree(hash(1), 4);
+	for gone in ["keep.txt", "top.txt"] {
+		rows.remove(gone);
+		remote.retain(|node| node.rel_path != gone);
+	}
+	let next = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![local_dir("d"), local_file("d/a.txt", hash(1))],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub"],
+	);
+	let (_dir, stage) = Stage::in_temp_dir();
+	let again = reconcile_and_screen(&next, screen_state(&next), || Ok(stage)).unwrap();
+	assert_eq!(again.pass_token, screened.pass_token);
+}
+
+/// Deleting a directory deletes everything in it, so one above an unread path stays held whichever
+/// side it is deleted from, while what was read in it goes.
+#[test]
+fn approving_an_incomplete_scan_keeps_a_deleted_directory_above_what_it_did_not_read() {
+	let (rows, mut remote) = synced_tree(hash(1), 4);
+	remote.retain(|node| !node.rel_path.starts_with('d'));
+	let prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![
+				local_dir("d"),
+				local_file("d/a.txt", hash(1)),
+				local_file("keep.txt", hash(1)),
+			],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub"],
+	);
+	let (safe, held, mut screened) = approved_incomplete(&prep);
+	let released: Vec<_> = safe.iter().filter(|action| action.is_delete()).collect();
+	assert_eq!(
+		released,
+		[
+			&delete_local("d/a.txt", NodeKind::File),
+			&trash("top.txt", NodeKind::File, 5),
+		]
+	);
+	assert_eq!(held, [delete_local("d", NodeKind::Dir)]);
+	screened.fold_subsumed().unwrap();
+	assert_eq!(carried(&screened), [], "a held directory carries nothing");
+
+	// The same on the other side: the local directory is gone, but for a gap still under it.
+	let (rows, remote) = synced_tree(hash(1), 4);
+	let prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![local_file("keep.txt", hash(1))],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub/b.txt"],
+	);
+	let (_, held, _) = approved_incomplete(&prep);
+	assert_eq!(
+		held,
+		[
+			trash("d", NodeKind::Dir, 1),
+			trash("d/sub", NodeKind::Dir, 2),
+			trash("d/sub/b.txt", NodeKind::File, 4),
+		]
+	);
+}
+
+/// With what the scan did not read not all known, any deletion may be one it invented, and an
+/// approval releases none: more gaps than are kept, an error that named no path, no gap at all, or
+/// a change-scoped pass.
+#[test]
+fn approving_an_incomplete_scan_applies_nothing_where_what_it_did_not_read_is_not_all_known() {
+	let many: Vec<String> = (0..101).map(|n| format!("unread/{n}")).collect();
+	let many: Vec<&str> = many.iter().map(String::as_str).collect();
+	let whole = PassRead::Whole(Some(FullPassReason::SafetyNet));
+	let scoped = PassRead::Scoped(
+		["d/sub", "d/sub/b.txt", "top.txt", "keep.txt"]
+			.map(str::to_owned)
+			.into(),
+	);
+	for (why, unread, read) in [
+		("more gaps than are kept", many.as_slice(), whole.clone()),
+		("an error with no path", &["d/sub", ""], whole.clone()),
+		("no gap", &[], whole),
+		("a change-scoped pass", &["d/sub"], scoped),
+	] {
+		let mut prep = incomplete(unreadable_sub_and_real_deletions(), unread);
+		prep.read = read;
+		let (safe, held, _) = approved_incomplete(&prep);
+		assert_eq!(safe, [], "{why}");
+		assert_eq!(held.len(), 4, "{why}: {held:?}");
+	}
+
+	// As many gaps as are kept are all known.
+	let prep = incomplete(unreadable_sub_and_real_deletions(), &many[..100]);
+	let (_, held, _) = approved_incomplete(&prep);
+	assert_eq!(held, []);
+}
+
+/// The two halves of a type flip go together: both held above an unread path, both released away
+/// from one.
+#[test]
+fn approving_an_incomplete_scan_keeps_the_halves_of_a_type_flip_together() {
+	// The cloud replaced the directory `d` with a file.
+	let flipped = || {
+		let (rows, mut remote) = synced_tree(hash(1), 4);
+		remote.retain(|node| !node.rel_path.starts_with('d'));
+		remote.push(remote_file("d", Uuid::from_u128(9), hash(2), 4));
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![
+				local_dir("d"),
+				local_file("d/a.txt", hash(1)),
+				local_file("keep.txt", hash(1)),
+			],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		)
+	};
+	let (safe, held, _) = approved_incomplete(&incomplete(flipped(), &["d/sub"]));
+	assert_eq!(held.len(), 2, "{held:?}");
+	assert!(held.contains(&delete_local("d", NodeKind::Dir)), "{held:?}");
+	assert!(held.contains(&download("d", 9)), "{held:?}");
+	assert!(
+		safe.contains(&trash("top.txt", NodeKind::File, 5)),
+		"{safe:?}"
+	);
+
+	let (safe, held, _) = approved_incomplete(&incomplete(flipped(), &["top.txt"]));
+	assert_eq!(held, [trash("top.txt", NodeKind::File, 5)]);
+	assert!(safe.contains(&delete_local("d", NodeKind::Dir)), "{safe:?}");
+	assert!(safe.contains(&download("d", 9)), "{safe:?}");
+}
+
+/// A directory moved in the cloud is planned at the path it moves to, and what the scan could not
+/// read in it under its local path stays held there.
+#[test]
+fn approving_an_incomplete_scan_follows_what_it_did_not_read_into_a_moved_directory() {
+	let (rows, mut remote) = synced_tree(hash(1), 4);
+	for node in &mut remote {
+		if let Some(moved) = plan::moved_path(&node.rel_path, "d", "moved") {
+			node.rel_path = moved;
+		}
+	}
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![
+				local_dir("d"),
+				local_file("d/a.txt", hash(1)),
+				local_file("keep.txt", hash(1)),
+			],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub"],
+	);
+	prep.fold_dir_moves().unwrap();
+	assert_eq!(prep.dir_moves.len(), 1, "{:?}", prep.dir_moves);
+
+	let (safe, held, _) = approved_incomplete(&prep);
+	assert_eq!(
+		held,
+		[
+			trash("moved/sub", NodeKind::Dir, 2),
+			trash("moved/sub/b.txt", NodeKind::File, 4),
+		]
+	);
+	assert!(
+		safe.contains(&trash("top.txt", NodeKind::File, 5)),
+		"{safe:?}"
+	);
+}
+
+/// A directory renamed locally above what the scan could not read in it is no directory move, as
+/// not all that moved is known. What was unread in it reads as deleted at its old path, and stays held
+/// there by its name, with the directories above it.
+#[test]
+fn approving_an_incomplete_scan_keeps_what_it_did_not_read_in_a_directory_renamed_locally() {
+	let (rows, remote) = synced_tree(hash(1), 4);
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![
+				local_dir("e"),
+				local_dir("e/sub"),
+				local_file("keep.txt", hash(1)),
+			],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["e/sub"],
+	);
+	prep.fold_dir_moves().unwrap();
+	assert_eq!(prep.dir_moves, []);
+
+	let (safe, held, _) = approved_incomplete(&prep);
+	assert_eq!(
+		held,
+		[
+			trash("d", NodeKind::Dir, 1),
+			trash("d/sub", NodeKind::Dir, 2),
+			trash("d/sub/b.txt", NodeKind::File, 4),
+		]
+	);
+	for released in [
+		trash("d/a.txt", NodeKind::File, 3),
+		trash("top.txt", NodeKind::File, 5),
+	] {
+		assert!(safe.contains(&released), "{safe:?}");
+	}
+}
+
+/// A mode that does not pull folds no directory move of the cloud's, and deletes what it moved where
+/// it is now. That may be the cloud's only copy of what the scan could not read, and stays held there
+/// as the item it is, whatever its name.
+#[test]
+fn approving_an_incomplete_scan_keeps_what_it_did_not_read_where_the_cloud_moved_it() {
+	let (rows, mut remote) = synced_tree(hash(1), 4);
+	for node in &mut remote {
+		for (from, to) in [("d/sub", "moved/renamed"), ("d", "moved")] {
+			if let Some(moved) = plan::moved_path(&node.rel_path, from, to) {
+				node.rel_path = moved;
+			}
+		}
+	}
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::LocalToRemote,
+			rows,
+			vec![local_dir("d"), local_file("keep.txt", hash(1))],
+			view(remote, Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub"],
+	);
+	prep.fold_dir_moves().unwrap();
+	assert_eq!(prep.dir_moves, []);
+
+	let (safe, held, _) = approved_incomplete(&prep);
+	assert_eq!(
+		held,
+		[
+			trash("moved", NodeKind::Dir, 1),
+			trash("moved/renamed", NodeKind::Dir, 2),
+			trash("moved/renamed/b.txt", NodeKind::File, 4),
+		]
+	);
+	for released in [
+		trash("moved/a.txt", NodeKind::File, 3),
+		trash("top.txt", NodeKind::File, 5),
+	] {
+		assert!(safe.contains(&released), "{safe:?}");
+	}
+}
+
+/// A pass that applies an approval says where an incomplete scan kept some of the batch held, and
+/// leaves an unfinished restoration of the pair unfinished: what that left may be in the rest. Approved
+/// again, with nothing left to release, the rest stays held under the same token.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path()).await;
+	let [account, locked_dir, in_locked, gone] = [1, 2, 3, 4].map(Uuid::from_u128);
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_dirs([&cacheable_dir(locked_dir, account, "locked")].into_iter())
+		.unwrap();
+	state
+		.upsert_files([&cacheable_file(in_locked, locked_dir, "in.txt")].into_iter())
+		.unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	drop(state);
+	let local = dir.path().join("local");
+	std::fs::create_dir(local.join("locked")).unwrap();
+	std::fs::write(local.join("gone.txt"), b"7 bytes").unwrap();
+	{
+		let store = engine.pair_store(pair).await.unwrap();
+		let store = locked(&store);
+		let hash = Blake3Hash::from(*blake3::hash(b"7 bytes").as_bytes());
+		for row in [
+			dir_row("locked", locked_dir),
+			synced_file("locked/in.txt", in_locked, hash, 7),
+			synced_file("gone.txt", gone, hash, 7),
+		] {
+			store.upsert_entry(pair, &row).unwrap();
+		}
+	}
+	let set_mode = |mode| {
+		std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(mode))
+			.unwrap();
+	};
+	set_mode(0o000);
+	let held = engine.sync_once(pair).await;
+	let token = held.as_ref().unwrap().deletion_token.clone().unwrap();
+	engine.note_restoring(pair, true).await.unwrap();
+	engine.approve_deletions(pair, &token).await;
+	let approved = engine.sync_once(pair).await;
+	let rest = approved.as_ref().unwrap().deletion_token.clone().unwrap();
+	engine.approve_deletions(pair, &rest).await;
+	let again = engine.sync_once(pair).await;
+	set_mode(0o755);
+	let (held, approved, again) = (held.unwrap(), approved.unwrap(), again.unwrap());
+
+	let paths = |report: &SyncReport| -> Vec<String> {
+		report
+			.held
+			.iter()
+			.map(|held| held.rel_path.clone())
+			.collect()
+	};
+	let not_applied = "the approved deletions were not all applied, since the local scan did not \
+	                   complete, so an apparently-deleted item may just be unread; the rest stay held";
+	assert_eq!(held.guard, Some(GuardReason::ScanIncomplete));
+	assert_eq!(held.held_deletions(), 2, "{:?}", held.held);
+	assert!(!held.errors.iter().any(|error| error == not_applied));
+
+	assert_eq!(approved.locally_deleted, 1, "{:?}", approved.errors);
+	assert!(!local.join("gone.txt").exists());
+	assert_eq!(paths(&approved), ["locked/in.txt"]);
+	assert_ne!(rest, token);
+	assert!(engine.restoring.lock().await.contains(&pair));
+
+	assert_eq!(paths(&again), ["locked/in.txt"]);
+	assert_eq!(again.deletion_token, Some(rest));
+	for report in [&approved, &again] {
+		assert!(
+			report.errors.iter().any(|error| error == not_applied),
+			"{:?}",
+			report.errors
+		);
+	}
+}
+
+/// A batch held for any other reason was read whole, and an approval releases all of it.
+#[test]
+fn approving_a_batch_held_for_another_reason_applies_all_of_it() {
+	let mut first_sync = unreadable_sub_and_real_deletions();
+	first_sync.record.first_pass_completed = false;
+	let mut unconverged = unreadable_sub_and_real_deletions();
+	unconverged.remote_converged = false;
+	let mut emptied = unreadable_sub_and_real_deletions();
+	emptied.remote_emptied = true;
+	for (mut prep, kind) in [
+		(unreadable_sub_and_real_deletions(), "over-limit"),
+		(first_sync, "first-sync"),
+		(unconverged, "remote-unconverged"),
+		(emptied, "remote-emptied"),
+	] {
+		let (_dir, mut screened) = screened_holding_all(&mut prep);
+		assert_eq!(screened.reason.as_ref().map(token_kind), Some(kind));
+		assert_eq!(screened.approve(Unread::of(&prep)).unwrap(), 4, "{kind}");
+		assert_eq!(screened.count(Rows::Held).unwrap(), 0, "{kind}");
+		assert_eq!(
+			(screened.reason, screened.pass_token),
+			(None, None),
+			"{kind}"
+		);
 	}
 }
 
@@ -13837,7 +14346,7 @@ async fn a_pair_whose_cache_socket_is_down(
 	CacheState::new_on_path(&cache, account)
 		.add_converged_roots(&[account])
 		.unwrap();
-	let client = Arc::new(offline_client());
+	let client = Arc::new(offline_client_with_root(&account.to_string()));
 	client.configure_cache(cache.clone(), |_| {}).await.unwrap();
 	let engine = SyncEngine::open(client, dir.join("sync.db")).await.unwrap();
 	let (pair, _) = locked(&engine.control)

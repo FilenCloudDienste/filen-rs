@@ -1411,8 +1411,11 @@ impl JsSyncEngine {
 		.await
 	}
 
-	/// Let the next pass apply the deletions the guard held under `pass_token`, and only those. In
-	/// memory only: lost when the process ends.
+	/// Let the next pass apply the deletions the guard held under `pass_token`, and only those. Of
+	/// deletions held as `ScanIncomplete`, it leaves out those that may be of what is at a path in
+	/// `scanGaps`, or above or under one, and applies none at all where those paths are not all known.
+	/// What it leaves out stays held, under the same token if that is all of it, and `errors` says so.
+	/// In memory only: lost when the process ends.
 	#[napi_export]
 	pub async fn approve_deletions(&self, pair_id: u64, pass_token: String) -> Result<(), Error> {
 		detached(Arc::clone(&self.core), move |core| async move {

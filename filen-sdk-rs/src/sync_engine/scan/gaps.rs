@@ -72,6 +72,11 @@ impl ScanGaps {
 		self.first.extend(other.first.into_iter().take(room));
 	}
 
+	/// Every gap met, or `None` where there were more than are kept.
+	pub(crate) fn all(&self) -> Option<&[ScanGap]> {
+		(self.total == self.first.len()).then_some(&self.first)
+	}
+
 	/// The gaps kept, and how many there were.
 	pub(crate) fn into_parts(self) -> (Vec<ScanGap>, usize) {
 		(self.first, self.total)

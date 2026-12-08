@@ -26,10 +26,10 @@ use futures::FutureExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use self::prepare::Preparations;
 pub use self::prepare::{
 	PairParams, PairPreparation, PairRefusal, PairSurvey, PreparationRefused, RemoteRootCheck,
 };
+use self::{prepare::Preparations, unread::Unread};
 use super::{
 	Backlog, SyncEvent, SyncMode,
 	apply::{self, ApplyContext, PlannedEntry, SyncReport},
@@ -6726,8 +6726,25 @@ impl SyncEngine {
 	/// than at its next change or safety-net pass. Without a watch, the next
 	/// [`sync_once`](Self::sync_once) is that pass.
 	///
+	/// Of a batch held for an incomplete local scan ([`GuardReason::ScanIncomplete`]), an approval
+	/// leaves out the deletions that scan may have invented: those whose path is one of the pass's
+	/// [`scan_gaps`](SyncReport::scan_gaps), or above or under one — a directory's deletion takes its
+	/// subtree with it. An item synced at such a path that the cloud has moved since counts too, and so
+	/// does a deletion from the cloud with the last name of such a path in its own, as a local rename
+	/// of a directory above the path leaves. An entry whose name is not valid UTF-8 counts as every
+	/// name beside it that is not all ASCII. An approval applies none at all where those paths are not
+	/// all known: more of them than the report lists, the pair's root among them, an error that named
+	/// no path.
+	///
+	/// What is not applied stays held until a scan reads those paths, and the pass says so in its
+	/// [`errors`](SyncReport::errors). It has a token of its own, which is the approved one where that
+	/// is the whole batch. An item that was itself renamed while it could not be read, or moved into a
+	/// directory that cannot be, is not told from a deleted one, and an approval does apply its
+	/// deletion from the cloud.
+	///
 	/// An approval also ends an unfinished restoration of the pair
-	/// ([`GuardReason::RestoreUnfinished`]): what that restoration left is in the batch approved.
+	/// ([`GuardReason::RestoreUnfinished`]), once none of the batch is left held: what that
+	/// restoration left is in the batch approved.
 	pub async fn approve_deletions(&self, pair: PairId, pass_token: &str) {
 		self.decide_held(pair, pass_token, HeldBatch::Apply).await;
 	}
@@ -6788,9 +6805,19 @@ impl SyncEngine {
 	}
 
 	/// Consume a pending decision for `pair` if it names exactly this batch.
-	async fn take_approval(&self, pair: PairId, pass_token: &str) -> Option<HeldBatch> {
+	///
+	/// A change-scoped pass whose local scan is incomplete (`scoped_and_incomplete`) cannot tell what
+	/// an approval may release (see [`Unread`]), so it leaves one stored: an approval makes the
+	/// pair's next pass whole, and that one consumes it.
+	async fn take_approval(
+		&self,
+		pair: PairId,
+		pass_token: &str,
+		scoped_and_incomplete: bool,
+	) -> Option<HeldBatch> {
 		let mut approvals = self.approvals.lock().await;
 		match approvals.get(&pair) {
+			Some((_, HeldBatch::Apply)) if scoped_and_incomplete => None,
 			Some((held, decision)) if held == pass_token => {
 				let decision = *decision;
 				approvals.remove(&pair);
@@ -7832,17 +7859,21 @@ impl SyncEngine {
 		let mut screened = screened?;
 		// A one-shot approval releases the held batch it names — and only that batch; a one-shot
 		// restoration undoes it instead.
+		let scoped_and_incomplete = prep.read.is_scoped() && !prep.local_scan.complete;
 		if let Some(token) = screened.pass_token.clone()
-			&& let Some(decision) = self.take_approval(pair, &token).await
+			&& let Some(decision) = self
+				.take_approval(pair, &token, scoped_and_incomplete)
+				.await
 		{
 			match decision {
 				HeldBatch::Apply => {
 					let released;
-					(screened, released) = off_runtime("releasing the approved batch", move || {
-						let released = screened.approve();
-						(screened, released)
-					})
-					.await?;
+					(prep, screened, released) =
+						off_runtime("releasing the approved batch", move || {
+							let released = screened.approve(Unread::of(&prep));
+							(prep, screened, released)
+						})
+						.await?;
 					// Unwrapped before the log: tracing evaluates an event's arguments only when it
 					// is enabled.
 					let released = released?;
@@ -7850,8 +7881,17 @@ impl SyncEngine {
 						"sync_once[pair {pair}]: approval {token} matched — applying {released} \
 						 held deletion(s)"
 					);
-					// What a restoration left is in the batch the caller just approved.
-					if let Err(error) = self.note_restoring(pair, false).await {
+					// What a restoration left is in the batch the caller just approved, some of which
+					// an incomplete scan may have kept held.
+					if let Some(reason) = &screened.reason {
+						tracing::warn!(
+							"sync_once[pair {pair}]: approval {token} did not release all it named — {reason}"
+						);
+						report.errors.push(format!(
+							"the approved deletions were not all applied, since {reason}; the rest stay \
+							 held"
+						));
+					} else if let Err(error) = self.note_restoring(pair, false).await {
 						tracing::warn!("sync pair {pair}: {error}");
 						report.errors.push(error.to_string());
 					}
@@ -8287,7 +8327,8 @@ struct Screened {
 	conflicts: Vec<PlannedConflict>,
 	/// Every executable action in apply order, screened in the pass's stage: what the guard holds
 	/// ([`Rows::Held`]) and what it lets through ([`Rows::Safe`]) — what an APPROVED pass runs is
-	/// both. `None` for a change-scoped pass that planned nothing, which makes no stage.
+	/// both, but for what an incomplete local scan keeps held ([`approve`](Self::approve)). `None`
+	/// for a change-scoped pass that planned nothing, which makes no stage.
 	plan: Option<Screen>,
 	/// Why the guard holds part of the plan, exactly when it holds any.
 	reason: Option<GuardReason>,
@@ -8308,17 +8349,30 @@ impl Screened {
 			.map_err(|e| db_error(e, "reading the pass's screened plan"))
 	}
 
-	/// Release the held batch, which an approval names: the pass runs it all. Says how many actions
-	/// that releases.
-	fn approve(&mut self) -> Result<usize, Error> {
-		let released = match &mut self.plan {
-			Some(plan) => plan
-				.release_held()
-				.map_err(|e| db_error(e, "releasing the approved batch"))?,
-			None => 0,
-		};
-		self.reason = None;
+	/// Release the held batch, which an approval names: the pass runs it all, but for what the local
+	/// read may have invented, having left `unread` unseen. That stays held for the same reason,
+	/// under the token of what is left. Says how many actions this releases.
+	fn approve(&mut self, unread: Unread) -> Result<usize, Error> {
+		let failed = |e| db_error(e, "releasing the approved batch");
+		let reason = self.reason.take();
 		self.pass_token = None;
+		let Some(plan) = &mut self.plan else {
+			return Ok(0);
+		};
+		let released = match unread {
+			Unread::Nothing => plan.release_held(),
+			Unread::Paths(mut unread) => plan
+				.each(Rows::Held, |action| unread.note_deletion(&action))
+				.and_then(|()| plan.release_held_at(|path| !unread.reached_by_deleting(path))),
+			Unread::Unknown => Ok(0),
+		}
+		.map_err(failed)?;
+		if let Some(reason) = reason
+			&& plan.count(Rows::Held).map_err(failed)? > 0
+		{
+			self.pass_token = Some(BatchToken::of_held(plan, &reason).map_err(failed)?);
+			self.reason = Some(reason);
+		}
 		Ok(released)
 	}
 
@@ -8368,11 +8422,8 @@ impl Screened {
 			let reason = GuardReason::RestoreUnfinished {
 				deletions: plan.count(Rows::Deletes).map_err(failed)?,
 			};
-			let mut token = BatchToken::new(&reason);
-			plan.each_held_by_line(|action| token.line(action))
-				.map_err(failed)?;
+			self.pass_token = Some(BatchToken::of_held(plan, &reason).map_err(failed)?);
 			self.reason = Some(reason);
-			self.pass_token = Some(token.finish());
 		}
 		Ok(restored)
 	}
@@ -8568,9 +8619,7 @@ fn screen_plan(
 		Some(reason) => {
 			let held = screen.hold()?;
 			tracing::debug!("guard: holding {held} action(s) back this pass — {reason:?}");
-			let mut token = BatchToken::new(reason);
-			screen.each_held_by_line(|action| token.line(action))?;
-			Some(token.finish())
+			Some(BatchToken::of_held(&screen, reason)?)
 		}
 	};
 	Ok(Screened {
@@ -8921,6 +8970,13 @@ impl Collisions {
 struct BatchToken(blake3::Hasher);
 
 impl BatchToken {
+	/// The token of the batch `plan` holds for `reason`.
+	fn of_held(plan: &Screen, reason: &GuardReason) -> rusqlite::Result<String> {
+		let mut token = Self::new(reason);
+		plan.each_held_by_line(|action| token.line(action))?;
+		Ok(token.finish())
+	}
+
 	fn new(reason: &GuardReason) -> Self {
 		let mut hasher = blake3::Hasher::new();
 		hasher.update(token_kind(reason).as_bytes());
@@ -9338,3 +9394,4 @@ mod prepare;
 pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
+mod unread;

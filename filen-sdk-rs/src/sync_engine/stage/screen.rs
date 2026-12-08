@@ -433,6 +433,32 @@ impl Screen {
 			.execute("UPDATE screen SET held = 0 WHERE held = 1", [])
 	}
 
+	/// Release every held action at a path `release` answers for, and say how many. By the path
+	/// alone, so a type flip's deletion and create are released together or not at all.
+	pub(in super::super) fn release_held_at(
+		&mut self,
+		release: impl Fn(&str) -> bool,
+	) -> rusqlite::Result<usize> {
+		let mut released = 0;
+		let mut after = i64::MIN;
+		loop {
+			let page = page(&self.stage.conn, Rows::Held, after)?;
+			let Some(&(last, _)) = page.last() else {
+				return Ok(released);
+			};
+			after = last;
+			let releasing = self.stage.conn.transaction()?;
+			for (pos, action) in &page {
+				if release(action.rel_path()) {
+					released += releasing
+						.prepare_cached("UPDATE screen SET held = 0 WHERE pos = ?1")?
+						.execute([pos])?;
+				}
+			}
+			releasing.commit()?;
+		}
+	}
+
 	/// Set every held type flip aside from the held batch, for a restoration (see
 	/// `SyncEngine::restore_deletions`): a flip cannot be undone, since the other side holds a new
 	/// item of the other kind at the path and putting the old one back would mean renaming one of
