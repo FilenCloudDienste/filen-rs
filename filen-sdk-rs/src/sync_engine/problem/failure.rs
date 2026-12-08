@@ -102,6 +102,8 @@ pub enum SyncFailureStep {
 	/// Watching the pair: a watch loop that ended without saying how, as the bindings report it in
 	/// the watch's status.
 	Watch,
+	/// Recording the links Windows keeps from being read that a clean pass left out.
+	ProtectedLinks,
 }
 
 impl SyncFailureStep {
@@ -254,7 +256,8 @@ impl fmt::Display for SyncFailure {
 			| SyncFailureStep::EndRestore
 			| SyncFailureStep::RecordConflict
 			| SyncFailureStep::Pass
-			| SyncFailureStep::Watch => {
+			| SyncFailureStep::Watch
+			| SyncFailureStep::ProtectedLinks => {
 				if rel_path.is_empty() {
 					write!(f, "{error}")
 				} else {
@@ -489,6 +492,7 @@ mod tests {
 			),
 			(at("", SyncFailureStep::Pass), ERROR.to_owned()),
 			(at("", SyncFailureStep::Watch), ERROR.to_owned()),
+			(at("", SyncFailureStep::ProtectedLinks), ERROR.to_owned()),
 		];
 		for (failure, line) in cases {
 			assert_eq!(failure.to_string(), line, "{:?}", failure.step);

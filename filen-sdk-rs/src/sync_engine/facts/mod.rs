@@ -2,10 +2,10 @@
 //! pass owes a second look at.
 //!
 //! A whole-tree pass learns what it blocks by walking everything: a name the remote would reject, a
-//! symlink read under another path, an ignored root, a remote item the view cannot place. A
-//! change-scoped pass reads the paths its changelists name and nothing else, so those facts have to
-//! be CARRIED — and carried facts go stale. [`PairFacts`] is the one place that state lives, with
-//! one rule holding it together:
+//! symlink read under another path, a link kept from being read, an ignored root, a remote item the
+//! view cannot place. A change-scoped pass reads the paths its changelists name and nothing else,
+//! so those facts have to be CARRIED — and carried facts go stale. [`PairFacts`] is the one place
+//! that state lives, with one rule holding it together:
 //!
 //! > a fact is dropped only where this pass has evidence that covers it, and the evidence that
 //! > drops it is the same read that records what replaces it.
@@ -78,6 +78,9 @@ pub(super) struct PairFacts {
 	/// won its target ([`LocalScan::outside_dirs`]): what a subtree walk decides the links it meets
 	/// against.
 	pub(super) outside_dirs: BTreeSet<String>,
+	/// The links the operating system keeps from being read ([`LocalScan::protected_links`]):
+	/// blocked, and not reported.
+	pub(super) protected_links: BTreeSet<String>,
 	/// The top-most LOCAL paths the ignore rules hide, with the deciding rule.
 	pub(super) ignored_local: BTreeMap<String, IgnoreDecision>,
 	/// Directories whose own `.filenignore` a local walk could not use. The REMOTE rules' blocked
@@ -106,6 +109,8 @@ impl PairFacts {
 		clone_into(&mut self.invalid_names, &scan.invalid_names);
 		clone_into(&mut self.aliased_dirs, &scan.aliased_dirs);
 		self.outside_dirs.extend(scan.outside_dirs.iter().cloned());
+		self.protected_links
+			.extend(scan.protected_links.iter().cloned());
 		clone_into(&mut self.ignored_local, &scan.ignored);
 		self.ignore_blocked
 			.extend(scan.ignore_blocked.iter().cloned());
@@ -147,6 +152,23 @@ impl PairFacts {
 		// that could not be read blocks its directory whoever walked past it.
 		self.ignore_blocked
 			.extend(observed.ignore_blocked.iter().cloned());
+		// Nor for a protected link met on the way to one.
+		self.protected_links
+			.extend(observed.protected_links.iter().cloned());
+	}
+
+	/// Whether `observed` finds a carried protected link gone, or no longer one.
+	pub(super) fn loses_protected_link(&self, observed: &LocalObservations) -> bool {
+		if self.protected_links.is_empty() {
+			return false;
+		}
+		let mut after = Self {
+			// A copy to merge into: the facts themselves are merged into later.
+			protected_links: self.protected_links.clone(),
+			..Self::default()
+		};
+		after.observe_local(observed);
+		!self.protected_links.is_subset(&after.protected_links)
 	}
 
 	/// Record what the remote side of a pass found, dropping what it replaces: the facts at or
@@ -205,6 +227,7 @@ impl PairFacts {
 		prune_map(&mut self.invalid_names, at);
 		prune_map(&mut self.aliased_dirs, at);
 		prune_set(&mut self.outside_dirs, at);
+		prune_set(&mut self.protected_links, at);
 		prune_map(&mut self.ignored_local, at);
 		prune_set(&mut self.ignore_blocked, at);
 	}

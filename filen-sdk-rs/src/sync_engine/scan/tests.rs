@@ -7,6 +7,8 @@ use super::super::side::{Nodes, NodesAt, test_support::sorted_entries};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use super::protected::test_support::{DeniedLink, LINK, every_link};
 use super::*;
 use crate::sync_engine::{
 	SyncFailure, SyncFailureStep,
@@ -869,6 +871,7 @@ fn map_window(root: &Path) -> Window<'_, MapSink> {
 		complete: true,
 		gaps: ScanGaps::default(),
 		invalid_names: BTreeMap::new(),
+		protected_links: BTreeSet::new(),
 		collisions: BTreeSet::new(),
 	}
 }
@@ -1264,6 +1267,7 @@ fn a_twin_that_vanishes_before_its_hash_is_read_is_no_collision() {
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			// Asked about each file between its stat and its hash read, with no baseline to
@@ -1418,6 +1422,7 @@ fn a_name_collision_is_not_reported_as_an_error_line() {
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
 		outside_dirs: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),
@@ -1607,6 +1612,7 @@ fn a_subtree_walk_finds_a_link_to_an_ancestor_of_the_pair_root() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -1879,6 +1885,7 @@ fn scan_both_orders(root: &Path, rows: &HashMap<String, BaselineEntry>) -> Local
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		Hooks {
+			link_marks: marked_protected,
 			lister: walk::test_support::backwards,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
@@ -2184,6 +2191,7 @@ fn subtree_carrying(
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::new(outside_dirs, aliased_dirs),
@@ -3099,6 +3107,7 @@ fn a_subtree_walk_from_a_drive_rooted_pairs_root_skips_the_account_data_director
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -3133,6 +3142,7 @@ fn a_subtree_walk_keys_against_the_root_and_starts_at_its_own_directory() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -3177,6 +3187,7 @@ fn a_subtree_walk_starts_at_an_nfd_directory_from_its_nfc_key() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -3217,6 +3228,7 @@ fn a_subtree_start_removed_during_the_walk_leaves_the_scan_incomplete_and_unrepo
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|listed| {
 				if listed == 1 {
@@ -3256,6 +3268,7 @@ fn a_subtree_start_gone_before_the_walk_reads_it_leaves_the_scan_incomplete_and_
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -3309,6 +3322,7 @@ fn a_subtree_walk_is_sized_to_the_walk_and_a_whole_one_to_the_pair() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SubtreeHooks {
+			link_marks: marked_protected,
 			moved_hash: &mut |_, _, _| None,
 			stop: &|_| false,
 			carried: &CarriedOutside::default(),
@@ -3596,6 +3610,7 @@ fn a_walk_reading_entries_on_workers_finds_what_one_reading_them_inline_finds() 
 			IgnoreRules::default(),
 			&RuleFiles::Read,
 			Hooks {
+				link_marks: marked_protected,
 				lister: walk::in_order,
 				on_listed: &mut |path| {
 					if path == gone {
@@ -3838,6 +3853,7 @@ fn a_walk_cut_short_while_listing_puts_none_of_the_reads_under_way() {
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |path| {
 				listed += usize::from(path != root);
 				if listed == 200 {
@@ -3882,6 +3898,7 @@ fn a_walk_stopped_while_it_waits_on_its_reads_waits_for_no_more_of_them() {
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: Some(&stop),
 			moved_hash: None,
@@ -3920,6 +3937,7 @@ fn scan_watched(
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed,
 			stop: None,
 			moved_hash: None,
@@ -3965,6 +3983,7 @@ fn counted_walk(root: &Path, baseline: &Baseline, max_read_workers: usize) -> Lo
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			moved_hash: None,
@@ -4267,6 +4286,7 @@ fn a_directory_removed_under_the_walk_is_a_gap_of_the_scan() {
 		&RuleFiles::Read,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |path| {
 				if path == going {
 					fs::remove_dir_all(path).unwrap();
@@ -4400,5 +4420,433 @@ fn a_scan_error_is_a_failure_of_its_kind_that_reads_as_its_line() {
 			failure.error.downcast_ref::<ScanError>().is_some(),
 			"{line}"
 		);
+	}
+}
+
+/// A whole scan of `root`, with `link_marks` saying which links are marked as protected ones.
+#[cfg(unix)]
+fn scan_marking(
+	root: &Path,
+	baseline: &HashMap<String, BaselineEntry>,
+	link_marks: LinkMarks,
+) -> LocalScan {
+	scan_local_marking(
+		ScanRoot {
+			path: root,
+			pair_root: PairRoot::Directory,
+		},
+		&tree(baseline),
+		IgnoreRules::default(),
+		RuleFiles::Read,
+		link_marks,
+	)
+	.0
+}
+
+/// A subtree walk of `start`, every link marked as a protected one.
+#[cfg(unix)]
+fn subtree_marking_every_link(root: &Path, start: &str) -> LocalScan {
+	scan_subtree(
+		ScanRoot {
+			path: root,
+			pair_root: PairRoot::Directory,
+		},
+		start,
+		&Baseline::default(),
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		SubtreeHooks {
+			moved_hash: &mut |_, _, _| None,
+			stop: &|_| false,
+			carried: &CarriedOutside::default(),
+			link_marks: every_link,
+		},
+	)
+	.unwrap()
+	.0
+}
+
+/// `scan` left out [`LINK`], read everything else and has nothing to report.
+#[cfg(unix)]
+fn assert_left_out(scan: &LocalScan, case: &str) {
+	assert!(scan.complete, "{case}");
+	assert!(scan.errors.is_empty(), "{case}: {:?}", scan.errors);
+	assert_eq!(sorted_gaps(scan), (Vec::new(), 0), "{case}");
+	assert_eq!(scan.protected_links, path_set(&[LINK]), "{case}");
+	assert_eq!(scan.outside_dirs, BTreeSet::new(), "{case}");
+}
+
+/// `scan` reports the denied `rel_path` as any directory it could not read.
+#[cfg(unix)]
+fn assert_denied(scan: &LocalScan, rel_path: &str, case: &str) {
+	assert!(!scan.complete, "{case}");
+	assert_eq!(
+		sorted_gaps(scan),
+		(
+			vec![ScanGap {
+				rel_path: rel_path.to_owned(),
+				cause: ScanGapCause::Unreadable {
+					kind: ErrorKind::PermissionDenied,
+					cause: SyncProblemCause::AccessDenied,
+				},
+			}],
+			1
+		),
+		"{case}"
+	);
+	assert_eq!(scan.errors.len(), 1, "{case}: {:?}", scan.errors);
+	assert_eq!(scan.protected_links, BTreeSet::new(), "{case}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_protected_link_is_left_out_of_a_complete_scan() {
+	for denied in [DeniedLink::unlistable(), DeniedLink::unresolvable()] {
+		let whole = scan_marking(&denied.root, &HashMap::new(), every_link);
+		assert_left_out(&whole, "whole");
+		assert_eq!(sorted_paths(&whole), vec!["docs", "docs/keep.txt"]);
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subtree_walk_leaves_out_the_protected_link_a_whole_one_does() {
+	let denied = DeniedLink::unlistable();
+
+	let above = subtree_marking_every_link(&denied.root, "docs");
+	assert_left_out(&above, "from above it");
+	assert_eq!(sorted_paths(&above), vec!["docs", "docs/keep.txt"]);
+
+	let at = subtree_marking_every_link(&denied.root, LINK);
+	assert_left_out(&at, "from the link");
+	assert_eq!(sorted_paths(&at), Vec::<String>::new());
+}
+
+/// A link something was synced through keeps the scan partial once it cannot be read, whatever it
+/// is marked as: what is behind it must not read as deleted.
+#[cfg(unix)]
+#[test]
+fn a_marked_link_with_a_row_at_or_under_it_keeps_the_scan_incomplete() {
+	let denied = DeniedLink::unlistable();
+	let row = |rel_path: &str, kind| BaselineEntry {
+		rel_path: rel_path.to_string(),
+		kind,
+		remote_uuid: None,
+		content_hash: None,
+		size: None,
+		local_mtime: None,
+		remote_modified: None,
+		state: BaselineState::Synced,
+		local_kind: None,
+		remote_kind: None,
+		remote_hash: None,
+		remote_size: None,
+		remote_stable_uuid: None,
+		agreed_hash: None,
+	};
+	for (rel_path, kind) in [
+		(LINK, NodeKind::Dir),
+		(LINK, NodeKind::File),
+		("docs/My Music/album/a.mp3", NodeKind::File),
+		("docs/my music/album/a.mp3", NodeKind::File),
+	] {
+		let rows = HashMap::from([(rel_path.to_string(), row(rel_path, kind))]);
+		let scan = scan_marking(&denied.root, &rows, every_link);
+		assert_denied(&scan, LINK, rel_path);
+	}
+	// A sibling's rows are not under it.
+	let rows = HashMap::from([(
+		"docs/My Music 2".to_string(),
+		row("docs/My Music 2", NodeKind::Dir),
+	)]);
+	assert_left_out(
+		&scan_marking(&denied.root, &rows, every_link),
+		"a row beside it",
+	);
+	// Nothing was synced by an adopted row.
+	let adopted = |rel_path: &str, kind| BaselineEntry {
+		state: BaselineState::Adopted,
+		..row(rel_path, kind)
+	};
+	let rows = HashMap::from([
+		(LINK.to_string(), adopted(LINK, NodeKind::Dir)),
+		(
+			"docs/My Music/a.mp3".to_string(),
+			adopted("docs/My Music/a.mp3", NodeKind::File),
+		),
+	]);
+	assert_left_out(
+		&scan_marking(&denied.root, &rows, every_link),
+		"adopted rows",
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_denied_link_that_is_not_marked_keeps_the_scan_incomplete() {
+	let denied = DeniedLink::unlistable();
+	let scan = scan_plain(&denied.root, &HashMap::new());
+	assert_denied(&scan, LINK, "unmarked");
+}
+
+/// Marked links that fail for another reason, and a directory denied without a link, are what they
+/// were.
+#[cfg(unix)]
+#[test]
+fn only_a_denied_link_is_a_protected_one() {
+	use std::os::unix::fs::{PermissionsExt, symlink};
+
+	let root = temp_root();
+	symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+	let scan = scan_marking(&root, &HashMap::new(), every_link);
+	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+	assert_eq!(scan.protected_links, BTreeSet::new());
+	fs::remove_file(root.join("dangling")).unwrap();
+
+	let locked = root.join("locked");
+	fs::create_dir(&locked).unwrap();
+	fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+	let scan = scan_marking(&root, &HashMap::new(), every_link);
+	fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+	fs::remove_dir_all(&root).ok();
+	assert_denied(&scan, "locked", "no link");
+}
+
+/// The junctions of Windows, made as Windows makes them: hidden, system and refusing to be listed.
+#[cfg(windows)]
+mod junctions {
+	use std::process::Command;
+
+	use super::*;
+	use crate::sync_engine::{
+		observe::{LocalObservation, observe_local},
+		survey::{LocalSurvey, survey_local},
+	};
+
+	/// Everyone, by SID: the name is localized.
+	const EVERYONE: &str = "*S-1-1-0";
+
+	fn run(program: &str, args: &[&OsStr]) {
+		let output = Command::new(program).args(args).output().unwrap();
+		assert!(output.status.success(), "{program} {args:?}: {output:?}");
+	}
+
+	/// `docs/My Music`, a junction to a directory beside the root, which holds a file. The access
+	/// list is put back, and the tree removed, on drop.
+	struct Junction {
+		base: PathBuf,
+		root: PathBuf,
+		link: PathBuf,
+	}
+
+	impl Junction {
+		fn new() -> Self {
+			let base = temp_root();
+			let (root, target) = (base.join("root"), base.join("Music"));
+			let link = root.join("docs").join("My Music");
+			fs::create_dir_all(root.join("docs")).unwrap();
+			fs::write(root.join("docs").join("keep.txt"), b"keep").unwrap();
+			fs::create_dir(&target).unwrap();
+			fs::write(target.join("a.mp3"), b"song").unwrap();
+			let junction = Self { base, root, link };
+			run(
+				"cmd",
+				&[
+					OsStr::new("/C"),
+					OsStr::new("mklink"),
+					OsStr::new("/J"),
+					junction.link.as_os_str(),
+					target.as_os_str(),
+				],
+			);
+			run(
+				"icacls",
+				&[
+					junction.link.as_os_str(),
+					OsStr::new("/deny"),
+					OsStr::new(&format!("{EVERYONE}:(RD)")),
+					OsStr::new("/L"),
+				],
+			);
+			assert_eq!(
+				fs::read_dir(&junction.link).map(drop).unwrap_err().kind(),
+				ErrorKind::PermissionDenied
+			);
+			junction
+		}
+
+		/// Marks the junction itself, not what it leads to.
+		fn mark(&self, attributes: &[&str]) {
+			let mut args: Vec<&OsStr> = attributes.iter().map(OsStr::new).collect();
+			args.extend([self.link.as_os_str(), OsStr::new("/L")]);
+			run("attrib", &args);
+		}
+
+		fn observe(&self, dirty: &str) -> crate::sync_engine::observe::LocalObservations {
+			observe_local(
+				&self.root,
+				PairRoot::Directory,
+				&Baseline::default(),
+				IgnoreRules::default(),
+				&RuleFiles::Read,
+				&BTreeSet::from([dirty.to_owned()]),
+				&CarriedOutside::default(),
+			)
+			.unwrap()
+			.0
+		}
+
+		fn survey(&self) -> LocalSurvey {
+			survey_local(
+				ScanRoot {
+					path: &self.root,
+					pair_root: PairRoot::Directory,
+				},
+				IgnoreRules::default(),
+				&RuleFiles::Read,
+				&AtomicBool::new(false),
+				&WalkProgress::default(),
+			)
+		}
+	}
+
+	impl Drop for Junction {
+		fn drop(&mut self) {
+			// Nothing here may panic: it can run while a test's own failure unwinds.
+			let _ = Command::new("icacls")
+				.arg(&self.link)
+				.args(["/remove:d", EVERYONE, "/L"])
+				.output();
+			// The junction alone, never through it.
+			let _ = fs::remove_dir(&self.link);
+			let _ = fs::remove_dir_all(&self.base);
+		}
+	}
+
+	#[test]
+	fn a_junction_windows_protects_is_left_out() {
+		let junction = Junction::new();
+		junction.mark(&["+h", "+s"]);
+		assert_left_out(&junction);
+	}
+
+	/// The folder it leads to moved away (a known folder relocated, or deleted): following it finds
+	/// nothing, and reading the junction itself is still refused.
+	#[test]
+	fn a_junction_windows_protects_whose_folder_is_gone_is_left_out() {
+		let junction = Junction::new();
+		junction.mark(&["+h", "+s"]);
+		fs::remove_dir_all(junction.base.join("Music")).unwrap();
+		assert_eq!(
+			fs::metadata(&junction.link).unwrap_err().kind(),
+			ErrorKind::NotFound
+		);
+		assert_left_out(&junction);
+	}
+
+	/// Every read of the pair leaves `junction` out and has nothing to report.
+	fn assert_left_out(junction: &Junction) {
+		let protected = BTreeSet::from(["docs/My Music".to_owned()]);
+
+		let scan = scan_plain(&junction.root, &HashMap::new());
+		assert!(scan.complete, "{:?}", scan.errors);
+		assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+		assert_eq!(sorted_gaps(&scan), (Vec::new(), 0));
+		assert_eq!(scan.protected_links, protected);
+		assert_eq!(sorted_paths(&scan), vec!["docs", "docs/keep.txt"]);
+
+		for dirty in ["docs", "docs/My Music", "docs/My Music/a.mp3"] {
+			let observed = junction.observe(dirty);
+			assert!(observed.complete, "{dirty}: {:?}", observed.errors);
+			assert!(observed.errors.is_empty(), "{dirty}: {:?}", observed.errors);
+			let mut met = observed.protected_links;
+			for observation in observed.observed.values() {
+				met.extend(observation.uncovered_roots().cloned());
+			}
+			assert_eq!(met, protected, "{dirty}");
+		}
+
+		let survey = junction.survey();
+		assert!(survey.complete, "{:?}", survey.unreadable);
+		assert_eq!(survey.unreadable, Vec::new());
+	}
+
+	/// Marked alike and its folder gone, but listing it is not denied: a link that leads nowhere,
+	/// reported as any is, and observed gone.
+	#[test]
+	fn a_marked_junction_whose_folder_is_gone_that_is_not_denied_is_reported() {
+		let junction = Junction::new();
+		run(
+			"icacls",
+			&[
+				junction.link.as_os_str(),
+				OsStr::new("/remove:d"),
+				OsStr::new(EVERYONE),
+				OsStr::new("/L"),
+			],
+		);
+		junction.mark(&["+h", "+s"]);
+		fs::remove_dir_all(junction.base.join("Music")).unwrap();
+
+		let scan = scan_plain(&junction.root, &HashMap::new());
+		assert!(scan.complete, "{:?}", scan.errors);
+		assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+		assert_eq!(scan.protected_links, BTreeSet::new());
+
+		let observed = junction.observe("docs/My Music");
+		assert_eq!(observed.protected_links, BTreeSet::new());
+		assert!(
+			matches!(
+				observed.observed.get("docs/My Music"),
+				Some(LocalObservation::Absent(_))
+			),
+			"{:?}",
+			observed.observed
+		);
+	}
+
+	/// Its folder gone after a pass synced a directory through it: what was synced must not read as
+	/// deleted, so the scan stays partial, as for any link that leads nowhere.
+	#[test]
+	fn a_junction_windows_protects_whose_folder_is_gone_keeps_what_was_synced_through_it() {
+		let junction = Junction::new();
+		junction.mark(&["+h", "+s"]);
+		fs::remove_dir_all(junction.base.join("Music")).unwrap();
+		let row = BaselineEntry {
+			rel_path: "docs/My Music".to_owned(),
+			kind: NodeKind::Dir,
+			remote_uuid: None,
+			content_hash: None,
+			size: None,
+			local_mtime: None,
+			remote_modified: None,
+			state: BaselineState::Synced,
+			local_kind: None,
+			remote_kind: None,
+			remote_hash: None,
+			remote_size: None,
+			remote_stable_uuid: None,
+			agreed_hash: None,
+		};
+
+		let scan = scan_plain(
+			&junction.root,
+			&HashMap::from([("docs/My Music".to_owned(), row)]),
+		);
+		assert!(!scan.complete);
+		assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+		assert_eq!(scan.protected_links, BTreeSet::new());
+	}
+
+	/// Denied alike, but marked hidden alone, as a user could mark a link of their own.
+	#[test]
+	fn a_denied_junction_that_is_only_hidden_keeps_the_scan_incomplete() {
+		let junction = Junction::new();
+		junction.mark(&["+h"]);
+
+		let scan = scan_plain(&junction.root, &HashMap::new());
+		assert!(!scan.complete);
+		assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+		assert_eq!(scan.protected_links, BTreeSet::new());
 	}
 }

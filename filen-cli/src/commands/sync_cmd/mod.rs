@@ -129,8 +129,8 @@
 //! of `upload`, `download`, `create_remote_dir`, `create_local_dir`, `move_remote`, `move_local`,
 //! `trash_remote`, `delete_local`, `adopt_baseline`, `drive_lock`, `read_plan`, `record_written`,
 //! `record_outcome`, `local_scan`, `ignore_rules`, `forget_mismatch`, `forget_failures`,
-//! `untrack_ignored`, `first_pass`, `restore`, `end_restore`, `record_conflict`, `pass` and
-//! `watch`, and its `cause` one of `access_denied`, `file_in_use`, `write_refused`,
+//! `untrack_ignored`, `first_pass`, `restore`, `end_restore`, `record_conflict`, `pass`, `watch`
+//! and `protected_links`, and its `cause` one of `access_denied`, `file_in_use`, `write_refused`,
 //! `read_only_disk`, `file_changing`, `link_unusable`, `outside_link`, `name_not_allowed`,
 //! `name_collision`, `name_unusable_here`, `remote_item_unreadable`, `content_mismatch`,
 //! `server_error`, `ignore_line_invalid`, `ignore_file_unusable`, `sync_folder_unavailable`,

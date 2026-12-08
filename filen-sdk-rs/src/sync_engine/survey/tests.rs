@@ -19,7 +19,10 @@ use crate::sync_engine::{
 };
 
 #[cfg(unix)]
-use crate::sync_engine::side::Nodes;
+use crate::sync_engine::{
+	scan::protected_test_support::{DeniedLink, every_link},
+	side::Nodes,
+};
 
 /// A fresh directory holding `root`, so a test can put what lies outside the root beside it.
 fn temp_base() -> (PathBuf, PathBuf) {
@@ -414,12 +417,15 @@ fn a_stop_while_the_survey_walks_ends_it_at_the_next_entry() {
 		IgnoreRules::default(),
 		&RuleFiles::Read,
 		SurveySink::new(&root),
-		&stop,
-		&progress,
-		// What an abort does from another thread, here as the first entry is admitted.
-		&mut |_, _| {
-			admitted += 1;
-			stop.store(true, Ordering::Relaxed);
+		SurveyHooks {
+			stop: &stop,
+			progress: &progress,
+			// What an abort does from another thread, here as the first entry is admitted.
+			on_admitted: &mut |_, _| {
+				admitted += 1;
+				stop.store(true, Ordering::Relaxed);
+			},
+			link_marks: marked_protected,
 		},
 	);
 
@@ -650,4 +656,39 @@ fn twin_listings_keep_the_frames_along_the_walks_path() {
 	assert_eq!(dirs(&listings), ["", "a", "a/bc"]);
 	listings.frame("z");
 	assert_eq!(dirs(&listings), ["", "z"]);
+}
+
+/// A protected link is nothing the user has to look at: the survey is complete, and counts it
+/// nowhere, as the pair's first pass leaves it out.
+#[cfg(unix)]
+#[test]
+fn a_protected_link_is_not_unreadable() {
+	let denied = DeniedLink::unlistable();
+	let survey = |link_marks| {
+		survey_local_marking(
+			scan_root(&denied.root),
+			IgnoreRules::default(),
+			&RuleFiles::Read,
+			&AtomicBool::new(false),
+			&WalkProgress::default(),
+			link_marks,
+		)
+	};
+
+	let protected = survey(every_link);
+	assert!(protected.complete);
+	assert_eq!(protected.unreadable, Vec::new());
+	assert_eq!(
+		protected.counts,
+		SurveyCounts {
+			dirs: 1,
+			files: 1,
+			bytes: 4,
+			..SurveyCounts::default()
+		}
+	);
+
+	let unmarked = survey(marked_protected);
+	assert!(!unmarked.complete);
+	assert_eq!(unmarked.counts.unreadable, 1);
 }

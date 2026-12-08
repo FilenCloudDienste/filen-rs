@@ -358,7 +358,7 @@ pub(crate) struct RemoteView {
 	/// Every path of each group of distinct remote items that resolved to the same
 	/// case-insensitive path but NOT the same byte-identical one. All but the first of a group
 	/// leave `nodes`; the engine leaves every path here alone on both sides (see
-	/// `engine::Collisions`), so a twin's absence from `nodes` is not a deletion, until the user
+	/// `engine::FoldedPaths`), so a twin's absence from `nodes` is not a deletion, until the user
 	/// renames one of them. A [held](Self::held_paths) path a twin folds onto is one of them, and so
 	/// is a held path two items resolved to whose names differ in Unicode form only: the NFC and NFD
 	/// spellings of one name, which the server keeps apart since its dedup does not normalize. Like

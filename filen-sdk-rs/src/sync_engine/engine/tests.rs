@@ -12,6 +12,8 @@ use filen_types::{crypto::Blake3Hash, fs::StableUuid};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::*;
+#[cfg(unix)]
+use crate::sync_engine::scan::protected_test_support::{DeniedLink, LINK, every_link};
 use crate::{
 	alloc_meter,
 	auth::{
@@ -98,18 +100,22 @@ fn reconcile_and_screen_resident(prep: &Prepared, state: guard::ScreenState) -> 
 	);
 	let mut actions = prep.dir_moves.clone();
 	actions.extend(plan.actions);
-	// What a hash mismatch keeps skipping is no drop (see `Prepared::skips_for_mismatch`).
+	// What a hash mismatch or a protected link keeps skipping is no drop (see
+	// `Prepared::skips_for_mismatch` and `Prepared::skips_for_link`).
+	let links = prep.folded_links();
 	let planned = actions.len()
 		- actions
 			.iter()
-			.filter(|action| prep.skips_for_mismatch(action))
+			.filter(|action| {
+				prep.skips_for_mismatch(action) || Prepared::skips_for_link(&links, action)
+			})
 			.count();
 	let collisions = prep.collisions();
 	let actions = drop_blocked(
 		actions,
 		&prep.blocked_paths(),
 		&prep.ignored_roots(),
-		&collisions,
+		&prep.folded_blocks(),
 	);
 	let (actions, over_ignored) = withhold_deletions_over_unreachable(
 		actions,
@@ -150,7 +156,10 @@ fn reconcile_and_screen_resident(prep: &Prepared, state: guard::ScreenState) -> 
 					&& plan::ancestors(path)
 						.chain([path])
 						.any(|at| unignored.contains(at))
-			}));
+			})) || (prep.meets_new_link()
+		&& executable
+			.iter()
+			.any(|action| prep.trashes_from_synced_dir(action)));
 	let decision = guard::test_support::screen(
 		executable,
 		guard::ScreenState {
@@ -178,7 +187,7 @@ fn drop_blocked(
 	actions: Vec<SyncAction>,
 	blocked: &BTreeSet<String>,
 	ignored: &BTreeSet<String>,
-	collisions: &Collisions,
+	collisions: &FoldedPaths,
 ) -> Vec<SyncAction> {
 	let Some(mut blocking) = Blocking::new(blocked, ignored, collisions) else {
 		return actions;
@@ -199,7 +208,7 @@ fn withhold_deletions_over_unreachable(
 	held: &BTreeSet<String>,
 	ignored: [&BTreeMap<String, IgnoreDecision>; 2],
 	ignore_blocked: &BTreeSet<String>,
-	collisions: &Collisions,
+	collisions: &FoldedPaths,
 ) -> (Vec<SyncAction>, usize) {
 	let mut withholding = Withholding::new(unknown, held, ignored, ignore_blocked, collisions);
 	for action in &actions {
@@ -546,7 +555,7 @@ fn a_blocked_path_takes_its_subtree_but_not_its_lookalikes_out_of_the_plan() {
 		actions.clone(),
 		&blocked,
 		&BTreeSet::new(),
-		&Collisions::default(),
+		&FoldedPaths::default(),
 	)
 	.iter()
 	.map(|a| a.rel_path().to_string())
@@ -559,7 +568,7 @@ fn a_blocked_path_takes_its_subtree_but_not_its_lookalikes_out_of_the_plan() {
 			actions.clone(),
 			&BTreeSet::new(),
 			&BTreeSet::new(),
-			&Collisions::default(),
+			&FoldedPaths::default(),
 		),
 		actions
 	);
@@ -648,7 +657,7 @@ fn a_synced_path_whose_remote_item_left_the_view_is_blocked_not_deleted() {
 			reconciled.actions,
 			&unknown.keys().cloned().collect(),
 			&BTreeSet::new(),
-			&Collisions::default(),
+			&FoldedPaths::default(),
 		)
 		.is_empty(),
 		"the unknown path plans nothing"
@@ -1189,6 +1198,7 @@ fn prepared(
 			invalid_names: BTreeMap::new(),
 			aliased_dirs: BTreeMap::new(),
 			outside_dirs: BTreeSet::new(),
+			protected_links: BTreeSet::new(),
 			ignored: BTreeMap::new(),
 			ignored_default_untracked: 0,
 			ignore_blocked: BTreeSet::new(),
@@ -1216,6 +1226,7 @@ fn prepared(
 		remote_rule_errors: Vec::new(),
 		last_ignored: BTreeSet::new(),
 		rechecked: Rechecked::default(),
+		known_links: BTreeSet::new(),
 		confirmed: Confirmed::default(),
 	}
 }
@@ -1263,6 +1274,7 @@ fn the_assembly_check_catches_a_path_no_observation_dropped() {
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
 		outside_dirs: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),
@@ -1273,6 +1285,7 @@ fn the_assembly_check_catches_a_path_no_observation_dropped() {
 		observed: BTreeMap::from([("docs".to_string(), LocalObservation::Dir(Box::new(scan)))]),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -1363,6 +1376,7 @@ fn the_assembly_check_expects_a_hidden_path_to_take_its_rows() {
 		)]),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -1420,6 +1434,7 @@ fn the_assembly_check_does_not_subtract_a_held_row_twice() {
 		)]),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -1486,6 +1501,7 @@ fn the_assembly_check_subtracts_nested_pruned_roots_and_held_rows_once() {
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::from([("docs/link".to_string(), "elsewhere".to_string())]),
 		outside_dirs: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		ignored: BTreeMap::from([
 			("docs/build".to_string(), ignored("build/")),
 			("docs/build/cache".to_string(), ignored("cache/")),
@@ -1499,6 +1515,7 @@ fn the_assembly_check_subtracts_nested_pruned_roots_and_held_rows_once() {
 		observed: BTreeMap::from([("docs".to_string(), LocalObservation::Dir(Box::new(scan)))]),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -1534,6 +1551,7 @@ fn the_assembly_check_counts_the_rows_it_replaces_without_reading_them() {
 		)]),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -2333,6 +2351,407 @@ fn a_local_move_carries_rejected_names_and_aliases() {
 	);
 }
 
+/// A pass over a synced `docs` holding the protected link `docs/My Music`, where the remote holds a
+/// directory of that name no row records.
+fn over_a_protected_link(mode: SyncMode, protected: bool) -> Prepared {
+	let docs = Uuid::from_u128(1);
+	let mut prep = prepared(
+		mode,
+		HashMap::from([("docs".to_string(), dir_row("docs", docs))]),
+		vec![local_dir("docs")],
+		view(
+			vec![
+				remote_dir("docs", docs),
+				remote_dir("docs/My Music", Uuid::from_u128(2)),
+				remote_file("docs/My Music/a.mp3", Uuid::from_u128(3), hash(1), 4),
+			],
+			Vec::new(),
+			&[],
+		),
+		HashMap::new(),
+	);
+	if protected {
+		prep.facts
+			.protected_links
+			.insert("docs/My Music".to_string());
+	}
+	prep
+}
+
+/// Nothing is downloaded through a protected link, and a mirror does not trash the remote directory
+/// of its name. Nor is either reported: there is nothing to put right.
+#[test]
+fn nothing_is_planned_at_or_under_a_protected_link() {
+	for mode in [
+		SyncMode::TwoWay,
+		SyncMode::LocalToRemote,
+		SyncMode::RemoteToLocal,
+		SyncMode::RemoteBackup,
+	] {
+		let (unprotected, _) = run_prepared(over_a_protected_link(mode, false));
+		assert!(
+			unprotected
+				.iter()
+				.any(|action| action.rel_path() == "docs/My Music"),
+			"{mode:?}: {unprotected:?}"
+		);
+	}
+	for mode in [
+		SyncMode::TwoWay,
+		SyncMode::LocalToRemote,
+		SyncMode::LocalBackup,
+		SyncMode::RemoteToLocal,
+		SyncMode::RemoteBackup,
+	] {
+		let (actions, unsyncable) = run_prepared(over_a_protected_link(mode, true));
+		assert_eq!(actions, [], "{mode:?}");
+		assert_eq!(unsyncable, [], "{mode:?}");
+	}
+}
+
+/// A remote directory spelled otherwise than a protected link is the link's all the same, to the
+/// file system and to the server.
+#[test]
+fn a_protected_link_blocks_every_spelling_of_its_name() {
+	for mode in [
+		SyncMode::TwoWay,
+		SyncMode::LocalToRemote,
+		SyncMode::RemoteToLocal,
+		SyncMode::RemoteBackup,
+	] {
+		let mut prep = over_a_protected_link(mode, false);
+		prep.facts
+			.protected_links
+			.insert("docs/my music".to_string());
+		let screened = screened_both(&mut prep);
+		assert_eq!(screened.decision.safe, [], "{mode:?}");
+		assert_eq!(screened.decision.held, [], "{mode:?}");
+	}
+}
+
+/// What a protected link keeps a pass from doing is planned again by every whole read, so it asks
+/// for none.
+#[test]
+fn what_a_protected_link_blocks_does_not_make_the_next_pass_whole() {
+	for mode in [SyncMode::TwoWay, SyncMode::LocalToRemote] {
+		let dropped = |protected: bool| {
+			let mut prep = over_a_protected_link(mode, protected);
+			if !protected {
+				// Blocked alike, for another reason.
+				prep.facts
+					.aliased_dirs
+					.insert("docs/My Music".to_string(), "music".to_string());
+			}
+			screened_both(&mut prep).dropped
+		};
+		assert_eq!(dropped(false), 2, "{mode:?}");
+		assert_eq!(dropped(true), 0, "{mode:?}");
+	}
+}
+
+/// A switch that adopts what the destination holds adopts what is at and under a protected link as
+/// it does anything else (adoption reads no facts), as rows that do not count as synced through the
+/// link (`ProtectedLinks::synced_through`), so the link stays one, and that spare it once the link
+/// is gone.
+#[test]
+fn what_is_adopted_at_a_protected_link_stays_once_the_link_is_gone() {
+	let before = over_a_protected_link(SyncMode::LocalBackup, true);
+	let rows = plan::adopt_destination_rows(
+		SyncMode::LocalToRemote,
+		&before.baseline,
+		&before.local_scan.nodes.of(&before.baseline),
+		&before.remote_view.nodes.of(&before.baseline),
+	);
+	let adopted = |path: &str| {
+		rows.iter()
+			.find(|row| row.rel_path == path)
+			.map(|row| row.state)
+	};
+	assert_eq!(
+		adopted("docs/My Music"),
+		Some(BaselineState::Adopted),
+		"{rows:?}"
+	);
+	assert_eq!(
+		adopted("docs/My Music/a.mp3"),
+		Some(BaselineState::Adopted),
+		"{rows:?}"
+	);
+	let mut after = over_a_protected_link(SyncMode::LocalToRemote, false);
+	after.baseline = Baseline::from_rows(after.baseline.iter().chain(rows).collect::<Vec<_>>());
+	let (actions, _) = run_prepared(after);
+	assert_eq!(actions, []);
+}
+
+/// A pass over a pair that synced `docs` with a link in it, `docs/My Music`, which then stopped
+/// being readable and was renamed, or lies in a directory that was, to be found at `link`.
+fn over_a_renamed_link(mode: SyncMode, docs_at: &str, link: &str) -> Prepared {
+	let uuid = Uuid::from_u128;
+	let keep = format!("{docs_at}/keep.txt");
+	let mut prep = prepared(
+		mode,
+		HashMap::from([
+			("docs".to_string(), dir_row("docs", uuid(1))),
+			(
+				"docs/keep.txt".to_string(),
+				file_row("docs/keep.txt", uuid(2), hash(2)),
+			),
+			(
+				"docs/My Music".to_string(),
+				dir_row("docs/My Music", uuid(3)),
+			),
+			(
+				"docs/My Music/a.mp3".to_string(),
+				file_row("docs/My Music/a.mp3", uuid(4), hash(4)),
+			),
+		]),
+		vec![local_dir(docs_at), local_file(&keep, hash(2))],
+		view(
+			vec![
+				remote_dir("docs", uuid(1)),
+				remote_file("docs/keep.txt", uuid(2), hash(2), 4),
+				remote_dir("docs/My Music", uuid(3)),
+				remote_file("docs/My Music/a.mp3", uuid(4), hash(4), 4),
+			],
+			Vec::new(),
+			&[],
+		),
+		HashMap::new(),
+	);
+	prep.facts.protected_links.insert(link.to_string());
+	prep
+}
+
+/// What was synced through a link that stopped being readable is not trashed unasked for a rename of
+/// the link, or of the directory it lies in. Once a clean pass has met the link where it is, the
+/// directories deleted beside it are.
+#[test]
+fn a_protected_link_no_pass_met_yet_holds_the_directories_that_are_gone() {
+	for mode in [SyncMode::TwoWay, SyncMode::LocalToRemote] {
+		for (docs_at, link) in [
+			("docs2", "docs2/My Music"),
+			("docs", "docs/Old Music"),
+			("docs", "elsewhere"),
+		] {
+			let screened = |known: bool| {
+				let mut prep = over_a_renamed_link(mode, docs_at, link);
+				if known {
+					prep.known_links.insert(link.to_string());
+				}
+				prep.fold_dir_moves().unwrap();
+				screened_both(&mut prep).decision
+			};
+			let trashed = |actions: &[SyncAction]| {
+				actions
+					.iter()
+					.any(|action| deletes(action, "docs/My Music/a.mp3"))
+			};
+			let new = screened(false);
+			assert!(
+				matches!(new.reason, Some(GuardReason::FirstSyncWithDeletions { .. })),
+				"{mode:?} {link}: {:?}",
+				new.reason
+			);
+			assert!(trashed(&new.held) && !trashed(&new.safe), "{mode:?} {link}");
+			let known = screened(true);
+			assert_eq!(known.reason, None, "{mode:?} {link}");
+			assert!(trashed(&known.safe), "{mode:?} {link}");
+		}
+	}
+}
+
+/// The files of a directory that is gone are held as the directory is, when its own trash waits for
+/// the ignored content in it.
+#[test]
+fn a_protected_link_no_pass_met_yet_holds_the_files_of_a_withheld_directory() {
+	for mode in [SyncMode::TwoWay, SyncMode::LocalToRemote] {
+		let mut prep = over_a_renamed_link(mode, "docs", "docs/Old Music");
+		prep.facts.ignored_remote.insert(
+			"docs/My Music/x.tmp".to_string(),
+			hidden_by(IgnoreLevel::User, "*.tmp"),
+		);
+		let screened = screened_both(&mut prep).decision;
+		let trashed = |actions: &[SyncAction], path: &str| {
+			actions
+				.iter()
+				.any(|action| action.is_delete() && action.rel_path() == path)
+		};
+		assert!(!trashed(&screened.safe, "docs/My Music"), "{mode:?}");
+		assert!(!trashed(&screened.held, "docs/My Music"), "{mode:?}");
+		assert!(!trashed(&screened.safe, "docs/My Music/a.mp3"), "{mode:?}");
+		assert!(trashed(&screened.held, "docs/My Music/a.mp3"), "{mode:?}");
+	}
+}
+
+/// A file deleted from a directory that is still there is not held for a protected link no pass met
+/// yet.
+#[test]
+fn a_protected_link_no_pass_met_yet_does_not_hold_a_file_deleted_beside_it() {
+	let mut prep = over_a_protected_link(SyncMode::TwoWay, true);
+	prep.baseline = Baseline::from_rows(
+		prep.baseline
+			.iter()
+			.chain([file_row("docs/gone.txt", Uuid::from_u128(90), hash(9))])
+			.collect::<Vec<_>>(),
+	);
+	let whole = copied(&prep.remote_view.nodes).into_whole();
+	prep.remote_view.nodes = view(
+		whole
+			.into_values()
+			.chain([remote_file(
+				"docs/gone.txt",
+				Uuid::from_u128(90),
+				hash(9),
+				4,
+			)])
+			.collect(),
+		Vec::new(),
+		&[],
+	)
+	.nodes;
+	assert!(prep.meets_new_link());
+	let screened = screened_both(&mut prep).decision;
+	assert_eq!(screened.reason, None);
+	assert!(
+		screened
+			.safe
+			.iter()
+			.any(|action| deletes(action, "docs/gone.txt"))
+	);
+}
+
+/// A pass records the protected links it met only if it completed cleanly, holding nothing.
+#[tokio::test]
+async fn a_clean_pass_records_the_protected_links_it_met() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _cache) = offline_pair(dir.path(), SyncMode::TwoWay, &[]).await;
+	let prep = over_a_renamed_link(SyncMode::TwoWay, "docs", "docs/Old Music");
+	let state = screen_state(&prep);
+	let recorded = async || {
+		locked(&engine.pair_store(pair).await.unwrap())
+			.protected_links(pair)
+			.unwrap()
+	};
+
+	let mut held = SyncReport {
+		guard: Some(GuardReason::FirstSyncWithDeletions { deletions: 2 }),
+		..SyncReport::default()
+	};
+	engine
+		.note_protected_links(pair, &prep, &state, &mut held)
+		.await;
+	assert_eq!(recorded().await, BTreeSet::new());
+
+	let mut clean = SyncReport::default();
+	engine
+		.note_protected_links(pair, &prep, &state, &mut clean)
+		.await;
+	assert!(clean.failures.is_empty(), "{:?}", clean.failures);
+	assert_eq!(
+		recorded().await,
+		BTreeSet::from(["docs/Old Music".to_string()])
+	);
+	assert_eq!(
+		engine.pass_inputs(pair).await.unwrap().known_links,
+		BTreeSet::from(["docs/Old Music".to_string()])
+	);
+}
+
+/// A remote rename folded into a local move takes the protected links under the directory along.
+#[test]
+fn a_local_move_carries_protected_links() {
+	let docs = Docs::new();
+	let remote = view(
+		vec![
+			remote_dir("documents", docs.dir),
+			remote_file("documents/a.txt", docs.a, docs.a_hash, 4),
+			remote_file("documents/x.bin", docs.x, docs.x_hash, 4),
+			remote_dir("documents/My Music", Uuid::from_u128(9)),
+		],
+		Vec::new(),
+		&[],
+	);
+	let mut prep = prepared(
+		SyncMode::TwoWay,
+		docs.baseline(),
+		docs.local("docs"),
+		remote,
+		HashMap::new(),
+	);
+	prep.facts.protected_links = BTreeSet::from(["docs/My Music".to_string(), "other".to_string()]);
+
+	prep.fold_dir_moves().unwrap();
+	assert_eq!(
+		prep.facts.protected_links,
+		BTreeSet::from(["documents/My Music".to_string(), "other".to_string()])
+	);
+	let (actions, _) = run_folded(prep);
+	assert_eq!(
+		actions,
+		vec![SyncAction::MoveLocal {
+			from_path: "docs".to_string(),
+			to_path: "documents".to_string(),
+			kind: NodeKind::Dir,
+		}]
+	);
+}
+
+/// A protected link no longer holds the deletions made elsewhere in the pair, as the same link
+/// does unmarked.
+#[cfg(unix)]
+#[test]
+fn a_deletion_beside_a_protected_link_is_propagated() {
+	let denied = DeniedLink::unlistable();
+	let docs = Uuid::from_u128(1);
+	let keep = Uuid::from_u128(2);
+	let gone = Uuid::from_u128(3);
+	let kept_hash: Blake3Hash = blake3::hash(b"keep").into();
+	let screened = |link_marks| {
+		let rows = HashMap::from([
+			("docs".to_string(), dir_row("docs", docs)),
+			(
+				"docs/keep.txt".to_string(),
+				file_row("docs/keep.txt", keep, kept_hash),
+			),
+			("gone.txt".to_string(), file_row("gone.txt", gone, hash(1))),
+		]);
+		let (scan, _) = scan::scan_local_marking(
+			ScanRoot {
+				path: &denied.root,
+				pair_root: PairRoot::Directory,
+			},
+			&tree(&rows),
+			IgnoreRules::default(),
+			RuleFiles::Read,
+			link_marks,
+		);
+		let mut prep = prepared(
+			SyncMode::TwoWay,
+			rows,
+			Vec::new(),
+			view(
+				vec![
+					remote_dir("docs", docs),
+					remote_file("docs/keep.txt", keep, kept_hash, 4),
+					remote_file("gone.txt", gone, hash(1), 4),
+					remote_dir(LINK, Uuid::from_u128(4)),
+				],
+				Vec::new(),
+				&[],
+			),
+			HashMap::new(),
+		);
+		prep.facts.merge_local_scan("", &scan);
+		prep.local_scan = scan;
+		let decision = screened_both(&mut prep).decision;
+		let gone_in =
+			|actions: &[SyncAction]| actions.iter().any(|action| deletes(action, "gone.txt"));
+		(gone_in(&decision.safe), gone_in(&decision.held))
+	};
+	assert_eq!(screened(scan::marked_protected), (false, true), "held");
+	assert_eq!(screened(every_link), (true, false), "released");
+}
+
 /// A local name the SDK's validator refuses, at a path the remote already holds under that very
 /// name (a legacy client wrote it, and this file system held it), is no reason to freeze the path:
 /// a remote edit is pulled, and nothing is reported.
@@ -3122,7 +3541,7 @@ fn a_withheld_directory_keeps_the_rule_files_that_keep_it() {
 			&BTreeSet::new(),
 			sides,
 			&BTreeSet::new(),
-			&Collisions::default(),
+			&FoldedPaths::default(),
 		);
 		let kept: Vec<&str> = kept.iter().map(SyncAction::rel_path).collect();
 		assert_eq!(kept, vec!["proj/a.txt", ".filenignore"], "local: {local}");
@@ -3513,7 +3932,7 @@ fn planned_over_scan_of(
 		.chain(&scan.ignore_blocked)
 		.cloned()
 		.collect();
-	drop_blocked(plan.actions, &blocked, &ignored, &Collisions::default())
+	drop_blocked(plan.actions, &blocked, &ignored, &FoldedPaths::default())
 }
 
 /// A root `.filenignore` that cannot be read blocks the whole tree, not only the items under
@@ -16297,6 +16716,7 @@ fn observations(
 			.map(|(dir, folded)| (dir.to_string(), folded))
 			.collect(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -16382,6 +16802,7 @@ fn a_twin_a_scoped_walk_finds_keeps_the_synced_spellings_remote_copy() {
 		invalid_names: BTreeMap::new(),
 		aliased_dirs: BTreeMap::new(),
 		outside_dirs: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		ignored: BTreeMap::new(),
 		ignored_default_untracked: 0,
 		ignore_blocked: BTreeSet::new(),
@@ -17009,6 +17430,7 @@ fn a_change_scoped_pass_ends_what_it_looked_at_again() {
 		.into(),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: false,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -18067,4 +18489,46 @@ fn a_write_the_store_refused_reads_as_its_line() {
 		.cause(),
 		SyncProblemCause::Internal
 	);
+}
+
+/// A narrowed read that finds a protected link the pair carries no longer one, here a file at its
+/// path, gives itself up for a whole read, and says so.
+#[tokio::test]
+async fn a_protected_link_no_longer_one_abandons_the_narrowed_read() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _local, _health) = watched_pair_owing_a_look(dir.path()).await;
+	engine
+		.carried
+		.lock()
+		.await
+		.get_mut(&pair)
+		.unwrap()
+		.facts
+		.protected_links
+		.insert("a.txt".to_string());
+	let mut scope = engine.pair_changes(pair).await.take();
+	let remote_root = engine.registered_pair(pair).unwrap().remote_root;
+	let converged = engine
+		.client
+		.sync_root_converged(remote_root)
+		.await
+		.unwrap()
+		.unwrap();
+	let inputs = engine.pass_inputs(pair).await.unwrap();
+
+	let scoped = engine
+		.prepare_scoped(
+			inputs,
+			ScopedRead {
+				scope: &mut scope,
+				converged,
+			},
+			Seeding::Write,
+		)
+		.await
+		.unwrap();
+	match scoped {
+		Scoped::Whole(_, reason) => assert_eq!(reason, FullPassReason::ProtectedLinkGone),
+		Scoped::Prepared(prep) => panic!("planned from a narrowed read: {:?}", prep.read),
+	}
 }

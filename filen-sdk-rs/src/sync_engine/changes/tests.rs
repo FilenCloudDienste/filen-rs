@@ -1186,6 +1186,7 @@ fn every_reason_says_why() {
 		R::ConflictResolved,
 		R::LocalEventsUnwatched,
 		R::OutsideLinkContested,
+		R::ProtectedLinkGone,
 	] {
 		assert!(!reason.to_string().is_empty(), "{reason:?}");
 	}

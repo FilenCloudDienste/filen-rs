@@ -482,3 +482,69 @@ fn the_carry_over_set_names_every_released_action_and_every_streak() {
 			 nothing else would ever look at it again"
 	);
 }
+
+/// The protected links merge and prune as the other local facts do, and one a dirty path's ancestors
+/// met is added to the carried ones.
+#[test]
+fn protected_links_merge_and_prune_like_the_other_local_facts() {
+	let carried = || PairFacts {
+		protected_links: ["d", "d/x", "d.txt", "e"]
+			.iter()
+			.map(|path| (*path).to_owned())
+			.collect(),
+		..PairFacts::default()
+	};
+	let mut walked = empty_scan();
+	walked.protected_links = BTreeSet::from(["d/y".to_owned()]);
+
+	let mut subtree = carried();
+	subtree.merge_local_scan("d", &walked);
+	assert_eq!(listed(&subtree.protected_links), vec!["d.txt", "d/y", "e"]);
+
+	let mut whole = carried();
+	whole.merge_local_scan("", &walked);
+	assert_eq!(listed(&whole.protected_links), vec!["d/y"]);
+
+	let mut incomplete = carried();
+	walked.complete = false;
+	incomplete.merge_local_scan("d", &walked);
+	assert_eq!(
+		listed(&incomplete.protected_links),
+		vec!["d", "d.txt", "d/x", "d/y", "e"]
+	);
+
+	let root = temp_root();
+	let mut observed = observe(&root, &["d"]);
+	fs::remove_dir_all(&root).ok();
+	observed.protected_links = BTreeSet::from(["m".to_owned()]);
+	let mut scoped = carried();
+	scoped.observe_local(&observed);
+	assert_eq!(
+		listed(&scoped.protected_links),
+		vec!["d.txt", "e", "m"],
+		"`d` is gone"
+	);
+}
+
+/// A change-scoped pass reads both sides whole once a protected link it carried is gone or can be
+/// read, as what it blocked has no row to derive it from; not while the link is still met.
+#[test]
+fn an_observation_without_a_carried_protected_link_loses_it() {
+	let carried = |link: &str| PairFacts {
+		protected_links: BTreeSet::from([link.to_owned()]),
+		..PairFacts::default()
+	};
+	let root = temp_root();
+	fs::create_dir(root.join("d")).unwrap();
+	let mut observed = observe(&root, &["d", "gone"]);
+	fs::remove_dir_all(&root).ok();
+	assert!(carried("gone").loses_protected_link(&observed), "removed");
+	assert!(carried("d").loses_protected_link(&observed), "readable");
+	assert!(
+		!carried("e").loses_protected_link(&observed),
+		"not looked at"
+	);
+	assert!(!PairFacts::default().loses_protected_link(&observed));
+	observed.protected_links = BTreeSet::from(["d".to_owned()]);
+	assert!(!carried("d").loses_protected_link(&observed), "met again");
+}

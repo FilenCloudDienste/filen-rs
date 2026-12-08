@@ -3400,3 +3400,46 @@ fn unfinished_restores_reach_a_db_written_before_them_and_survive_a_reopen() {
 		std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
 	}
 }
+
+/// The same of `protected_links`, which is replaced whole and kept apart from another pair's.
+#[test]
+fn protected_links_reach_a_db_written_before_them_and_are_replaced_per_pair() {
+	let path = temp_db_path("links");
+	let links = |list: &[&str]| -> BTreeSet<String> {
+		list.iter().map(|link| (*link).to_string()).collect()
+	};
+	let (pair, other) = {
+		let store = BaselineStore::open(&path).unwrap();
+		let [pair, other] = ["/a", "/b"].map(|root| {
+			store
+				.create_pair(root, Uuid::new_v4(), SyncMode::TwoWay)
+				.unwrap()
+				.0
+		});
+		// As an older build left it.
+		store
+			.conn
+			.execute_batch("DROP TABLE protected_links")
+			.unwrap();
+		(pair, other)
+	};
+
+	let store = BaselineStore::open(&path).unwrap();
+	assert_eq!(store.protected_links(pair).unwrap(), BTreeSet::new());
+	store
+		.set_protected_links(pair, &links(&["x", "y"]))
+		.unwrap();
+	store.set_protected_links(other, &links(&["z"])).unwrap();
+	store.set_protected_links(pair, &links(&["x"])).unwrap();
+	drop(store);
+
+	let store = BaselineStore::open(&path).unwrap();
+	assert_eq!(store.protected_links(pair).unwrap(), links(&["x"]));
+	store.delete_pair(pair).unwrap();
+	assert_eq!(store.protected_links(pair).unwrap(), BTreeSet::new());
+	assert_eq!(store.protected_links(other).unwrap(), links(&["z"]));
+	drop(store);
+	for suffix in ["", "-wal", "-shm"] {
+		std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+	}
+}

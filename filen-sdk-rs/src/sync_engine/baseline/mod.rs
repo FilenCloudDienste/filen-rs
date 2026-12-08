@@ -299,6 +299,10 @@ CREATE TABLE IF NOT EXISTS upload_journal (
 /// after a restart (see [`problem::known`](super::problem)): `name` and `kind` say what is wrong
 /// with which, and the rest what is listed of it, by the codes of its types. An older build leaves
 /// them as they are, and deletes them with their pair.
+///
+/// `protected_links` is the links each pair's last clean whole pass left out for being kept from
+/// being read (see [`PairFacts::protected_links`](super::facts::PairFacts::protected_links)), a
+/// table of its own likewise.
 const ADDITIVE_SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS baseline_state ON baseline (pair_id, state, rel_path);
 CREATE INDEX IF NOT EXISTS baseline_remote_uuid ON baseline (pair_id, remote_uuid);
@@ -332,6 +336,11 @@ CREATE TABLE IF NOT EXISTS known_problems (
 	detail TEXT NOT NULL,
 	PRIMARY KEY (pair_id, name, kind)
 );
+CREATE TABLE IF NOT EXISTS protected_links (
+	pair_id INTEGER NOT NULL REFERENCES sync_pairs (id) ON DELETE CASCADE,
+	rel_path TEXT NOT NULL,
+	PRIMARY KEY (pair_id, rel_path)
+) WITHOUT ROWID;
 ";
 
 /// The columns [`BaselineStore::row_to_entry`] reads, named once so the statements that hand back
@@ -1302,6 +1311,38 @@ fn simplify_local_roots(conn: &Connection) -> rusqlite::Result<()> {
 	tx.commit()
 }
 
+/// A table of paths a pair's pass records, keyed by the pair and the path, each replaced whole.
+#[derive(Clone, Copy)]
+enum PathSet {
+	IgnoredRoots,
+	ProtectedLinks,
+}
+
+impl PathSet {
+	fn select(self) -> &'static str {
+		match self {
+			Self::IgnoredRoots => "SELECT rel_path FROM ignored_roots WHERE pair_id = ?1",
+			Self::ProtectedLinks => "SELECT rel_path FROM protected_links WHERE pair_id = ?1",
+		}
+	}
+
+	fn delete(self) -> &'static str {
+		match self {
+			Self::IgnoredRoots => "DELETE FROM ignored_roots WHERE pair_id = ?1",
+			Self::ProtectedLinks => "DELETE FROM protected_links WHERE pair_id = ?1",
+		}
+	}
+
+	fn insert(self) -> &'static str {
+		match self {
+			Self::IgnoredRoots => "INSERT INTO ignored_roots (pair_id, rel_path) VALUES (?1, ?2)",
+			Self::ProtectedLinks => {
+				"INSERT INTO protected_links (pair_id, rel_path) VALUES (?1, ?2)"
+			}
+		}
+	}
+}
+
 /// A pair's local root as stored, and as `dunce` simplifies it.
 #[derive(Debug)]
 struct StoredRoot {
@@ -1838,10 +1879,7 @@ impl BaselineStore {
 
 	/// The ignored roots `pair`'s last pass recorded.
 	pub(crate) fn ignored_roots(&self, pair: PairId) -> rusqlite::Result<BTreeSet<String>> {
-		self.conn
-			.prepare("SELECT rel_path FROM ignored_roots WHERE pair_id = ?1")?
-			.query_map(params![pair], |row| row.get(0))?
-			.collect()
+		self.paths(PathSet::IgnoredRoots, pair)
 	}
 
 	/// Replace `pair`'s recorded ignored roots, in ONE transaction.
@@ -1850,17 +1888,44 @@ impl BaselineStore {
 		pair: PairId,
 		roots: &BTreeSet<String>,
 	) -> rusqlite::Result<()> {
+		self.set_paths(PathSet::IgnoredRoots, pair, roots)
+	}
+
+	/// The protected links `pair`'s last clean whole pass left out.
+	pub(crate) fn protected_links(&self, pair: PairId) -> rusqlite::Result<BTreeSet<String>> {
+		self.paths(PathSet::ProtectedLinks, pair)
+	}
+
+	/// Replace `pair`'s recorded protected links, in ONE transaction.
+	pub(crate) fn set_protected_links(
+		&self,
+		pair: PairId,
+		links: &BTreeSet<String>,
+	) -> rusqlite::Result<()> {
+		self.set_paths(PathSet::ProtectedLinks, pair, links)
+	}
+
+	/// The paths `set` holds for `pair`.
+	fn paths(&self, set: PathSet, pair: PairId) -> rusqlite::Result<BTreeSet<String>> {
+		self.conn
+			.prepare(set.select())?
+			.query_map(params![pair], |row| row.get(0))?
+			.collect()
+	}
+
+	/// Replace the paths `set` holds for `pair`, in ONE transaction.
+	fn set_paths(
+		&self,
+		set: PathSet,
+		pair: PairId,
+		paths: &BTreeSet<String>,
+	) -> rusqlite::Result<()> {
 		let tx = self.conn.unchecked_transaction()?;
-		self.conn.execute(
-			"DELETE FROM ignored_roots WHERE pair_id = ?1",
-			params![pair],
-		)?;
+		self.conn.execute(set.delete(), params![pair])?;
 		{
-			let mut insert = self
-				.conn
-				.prepare("INSERT INTO ignored_roots (pair_id, rel_path) VALUES (?1, ?2)")?;
-			for root in roots {
-				insert.execute(params![pair, root])?;
+			let mut insert = self.conn.prepare(set.insert())?;
+			for path in paths {
+				insert.execute(params![pair, path])?;
 			}
 		}
 		tx.commit()

@@ -7,6 +7,11 @@ use super::super::{derive::from_baseline, side::NodesAt};
 use uuid::Uuid;
 
 use super::*;
+#[cfg(unix)]
+use crate::sync_engine::{
+	facts::PairFacts,
+	scan::protected_test_support::{DeniedLink, LINK, every_link},
+};
 use crate::{alloc_meter, sync_engine::scan::UnrecordedRoot};
 
 fn temp_root() -> std::path::PathBuf {
@@ -520,11 +525,13 @@ fn an_ancestor_replaced_by_a_file_leaves_the_observation_incomplete_and_unreport
 		observed: BTreeMap::new(),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
 	};
-	let mut walked = WalkedAncestors::new(&root);
+	let baseline = Baseline::default();
+	let mut walked = WalkedAncestors::new(&root, ProtectedLinks::new(marked_protected, &baseline));
 	walked.reached.insert("a".to_owned(), Reached::Directly);
 
 	let ancestors = walk_ancestors(
@@ -1437,4 +1444,87 @@ fn a_firmlinked_ancestor_below_a_link_an_earlier_dirty_path_took_is_still_checke
 
 	assert_eq!(keys(&out), vec![earlier]);
 	assert_eq!(loop_paths(&out), vec!["data/private"]);
+}
+
+/// The observation of `dirty` under `root`, every link marked as a protected one.
+#[cfg(unix)]
+fn observe_marking_every_link(root: &Path, baseline: &Baseline, dirty: &str) -> LocalObservations {
+	observe_local_marking(
+		ScanRoot {
+			path: root,
+			pair_root: PairRoot::Directory,
+		},
+		baseline,
+		IgnoreRules::default(),
+		&RuleFiles::Read,
+		&BTreeSet::from([dirty.to_owned()]),
+		&CarriedOutside::default(),
+		every_link,
+	)
+	.unwrap()
+	.0
+}
+
+/// A dirty path at, above or below a protected link leaves the link out as a whole walk does: the
+/// observation is complete, reports nothing and records the link, and says nothing of a path below
+/// it.
+#[cfg(unix)]
+#[test]
+fn a_protected_link_is_left_out_wherever_the_dirty_path_lies() {
+	for denied in [DeniedLink::unlistable(), DeniedLink::unresolvable()] {
+		for dirty in ["docs", LINK, "docs/My Music/album/a.mp3"] {
+			let out = observe_marking_every_link(&denied.root, &Baseline::default(), dirty);
+			assert!(out.complete, "{dirty}: {:?}", out.errors);
+			assert!(out.errors.is_empty(), "{dirty}: {:?}", out.errors);
+			assert_eq!(out.gaps, ScanGaps::default(), "{dirty}");
+			let mut left_out = out.protected_links.clone();
+			for observation in out.observed.values() {
+				left_out.extend(observation.uncovered_roots().cloned());
+			}
+			assert_eq!(left_out, BTreeSet::from([LINK.to_owned()]), "{dirty}");
+			assert!(
+				!out.observed.contains_key("docs/My Music/album/a.mp3"),
+				"no evidence of a path below it"
+			);
+			// What the pass plans by: blocked, with no earlier pass having met the link.
+			let mut facts = PairFacts::default();
+			facts.observe_local(&out);
+			assert_eq!(
+				facts.protected_links,
+				BTreeSet::from([LINK.to_owned()]),
+				"{dirty}"
+			);
+		}
+	}
+}
+
+/// A marked, denied link something was synced at or under is not left out: the observation of a
+/// path below it is incomplete and names the link, as the scan does
+/// (`a_marked_link_with_a_row_at_or_under_it_keeps_the_scan_incomplete`).
+#[cfg(unix)]
+#[test]
+fn a_dirty_path_below_a_denied_link_synced_through_is_unreadable() {
+	for denied in [DeniedLink::unlistable(), DeniedLink::unresolvable()] {
+		for (tracked, kind) in [
+			(LINK, NodeKind::Dir),
+			("docs/My Music/b.mp3", NodeKind::File),
+		] {
+			let baseline = Baseline::from_rows([row(tracked, kind)]);
+			let out = observe_marking_every_link(&denied.root, &baseline, "docs/My Music/a.mp3");
+			assert!(!out.complete, "{tracked}");
+			assert_eq!(out.errors.len(), 1, "{tracked}: {:?}", out.errors);
+			assert!(out.gaps.names(LINK), "{tracked}: {:?}", out.gaps);
+			assert_eq!(out.protected_links, BTreeSet::new(), "{tracked}");
+		}
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dirty_path_below_a_denied_link_that_is_not_marked_is_unreadable() {
+	let denied = DeniedLink::unlistable();
+	let out = observe(&denied.root, &["docs/My Music/a.mp3"]);
+	assert!(!out.complete);
+	assert!(out.gaps.names(LINK), "{:?}", out.gaps);
+	assert_eq!(out.protected_links, BTreeSet::new());
 }

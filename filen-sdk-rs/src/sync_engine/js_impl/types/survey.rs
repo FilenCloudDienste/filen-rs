@@ -103,7 +103,8 @@ pub struct SyncPairSurvey {
 	/// (`outside_dirs`), left them out because the directory is walked under another path
 	/// (`aliased_inside`, `aliased_outside`), or found them to loop (`loops`). A link the walk
 	/// could not enter counts under `unreadable` alone, and a link whose target does not resolve,
-	/// or that was retargeted while the walk passed it, in none of these.
+	/// that was retargeted while the walk passed it, or that Windows keeps from being read
+	/// (`My Music` in `Documents`), in none of these.
 	pub symlinks_to_dirs: u64,
 	/// Symlinks walked to a directory outside the root, each the one link its directory is walked
 	/// under.
@@ -118,7 +119,8 @@ pub struct SyncPairSurvey {
 	/// under another spelling. Nothing under one is walked.
 	pub loops: u64,
 	/// Entries, listings and dangling symlinks that could not be read, and the root itself if it
-	/// could not be.
+	/// could not be. Not a link Windows keeps from being read, such as `My Music` in `Documents`,
+	/// which the pair leaves alone.
 	pub unreadable: u64,
 	/// The top-most entries a user rule or a `.filenignore` hides.
 	pub ignored: u64,

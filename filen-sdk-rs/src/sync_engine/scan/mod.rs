@@ -20,6 +20,8 @@
 //! the engine never writes one); the walk's loop detection guards against cycles. A symlink that
 //! cannot be followed (dangling, or a loop) is recorded as an error but does not make the scan
 //! incomplete, unless the baseline tracks a directory at that path (see [`LocalScan::complete`]).
+//! A link Windows itself protects from being read (`My Music` in `Documents`) is not even an error:
+//! it is left out, and recorded in [`LocalScan::protected_links`] (see [`protected`]).
 //! Only a directory the scan admits is checked for a loop, as only one it admits is opened: a link
 //! back onto a directory the scan walks is one of the aliases below and never checked, and a link
 //! the rules ignore is never opened. So a loop is an error only through a link to a real ancestor of
@@ -58,6 +60,8 @@ mod gaps;
 mod outside;
 // How far a whole walk has got, and the events a pass reports it with.
 mod progress;
+// The links the operating system keeps from being read.
+mod protected;
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -83,12 +87,15 @@ use uuid::Uuid;
 
 pub use self::gaps::{ScanGap, ScanGapCause};
 pub(crate) use self::outside::CarriedOutside;
-pub(super) use self::outside::TargetId;
 use self::outside::{Decision, LinkTarget, OutsideLinks, link_target};
+#[cfg(all(test, unix))]
+pub(super) use self::protected::test_support as protected_test_support;
 pub(crate) use self::{
 	gaps::ScanGaps,
 	progress::{WalkProgress, report_scan_progress},
+	protected::{LinkMarks, marked_protected},
 };
+pub(super) use self::{outside::TargetId, protected::ProtectedLinks};
 use super::{
 	SyncMode,
 	baseline::{BaselineEntry, NodeKind},
@@ -487,6 +494,8 @@ pub(crate) struct LocalScan<N = Side<LocalNode>> {
 	/// at that path: then the link used to lead to a tree that was synced (an unmounted drive, say),
 	/// and reading that subtree as deleted would propagate it. A file row there is only the copy a
 	/// file link was synced as, and its deletion propagates like any other.
+	///
+	/// A [protected link](Self::protected_links) leaves it true as well.
 	pub(crate) complete: bool,
 	/// The paths that made the scan incomplete, and why: every way an entry can leave it incomplete
 	/// names its path here, except a name collision, which refuses the pass with its own report. A
@@ -520,6 +529,12 @@ pub(crate) struct LocalScan<N = Side<LocalNode>> {
 	/// link that won its target (see the module docs). A subtree walk decides the links it meets
 	/// against the ones the previous pass walked.
 	pub(crate) outside_dirs: BTreeSet<String>,
+	/// The links the operating system keeps from being read, which nothing was synced at or
+	/// under (see [`protected`]). Neither one nor anything under it is in `nodes`, and nothing is
+	/// reported for it, as an error, a gap or a path that cannot be synced: there is nothing for the
+	/// user to put right. The engine blocks every action at or under it, on both sides, so nothing
+	/// is downloaded through the link and a remote directory of its name is not read as deleted.
+	pub(crate) protected_links: BTreeSet<String>,
 	/// The top-most entries the ignore rules hide, with the deciding rule. Neither they nor anything
 	/// under them is in `nodes`, hashed or checked for collisions, and a `.filenignore` inside one is
 	/// never read.
@@ -546,7 +561,7 @@ pub(crate) struct LocalScan<N = Side<LocalNode>> {
 	/// one of them was observed, so nothing was missed and the guard has no reason to hold the
 	/// pair's deletions. The engine blocks each path, its subtree and every path folding like it,
 	/// on both sides, and withholds the deletion of a directory above one (see
-	/// `engine::Collisions`): a refused twin's absence from `nodes` is not a deletion.
+	/// `engine::FoldedPaths`): a refused twin's absence from `nodes` is not a deletion.
 	pub(crate) collisions: BTreeSet<String>,
 }
 
@@ -1057,6 +1072,18 @@ pub(crate) fn scan_local(
 	rules: IgnoreRules,
 	rule_files: RuleFiles,
 ) -> (LocalScan, IgnoreRules) {
+	scan_local_marking(root, baseline, rules, rule_files, marked_protected)
+}
+
+/// [`scan_local`], with `link_marks` saying which links are marked as protected ones.
+#[cfg(any(test, feature = "bench-internals"))]
+pub(crate) fn scan_local_marking(
+	root: ScanRoot<'_>,
+	baseline: &Baseline,
+	rules: IgnoreRules,
+	rule_files: RuleFiles,
+	link_marks: LinkMarks,
+) -> (LocalScan, IgnoreRules) {
 	// The tree is what the baseline tracks plus whatever changed since, so the baseline is the one
 	// estimate worth having; a pair with none still gets a walk's worth of room up front.
 	let Ok(scanned) = scan_local_watched(
@@ -1067,6 +1094,7 @@ pub(crate) fn scan_local(
 		&rule_files,
 		Hooks {
 			lister: walk::in_order,
+			link_marks,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: None,
 			moved_hash: None,
@@ -1126,6 +1154,7 @@ pub(crate) fn scan_local_staged(
 		&rule_files,
 		Hooks {
 			lister: walk::in_order,
+			link_marks: marked_protected,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: Some(stop),
 			moved_hash: None,
@@ -1141,16 +1170,18 @@ pub(crate) fn scan_local_staged(
 
 /// A whole walk of `root` into `sink` that stats every entry and opens no file but a `.filenignore`
 /// (see [`Content::MetadataOnly`]): a survey of a root no pair has synced yet, so with no baseline
-/// rows. `on_admitted` is told of every entry the walk admits (see [`Hooks::on_admitted`]). Stops
-/// as [`scan_local_staged`] does once `stop` is set; `progress` counts what it lists, and no hash.
+/// rows. Stops as [`scan_local_staged`] does once the hooks' `stop` is set.
 pub(crate) fn scan_local_surveyed<S: ScanSink<Error = Infallible>>(
 	root: ScanRoot<'_>,
 	rules: IgnoreRules,
 	rule_files: &RuleFiles,
 	sink: S,
-	stop: &AtomicBool,
-	progress: &WalkProgress,
-	on_admitted: &mut dyn FnMut(&walk::Entry, &str),
+	SurveyHooks {
+		stop,
+		progress,
+		on_admitted,
+		link_marks,
+	}: SurveyHooks<'_>,
 ) -> (LocalScan<S::Nodes>, IgnoreRules) {
 	let Ok(scanned) = scan_local_watched(
 		root,
@@ -1160,6 +1191,7 @@ pub(crate) fn scan_local_surveyed<S: ScanSink<Error = Infallible>>(
 		rule_files,
 		Hooks {
 			lister: walk::in_order,
+			link_marks,
 			on_listed: &mut |_| ControlFlow::Continue(()),
 			stop: Some(stop),
 			moved_hash: None,
@@ -1172,6 +1204,18 @@ pub(crate) fn scan_local_surveyed<S: ScanSink<Error = Infallible>>(
 		sink,
 	);
 	scanned
+}
+
+/// What [`scan_local_surveyed`] asks and tells its caller as it goes.
+pub(crate) struct SurveyHooks<'h> {
+	/// Once set, the walk ends where it is, incomplete.
+	pub(crate) stop: &'h AtomicBool,
+	/// What the walk has listed so far; it hashes nothing.
+	pub(crate) progress: &'h WalkProgress,
+	/// Told of every entry the walk admits (see [`Hooks::on_admitted`]).
+	pub(crate) on_admitted: &'h mut dyn FnMut(&walk::Entry, &str),
+	/// Which links are marked as protected ones: [`marked_protected`] outside the tests.
+	pub(crate) link_marks: LinkMarks,
 }
 
 /// The most threads a walk reads entries on, beside its own; fewer on a machine whose available
@@ -1198,6 +1242,9 @@ type MovedHash<'h> = &'h mut dyn FnMut(&str, u64, i64) -> Option<Blake3Hash>;
 struct Hooks<'h> {
 	/// How the walker reads each directory it opens: [`walk::in_order`] outside the tests.
 	lister: walk::Lister,
+	/// Which links are marked as protected ones (see [`protected`]): [`marked_protected`] outside
+	/// the tests.
+	link_marks: LinkMarks,
 	/// Called for every entry the walker lists, just before the scan reads it; a `Break` ends the
 	/// walk there, incomplete.
 	on_listed: &'h mut dyn FnMut(&Path) -> ControlFlow<()>,
@@ -1403,6 +1450,7 @@ struct Window<'r, S> {
 	complete: bool,
 	gaps: ScanGaps,
 	invalid_names: BTreeMap<String, String>,
+	protected_links: BTreeSet<String>,
 	collisions: BTreeSet<String>,
 }
 
@@ -1611,14 +1659,34 @@ impl<S: ScanSink> Window<'_, S> {
 		);
 	}
 
-	/// Record what the walk could not read, with `rows` asked about the baseline row at its path.
-	fn walk_error(&mut self, err: WalkError, rows: &mut Cursor<'_>) -> Result<(), S::Error> {
+	/// Record what the walk could not read, with `rows` asked about the baseline row at its path and
+	/// `protected` about a link the operating system keeps from being read.
+	fn walk_error(
+		&mut self,
+		err: WalkError,
+		rows: &mut Cursor<'_>,
+		protected: ProtectedLinks<'_>,
+	) -> Result<(), S::Error> {
 		let root = self.root;
 		let rel_path = err
 			.path()
 			.and_then(|p| p.strip_prefix(root).ok())
 			.and_then(normalize_rel_path)
 			.unwrap_or_default();
+		// A link the operating system keeps from being read leads nowhere anyone reads through it,
+		// and nothing was synced through it either: nothing was missed, and nothing is wrong.
+		if let WalkError::Io {
+			path: Some(path),
+			source,
+		} = &err && protected.refused(path, &rel_path, source)
+		{
+			tracing::debug!(
+				"local scan of {}: leaving out the protected link {rel_path:?}: {source}",
+				root.display()
+			);
+			self.protected_links.insert(rel_path);
+			return Ok(());
+		}
 		// A directory the walk listed but could not descend into does NOT get the rule the stat and
 		// the hash read use for an entry that vanished (see `settle`): its children were never
 		// listed, so their absence is not something the walk observed. Trusting it reads a
@@ -1741,6 +1809,7 @@ fn scan_local_watched<S: ScanSink>(
 	rule_files: &RuleFiles,
 	Hooks {
 		lister,
+		link_marks,
 		on_listed,
 		stop,
 		mut moved_hash,
@@ -1769,6 +1838,7 @@ fn scan_local_watched<S: ScanSink>(
 	// The walk asks about one directory's entries at a time, so the lookup keeps that directory in
 	// hand instead of resolving every path from the root again.
 	let mut rows = baseline.cursor();
+	let protected = ProtectedLinks::new(link_marks, baseline);
 
 	let mut aliased_dirs = BTreeMap::new();
 	let mut ignored = BTreeMap::new();
@@ -1832,6 +1902,7 @@ fn scan_local_watched<S: ScanSink>(
 			complete: true,
 			gaps: ScanGaps::default(),
 			invalid_names: BTreeMap::new(),
+			protected_links: BTreeSet::new(),
 			collisions: BTreeSet::new(),
 		};
 		let wait = |window: &mut Window<'_, S>| {
@@ -1905,7 +1976,7 @@ fn scan_local_watched<S: ScanSink>(
 			let entry = match entry {
 				Ok(entry) => entry,
 				Err(err) => {
-					window.walk_error(err, &mut rows)?;
+					window.walk_error(err, &mut rows, protected)?;
 					continue;
 				}
 			};
@@ -1998,7 +2069,7 @@ fn scan_local_watched<S: ScanSink>(
 			// an empty directory with nothing under it. Only an admitted directory is entered: one
 			// the filter refused is never opened.
 			if is_dir && let Err(err) = walker.enter() {
-				window.walk_error(err, &mut rows)?;
+				window.walk_error(err, &mut rows, protected)?;
 				continue;
 			}
 			// A link that cannot be entered claims nothing, and one that is no longer a directory is
@@ -2174,6 +2245,7 @@ fn scan_local_watched<S: ScanSink>(
 		mut complete,
 		mut gaps,
 		invalid_names,
+		protected_links,
 		collisions,
 		..
 	} = walked?;
@@ -2236,6 +2308,7 @@ fn scan_local_watched<S: ScanSink>(
 		stale_downloads,
 		collisions,
 		outside_dirs: outside.into_walked(),
+		protected_links,
 	};
 	Ok((scan, rules))
 }
@@ -2286,6 +2359,7 @@ pub(crate) fn scan_subtree(
 		moved_hash,
 		stop,
 		carried,
+		link_marks,
 	}: SubtreeHooks<'_>,
 ) -> Result<(LocalScan, IgnoreRules), SubtreeCut> {
 	let start_path = names::on_disk(root.path, start, Leaf::Existing);
@@ -2300,6 +2374,7 @@ pub(crate) fn scan_subtree(
 		rule_files,
 		Hooks {
 			lister: walk::in_order,
+			link_marks,
 			on_listed: &mut |at| {
 				// The start is listed too, and is no entry below it.
 				listed += usize::from(at != start_path);
@@ -2345,6 +2420,8 @@ pub(crate) struct SubtreeHooks<'h> {
 	pub(crate) stop: &'h dyn Fn(usize) -> bool,
 	/// The links outside the root the previous pass walked, and its aliases.
 	pub(crate) carried: &'h CarriedOutside<'h>,
+	/// Which links are marked as protected ones: [`marked_protected`] outside the tests.
+	pub(crate) link_marks: LinkMarks,
 }
 
 /// Why [`scan_subtree`] handed nothing back.

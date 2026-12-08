@@ -55,6 +55,12 @@
 //! has it. A watcher that follows links reports paths under a link to `/` (a Wine prefix's `z:`),
 //! and without the check the pass would read and sync what lies above the root under them.
 //!
+//! An ancestor that is a link the operating system keeps from being read
+//! ([`LocalScan::protected_links`]) gives no observation for anything under it either, and leaves
+//! the observation complete with nothing reported, as a whole walk leaves it out. It is recorded
+//! ([`LocalObservations::protected_links`]), so the pass plans nothing under it even where no earlier
+//! pass met it.
+//!
 //! A path observed gone, hidden or walked takes every row under it out of the derived local map one
 //! by one, and a walk holds a node per entry it lists. So past [`SUBTREE_CAP`] rows under such a
 //! path, or entries below a walked one, the observation stops and the pass reads the local side
@@ -90,10 +96,10 @@ use super::{
 	relpath::parent_path,
 	rows::Baseline,
 	scan::{
-		CarriedOutside, LocalNode, LocalScan, PairRoot, ReadFailure, RuleFiles, ScanError,
-		ScanGapCause, ScanGaps, ScanRoot, SubtreeCut, SubtreeHooks, TargetId, collision_key,
-		fast_path_hash, hash_file, load_rule_file, mtime_nanos, name_rejection, record,
-		scan_subtree, stat_pair_root, unread_entry,
+		CarriedOutside, LinkMarks, LocalNode, LocalScan, PairRoot, ProtectedLinks, ReadFailure,
+		RuleFiles, ScanError, ScanGapCause, ScanGaps, ScanRoot, SubtreeCut, SubtreeHooks, TargetId,
+		collision_key, fast_path_hash, hash_file, load_rule_file, marked_protected, mtime_nanos,
+		name_rejection, record, scan_subtree, stat_pair_root, unread_entry,
 	},
 	side::{Nodes, NodesAt},
 	walk::{RootAncestors, WalkError},
@@ -146,8 +152,9 @@ pub(super) enum LocalObservation {
 
 impl LocalObservation {
 	/// The paths under this observation that its evidence does NOT cover, because the walk pruned
-	/// them: an ignored entry, and a symlinked directory read under another path. A row at or
-	/// under one of these is not absent merely because no node was observed for it.
+	/// them: an ignored entry, a symlinked directory read under another path, and a link the
+	/// operating system keeps from being read. A row at or under one of these is not absent merely
+	/// because no node was observed for it.
 	///
 	/// A rejected NAME is not one of them: those entries are observed like any other and their
 	/// subtree is walked (`LocalScan::invalid_names`), they simply cannot be pushed.
@@ -156,8 +163,12 @@ impl LocalObservation {
 			Self::Dir(scan) => Some(scan),
 			Self::File { .. } | Self::Absent(_) | Self::Hidden(_) => None,
 		};
-		scan.into_iter()
-			.flat_map(|scan| scan.ignored.keys().chain(scan.aliased_dirs.keys()))
+		scan.into_iter().flat_map(|scan| {
+			scan.ignored
+				.keys()
+				.chain(scan.aliased_dirs.keys())
+				.chain(&scan.protected_links)
+		})
 	}
 }
 
@@ -179,6 +190,10 @@ pub(super) struct LocalObservations {
 	/// [`LocalScan::ignore_blocked`] records them for a whole-tree walk. A dirty subtree's own
 	/// blocked directories are in its [`LocalObservation::Dir`] scan.
 	pub(super) ignore_blocked: BTreeSet<String>,
+	/// The links the operating system keeps from being read that the observation met itself, at a
+	/// dirty path or above one, as [`LocalScan::protected_links`] records them for a whole-tree
+	/// walk. Those a dirty subtree's walk met are in its [`LocalObservation::Dir`] scan.
+	pub(super) protected_links: BTreeSet<String>,
 	/// `false` if anything could have been MISSED: an ancestor that could not be read, a failed
 	/// hash, a subtree walk that came back incomplete, or the pair root gone. The absence a
 	/// complete observation produces is what the pass may act on; an incomplete one holds
@@ -192,6 +207,44 @@ pub(super) struct LocalObservations {
 }
 
 impl LocalObservations {
+	/// The read of `path`, keyed `rel_path`, failed: an [`io_failure`](Self::io_failure) of
+	/// `failed`, unless it is a protected link, which is recorded as one and leaves the observation
+	/// as it was.
+	fn unreadable(
+		&mut self,
+		root: &Path,
+		protected: ProtectedLinks<'_>,
+		path: &Path,
+		rel_path: &str,
+		source: std::io::Error,
+		failed: ReadFailure,
+	) {
+		if !self.left_out(root, protected, path, rel_path, &source) {
+			self.io_failure(root, rel_path, source, failed);
+		}
+	}
+
+	/// Whether the read of `path`, keyed `rel_path`, failed with `source` at a protected link, which
+	/// is then recorded as one.
+	fn left_out(
+		&mut self,
+		root: &Path,
+		protected: ProtectedLinks<'_>,
+		path: &Path,
+		rel_path: &str,
+		source: &std::io::Error,
+	) -> bool {
+		let refused = protected.refused(path, rel_path, source);
+		if refused {
+			tracing::debug!(
+				"local observation of {}: leaving out the protected link {rel_path:?}: {source}",
+				root.display()
+			);
+			self.protected_links.insert(rel_path.to_owned());
+		}
+		refused
+	}
+
 	/// `rel_path` could not be read: the observation is incomplete there, and the error is reported.
 	/// `failed` is what is there.
 	fn io_failure(
@@ -231,8 +284,9 @@ enum Ancestors<'p> {
 	Gone(&'p str),
 	/// The rules hide this ancestor, and with it everything below.
 	Hidden(&'p str, IgnoreDecision),
-	/// An ancestor could not be read, is not a directory, or is one already found below to lead
-	/// back onto an ancestor of the pair root: no evidence for this path.
+	/// An ancestor could not be read (a protected link, perhaps), is not a directory, or is one
+	/// already found below to lead back onto an ancestor of the pair root: no evidence for this
+	/// path.
 	Unreadable,
 	/// This ancestor, reached through a symlink, is a real ancestor of the pair root, or the root
 	/// under another spelling (the path says which): no evidence for anything under it, and the
@@ -254,6 +308,8 @@ enum Reached {
 /// The ancestors of the dirty paths [`walk_ancestors`] has taken so far.
 struct WalkedAncestors<'r> {
 	root: &'r Path,
+	/// Which reads that failed, failed at a protected link.
+	protected: ProtectedLinks<'r>,
 	/// Each one stat'd and found a directory the rules do not hide, with how it is reached. One
 	/// that is no loop has its own rule file loaded.
 	reached: BTreeMap<String, Reached>,
@@ -262,9 +318,10 @@ struct WalkedAncestors<'r> {
 }
 
 impl<'r> WalkedAncestors<'r> {
-	fn new(root: &'r Path) -> Self {
+	fn new(root: &'r Path, protected: ProtectedLinks<'r>) -> Self {
 		Self {
 			root,
+			protected,
 			reached: BTreeMap::new(),
 			root_ancestors: None,
 		}
@@ -546,15 +603,43 @@ pub(super) fn observe_local(
 	root: &Path,
 	pair_root: PairRoot,
 	baseline: &Baseline,
+	rules: IgnoreRules,
+	rule_files: &RuleFiles,
+	dirty: &BTreeSet<String>,
+	carried: &CarriedOutside<'_>,
+) -> Result<(LocalObservations, IgnoreRules), FullPassReason> {
+	observe_local_marking(
+		ScanRoot {
+			path: root,
+			pair_root,
+		},
+		baseline,
+		rules,
+		rule_files,
+		dirty,
+		carried,
+		marked_protected,
+	)
+}
+
+/// [`observe_local`], with `link_marks` saying which links are marked as protected ones.
+fn observe_local_marking(
+	ScanRoot {
+		path: root,
+		pair_root,
+	}: ScanRoot<'_>,
+	baseline: &Baseline,
 	mut rules: IgnoreRules,
 	rule_files: &RuleFiles,
 	dirty: &BTreeSet<String>,
 	carried: &CarriedOutside<'_>,
+	link_marks: LinkMarks,
 ) -> Result<(LocalObservations, IgnoreRules), FullPassReason> {
 	let mut out = LocalObservations {
 		observed: BTreeMap::new(),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
@@ -583,7 +668,8 @@ pub(super) fn observe_local(
 	// Ancestors already stat'ed, found to be directories the rules do not hide, and whose own rule
 	// file is loaded. Depth × |dirty| stats is the cost plan 3.4 budgets; this is what keeps it to
 	// the distinct ancestors instead.
-	let mut walked = WalkedAncestors::new(root);
+	let protected = ProtectedLinks::new(link_marks, baseline);
+	let mut walked = WalkedAncestors::new(root, protected);
 
 	// A `.filenignore` decides what is hidden below its own directory, so what changed when it
 	// changed is that DIRECTORY — the rules it holds are what the walk of it applies. (The remote
@@ -708,6 +794,7 @@ pub(super) fn observe_local(
 							past_cap(listed, cap) || matches!(*source.borrow(), Source::Oversized)
 						},
 						carried,
+						link_marks,
 					},
 				)
 				.map_err(full_pass_reason)?;
@@ -737,6 +824,7 @@ pub(super) fn observe_local(
 							moved_hash: &mut |_, _, _| None,
 							stop: &|listed| past_cap(listed, cap),
 							carried,
+							link_marks,
 						},
 					)
 					.map_err(full_pass_reason)?;
@@ -800,6 +888,11 @@ pub(super) fn observe_local(
 				"local observation of {}: {path:?} is not a file or a directory",
 				root.display()
 			),
+			// A protected link whose folder is gone answers `NotFound` when followed: it is left out
+			// as any protected link is, not observed gone.
+			Err(source)
+				if source.kind() == ErrorKind::NotFound
+					&& out.left_out(root, protected, &path_buf, path, &source) => {}
 			Err(source) if source.kind() == ErrorKind::NotFound => {
 				// The one place an absence is minted. The root's own disappearance is not this: it
 				// is checked above and again below, because every path under a removed volume
@@ -814,7 +907,14 @@ pub(super) fn observe_local(
 				changed_under_observation(&mut out, root, path, &source);
 			}
 			Err(source) => {
-				out.io_failure(root, path, source, unread_entry(&path_buf));
+				out.unreadable(
+					root,
+					protected,
+					&path_buf,
+					path,
+					source,
+					unread_entry(&path_buf),
+				);
 			}
 		}
 	}
@@ -973,6 +1073,10 @@ fn walk_ancestors<'p>(
 				if let Some(hit) = rules.decide(ancestor, true) {
 					return Ancestors::Hidden(ancestor, hit.into());
 				}
+				// A protected link whose folder is gone, as at a dirty path.
+				if out.left_out(root, walked.protected, &dir_path, ancestor, &source) {
+					return Ancestors::Unreadable;
+				}
 				return Ancestors::Gone(ancestor);
 			}
 			Err(source) if source.kind() == ErrorKind::NotADirectory => {
@@ -985,7 +1089,7 @@ fn walk_ancestors<'p>(
 					ReadFailure::Item { kind: None } => UNREAD_DIR,
 					failed => failed,
 				};
-				out.io_failure(root, ancestor, source, failed);
+				out.unreadable(root, walked.protected, &dir_path, ancestor, source, failed);
 				return Ancestors::Unreadable;
 			}
 		}
@@ -1004,7 +1108,14 @@ fn walk_ancestors<'p>(
 					return Ancestors::Loop(ancestor, onto);
 				}
 				Err(WalkError::Io { source, .. }) => {
-					out.io_failure(root, ancestor, source, UNREAD_DIR);
+					out.unreadable(
+						root,
+						walked.protected,
+						&dir_path,
+						ancestor,
+						source,
+						UNREAD_DIR,
+					);
 					return Ancestors::Unreadable;
 				}
 			}
@@ -1054,9 +1165,9 @@ fn changed_under_observation(
 /// subtree walk lists what is under it, and an ancestor that is gone or hidden answers for
 /// everything below it.
 ///
-/// A walk prunes what the rules hide and what it reads under a real path instead
-/// ([`LocalObservation::uncovered_roots`]), so "covered" means the walk reached it or said why it
-/// did not — never that a node was found.
+/// A walk prunes what the rules hide, what it reads under a real path instead and the links the
+/// operating system keeps from being read ([`LocalObservation::uncovered_roots`]), so "covered"
+/// means the walk reached it or said why it did not — never that a node was found.
 fn covered(observed: &BTreeMap<String, LocalObservation>, path: &str) -> bool {
 	observed.contains_key("")
 		|| observed.contains_key(path)

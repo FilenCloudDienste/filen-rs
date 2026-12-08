@@ -294,6 +294,10 @@ pub enum FullPassReason {
 	/// outside the paths the pass narrowed itself to, or one leading where a link the previous
 	/// pass synced no longer leads, or a link elsewhere still aliased to a link that changed.
 	OutsideLinkContested,
+	/// A change-scoped pass found a link Windows keeps from being read, which earlier passes left
+	/// out (`PairFacts::protected_links`), gone or no longer one. Under it they planned nothing,
+	/// and what is there now has no row to derive it from, so the pass reads both sides whole.
+	ProtectedLinkGone,
 }
 
 impl fmt::Display for FullPassReason {
@@ -333,6 +337,9 @@ impl fmt::Display for FullPassReason {
 			Self::OutsideLinkContested => {
 				"a symlink to a directory outside the root needs the whole tree to decide which link \
 				 syncs it"
+			}
+			Self::ProtectedLinkGone => {
+				"a link Windows keeps from being read is gone, or can be read now"
 			}
 		})
 	}

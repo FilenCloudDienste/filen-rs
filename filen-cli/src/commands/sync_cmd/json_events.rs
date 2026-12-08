@@ -61,6 +61,7 @@ fn failure_step_str(step: SyncFailureStep) -> &'static str {
 		SyncFailureStep::RecordConflict => "record_conflict",
 		SyncFailureStep::Pass => "pass",
 		SyncFailureStep::Watch => "watch",
+		SyncFailureStep::ProtectedLinks => "protected_links",
 	}
 }
 
@@ -781,6 +782,7 @@ mod tests {
 			SyncFailureStep::RecordConflict,
 			SyncFailureStep::Pass,
 			SyncFailureStep::Watch,
+			SyncFailureStep::ProtectedLinks,
 		];
 		let names: std::collections::HashSet<_> =
 			steps.iter().map(|s| failure_step_str(*s)).collect();

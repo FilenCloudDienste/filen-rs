@@ -2386,6 +2386,7 @@ struct PassInputs {
 	/// Every failure streak of the pair, blocking or not, but for the hash mismatches.
 	streaks: Vec<(String, PathFailure)>,
 	last_ignored: BTreeSet<String>,
+	known_links: BTreeSet<String>,
 }
 
 /// What [`SyncEngine::prepare_scoped`] came back with.
@@ -2677,6 +2678,9 @@ struct Prepared {
 	/// What a change-scoped pass looked at again on the local side. Only the problems remembered of the
 	/// pair are weighed against it.
 	rechecked: Rechecked,
+	/// The protected links the pair's last clean whole pass left out (see
+	/// [`SyncEngine::note_protected_links`]).
+	known_links: BTreeSet<String>,
 	/// Baseline rows whose agreed-content marker this pass advanced (see
 	/// [`SyncEngine::confirm`]). Already applied to `baseline`, so planning reads them either way;
 	/// a real pass persists them, a dry run writes nothing.
@@ -2855,6 +2859,7 @@ impl Prepared {
 				rekey_paths(&mut self.facts.invalid_names, from, to);
 				rekey_paths(&mut self.facts.aliased_dirs, from, to);
 				rekey_set(&mut self.facts.outside_dirs, from, to);
+				rekey_set(&mut self.facts.protected_links, from, to);
 				for target in self.facts.aliased_dirs.values_mut() {
 					if let Some(path) = plan::moved_path(target, from, to) {
 						*target = path;
@@ -3173,6 +3178,18 @@ impl Prepared {
 			.is_some_and(|failure| failure.mismatched.is_some())
 	}
 
+	/// Whether `action` is one this pass drops for a protected link (`links`, see
+	/// [`folded_links`](Self::folded_links)). It would be dropped again for as long as the link is
+	/// there, and the pass that finds it gone, or no longer one, reads both sides whole (see
+	/// [`PairFacts::loses_protected_link`]), so it is not counted as [`dropped`](Screened::dropped)
+	/// either. A move is.
+	fn skips_for_link(links: &FoldedPaths, action: &SyncAction) -> bool {
+		!matches!(
+			action,
+			SyncAction::MoveRemote { .. } | SyncAction::MoveLocal { .. }
+		) && links.covers(action.rel_path())
+	}
+
 	/// Whether the row at `rel_path` is held because THIS engine's push buried a concurrent edit
 	/// ([`BaselineState::Overwritten`]).
 	fn overwritten_at(&self, rel_path: &str) -> bool {
@@ -3291,14 +3308,16 @@ impl Prepared {
 	/// symlink to a directory inside the root or to one outside it that another link syncs, a path
 	/// whose failure streak ran out or whose remote file is still the version that did not match
 	/// its hash, a synced path whose remote item is out of the view, and a path of a name collision
-	/// on either side, all reported by [`unsyncable`](Self::unsyncable); and an ignored path, or
-	/// one whose ignore rules could not be read. What else a collision holds back is
-	/// [`collisions`](Self::collisions)'s.
+	/// on either side, all reported by [`unsyncable`](Self::unsyncable); and an ignored path, one
+	/// whose ignore rules could not be read, or a link the operating system keeps from being read
+	/// ([`PairFacts::protected_links`]). What else a collision or such a link holds back is
+	/// [`folded_blocks`](Self::folded_blocks)'s.
 	fn blocked_paths(&self) -> BTreeSet<String> {
 		self.failures
 			.keys()
 			.chain(self.refused_names().map(|(rel_path, _)| rel_path))
 			.chain(self.facts.aliased_dirs.keys())
+			.chain(&self.facts.protected_links)
 			.chain(&self.local_scan.collisions)
 			.chain(&self.remote_view.collisions)
 			.chain(self.facts.unknown_remote.keys())
@@ -3310,14 +3329,56 @@ impl Prepared {
 			.collect()
 	}
 
-	/// The name collisions this pass found on either side, folded (see [`Collisions`]).
-	fn collisions(&self) -> Collisions {
-		Collisions::new(
+	/// The name collisions this pass found on either side, folded (see [`FoldedPaths`]).
+	fn collisions(&self) -> FoldedPaths {
+		FoldedPaths::new(
 			self.local_scan
 				.collisions
 				.iter()
 				.chain(&self.remote_view.collisions),
 		)
+	}
+
+	/// The protected links, folded: Windows and the server both take any spelling of a link's name
+	/// for the link's own.
+	fn folded_links(&self) -> FoldedPaths {
+		FoldedPaths::new(&self.facts.protected_links)
+	}
+
+	/// What this pass plans nothing at or under, whatever the spelling: the name collisions and the
+	/// protected links.
+	fn folded_blocks(&self) -> FoldedPaths {
+		FoldedPaths::new(
+			self.local_scan
+				.collisions
+				.iter()
+				.chain(&self.remote_view.collisions)
+				.chain(&self.facts.protected_links),
+		)
+	}
+
+	/// Whether this pass leaves out a protected link the pair's last clean whole pass did not.
+	fn meets_new_link(&self) -> bool {
+		!self.facts.protected_links.is_subset(&self.known_links)
+	}
+
+	/// Whether `action` trashes a directory the pair synced, or something in one that is gone locally:
+	/// a new protected link may be that directory, under another name. A link that was synced through,
+	/// stopped being readable and was then renamed, or lies in a directory that was, has no row at its
+	/// new path to tell by, and no file id is kept. What is in the directory counts by itself, as the
+	/// directory's own trash may be withheld (see [`Withholding`]).
+	fn trashes_from_synced_dir(&self, action: &SyncAction) -> bool {
+		let SyncAction::TrashRemote { rel_path, kind, .. } = action else {
+			return false;
+		};
+		let synced = |dir: &str| {
+			self.baseline
+				.get(dir)
+				.is_some_and(|row| row.state == BaselineState::Synced)
+		};
+		let local = self.local_scan.nodes.of(&self.baseline);
+		(*kind == NodeKind::Dir && synced(rel_path))
+			|| plan::ancestors(rel_path).any(|dir| !local.holds(dir) && synced(dir))
 	}
 
 	/// Every directory whose ignore rules this pass could not use, from either side (see
@@ -5416,31 +5477,36 @@ impl SyncEngine {
 		};
 		let store = self.pair_store(pair).await?;
 		let now = Utc::now().timestamp_millis();
-		// The pair's three reads in ONE hop off the runtime thread. The baseline is a snapshot of the
+		// The pair's reads in ONE hop off the runtime thread. The baseline is a snapshot of the
 		// table — a read transaction on a reader connection and the pair's counts, read nothing else
-		// (see [`BaselineStore::baseline`]); the other two ride along rather than paying for a hop
+		// (see [`BaselineStore::baseline`]); the others ride along rather than paying for a hop
 		// each.
-		let (baseline, failures, streaks, last_ignored) = off_store(&store, move |store| {
-			let baseline = store
-				.baseline(pair)
-				.map_err(|e| db_error(e, "loading the baseline"))?;
-			let mut failures = store
-				.failures(pair)
-				.map_err(|e| db_error(e, "loading the per-path failure counts"))?;
-			// Copies, of the pair's failing paths alone: those the pass plans may need nothing either.
-			let streaks: Vec<_> = failures
-				.iter()
-				.filter(|(_, failure)| failure.mismatched.is_none())
-				.map(|(path, failure)| (path.clone(), failure.clone()))
-				.collect();
-			failures
-				.retain(|_, failure| failure.mismatched.is_some() || streak_blocks(failure, now));
-			let last_ignored = store
-				.ignored_roots(pair)
-				.map_err(|e| db_error(e, "loading the recorded ignored paths"))?;
-			Ok::<_, Error>((baseline, failures, streaks, last_ignored))
-		})
-		.await??;
+		let (baseline, failures, streaks, last_ignored, known_links) =
+			off_store(&store, move |store| {
+				let baseline = store
+					.baseline(pair)
+					.map_err(|e| db_error(e, "loading the baseline"))?;
+				let mut failures = store
+					.failures(pair)
+					.map_err(|e| db_error(e, "loading the per-path failure counts"))?;
+				// Copies, of the pair's failing paths alone: those the pass plans may need nothing either.
+				let streaks: Vec<_> = failures
+					.iter()
+					.filter(|(_, failure)| failure.mismatched.is_none())
+					.map(|(path, failure)| (path.clone(), failure.clone()))
+					.collect();
+				failures.retain(|_, failure| {
+					failure.mismatched.is_some() || streak_blocks(failure, now)
+				});
+				let last_ignored = store
+					.ignored_roots(pair)
+					.map_err(|e| db_error(e, "loading the recorded ignored paths"))?;
+				let known_links = store
+					.protected_links(pair)
+					.map_err(|e| db_error(e, "loading the recorded protected links"))?;
+				Ok::<_, Error>((baseline, failures, streaks, last_ignored, known_links))
+			})
+			.await??;
 		Ok(PassInputs {
 			record,
 			user_ignore,
@@ -5449,6 +5515,7 @@ impl SyncEngine {
 			failures,
 			streaks,
 			last_ignored,
+			known_links,
 		})
 	}
 
@@ -5751,6 +5818,14 @@ impl SyncEngine {
 			Err(reason) => return Ok(Scoped::Whole(Box::new(inputs), reason)),
 		};
 		super::step("observe_local");
+		// What was dropped for a protected link is owed once the link is gone, or no longer one,
+		// and the remote items under it have no row to derive them from.
+		if carried.facts.loses_protected_link(&observations) {
+			return Ok(Scoped::Whole(
+				Box::new(inputs),
+				FullPassReason::ProtectedLinkGone,
+			));
+		}
 		// Plan 3.6's self-check, bounded before the merge empties the walks it counts and checked
 		// before anything plans against these maps.
 		let accountable = assembly_bounds(&inputs.baseline, &observations, &held_rows);
@@ -5976,6 +6051,7 @@ impl SyncEngine {
 			invalid_names: BTreeMap::new(),
 			aliased_dirs: BTreeMap::new(),
 			outside_dirs: BTreeSet::new(),
+			protected_links: BTreeSet::new(),
 			ignored: BTreeMap::new(),
 			ignored_default_untracked: 0,
 			ignore_blocked: BTreeSet::new(),
@@ -6008,6 +6084,7 @@ impl SyncEngine {
 			remote_rule_errors: remote_rules.errors,
 			last_ignored: inputs.last_ignored,
 			rechecked,
+			known_links: inputs.known_links,
 			confirmed,
 		};
 		super::step("local_scan_assembly");
@@ -6046,6 +6123,7 @@ impl SyncEngine {
 			failures,
 			streaks,
 			last_ignored,
+			known_links,
 		} = inputs;
 		let pair = record.id;
 		let pair_root = self.pair_root(record.remote_root);
@@ -6197,6 +6275,7 @@ impl SyncEngine {
 		local_scan.invalid_names = BTreeMap::new();
 		local_scan.aliased_dirs = BTreeMap::new();
 		local_scan.outside_dirs = BTreeSet::new();
+		local_scan.protected_links = BTreeSet::new();
 		local_scan.ignored = BTreeMap::new();
 		local_scan.ignore_blocked = BTreeSet::new();
 		let remote_blocked = remote_rules.blocked;
@@ -6297,6 +6376,7 @@ impl SyncEngine {
 			remote_rule_errors: remote_rules.errors,
 			last_ignored,
 			rechecked: Rechecked::default(),
+			known_links,
 			confirmed,
 		};
 		// Before the fold, whose layers a fresh snapshot of the rows would lose.
@@ -7591,18 +7671,63 @@ impl SyncEngine {
 		if prep.record.first_pass_completed || !completes_first_pass(prep, state, report) {
 			return;
 		}
+		self.record_after_pass(
+			pair,
+			SyncFailureStep::FirstPass,
+			"recording the pair's first completed pass",
+			report,
+			move |store| store.mark_first_pass_completed(pair),
+		)
+		.await;
+	}
+
+	/// Record the protected links of a pass that completed cleanly, by the rule that ends a first
+	/// sync (see [`completes_first_pass`]): a later pass that meets one not recorded holds the
+	/// directories it would trash, for approval (see [`Prepared::meets_new_link`]). A record that
+	/// cannot be written is the report's failure, and errs on holding.
+	async fn note_protected_links(
+		&self,
+		pair: PairId,
+		prep: &Prepared,
+		state: &guard::ScreenState,
+		report: &mut SyncReport,
+	) {
+		if prep.facts.protected_links == prep.known_links
+			|| !completes_first_pass(prep, state, report)
+		{
+			return;
+		}
+		// Owned by the closure that writes them.
+		let links = prep.facts.protected_links.clone();
+		self.record_after_pass(
+			pair,
+			SyncFailureStep::ProtectedLinks,
+			"recording the protected links",
+			report,
+			move |store| store.set_protected_links(pair, &links),
+		)
+		.await;
+	}
+
+	/// Write what a pass learned about `pair` to its store, `context` naming it. A write that fails
+	/// is the report's failure at `step`.
+	async fn record_after_pass<F>(
+		&self,
+		pair: PairId,
+		step: SyncFailureStep,
+		context: &'static str,
+		report: &mut SyncReport,
+		write: F,
+	) where
+		F: FnOnce(&BaselineStore) -> rusqlite::Result<()> + Send + 'static,
+	{
 		let recorded = async {
 			let store = self.pair_store(pair).await?;
-			off_store_db(
-				&store,
-				"recording the pair's first completed pass",
-				move |store| store.mark_first_pass_completed(pair),
-			)
-			.await
+			off_store_db(&store, context, write).await
 		};
 		if let Err(error) = recorded.await {
 			tracing::warn!("sync pair {pair}: {error}");
-			report.fail_pair(pass_step_failed(SyncFailureStep::FirstPass, error));
+			report.fail_pair(pass_step_failed(step, error));
 		}
 	}
 
@@ -8570,6 +8695,8 @@ impl SyncEngine {
 				.await;
 			self.untrack_ignored(pair, &prep, &mut report).await;
 			self.note_first_pass(pair, &prep, &state, &mut report).await;
+			self.note_protected_links(pair, &prep, &state, &mut report)
+				.await;
 			self.note_restore_landed(pair, &prep, &state, &mut report)
 				.await;
 			let end = pass_end(extent, &gate, &report, evidence, mended);
@@ -8661,6 +8788,8 @@ impl SyncEngine {
 		// After the apply, which carries rows along with the directory moves the roots were re-keyed by.
 		self.untrack_ignored(pair, &prep, &mut report).await;
 		self.note_first_pass(pair, &prep, &state, &mut report).await;
+		self.note_protected_links(pair, &prep, &state, &mut report)
+			.await;
 		self.note_restore_landed(pair, &prep, &state, &mut report)
 			.await;
 		mended.extend(cleared_streaks(mends, &report));
@@ -8779,7 +8908,7 @@ fn next_pass_scope(report: &SyncReport) -> Option<FullPassReason> {
 
 /// The name collision, local or remote, that leaves `prep` with no 1:1 path mapping, if any.
 ///
-/// A pass holds back only the colliding paths (see [`Collisions`]); this is for the one reader
+/// A pass holds back only the colliding paths (see [`FoldedPaths`]); this is for the one reader
 /// that cannot: an adoption of the destination rewrites the rows of every path the source no
 /// longer has in one judgement over the whole pair, and a twin the scan or the view left out of
 /// its side reads there as gone.
@@ -9153,13 +9282,17 @@ fn screen_plan(
 	let mut dropped = 0;
 	let (blocked, ignored) = (prep.blocked_paths(), prep.ignored_roots());
 	let collisions = prep.collisions();
-	if let Some(mut blocking) = Blocking::new(&blocked, &ignored, &collisions) {
+	let (folded, links) = (prep.folded_blocks(), prep.folded_links());
+	if let Some(mut blocking) = Blocking::new(&blocked, &ignored, &folded) {
 		screen.each(Rows::Moves, |action| blocking.note(&action))?;
-		// What a hash mismatch keeps skipping is owed to the next pass anyway, so it is no drop.
+		// What a hash mismatch keeps skipping is owed to the next pass anyway, and what a protected
+		// link does to the pass that finds it gone or no longer one, so neither is a drop.
 		let mut owed = 0;
 		let taken = screen.retain(Rows::All, |action| {
 			let keeps = blocking.keeps(action);
-			if !keeps && prep.skips_for_mismatch(action) {
+			if !keeps
+				&& (prep.skips_for_mismatch(action) || Prepared::skips_for_link(&links, action))
+			{
 				owed += 1;
 			}
 			keeps
@@ -9198,6 +9331,13 @@ fn screen_plan(
 			first_sync = plan::ancestors(path)
 				.chain([path])
 				.any(|at| unignored.contains(at));
+			!first_sync
+		})?;
+	}
+	// Nor do the rows say what a protected link no clean pass has met yet may hold.
+	if !first_sync && prep.meets_new_link() {
+		screen.each_while(Rows::Deletes, |action| {
+			first_sync = prep.trashes_from_synced_dir(&action);
 			!first_sync
 		})?;
 	}
@@ -9270,31 +9410,31 @@ fn released_paths(screened: &Screened) -> rusqlite::Result<BTreeSet<String>> {
 /// the deletions at the source are blocked already, and whether a directory above it may still be
 /// deleted is for [`Withholding`] to decide.
 ///
-/// A name collision (`collisions`) blocks more than its own paths: everything a pass would act on
-/// at a path folding like one of them, which an upload or a create would land on since the
-/// server's name dedup is case-insensitive. A move whose source folds like one goes too, as an
+/// A name collision or a protected link (`folded`) blocks more than its own path: everything a pass
+/// would act on at a path folding like one of them, which an upload or a create would land on since
+/// the server's name dedup is case-insensitive. A move whose source folds like one goes too, as an
 /// ignored one does: a twin the scan or the view left out of its side is still there, so its
 /// absence is not a move away.
 struct Blocking<'s> {
 	blocked: &'s BTreeSet<String>,
 	ignored: &'s BTreeSet<String>,
-	collisions: &'s Collisions,
+	folded: &'s FoldedPaths,
 	/// The sources of the moves this drops: their content is staying exactly where it is.
 	stranded: Vec<String>,
 }
 
 impl<'s> Blocking<'s> {
-	/// What drops actions for `blocked`, `ignored` and `collisions`; `None` when all three are
+	/// What drops actions for `blocked`, `ignored` and `folded`; `None` when all three are
 	/// empty, and nothing is dropped.
 	fn new(
 		blocked: &'s BTreeSet<String>,
 		ignored: &'s BTreeSet<String>,
-		collisions: &'s Collisions,
+		folded: &'s FoldedPaths,
 	) -> Option<Self> {
-		(!blocked.is_empty() || !ignored.is_empty() || !collisions.is_empty()).then(|| Self {
+		(!blocked.is_empty() || !ignored.is_empty() || !folded.is_empty()).then(|| Self {
 			blocked,
 			ignored,
-			collisions,
+			folded,
 			stranded: Vec::new(),
 		})
 	}
@@ -9311,13 +9451,13 @@ impl<'s> Blocking<'s> {
 		matches!(
 			action,
 			SyncAction::MoveRemote { from_path, .. } | SyncAction::MoveLocal { from_path, .. }
-				if Self::at_or_under(self.ignored, from_path) || self.collisions.covers(from_path)
+				if Self::at_or_under(self.ignored, from_path) || self.folded.covers(from_path)
 		)
 	}
 
 	/// Whether no action may be planned at `path`.
 	fn blocks(&self, path: &str) -> bool {
-		Self::at_or_under(self.blocked, path) || self.collisions.covers(path)
+		Self::at_or_under(self.blocked, path) || self.folded.covers(path)
 	}
 
 	/// Note the source `action` strands, when it is a move this drops for the path it moves to.
@@ -9390,8 +9530,9 @@ impl<'s> Blocking<'s> {
 /// - Above a path of a name collision (`collisions`), on either side, both deletions wait: a twin
 ///   the scan or the view left out of its side is still there, and the directory is not empty.
 ///
-/// A deletion around a path blocked for any other reason (a rejected name, an alias, a park, a remote
-/// file skipped for not matching its hash) runs as it did, into the recoverable quarantine or trash.
+/// A deletion around a path blocked for any other reason (a rejected name, an alias, a protected
+/// link, a park, a remote file skipped for not matching its hash) runs as it did, into the
+/// recoverable quarantine or trash.
 ///
 /// Which paths wait is decided by the deletions alone, so every deletion is
 /// [`note`](Self::note)d before any action is asked about.
@@ -9400,7 +9541,7 @@ struct Withholding<'s> {
 	held: &'s BTreeSet<String>,
 	ignored: [&'s BTreeMap<String, IgnoreDecision>; 2],
 	ignore_blocked: &'s BTreeSet<String>,
-	collisions: &'s Collisions,
+	collisions: &'s FoldedPaths,
 	/// The paths whose deletions and creates wait: the directories withheld, and the `.filenignore`
 	/// files whose rules keep one — deleted, they would leave the next pass no rule there, and the
 	/// ignored content would go down with the directory after all.
@@ -9415,7 +9556,7 @@ impl<'s> Withholding<'s> {
 		held: &'s BTreeSet<String>,
 		ignored: [&'s BTreeMap<String, IgnoreDecision>; 2],
 		ignore_blocked: &'s BTreeSet<String>,
-		collisions: &'s Collisions,
+		collisions: &'s FoldedPaths,
 	) -> Self {
 		Self {
 			unknown,
@@ -9507,19 +9648,20 @@ impl<'s> Withholding<'s> {
 	}
 }
 
-/// The name collisions a pass found, on either side ([`LocalScan::collisions`],
-/// [`RemoteView::collisions`]), by their folded paths ([`scan::collision_key`]): what the pass holds
-/// back beyond the colliding paths themselves (see [`Blocking`] and [`Withholding`]).
+/// Paths by their folded form ([`scan::collision_key`]): the name collisions a pass found, on either
+/// side ([`LocalScan::collisions`], [`RemoteView::collisions`]), and the protected links it left out
+/// ([`PairFacts::protected_links`]), for what the pass holds back beyond those paths themselves (see
+/// [`Blocking`] and [`Withholding`]).
 ///
 /// Folded, because the server's name dedup is case-insensitive: an upload of any spelling of a
 /// colliding name, or of a directory above one, lands on the twins themselves. Every question costs
-/// a fold of the asked path, and none is asked when the pass found no collision.
+/// a fold of the asked path, and none is asked when there are none.
 #[derive(Debug, Default)]
-struct Collisions {
+struct FoldedPaths {
 	folded: BTreeSet<String>,
 }
 
-impl Collisions {
+impl FoldedPaths {
 	fn new<'p>(paths: impl IntoIterator<Item = &'p String>) -> Self {
 		Self {
 			folded: paths
@@ -9533,12 +9675,12 @@ impl Collisions {
 		self.folded.is_empty()
 	}
 
-	/// Whether `path` folds like a colliding path or like one under it.
+	/// Whether `path` folds like one of these paths or like one under it.
 	fn covers(&self, path: &str) -> bool {
 		!self.is_empty() && plan::at_or_under_root(&self.folded, &scan::collision_key(path))
 	}
 
-	/// Whether a colliding path folds like one strictly under `dir`.
+	/// Whether one of these paths folds like one strictly under `dir`.
 	fn under(&self, dir: &str) -> bool {
 		!self.is_empty()
 			&& self

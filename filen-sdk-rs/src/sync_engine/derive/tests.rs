@@ -1092,6 +1092,7 @@ fn a_dirty_path_with_no_observation_keeps_its_row() {
 		observed: BTreeMap::new(),
 		siblings: BTreeMap::new(),
 		ignore_blocked: BTreeSet::new(),
+		protected_links: BTreeSet::new(),
 		complete: true,
 		gaps: ScanGaps::default(),
 		errors: Vec::new(),
