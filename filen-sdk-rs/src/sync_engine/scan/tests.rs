@@ -2725,9 +2725,9 @@ fn an_unusable_filenignore_blocks_its_directory_and_keeps_the_scan_complete() {
 		"{reported:?}"
 	);
 	assert!(
-		reported
-			.iter()
-			.any(|line| line.starts_with("local scan: bad/.filenignore:1: ")),
+		reported.iter().any(|line| line
+			== "local scan: bad/.filenignore:1: error parsing glob '[z-a]': invalid range; \
+				    'z' > 'a'"),
 		"{reported:?}"
 	);
 
@@ -2752,15 +2752,15 @@ fn a_rule_file_the_remote_would_refuse_blocks_its_directory_on_disk_too() {
 		scan.ignore_blocked,
 		BTreeSet::from(["huge".to_string(), "latin".to_string()])
 	);
-	let reported: Vec<String> = scan.reported_errors().collect();
-	assert_eq!(reported.len(), 2, "{reported:?}");
-	for dir in ["huge", "latin"] {
-		let prefix = format!("local scan: {dir}/.filenignore: ");
-		assert!(
-			reported.iter().any(|line| line.starts_with(&prefix)),
-			"{prefix}: {reported:?}"
-		);
-	}
+	let mut reported: Vec<String> = scan.reported_errors().collect();
+	reported.sort_unstable();
+	assert_eq!(
+		reported,
+		[
+			"local scan: huge/.filenignore: larger than 1048576 bytes, not read",
+			"local scan: latin/.filenignore: not valid UTF-8, not read",
+		]
+	);
 
 	fs::remove_dir_all(&root).ok();
 }

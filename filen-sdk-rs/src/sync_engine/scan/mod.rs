@@ -897,11 +897,7 @@ pub(super) fn load_rule_file(
 		Ok(text) => text,
 		Err(reason) => {
 			blocked.insert(dir.to_owned());
-			let error = IgnoreParseError {
-				origin: Origin::File { dir }.to_string(),
-				line: None,
-				reason,
-			};
+			let error = IgnoreParseError::whole(Origin::File { dir }, reason);
 			record(errors, root, ScanError::IgnoreRules(error));
 			return;
 		}

@@ -207,11 +207,11 @@ fn bad_line_is_reported_and_the_rest_applies() {
 fn a_bad_line_refuses_the_whole_user_level() {
 	let error = parse_user_ignore("*.psd\n[z-a]\n!keep.psd\n")
 		.expect_err("a bad line refuses the whole text");
+	assert_eq!(error.level, IgnoreLevel::User);
 	assert_eq!(error.line, Some(2));
-	assert!(
-		error.to_string().starts_with("user ignore patterns:2: "),
-		"{error}"
-	);
+	let line = "user ignore patterns:2: error parsing glob '[z-a]': invalid range; 'z' > 'a'";
+	assert_eq!(error.to_string(), line);
+	assert_eq!(RuleError::User(error).to_string(), line);
 
 	let rules = IgnoreRules::new(Some(
 		parse_user_ignore("*.psd\n!keep.psd\n").expect("a clean text compiles"),
@@ -577,15 +577,20 @@ async fn an_unusable_remote_rule_file_blocks_its_directory() {
 		rules.blocked,
 		blocked.iter().map(|dir| (*dir).to_owned()).collect()
 	);
-	assert_eq!(rules.errors.len(), 6, "{:?}", rules.errors);
-	for dir in blocked.iter().chain(&["badline"]) {
-		let prefix = format!("remote {dir}/.filenignore");
-		assert!(
-			rules.errors.iter().any(|line| line.starts_with(&prefix)),
-			"{prefix}: {:?}",
-			rules.errors
-		);
-	}
+	let lines: Vec<String> = rules.errors.iter().map(RuleError::to_string).collect();
+	assert_eq!(
+		lines,
+		[
+			"remote badline/.filenignore:1: error parsing glob '[z-a]': invalid range; 'z' > 'a'",
+			"remote binary/.filenignore: not valid UTF-8, not read",
+			"remote huge/.filenignore: larger than 1048576 bytes, not read",
+			"remote offline/.filenignore: could not be downloaded: Error of kind IO: context: \
+			 offline",
+			"remote understated/.filenignore: larger than 1048576 bytes, not read",
+			"remote twice/.filenignore: listed twice while the cache catches up, not read this \
+			 pass",
+		]
+	);
 	assert!(remote_ignored(&rules, "fine/a.tmp"));
 	assert!(remote_ignored(&rules, "badline/a.bak"));
 

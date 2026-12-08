@@ -46,7 +46,7 @@ use super::{
 	guard::{self, DeleteGuard, GuardReason},
 	ignore::{
 		IgnoreDecision, IgnoreLevel, IgnoreRules, IgnoredPath, Origin, RemoteRules, RuleCandidates,
-		load_remote_rules, parse_user_ignore, rule_file_dir, rule_file_paths,
+		RuleError, load_remote_rules, parse_user_ignore, rule_file_dir, rule_file_paths,
 	},
 	legacy::{self, LegacyImport},
 	names::{self, Leaf},
@@ -2625,8 +2625,9 @@ struct Prepared {
 	/// remote half is recomputed every pass from the rule files the baseline names, so carrying it
 	/// would leave a stale block with nothing left to prune it.
 	remote_blocked: BTreeSet<String>,
-	/// A report line per remote `.filenignore` that could not be used, or per bad line in one.
-	remote_rule_errors: Vec<String>,
+	/// One per remote `.filenignore` that could not be used, or per bad line in one, and the user
+	/// patterns if those could not be.
+	remote_rule_errors: Vec<RuleError>,
 	/// The ignored roots the pair's previous pass recorded (see
 	/// [`ignored_roots_to_record`](Self::ignored_roots_to_record)).
 	last_ignored: BTreeSet<String>,
@@ -5172,7 +5173,7 @@ impl SyncEngine {
 			.insert(record.id, mem::take(&mut rules.bodies));
 		if let Some(error) = user_error {
 			rules.blocked.insert(String::new());
-			rules.errors.push(error.to_string());
+			rules.errors.push(RuleError::User(error));
 		}
 		rules
 	}
@@ -7906,7 +7907,9 @@ impl SyncEngine {
 		report.errors.extend(prep.local_scan.reported_errors());
 		// Capped at the source, so this copies a hundred paths at most.
 		(report.scan_gaps, report.scan_gaps_total) = prep.local_scan.gaps.clone().into_parts();
-		report.errors.append(&mut prep.remote_rule_errors);
+		report
+			.errors
+			.extend(prep.remote_rule_errors.iter().map(RuleError::to_string));
 
 		// A root that is missing or unmounted has no bin under it, and the prune creates none (see
 		// `bin::prune_bin`).

@@ -199,12 +199,23 @@ impl From<Origin<'_>> for IgnoreLevel {
 /// A pattern text that could not be used. `line` is 1-based; `None` means the source as a whole
 /// failed to compile, so none of its rules can be trusted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{origin}{}: {reason}", line.map(|l| format!(":{l}")).unwrap_or_default())]
+#[error("{level}{}: {reason}", line.map(|l| format!(":{l}")).unwrap_or_default())]
 pub(crate) struct IgnoreParseError {
-	/// The displayed [`Origin`], e.g. `src/.filenignore`.
-	pub(crate) origin: String,
+	/// The source the text is of.
+	pub(crate) level: IgnoreLevel,
 	pub(crate) line: Option<usize>,
 	pub(crate) reason: String,
+}
+
+impl IgnoreParseError {
+	/// The source `origin` as a whole cannot be used.
+	pub(crate) fn whole(origin: Origin<'_>, reason: String) -> Self {
+		Self {
+			level: origin.into(),
+			line: None,
+			reason,
+		}
+	}
 }
 
 /// The compiled patterns of one source.
@@ -229,17 +240,15 @@ impl IgnoreSource {
 			let folded = collision_key(&line);
 			if let Err(e) = builder.add_line(Some(PathBuf::from(&line)), &pattern_line(&folded)) {
 				errors.push(IgnoreParseError {
-					origin: origin.to_string(),
+					level: origin.into(),
 					line: Some(i + 1),
 					reason: e.to_string(),
 				});
 			}
 		}
-		let matcher = builder.build().map_err(|e| IgnoreParseError {
-			origin: origin.to_string(),
-			line: None,
-			reason: e.to_string(),
-		})?;
+		let matcher = builder
+			.build()
+			.map_err(|e| IgnoreParseError::whole(origin, e.to_string()))?;
 		Ok((Self(matcher), errors))
 	}
 
@@ -488,14 +497,32 @@ impl IgnoreRules {
 	}
 }
 
+/// Rules a pass could not use, from a source other than a `.filenignore` on disk, which the scan
+/// reads and reports. Its message is the line the pass reports it by.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RuleError {
+	/// The device-wide user patterns, which block the whole pair.
+	#[error("{0}")]
+	User(IgnoreParseError),
+	/// A remote `.filenignore` whose text cannot be used, or a bad line in one.
+	#[error("remote {0}")]
+	Remote(IgnoreParseError),
+	/// The remote `.filenignore` of `level` could not be downloaded.
+	#[error("remote {level}: could not be downloaded: {error}")]
+	NotDownloaded { level: IgnoreLevel, error: Error },
+	/// The view holds the remote `.filenignore` of `level` back as listed twice.
+	#[error("remote {level}: listed twice while the cache catches up, not read this pass")]
+	ListedTwice { level: IgnoreLevel },
+}
+
 /// The remote `.filenignore` files a pass reads, and what it could not read.
 #[derive(Debug, Default)]
 pub(crate) struct RemoteRules {
 	pub(crate) rules: IgnoreRules,
 	/// Directories whose remote rules could not be used: blocked for the pass.
 	pub(crate) blocked: BTreeSet<String>,
-	/// One report line per rule file that could not be used, or per bad line in one.
-	pub(crate) errors: Vec<String>,
+	/// One per rule file that could not be used, or per bad line in one.
+	pub(crate) errors: Vec<RuleError>,
 	/// Every body read this pass, by remote uuid: the cache the next pass starts from. A content edit
 	/// mints a new uuid, so a cached body is never stale.
 	pub(crate) bodies: HashMap<Uuid, Arc<str>>,
@@ -577,11 +604,11 @@ where
 		let origin = Origin::File { dir };
 		let body = match cached.get(&node.remote_uuid) {
 			Some(body) => Arc::clone(body),
-			None => match fetch_rule_file(&node, &mut fetch).await {
+			None => match fetch_rule_file(&node, origin, &mut fetch).await {
 				Ok(body) => body,
-				Err(reason) => {
+				Err(error) => {
 					out.blocked.insert(dir.to_owned());
-					out.errors.push(format!("remote {origin}: {reason}"));
+					out.errors.push(error);
 					continue;
 				}
 			},
@@ -590,11 +617,11 @@ where
 			Ok((source, line_errors)) => {
 				out.rules.insert_file(dir.to_owned(), source);
 				out.errors
-					.extend(line_errors.iter().map(|error| format!("remote {error}")));
+					.extend(line_errors.into_iter().map(RuleError::Remote));
 			}
 			Err(error) => {
 				out.blocked.insert(dir.to_owned());
-				out.errors.push(format!("remote {error}"));
+				out.errors.push(RuleError::Remote(error));
 			}
 		}
 		if dir.is_empty() {
@@ -610,31 +637,35 @@ where
 	{
 		if reads_remote(dir) && !under_ignored(&out.rules, dir) {
 			out.blocked.insert(dir.to_owned());
-			out.errors.push(format!(
-				"remote {}: listed twice while the cache catches up, not read this pass",
-				Origin::File { dir }
-			));
+			out.errors.push(RuleError::ListedTwice {
+				level: Origin::File { dir }.into(),
+			});
 		}
 	}
 	out
 }
 
-/// The body of the remote rule file `node`, or why it cannot be used.
+/// The body of the remote rule file `node`, the source `origin`, or why it cannot be used.
 async fn fetch_rule_file<Fetch, Fut>(
 	node: &RemoteNode,
+	origin: Origin<'_>,
 	fetch: &mut Fetch,
-) -> Result<Arc<str>, String>
+) -> Result<Arc<str>, RuleError>
 where
 	Fetch: FnMut(Uuid) -> Fut,
 	Fut: Future<Output = Result<Vec<u8>, Error>>,
 {
+	let unusable = |reason| RuleError::Remote(IgnoreParseError::whole(origin, reason));
 	if node.size > MAX_RULE_FILE_BYTES {
-		return Err(too_large());
+		return Err(unusable(too_large()));
 	}
 	let bytes = fetch(node.remote_uuid)
 		.await
-		.map_err(|e| format!("could not be downloaded: {e}"))?;
-	rule_file_text(bytes).map(Arc::from)
+		.map_err(|error| RuleError::NotDownloaded {
+			level: origin.into(),
+			error,
+		})?;
+	rule_file_text(bytes).map(Arc::from).map_err(unusable)
 }
 
 /// The text of a `.filenignore` body, or why it cannot be used. The copy on disk and the remote copy
