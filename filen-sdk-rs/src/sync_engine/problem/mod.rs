@@ -66,7 +66,7 @@ pub enum SyncProblemCause {
 	WriteRefused,
 	/// The disk is read-only.
 	ReadOnlyDisk,
-	/// The file changed while it was synced, on the third pass running that failed at it, or later.
+	/// The file changed while it was synced, three times running or more.
 	FileChanging,
 	/// A link that leads nowhere, or back onto a directory above it.
 	LinkUnusable,
@@ -240,6 +240,58 @@ impl SyncProblemCause {
 	}
 }
 
+/// Name each [`SyncProblemCause`] as the engine's database stores it. A name once given stays, and
+/// stays that cause's.
+macro_rules! stored_causes {
+	($($cause:ident = $code:literal,)+) => {
+		impl SyncProblemCause {
+			/// What the engine's database stores it as.
+			pub(super) fn code(self) -> &'static str {
+				match self {
+					$(Self::$cause => $code,)+
+				}
+			}
+
+			/// The cause stored as `code`; [`Unknown`](Self::Unknown) for one this build does not know.
+			pub(super) fn from_code(code: &str) -> Self {
+				match code {
+					$($code => Self::$cause,)+
+					_ => Self::Unknown,
+				}
+			}
+		}
+	};
+}
+
+stored_causes! {
+	AccessDenied = "access_denied",
+	FileInUse = "file_in_use",
+	WriteRefused = "write_refused",
+	ReadOnlyDisk = "read_only_disk",
+	FileChanging = "file_changing",
+	LinkUnusable = "link_unusable",
+	OutsideLink = "outside_link",
+	NameNotAllowed = "name_not_allowed",
+	NameCollision = "name_collision",
+	NameUnusableHere = "name_unusable_here",
+	RemoteItemUnreadable = "remote_item_unreadable",
+	ContentMismatch = "content_mismatch",
+	ServerError = "server_error",
+	IgnoreLineInvalid = "ignore_line_invalid",
+	IgnoreFileUnusable = "ignore_file_unusable",
+	SyncFolderUnavailable = "sync_folder_unavailable",
+	CloudFolderMissing = "cloud_folder_missing",
+	DeviceFull = "device_full",
+	AccountFull = "account_full",
+	ServerUnreachable = "server_unreachable",
+	CertificateRejected = "certificate_rejected",
+	SignedOut = "signed_out",
+	DriveBusy = "drive_busy",
+	CloudLoading = "cloud_loading",
+	Internal = "internal",
+	Unknown = "unknown",
+}
+
 /// What a [`SyncProblem`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[js_type(export, no_deser, no_default, napi)]
@@ -407,6 +459,9 @@ pub(super) struct ReadProblems {
 	/// What is at each path the pass does not try any more, where a side holds anything: the local
 	/// one, if both do.
 	pub(super) blocked: HashMap<String, ItemOn>,
+	/// Each path skipped for a remote file that does not match its hash whose last failure was
+	/// another, that of an upload over the file, with its cause.
+	pub(super) failed_over_mismatch: HashMap<String, SyncProblemCause>,
 	pub(super) mode: SyncMode,
 }
 
@@ -596,16 +651,32 @@ impl ReadProblems {
 			SyncProblem::new(cause, subject, path.rel_path.clone(), detail)
 		};
 		let item = |cause| problem(cause, SyncProblemSubject::Item, path.reason.to_string());
+		// Whatever it failed on may have ended since, and a condition of the whole pair is listed as the
+		// pair's while it lasts.
+		let not_tried = |cause: SyncProblemCause, subject, detail| SyncProblem {
+			retry: SyncProblemRetry::Useful,
+			..problem(
+				if cause.is_pair_wide() {
+					SyncProblemCause::Unknown
+				} else {
+					cause
+				},
+				subject,
+				detail,
+			)
+		};
 		match &path.reason {
 			UnsyncableReason::InvalidName { .. } => {
 				item(SyncProblemCause::NameNotAllowed).on(SyncSide::Local)
 			}
-			UnsyncableReason::RepeatedFailure { last_error, .. } => {
+			UnsyncableReason::RepeatedFailure {
+				last_error, cause, ..
+			} => {
 				let found = self.blocked.get(&path.rel_path);
 				let subject = subject_of(found.map(|item| item.kind));
 				SyncProblem {
 					side: found.map(|item| item.side),
-					..problem(SyncProblemCause::Unknown, subject, last_error.clone())
+					..not_tried(*cause, subject, last_error.clone())
 				}
 			}
 			// Its own name is not known, so no rule can match it alone.
@@ -630,12 +701,16 @@ impl ReadProblems {
 			UnsyncableReason::RemoteNameCollision => {
 				item(SyncProblemCause::NameCollision).on(SyncSide::Remote)
 			}
-			UnsyncableReason::RemoteContentHashMismatch { last_error } => problem(
-				SyncProblemCause::ContentMismatch,
-				SyncProblemSubject::File,
-				last_error.clone(),
-			)
-			.on(SyncSide::Remote),
+			UnsyncableReason::RemoteContentHashMismatch { last_error } => {
+				let subject = SyncProblemSubject::File;
+				// Owned by the problem.
+				let detail = last_error.clone();
+				match self.failed_over_mismatch.get(&path.rel_path) {
+					Some(cause) => not_tried(*cause, subject, detail).on(SyncSide::Local),
+					None => problem(SyncProblemCause::ContentMismatch, subject, detail)
+						.on(SyncSide::Remote),
+				}
+			}
 		}
 	}
 }

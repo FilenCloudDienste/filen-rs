@@ -57,7 +57,7 @@ use super::{
 	},
 	pause::{PassControl, PassGate, PauseOptions, cancel_suspension},
 	plan::{self, RemoteNode, RemoteView, SyncAction},
-	problem::{self, ItemOn, ReadProblems, SyncSide},
+	problem::{self, ItemOn, ReadProblems, SyncProblemCause, SyncSide},
 	relpath::leaf,
 	remote::{
 		RemoteObserved, cache_ancestry, cached_chain_to_root, delta_uuids, observe_remote,
@@ -109,7 +109,7 @@ const JOURNAL_SWEEP_EVERY: Duration = Duration::from_secs(45);
 /// still riding out the transient failures a couple of retries cover. A path is unblocked by a
 /// success, by [`SyncEngine::retry_path`], by a pass that finds it needs nothing any more, or — for
 /// one more attempt — once its last failure is [`PATH_FAILURE_RETRY_INTERVAL`] old.
-const MAX_PATH_FAILURES: u32 = 3;
+pub(super) const MAX_PATH_FAILURES: u32 = 3;
 
 /// How long a path whose failure streak ran out (see [`UnsyncableReason::RepeatedFailure`]) stays
 /// unplanned before the engine tries it once more on its own.
@@ -3184,6 +3184,9 @@ impl Prepared {
 							None => UnsyncableReason::RepeatedFailure {
 								attempts: failure.attempts,
 								last_error: failure.last_error.clone(),
+								cause: failure.cause,
+								// Negative only by a clock set before 1970.
+								retries_at_ms: u64::try_from(retries_at(failure)).unwrap_or(0),
 							},
 						},
 					}),
@@ -3248,6 +3251,18 @@ impl Prepared {
 				// Owned past the pass's reading, which the list at its end outlives.
 				Some((path.clone(), ItemOn { kind, side }))
 			})
+			.collect()
+	}
+
+	/// Each path skipped for a hash mismatch whose last failure was another, with its cause (see
+	/// [`ReadProblems::failed_over_mismatch`]).
+	fn failed_over_mismatch(&self) -> HashMap<String, SyncProblemCause> {
+		self.failures
+			.iter()
+			.filter(|(_, failure)| {
+				failure.mismatched.is_some() && failure.cause != SyncProblemCause::ContentMismatch
+			})
+			.map(|(rel_path, failure)| (rel_path.clone(), failure.cause))
 			.collect()
 	}
 
@@ -3501,8 +3516,13 @@ async fn forget_released_mismatches(
 /// [`PATH_FAILURE_RETRY_INTERVAL`]. A last failure dated in the future (the clock went back) counts
 /// as fresh, so a clock step never releases a path early.
 fn streak_blocks(failure: &PathFailure, now: i64) -> bool {
+	failure.attempts >= MAX_PATH_FAILURES && now < retries_at(failure)
+}
+
+/// When a path whose failure streak ran out may be planned again (unix millis).
+fn retries_at(failure: &PathFailure) -> i64 {
 	let interval = i64::try_from(PATH_FAILURE_RETRY_INTERVAL.as_millis()).unwrap_or(i64::MAX);
-	failure.attempts >= MAX_PATH_FAILURES && now.saturating_sub(failure.last_failure_at) < interval
+	failure.last_failure_at.saturating_add(interval)
 }
 
 /// Which of the streaks `ends` pairs with this pass's actions (see [`endable_streaks`]) the pass
@@ -6942,10 +6962,13 @@ impl SyncEngine {
 		let outcome = off_store(&store, move |store| {
 			let mut problems = Vec::new();
 			for FailedPath {
-				rel_path, error, ..
+				rel_path,
+				error,
+				cause,
+				..
 			} in &recorded
 			{
-				if let Err(e) = store.record_failure(pair, rel_path, error, now) {
+				if let Err(e) = store.record_failure(pair, rel_path, error, *cause, now) {
 					problems.push((
 						format!("{rel_path}: recording the failure count failed: {e}"),
 						problem::of_database(&e),
@@ -6953,10 +6976,15 @@ impl SyncEngine {
 				}
 			}
 			for FailedPath {
-				rel_path, error, ..
+				rel_path,
+				error,
+				cause,
+				..
 			} in &transient
 			{
-				if let Err(e) = store.record_spaced_failure(pair, rel_path, error, now, spacing) {
+				if let Err(e) =
+					store.record_spaced_failure(pair, rel_path, error, *cause, now, spacing)
+				{
 					problems.push((
 						format!("{rel_path}: recording the failure count failed: {e}"),
 						problem::of_database(&e),
@@ -7994,6 +8022,7 @@ impl SyncEngine {
 			rules: mem::take(&mut prep.remote_rule_errors),
 			root_unavailable: false,
 			blocked: HashMap::new(),
+			failed_over_mismatch: prep.failed_over_mismatch(),
 			mode: prep.record.mode,
 		};
 		if read_problems.may_be_the_root(&report.scan_gaps) {
@@ -8305,12 +8334,11 @@ impl SyncEngine {
 			)),
 		};
 
-		report.failed_twice = streaks
+		report.streaks = streaks
 			.iter()
 			.flatten()
-			.filter(|(_, streak)| streak.attempts >= MAX_PATH_FAILURES - 1)
 			// Owned past the streaks, which the plan is read with.
-			.map(|(path, _)| path.clone())
+			.map(|(path, failure)| (path.clone(), failure.into()))
 			.collect();
 		let (screen, ends) = off_runtime("reading the pass's screened plan", move || {
 			let ends = endable_streaks(&screen, streaks.as_ref());
@@ -8346,7 +8374,7 @@ impl SyncEngine {
 		// Boxed: the apply's state is the largest of the pass, and held inline it is copied into
 		// the poll frame of every future above it (see `sync_pass`).
 		let local_full = Box::pin(apply::apply(ctx, plan, &mut report, observer)).await;
-		report.failed_twice = HashSet::new();
+		report.streaks = HashMap::new();
 		self.note_local_full(pair, local_full).await;
 		// The pass let go of its hold of the drive lock; what it looked up during it goes too.
 		self.client.forget_ended_hold_targets();

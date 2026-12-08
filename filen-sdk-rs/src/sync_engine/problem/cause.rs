@@ -57,20 +57,17 @@ impl Os {
 
 /// The cause of `error`, the failure of `action`. `halt` is the condition the pass found it to halt
 /// on, if any: whether a server's failure is an outage is for the pass to say, which saw whether
-/// the server answered anything else. `failed_twice` says the path failed the two passes before
-/// this one too: a file that changed under its transfer once is not yet one that keeps changing.
+/// the server answered anything else. A file that changed is
+/// [`FileChanging`](SyncProblemCause::FileChanging) from the first time on, whether or not it keeps
+/// doing so.
 pub(in crate::sync_engine) fn of_action(
 	error: &Error,
 	action: &SyncAction,
 	halt: Option<HaltReason>,
-	failed_twice: bool,
 ) -> SyncProblemCause {
-	if let Some(halt) = halt {
-		return of_halt(halt, error);
-	}
-	match of_error(error, Access::of(action)) {
-		SyncProblemCause::FileChanging if !failed_twice => SyncProblemCause::Unknown,
-		cause => cause,
+	match halt {
+		Some(halt) => of_halt(halt, error),
+		None => of_error(error, Access::of(action)),
 	}
 }
 

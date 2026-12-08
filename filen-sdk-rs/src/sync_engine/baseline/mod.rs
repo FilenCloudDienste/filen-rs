@@ -30,6 +30,7 @@ use super::{
 	guard::DeleteGuard,
 	ignore::FILENIGNORE,
 	mode::SyncMode,
+	problem::SyncProblemCause,
 	rows::{Baseline, Snapshot},
 	scan::collision_key,
 };
@@ -284,6 +285,12 @@ CREATE TABLE IF NOT EXISTS upload_journal (
 /// `unfinished_restores` names each pair a restoration of held deletions has not landed whole for
 /// yet (see [`GuardReason::RestoreUnfinished`](super::GuardReason::RestoreUnfinished)). A table of
 /// its own changes no existing row's meaning either; an older build just never reads it.
+///
+/// `path_failure_causes` holds why the last failure of a `path_failures` row happened, as
+/// [`SyncProblemCause::code`] has it. `attempts` and `last_failure_at` are that row's as they were
+/// then: an older build counts a failure on without writing here, and a cause whose two no longer
+/// match the row's is of a failure before its last. The foreign key has every build, older ones too,
+/// move and delete a cause with its row.
 const ADDITIVE_SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS baseline_state ON baseline (pair_id, state, rel_path);
 CREATE INDEX IF NOT EXISTS baseline_remote_uuid ON baseline (pair_id, remote_uuid);
@@ -291,6 +298,16 @@ CREATE INDEX IF NOT EXISTS baseline_remote_stable_uuid ON baseline (pair_id, rem
 CREATE TABLE IF NOT EXISTS unfinished_restores (
 	pair_id INTEGER PRIMARY KEY REFERENCES sync_pairs (id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS path_failure_causes (
+	pair_id INTEGER NOT NULL,
+	rel_path TEXT NOT NULL,
+	attempts INTEGER NOT NULL,
+	last_failure_at INTEGER NOT NULL,
+	cause TEXT NOT NULL,
+	PRIMARY KEY (pair_id, rel_path),
+	FOREIGN KEY (pair_id, rel_path) REFERENCES path_failures (pair_id, rel_path)
+		ON UPDATE CASCADE ON DELETE CASCADE
+) WITHOUT ROWID;
 ";
 
 /// The columns [`BaselineStore::row_to_entry`] reads, named once so the statements that hand back
@@ -451,6 +468,12 @@ const MOVE_FAILURES_UNDER_PATH: &str = "UPDATE OR REPLACE path_failures
 	 SET rel_path = ?3 || substr(rel_path, length(?2) + 1)
 	 WHERE pair_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'";
 
+/// Why the failure `path_failures` holds as a path's last happened (see [`ADDITIVE_SCHEMA`]).
+const RECORD_CAUSE: &str = "INSERT OR REPLACE INTO path_failure_causes
+	 (pair_id, rel_path, attempts, last_failure_at, cause)
+	 SELECT pair_id, rel_path, attempts, last_failure_at, ?3
+	 FROM path_failures WHERE pair_id = ?1 AND rel_path = ?2";
+
 /// Write one row with the columns [`Derived`] computes from it — the statement every write of a row
 /// goes through, on the store's connection and on the one a test builds its rows in alike.
 pub(super) fn upsert_row(
@@ -497,6 +520,9 @@ pub(crate) struct PathFailure {
 	pub(crate) last_error: String,
 	/// When the most recent one happened, in unix millis.
 	pub(crate) last_failure_at: i64,
+	/// Why the most recent one happened; [`Unknown`](SyncProblemCause::Unknown) also where that is
+	/// not on record, as an older build counted it.
+	pub(crate) cause: SyncProblemCause,
 	/// The remote version whose download failed because its content does not hash to the BLAKE3
 	/// its metadata declares, when that is what the most recent attempt ran into. The engine plans
 	/// nothing at the path while the remote file there is still that version, however few the
@@ -2414,6 +2440,23 @@ impl BaselineStore {
 		Ok(())
 	}
 
+	/// Count a failed attempt at `rel_path` with `count`, which returns how many rows it wrote, and
+	/// record `cause` as the streak's if it counted, in ONE transaction.
+	fn count_failure(
+		&self,
+		pair: PairId,
+		rel_path: &str,
+		cause: SyncProblemCause,
+		count: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
+	) -> rusqlite::Result<()> {
+		let tx = self.conn.unchecked_transaction()?;
+		if count(&self.conn)? > 0 {
+			self.conn
+				.execute(RECORD_CAUSE, params![pair, rel_path, cause.code()])?;
+		}
+		tx.commit()
+	}
+
 	/// Count one failed attempt at `rel_path`, made at `at` (unix millis), remembering what went
 	/// wrong. Consecutive: a success, a [`clear_failure`](Self::clear_failure) or a
 	/// [`forget_settled`](Self::forget_settled) resets the count to nothing.
@@ -2426,17 +2469,19 @@ impl BaselineStore {
 		pair: PairId,
 		rel_path: &str,
 		error: &str,
+		cause: SyncProblemCause,
 		at: i64,
 	) -> rusqlite::Result<()> {
-		self.conn.execute(
-			"INSERT INTO path_failures (pair_id, rel_path, attempts, last_error, last_failure_at)
-			 VALUES (?1, ?2, 1, ?3, ?4)
-			 ON CONFLICT (pair_id, rel_path)
-			 DO UPDATE SET attempts = attempts + 1, last_error = excluded.last_error,
-			 last_failure_at = excluded.last_failure_at",
-			params![pair, rel_path, error, at],
-		)?;
-		Ok(())
+		self.count_failure(pair, rel_path, cause, |conn| {
+			conn.execute(
+				"INSERT INTO path_failures (pair_id, rel_path, attempts, last_error, last_failure_at)
+				 VALUES (?1, ?2, 1, ?3, ?4)
+				 ON CONFLICT (pair_id, rel_path)
+				 DO UPDATE SET attempts = attempts + 1, last_error = excluded.last_error,
+				 last_failure_at = excluded.last_failure_at",
+				params![pair, rel_path, error, at],
+			)
+		})
 	}
 
 	/// Record that the download of `version` to `rel_path`, attempted at `at` (unix millis),
@@ -2452,30 +2497,31 @@ impl BaselineStore {
 		error: &str,
 		at: i64,
 	) -> rusqlite::Result<()> {
-		self.conn.execute(
-			"INSERT INTO path_failures
-			 (pair_id, rel_path, attempts, last_error, last_failure_at, mismatched_remote_uuid,
-			  mismatched_declared_hash)
-			 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
-			 ON CONFLICT (pair_id, rel_path)
-			 DO UPDATE SET
-			 attempts = CASE
-			   WHEN path_failures.mismatched_remote_uuid IS excluded.mismatched_remote_uuid
-			     AND path_failures.mismatched_declared_hash IS excluded.mismatched_declared_hash
-			   THEN attempts + 1 ELSE 1 END,
-			 last_error = excluded.last_error, last_failure_at = excluded.last_failure_at,
-			 mismatched_remote_uuid = excluded.mismatched_remote_uuid,
-			 mismatched_declared_hash = excluded.mismatched_declared_hash",
-			params![
-				pair,
-				rel_path,
-				error,
-				at,
-				version.remote_uuid,
-				version.declared_hash.as_ref().as_slice()
-			],
-		)?;
-		Ok(())
+		self.count_failure(pair, rel_path, SyncProblemCause::ContentMismatch, |conn| {
+			conn.execute(
+				"INSERT INTO path_failures
+				 (pair_id, rel_path, attempts, last_error, last_failure_at, mismatched_remote_uuid,
+				  mismatched_declared_hash)
+				 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+				 ON CONFLICT (pair_id, rel_path)
+				 DO UPDATE SET
+				 attempts = CASE
+				   WHEN path_failures.mismatched_remote_uuid IS excluded.mismatched_remote_uuid
+				     AND path_failures.mismatched_declared_hash IS excluded.mismatched_declared_hash
+				   THEN attempts + 1 ELSE 1 END,
+				 last_error = excluded.last_error, last_failure_at = excluded.last_failure_at,
+				 mismatched_remote_uuid = excluded.mismatched_remote_uuid,
+				 mismatched_declared_hash = excluded.mismatched_declared_hash",
+				params![
+					pair,
+					rel_path,
+					error,
+					at,
+					version.remote_uuid,
+					version.declared_hash.as_ref().as_slice()
+				],
+			)
+		})
 	}
 
 	/// Forget the hash mismatch each `(rel_path, version)` of `released` recorded, in ONE
@@ -2534,27 +2580,29 @@ impl BaselineStore {
 	/// Count one failed attempt at `rel_path`, made at `at` (unix millis), as
 	/// [`record_failure`](Self::record_failure) does — but only when the streak's last failure is
 	/// at least `spacing` (millis) older, or there is no streak yet. A failure inside the window
-	/// changes nothing, not even the remembered error; one dated before the last (the clock went
-	/// back) is inside it. A hash mismatch the streak recorded stays, as
+	/// changes nothing, not even the remembered error or cause; one dated before the last (the
+	/// clock went back) is inside it. A hash mismatch the streak recorded stays, as
 	/// [`record_failure`](Self::record_failure) keeps it.
 	pub(crate) fn record_spaced_failure(
 		&self,
 		pair: PairId,
 		rel_path: &str,
 		error: &str,
+		cause: SyncProblemCause,
 		at: i64,
 		spacing: i64,
 	) -> rusqlite::Result<()> {
-		self.conn.execute(
-			"INSERT INTO path_failures (pair_id, rel_path, attempts, last_error, last_failure_at)
-			 VALUES (?1, ?2, 1, ?3, ?4)
-			 ON CONFLICT (pair_id, rel_path)
-			 DO UPDATE SET attempts = attempts + 1, last_error = excluded.last_error,
-			 last_failure_at = excluded.last_failure_at
-			 WHERE path_failures.last_failure_at <= excluded.last_failure_at - ?5",
-			params![pair, rel_path, error, at, spacing],
-		)?;
-		Ok(())
+		self.count_failure(pair, rel_path, cause, |conn| {
+			conn.execute(
+				"INSERT INTO path_failures (pair_id, rel_path, attempts, last_error, last_failure_at)
+				 VALUES (?1, ?2, 1, ?3, ?4)
+				 ON CONFLICT (pair_id, rel_path)
+				 DO UPDATE SET attempts = attempts + 1, last_error = excluded.last_error,
+				 last_failure_at = excluded.last_failure_at
+				 WHERE path_failures.last_failure_at <= excluded.last_failure_at - ?5",
+				params![pair, rel_path, error, at, spacing],
+			)
+		})
 	}
 
 	/// Forget `rel_path`'s failure streak — it succeeded, or the caller asked for a retry.
@@ -2582,12 +2630,30 @@ impl BaselineStore {
 	) -> rusqlite::Result<std::collections::HashMap<String, PathFailure>> {
 		self.conn
 			.prepare(
-				"SELECT rel_path, attempts, last_error, last_failure_at, mismatched_remote_uuid,
-				 mismatched_declared_hash
-				 FROM path_failures WHERE pair_id = ?1",
+				"SELECT failed.rel_path AS rel_path, failed.attempts AS attempts, last_error,
+				 failed.last_failure_at AS last_failure_at, mismatched_remote_uuid,
+				 mismatched_declared_hash, cause
+				 FROM path_failures AS failed
+				 LEFT JOIN path_failure_causes AS why
+				 ON why.pair_id = failed.pair_id AND why.rel_path = failed.rel_path
+				 AND why.attempts = failed.attempts
+				 AND why.last_failure_at = failed.last_failure_at
+				 WHERE failed.pair_id = ?1",
 			)?
 			.query_map(params![pair], |row| {
 				let attempts: i64 = row.get("attempts")?;
+				let mismatched = mismatched_version(
+					row.get("mismatched_remote_uuid")?,
+					row.get::<_, Option<[u8; 32]>>("mismatched_declared_hash")?,
+				)?;
+				let cause = match row.get_ref("cause")?.as_str() {
+					Ok(code) => SyncProblemCause::from_code(code),
+					// A mismatch starts a streak of its own, so the first failure of one is that.
+					Err(_) if mismatched.is_some() && attempts == 1 => {
+						SyncProblemCause::ContentMismatch
+					}
+					Err(_) => SyncProblemCause::Unknown,
+				};
 				Ok((
 					row.get::<_, String>("rel_path")?,
 					PathFailure {
@@ -2595,10 +2661,8 @@ impl BaselineStore {
 						attempts: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
 						last_error: row.get("last_error")?,
 						last_failure_at: row.get("last_failure_at")?,
-						mismatched: mismatched_version(
-							row.get("mismatched_remote_uuid")?,
-							row.get::<_, Option<[u8; 32]>>("mismatched_declared_hash")?,
-						)?,
+						cause,
+						mismatched,
 					},
 				))
 			})?

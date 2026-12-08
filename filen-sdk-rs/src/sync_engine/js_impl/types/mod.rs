@@ -460,7 +460,7 @@ impl From<SyncReport> for SyncPassReport {
 			mismatched: _,
 			// What `problems` was listed from.
 			pair_wide: _,
-			failed_twice: _,
+			streaks: _,
 		} = report;
 		let (conflicts, conflicts_total) = capped(conflicts);
 		let (held, held_total) = capped(held);

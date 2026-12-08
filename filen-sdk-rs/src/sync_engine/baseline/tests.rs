@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{
 	super::{
 		apply::{PassStart, PlannedEntry},
@@ -560,11 +562,21 @@ fn path_failures_count_consecutively_and_reset_on_a_clear() {
 		.unwrap();
 	assert!(store.failures(pair).unwrap().is_empty());
 
-	store.record_failure(pair, "a.txt", "boom", 1_000).unwrap();
 	store
-		.record_failure(pair, "a.txt", "boom again", 2_000)
+		.record_failure(pair, "a.txt", "boom", SyncProblemCause::Unknown, 1_000)
 		.unwrap();
-	store.record_failure(pair, "b.txt", "other", 1_500).unwrap();
+	store
+		.record_failure(
+			pair,
+			"a.txt",
+			"boom again",
+			SyncProblemCause::Unknown,
+			2_000,
+		)
+		.unwrap();
+	store
+		.record_failure(pair, "b.txt", "other", SyncProblemCause::Unknown, 1_500)
+		.unwrap();
 	let failures = store.failures(pair).unwrap();
 	assert_eq!(
 		failures["a.txt"],
@@ -572,6 +584,7 @@ fn path_failures_count_consecutively_and_reset_on_a_clear() {
 			attempts: 2,
 			last_error: "boom again".to_string(),
 			last_failure_at: 2_000,
+			cause: SyncProblemCause::Unknown,
 			mismatched: None,
 		},
 		"the streak counts up and keeps the LAST error and the LAST failure's time"
@@ -582,7 +595,9 @@ fn path_failures_count_consecutively_and_reset_on_a_clear() {
 	// Clearing one path leaves the other alone, and a later failure starts from 1 again.
 	store.clear_failure(pair, "a.txt").unwrap();
 	assert!(!store.failures(pair).unwrap().contains_key("a.txt"));
-	store.record_failure(pair, "a.txt", "fresh", 3_000).unwrap();
+	store
+		.record_failure(pair, "a.txt", "fresh", SyncProblemCause::Unknown, 3_000)
+		.unwrap();
 	assert_eq!(store.failures(pair).unwrap()["a.txt"].attempts, 1);
 	assert_eq!(store.failures(pair).unwrap()["b.txt"].attempts, 1);
 
@@ -603,33 +618,254 @@ fn a_spaced_failure_counts_only_once_per_window() {
 	let (pair, _) = store
 		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
-	let spaced = |error: &str, at: i64| {
+	let spaced = |error: &str, cause, at: i64| {
 		store
-			.record_spaced_failure(pair, "a.txt", error, at, 1_000)
+			.record_spaced_failure(pair, "a.txt", error, cause, at, 1_000)
 			.unwrap();
 		store.failures(pair).unwrap()["a.txt"].clone()
 	};
-	let streak = |attempts, last_error: &str, last_failure_at| PathFailure {
+	let streak = |attempts, last_error: &str, cause, last_failure_at| PathFailure {
 		attempts,
 		last_error: last_error.to_string(),
 		last_failure_at,
+		cause,
 		mismatched: None,
 	};
 
-	assert_eq!(spaced("down", 10_000), streak(1, "down", 10_000));
-	assert_eq!(spaced("still down", 10_999), streak(1, "down", 10_000));
-	assert_eq!(spaced("back in time", 9_000), streak(1, "down", 10_000));
+	let (first, second) = (
+		SyncProblemCause::ServerUnreachable,
+		SyncProblemCause::SignedOut,
+	);
 	assert_eq!(
-		spaced("down again", 11_000),
-		streak(2, "down again", 11_000)
+		spaced("down", first, 10_000),
+		streak(1, "down", first, 10_000)
+	);
+	assert_eq!(
+		spaced("still down", second, 10_999),
+		streak(1, "down", first, 10_000)
+	);
+	assert_eq!(
+		spaced("back in time", second, 9_000),
+		streak(1, "down", first, 10_000)
+	);
+	assert_eq!(
+		spaced("down again", second, 11_000),
+		streak(2, "down again", second, 11_000)
 	);
 
 	// It extends a streak an ordinary failure started, under the same window.
+	let refused = SyncProblemCause::ServerError;
 	store
-		.record_failure(pair, "a.txt", "refused", 11_500)
+		.record_failure(pair, "a.txt", "refused", refused, 11_500)
 		.unwrap();
-	assert_eq!(spaced("down", 12_000), streak(3, "refused", 11_500));
-	assert_eq!(spaced("down", 12_500), streak(4, "down", 12_500));
+	assert_eq!(
+		spaced("down", first, 12_000),
+		streak(3, "refused", refused, 11_500)
+	);
+	assert_eq!(
+		spaced("down", first, 12_500),
+		streak(4, "down", first, 12_500)
+	);
+}
+
+/// The cause on record for each failure of `pair`, by path.
+fn causes(store: &BaselineStore, pair: PairId) -> BTreeMap<String, SyncProblemCause> {
+	store
+		.failures(pair)
+		.unwrap()
+		.into_iter()
+		.map(|(path, failure)| (path, failure.cause))
+		.collect()
+}
+
+/// How many causes `store` holds, whether or not a failure still has them.
+fn stored_causes(store: &BaselineStore) -> i64 {
+	store
+		.conn
+		.query_row("SELECT COUNT(*) FROM path_failure_causes", [], |row| {
+			row.get(0)
+		})
+		.unwrap()
+}
+
+/// Count a failure as a build did that stores no cause.
+fn record_failure_without_cause(store: &BaselineStore, pair: PairId, path: &str, at: i64) {
+	store
+		.conn
+		.execute(
+			"INSERT INTO path_failures (pair_id, rel_path, attempts, last_error, last_failure_at)
+			 VALUES (?1, ?2, 1, 'boom', ?3)
+			 ON CONFLICT (pair_id, rel_path)
+			 DO UPDATE SET attempts = attempts + 1, last_error = excluded.last_error,
+			 last_failure_at = excluded.last_failure_at",
+			params![pair, path, at],
+		)
+		.unwrap();
+}
+
+/// The cause of a path's last failure outlives a reopen, moves with a directory above it, and goes
+/// with its streak however that ends.
+#[test]
+fn a_failures_cause_lives_as_long_as_its_streak() {
+	use SyncProblemCause::{AccessDenied, ContentMismatch, FileInUse, ServerError};
+
+	let path = temp_db_path("failure_causes");
+	let store = BaselineStore::open(&path).unwrap();
+	let (pair, _) = store
+		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
+		.unwrap();
+	let bad = version(1, 1);
+	for (rel_path, cause) in [
+		("a/x", ServerError),
+		("a/x", AccessDenied),
+		("a/deep/y", FileInUse),
+		("b/x", ServerError),
+		("c", ServerError),
+		("d", ServerError),
+	] {
+		// All at once, as one pass records what failed in it.
+		store
+			.record_failure(pair, rel_path, "no", cause, 1_000)
+			.unwrap();
+	}
+	for rel_path in ["e", "f"] {
+		store
+			.record_mismatch(pair, rel_path, bad, "does not match", 1_000)
+			.unwrap();
+	}
+	drop(store);
+
+	let store = BaselineStore::open(&path).unwrap();
+	let expected = |expected: &[(&str, SyncProblemCause)]| {
+		expected
+			.iter()
+			.map(|(path, cause)| ((*path).to_string(), *cause))
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(
+		causes(&store, pair),
+		expected(&[
+			("a/deep/y", FileInUse),
+			("a/x", AccessDenied),
+			("b/x", ServerError),
+			("c", ServerError),
+			("d", ServerError),
+			("e", ContentMismatch),
+			("f", ContentMismatch),
+		])
+	);
+
+	store
+		.apply_changes(pair, &[BaselineChange::MoveSubtree { from: "a", to: "b" }])
+		.unwrap();
+	store.clear_failure(pair, "c").unwrap();
+	store.record_resolution(pair, "d", None).unwrap();
+	store
+		.forget_mismatches(pair, &[("e".to_string(), bad)])
+		.unwrap();
+	assert_eq!(
+		causes(&store, pair),
+		expected(&[
+			("b/deep/y", FileInUse),
+			("b/x", AccessDenied),
+			("f", ContentMismatch),
+		])
+	);
+	assert_eq!(stored_causes(&store), 3);
+
+	store.clear_all_failures(pair).unwrap();
+	assert_eq!(stored_causes(&store), 0);
+	store
+		.record_failure(pair, "c", "no", AccessDenied, 2_000)
+		.unwrap();
+	store.delete_pair(pair).unwrap();
+	assert_eq!(stored_causes(&store), 0);
+	drop(store);
+	for suffix in ["", "-wal", "-shm"] {
+		std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+	}
+}
+
+/// A DB written before causes were stored opens as it is, its failures with no cause but the one
+/// their row alone proves: a mismatch is the first failure of its streak.
+#[test]
+fn failures_counted_before_causes_were_stored_have_none() {
+	use SyncProblemCause::{AccessDenied, ContentMismatch, Unknown};
+
+	let path = temp_db_path("no_failure_causes");
+	let pair = {
+		let store = BaselineStore::open(&path).unwrap();
+		let (pair, _) = store
+			.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
+			.unwrap();
+		for rel_path in ["marked", "uploaded over"] {
+			store
+				.record_mismatch(pair, rel_path, version(1, 1), "does not match", 1_000)
+				.unwrap();
+		}
+		// As an older build left it.
+		store
+			.conn
+			.execute_batch("DROP TABLE path_failure_causes")
+			.unwrap();
+		record_failure_without_cause(&store, pair, "failed", 1_000);
+		record_failure_without_cause(&store, pair, "uploaded over", 2_000);
+		pair
+	};
+
+	let store = BaselineStore::open(&path).unwrap();
+	assert_eq!(
+		Vec::from_iter(causes(&store, pair).into_values()),
+		[Unknown, ContentMismatch, Unknown]
+	);
+	store
+		.record_failure(pair, "failed", "no", AccessDenied, 2_000)
+		.unwrap();
+	let failed = &store.failures(pair).unwrap()["failed"];
+	assert_eq!((failed.attempts, failed.cause), (2, AccessDenied));
+	drop(store);
+	for suffix in ["", "-wal", "-shm"] {
+		std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+	}
+}
+
+/// A cause is believed only of the failure it was stored with: not of a later one an older build
+/// counted on that streak, at whatever time its clock had, and not where it is none this build knows.
+#[test]
+fn a_cause_that_is_not_the_last_failures_is_not_believed() {
+	use SyncProblemCause::{AccessDenied, ServerError, Unknown};
+
+	let store = BaselineStore::open_in_memory().unwrap();
+	let (pair, _) = store
+		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
+		.unwrap();
+	let cause = || causes(&store, pair)["a"];
+	for at in [1_000, 2_000, 500] {
+		store
+			.record_failure(pair, "a", "no", AccessDenied, 1_000)
+			.unwrap();
+		assert_eq!(cause(), AccessDenied);
+		record_failure_without_cause(&store, pair, "a", at);
+		assert_eq!(cause(), Unknown, "{at}");
+	}
+	// A streak ended and begun again.
+	store.clear_failure(pair, "a").unwrap();
+	store
+		.record_failure(pair, "a", "no", AccessDenied, 1_000)
+		.unwrap();
+	store.clear_failure(pair, "a").unwrap();
+	record_failure_without_cause(&store, pair, "a", 1_000);
+	assert_eq!(cause(), Unknown);
+
+	store
+		.record_failure(pair, "a", "no", ServerError, 3_000)
+		.unwrap();
+	assert_eq!(cause(), ServerError);
+	store
+		.conn
+		.execute("UPDATE path_failure_causes SET cause = 'newer'", [])
+		.unwrap();
+	assert_eq!(cause(), Unknown);
 }
 
 /// The version a download whose content did not match its hash read: its uuid and the hash its
@@ -746,6 +982,7 @@ fn a_hash_mismatch_is_recorded_with_its_version_and_forgotten_only_for_it() {
 		attempts,
 		last_error: last_error.to_string(),
 		last_failure_at,
+		cause: SyncProblemCause::ContentMismatch,
 		mismatched,
 	};
 	assert_eq!(
@@ -782,8 +1019,8 @@ fn a_hash_mismatch_is_recorded_with_its_version_and_forgotten_only_for_it() {
 	assert!(store.failures(pair).unwrap().is_empty());
 }
 
-/// A settled streak is forgotten, unless it has grown since it was read or marks a hash mismatch, and
-/// so is none of another pair's.
+/// A settled streak is forgotten with its cause, unless it has grown since it was read or marks a
+/// hash mismatch, and so is none of another pair's.
 #[test]
 fn a_settled_streak_is_forgotten_as_it_was_read() {
 	let store = BaselineStore::open_in_memory().unwrap();
@@ -793,7 +1030,9 @@ fn a_settled_streak_is_forgotten_as_it_was_read() {
 			.unwrap()
 	});
 	let fail = |store: &BaselineStore, pair, path, at| {
-		store.record_failure(pair, path, "no", at).unwrap();
+		store
+			.record_failure(pair, path, "no", SyncProblemCause::FileInUse, at)
+			.unwrap();
 	};
 	for (pair, path) in [(pair, "settled"), (pair, "grown"), (other, "settled")] {
 		fail(&store, pair, path, 1_000);
@@ -810,6 +1049,15 @@ fn a_settled_streak_is_forgotten_as_it_was_read() {
 	left.sort();
 	assert_eq!(left, ["grown", "marked"]);
 	assert_eq!(store.failures(other).unwrap().len(), 1);
+	let causes: i64 = store
+		.conn
+		.query_row(
+			"SELECT COUNT(*) FROM path_failure_causes WHERE rel_path = 'settled'",
+			[],
+			|row| row.get(0),
+		)
+		.unwrap();
+	assert_eq!(causes, 1, "the other pair's alone");
 }
 
 /// A hash mismatch starts a streak of its own, of one version: neither the failures before it nor
@@ -824,44 +1072,87 @@ fn a_hash_mismatch_starts_a_streak_of_its_own_that_a_later_failure_counts_on() {
 		.unwrap();
 	let (bad, worse, rehashed) = (version(1, 1), version(2, 1), version(2, 2));
 	let at = |path: &str| store.failures(pair).unwrap()[path].clone();
-	let mark = |attempts, last_error: &str, last_failure_at, mismatched| PathFailure {
+	let mark = |attempts, last_error: &str, last_failure_at, cause, mismatched| PathFailure {
 		attempts,
 		last_error: last_error.to_string(),
 		last_failure_at,
+		cause,
 		mismatched,
 	};
 
-	store.record_failure(pair, "a.txt", "boom", 1_000).unwrap();
-	store.record_failure(pair, "a.txt", "boom", 2_000).unwrap();
+	store
+		.record_failure(pair, "a.txt", "boom", SyncProblemCause::ServerError, 1_000)
+		.unwrap();
+	store
+		.record_failure(pair, "a.txt", "boom", SyncProblemCause::ServerError, 2_000)
+		.unwrap();
 	store
 		.record_mismatch(pair, "a.txt", bad, "does not match", 3_000)
 		.unwrap();
-	assert_eq!(at("a.txt"), mark(1, "does not match", 3_000, Some(bad)));
+	assert_eq!(
+		at("a.txt"),
+		mark(
+			1,
+			"does not match",
+			3_000,
+			SyncProblemCause::ContentMismatch,
+			Some(bad)
+		)
+	);
 	store
 		.record_mismatch(pair, "a.txt", bad, "still does not match", 4_000)
 		.unwrap();
 	assert_eq!(
 		at("a.txt"),
-		mark(2, "still does not match", 4_000, Some(bad))
+		mark(
+			2,
+			"still does not match",
+			4_000,
+			SyncProblemCause::ContentMismatch,
+			Some(bad)
+		)
 	);
 	store
 		.record_mismatch(pair, "a.txt", worse, "neither does this", 5_000)
 		.unwrap();
 	assert_eq!(
 		at("a.txt"),
-		mark(1, "neither does this", 5_000, Some(worse))
+		mark(
+			1,
+			"neither does this",
+			5_000,
+			SyncProblemCause::ContentMismatch,
+			Some(worse)
+		)
 	);
 	store
 		.record_mismatch(pair, "a.txt", rehashed, "nor this", 5_500)
 		.unwrap();
 	assert_eq!(
 		at("a.txt"),
-		mark(1, "nor this", 5_500, Some(rehashed)),
+		mark(
+			1,
+			"nor this",
+			5_500,
+			SyncProblemCause::ContentMismatch,
+			Some(rehashed)
+		),
 		"the same file declaring another hash is another version"
 	);
 
-	store.record_failure(pair, "a.txt", "boom", 6_000).unwrap();
-	assert_eq!(at("a.txt"), mark(2, "boom", 6_000, Some(rehashed)));
+	store
+		.record_failure(pair, "a.txt", "boom", SyncProblemCause::ServerError, 6_000)
+		.unwrap();
+	assert_eq!(
+		at("a.txt"),
+		mark(
+			2,
+			"boom",
+			6_000,
+			SyncProblemCause::ServerError,
+			Some(rehashed)
+		)
+	);
 	store.clear_failures(pair, &["a.txt"]).unwrap();
 	assert!(store.failures(pair).unwrap().is_empty());
 
@@ -870,13 +1161,39 @@ fn a_hash_mismatch_starts_a_streak_of_its_own_that_a_later_failure_counts_on() {
 		.record_mismatch(pair, "b.txt", bad, "does not match", 10_000)
 		.unwrap();
 	store
-		.record_spaced_failure(pair, "b.txt", "down", 10_001, 1_000)
+		.record_spaced_failure(
+			pair,
+			"b.txt",
+			"down",
+			SyncProblemCause::ServerError,
+			10_001,
+			1_000,
+		)
 		.unwrap();
-	assert_eq!(at("b.txt"), mark(1, "does not match", 10_000, Some(bad)));
+	assert_eq!(
+		at("b.txt"),
+		mark(
+			1,
+			"does not match",
+			10_000,
+			SyncProblemCause::ContentMismatch,
+			Some(bad)
+		)
+	);
 	store
-		.record_spaced_failure(pair, "b.txt", "down", 11_000, 1_000)
+		.record_spaced_failure(
+			pair,
+			"b.txt",
+			"down",
+			SyncProblemCause::ServerError,
+			11_000,
+			1_000,
+		)
 		.unwrap();
-	assert_eq!(at("b.txt"), mark(2, "down", 11_000, Some(bad)));
+	assert_eq!(
+		at("b.txt"),
+		mark(2, "down", 11_000, SyncProblemCause::ServerError, Some(bad))
+	);
 }
 
 /// Clearing a pair's streaks clears every one of them and no other pair's.
@@ -890,8 +1207,12 @@ fn clearing_all_of_a_pairs_streaks_leaves_every_other_pairs_alone() {
 		.create_pair("/other", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	for path in ["a.txt", "b/c.txt"] {
-		store.record_failure(pair, path, "boom", 1_000).unwrap();
-		store.record_failure(other, path, "boom", 1_000).unwrap();
+		store
+			.record_failure(pair, path, "boom", SyncProblemCause::Unknown, 1_000)
+			.unwrap();
+		store
+			.record_failure(other, path, "boom", SyncProblemCause::Unknown, 1_000)
+			.unwrap();
 	}
 
 	store.clear_all_failures(pair).unwrap();
@@ -924,8 +1245,12 @@ fn clearing_several_paths_at_once_leaves_every_other_streak_alone() {
 		.create_pair("/other", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	for path in ["a.txt", "b.txt", "c.txt"] {
-		store.record_failure(pair, path, "boom", 1_000).unwrap();
-		store.record_failure(other, path, "boom", 1_000).unwrap();
+		store
+			.record_failure(pair, path, "boom", SyncProblemCause::Unknown, 1_000)
+			.unwrap();
+		store
+			.record_failure(other, path, "boom", SyncProblemCause::Unknown, 1_000)
+			.unwrap();
 	}
 
 	store
@@ -2021,7 +2346,9 @@ fn a_subtree_move_takes_the_failure_rows_under_it_along() {
 		.record_mismatch(pair, "a/x", bad, "does not match", 1_000)
 		.unwrap();
 	for path in ["a", "a/deep/y", "b/x", "a0", "z"] {
-		store.record_failure(pair, path, path, 2_000).unwrap();
+		store
+			.record_failure(pair, path, path, SyncProblemCause::Unknown, 2_000)
+			.unwrap();
 	}
 
 	store
@@ -2047,10 +2374,22 @@ fn a_moved_paths_own_failure_streak_is_cleared_by_the_move() {
 		.create_pair("/root", Uuid::new_v4(), SyncMode::TwoWay)
 		.unwrap();
 	store
-		.record_failure(pair, "photos", "permission denied", 1_000)
+		.record_failure(
+			pair,
+			"photos",
+			"permission denied",
+			SyncProblemCause::Unknown,
+			1_000,
+		)
 		.unwrap();
 	store
-		.record_failure(pair, "photos", "permission denied", 2_000)
+		.record_failure(
+			pair,
+			"photos",
+			"permission denied",
+			SyncProblemCause::Unknown,
+			2_000,
+		)
 		.unwrap();
 
 	store

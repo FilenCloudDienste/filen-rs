@@ -25,7 +25,8 @@ use crate::{
 	fs::file::cache::CacheableFile,
 	sync::lock::MAX_SLEEP_TIME_DEFAULT,
 	sync_engine::{
-		PauseMode, PlannedActionKind, ScanGapCause, SyncProblemCause, SyncProblemSubject,
+		PauseMode, PlannedActionKind, ScanGapCause, SyncProblemCause, SyncProblemRetry,
+		SyncProblemSubject, SyncSide,
 		apply::{LockFailure, MismatchedDownload, PassStart},
 		baseline::{BaselineChange, LegacyItem, LegacySide, NodeKind},
 		bin::{
@@ -53,6 +54,7 @@ fn failed_path(rel_path: &str, error: &str) -> FailedPath {
 	FailedPath {
 		rel_path: rel_path.to_string(),
 		error: error.to_string(),
+		cause: SyncProblemCause::Unknown,
 		problem: None,
 	}
 }
@@ -1932,6 +1934,8 @@ fn a_local_dir_rename_carries_the_park_on_a_failing_child() {
 			reason: UnsyncableReason::RepeatedFailure {
 				attempts: MAX_PATH_FAILURES,
 				last_error: "boom".to_string(),
+				cause: SyncProblemCause::ServerError,
+				retries_at_ms: an_hour_after(now),
 			},
 		}]
 	);
@@ -1984,6 +1988,8 @@ fn a_local_dir_rename_carries_the_park_on_a_failing_child() {
 			reason: UnsyncableReason::RepeatedFailure {
 				attempts: MAX_PATH_FAILURES,
 				last_error: "boom".to_string(),
+				cause: SyncProblemCause::ServerError,
+				retries_at_ms: an_hour_after(now),
 			},
 		}],
 		"the streak stays reported where the store keeps it"
@@ -3795,11 +3801,17 @@ fn an_exhausted_streak_is_retried_once_its_last_failure_is_an_interval_old() {
 	);
 }
 
+/// When a path whose streak ran out with a failure at `at` (unix millis) is tried again.
+fn an_hour_after(at: i64) -> u64 {
+	u64::try_from(at).unwrap() + 3_600_000
+}
+
 fn failure(attempts: u32, last_failure_at: i64) -> PathFailure {
 	PathFailure {
 		attempts,
 		last_error: "boom".to_string(),
 		last_failure_at,
+		cause: SyncProblemCause::ServerError,
 		mismatched: None,
 	}
 }
@@ -3820,6 +3832,7 @@ fn mismatch(uuid: Uuid) -> PathFailure {
 		attempts: 1,
 		last_error: "the content does not match its hash".to_string(),
 		last_failure_at: 0,
+		cause: SyncProblemCause::ContentMismatch,
 		mismatched: Some(bad_version(uuid)),
 	}
 }
@@ -4153,7 +4166,7 @@ async fn a_pass_cut_short_forgets_no_failures() {
 	let (_root, engine, pair, path) = engine_with_pair("settled_cut_short").await;
 	let store = engine.pair_store(pair).await.unwrap();
 	locked(&store)
-		.record_failure(pair, "gone.txt", "boom", 1_000)
+		.record_failure(pair, "gone.txt", "boom", SyncProblemCause::Unknown, 1_000)
 		.unwrap();
 	let streaks: Vec<_> = locked(&store).failures(pair).unwrap().into_iter().collect();
 	let gate = engine.pass_gate(pair).await.unwrap();
@@ -4228,7 +4241,9 @@ async fn pair_of_paths_that_failed(
 		let now = Utc::now().timestamp_millis();
 		for path in ["reverted.txt", "deleted.txt", "never synced.txt"] {
 			for _ in 0..3 {
-				store.record_failure(pair, path, "no", now).unwrap();
+				store
+					.record_failure(pair, path, "no", SyncProblemCause::AccessDenied, now)
+					.unwrap();
 			}
 		}
 	}
@@ -6473,6 +6488,7 @@ fn failed_uploads_over_a_damaged_remote_file_are_a_failure_streak() {
 		attempts,
 		last_error: "the upload failed".to_string(),
 		last_failure_at,
+		cause: SyncProblemCause::FileInUse,
 		mismatched: Some(bad_version(bad)),
 	};
 
@@ -6486,11 +6502,8 @@ fn failed_uploads_over_a_damaged_remote_file_are_a_failure_streak() {
 		}]
 	);
 
-	let mut blocked = marked_pass(
-		SyncMode::TwoWay,
-		edited(),
-		failed(MAX_PATH_FAILURES, Utc::now().timestamp_millis()),
-	);
+	let now = Utc::now().timestamp_millis();
+	let mut blocked = marked_pass(SyncMode::TwoWay, edited(), failed(MAX_PATH_FAILURES, now));
 	blocked.release_changed_mismatches();
 	assert_eq!(
 		blocked.unsyncable(),
@@ -6499,6 +6512,8 @@ fn failed_uploads_over_a_damaged_remote_file_are_a_failure_streak() {
 			reason: UnsyncableReason::RepeatedFailure {
 				attempts: MAX_PATH_FAILURES,
 				last_error: "the upload failed".to_string(),
+				cause: SyncProblemCause::FileInUse,
+				retries_at_ms: an_hour_after(now),
 			},
 		}]
 	);
@@ -7433,8 +7448,12 @@ async fn retry_all_clears_every_streak_of_its_pair_alone() {
 			.create_pair("/other", Uuid::new_v4(), SyncMode::TwoWay)
 			.unwrap();
 		for path in ["a.txt", "b/c.txt"] {
-			control.record_failure(pair, path, "boom", 1_000).unwrap();
-			control.record_failure(other, path, "boom", 1_000).unwrap();
+			control
+				.record_failure(pair, path, "boom", SyncProblemCause::Unknown, 1_000)
+				.unwrap();
+			control
+				.record_failure(other, path, "boom", SyncProblemCause::Unknown, 1_000)
+				.unwrap();
 		}
 		(pair, other)
 	};
@@ -10126,10 +10145,10 @@ async fn a_pass_that_could_not_take_the_drive_lock_leaves_every_failure_streak_a
 		let store = locked(&pair_store);
 		let now = Utc::now().timestamp_millis();
 		store
-			.record_failure(pair, "broken.txt", "boom", now)
+			.record_failure(pair, "broken.txt", "boom", SyncProblemCause::Unknown, now)
 			.unwrap();
 		store
-			.record_failure(pair, "broken.txt", "boom", now)
+			.record_failure(pair, "broken.txt", "boom", SyncProblemCause::Unknown, now)
 			.unwrap();
 	}
 	let before = locked(&engine.pair_store(pair).await.unwrap())
@@ -10184,7 +10203,13 @@ async fn streak_under_a_folded_directory(
 		let pair_store = engine.pair_store(pair).await.unwrap();
 		let store = locked(&pair_store);
 		store
-			.record_failure(pair, "docs/a.txt", "boom", Utc::now().timestamp_millis())
+			.record_failure(
+				pair,
+				"docs/a.txt",
+				"boom",
+				SyncProblemCause::Unknown,
+				Utc::now().timestamp_millis(),
+			)
 			.unwrap();
 		store.failures(pair).unwrap()
 	};
@@ -10282,6 +10307,132 @@ async fn a_pass_that_ends_no_streak_still_records_its_failures() {
 	std::fs::remove_file(&path).ok();
 }
 
+/// Every kind of failure is recorded with its cause.
+#[tokio::test]
+async fn a_pass_records_why_each_path_failed() {
+	let (_root, engine, pair, path) = engine_with_pair("failure_causes").await;
+	let failed = |rel_path: &str, cause| FailedPath {
+		cause,
+		..failed_path(rel_path, "no")
+	};
+
+	let mut report = SyncReport {
+		failed_paths: vec![failed("a", SyncProblemCause::AccessDenied)],
+		transient_failures: vec![failed("b", SyncProblemCause::ServerUnreachable)],
+		mismatched: vec![MismatchedDownload {
+			rel_path: "c".to_string(),
+			version: bad_version(Uuid::from_u128(2)),
+			error: "does not match".to_string(),
+		}],
+		..SyncReport::default()
+	};
+	engine
+		.note_path_outcomes(pair, Vec::new(), &mut report)
+		.await;
+
+	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	let recorded: BTreeMap<_, _> = locked(&engine.pair_store(pair).await.unwrap())
+		.failures(pair)
+		.unwrap()
+		.into_iter()
+		.map(|(path, failure)| (path, failure.cause))
+		.collect();
+	assert_eq!(
+		Vec::from_iter(recorded.into_values()),
+		[
+			SyncProblemCause::AccessDenied,
+			SyncProblemCause::ServerUnreachable,
+			SyncProblemCause::ContentMismatch,
+		]
+	);
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
+}
+
+/// A path whose streak ran out, and one skipped for a hash mismatch, are problems of what they last
+/// failed on, and the pass says when it tries the first again.
+#[tokio::test]
+async fn a_path_not_tried_any_more_is_a_problem_of_what_it_last_failed_on() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _cache, _reach, _catch_ups, _registered) =
+		a_pair_whose_cache_socket_is_down(dir.path(), SyncMode::TwoWay).await;
+	std::fs::write(dir.path().join("local").join("blocked"), b"new").unwrap();
+	let now = Utc::now().timestamp_millis();
+	{
+		let store = engine.pair_store(pair).await.unwrap();
+		let store = locked(&store);
+		for cause in [
+			SyncProblemCause::ServerError,
+			SyncProblemCause::ServerError,
+			SyncProblemCause::AccessDenied,
+		] {
+			store
+				.record_failure(pair, "blocked", "no", cause, now)
+				.unwrap();
+		}
+		for path in ["marked", "uploaded over"] {
+			store
+				.record_mismatch(
+					pair,
+					path,
+					bad_version(Uuid::from_u128(2)),
+					"does not match",
+					now,
+				)
+				.unwrap();
+		}
+		store
+			.record_failure(
+				pair,
+				"uploaded over",
+				"in use",
+				SyncProblemCause::FileInUse,
+				now,
+			)
+			.unwrap();
+	}
+
+	let report = engine.sync_once(pair).await.unwrap();
+
+	assert_eq!(
+		report.unsyncable.first().map(|path| &path.reason),
+		Some(&UnsyncableReason::RepeatedFailure {
+			attempts: 3,
+			last_error: "no".to_string(),
+			cause: SyncProblemCause::AccessDenied,
+			retries_at_ms: an_hour_after(now),
+		})
+	);
+	assert_eq!(report.problems[0].subject, SyncProblemSubject::File);
+	assert_eq!(report.problems[0].side, Some(SyncSide::Local));
+	let seen: Vec<_> = report
+		.problems
+		.iter()
+		.map(|problem| (problem.rel_path.as_str(), problem.cause, problem.retry))
+		.collect();
+	assert_eq!(
+		seen,
+		[
+			(
+				"blocked",
+				SyncProblemCause::AccessDenied,
+				SyncProblemRetry::Useful
+			),
+			(
+				"marked",
+				SyncProblemCause::ContentMismatch,
+				SyncProblemRetry::Pointless
+			),
+			(
+				"uploaded over",
+				SyncProblemCause::FileInUse,
+				SyncProblemRetry::Useful
+			),
+		]
+	);
+}
+
 /// A failure on a remote outage starts the path's streak, but a second one within
 /// [`TRANSIENT_FAILURE_SPACING`] does not extend it, while an ordinary failure in the same pass
 /// still counts in full.
@@ -10336,13 +10487,27 @@ fn a_path_that_always_fails_on_an_outage_is_blocked_after_two_spacings() {
 	let mut now = START;
 	while now < START + 2 * spacing {
 		store
-			.record_spaced_failure(pair, "bad.bin", "HTTP 503", now, spacing)
+			.record_spaced_failure(
+				pair,
+				"bad.bin",
+				"HTTP 503",
+				SyncProblemCause::Unknown,
+				now,
+				spacing,
+			)
 			.unwrap();
 		assert!(!blocked_at(now), "blocked {} ms in", now - START);
 		now += retry;
 	}
 	store
-		.record_spaced_failure(pair, "bad.bin", "HTTP 503", now, spacing)
+		.record_spaced_failure(
+			pair,
+			"bad.bin",
+			"HTTP 503",
+			SyncProblemCause::Unknown,
+			now,
+			spacing,
+		)
 		.unwrap();
 	assert_eq!(
 		store.failures(pair).unwrap()["bad.bin"].attempts,
@@ -16072,7 +16237,9 @@ async fn a_success_in_a_halted_pass_ends_its_streak_and_a_held_action_keeps_its_
 		let store = locked(&pair_store);
 		let now = Utc::now().timestamp_millis();
 		for streaked in ["landed.txt", "held.txt"] {
-			store.record_failure(pair, streaked, "boom", now).unwrap();
+			store
+				.record_failure(pair, streaked, "boom", SyncProblemCause::Unknown, now)
+				.unwrap();
 		}
 	}
 	let ends = ["landed.txt", "held.txt"]
@@ -16108,7 +16275,13 @@ async fn an_action_that_never_ran_keeps_its_streak_in_a_pass_that_went_on() {
 	{
 		let pair_store = engine.pair_store(pair).await.unwrap();
 		locked(&pair_store)
-			.record_failure(pair, "a/f.txt", "boom", Utc::now().timestamp_millis())
+			.record_failure(
+				pair,
+				"a/f.txt",
+				"boom",
+				SyncProblemCause::Unknown,
+				Utc::now().timestamp_millis(),
+			)
 			.unwrap();
 	}
 	let ends = vec![("a/f.txt".to_string(), "a/f.txt".to_string())];

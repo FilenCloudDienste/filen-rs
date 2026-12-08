@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{fs, time::Duration};
 
 use super::super::side::{Nodes, NodesAt, test_support::sorted_entries};
@@ -268,6 +270,73 @@ fn a_file_grown_through_a_handle_still_open_is_hashed_again() {
 	);
 
 	drop(held);
+	fs::remove_dir_all(&root).ok();
+}
+
+/// The one gap and error of `scan`, which read a tree of one file it could not read: the error's
+/// path and OS code, and the gap's cause.
+#[cfg(windows)]
+fn unreadable_alone(scan: &LocalScan) -> (&str, Option<i32>, SyncProblemCause) {
+	assert!(!scan.complete);
+	let [
+		ScanError::Io {
+			rel_path, source, ..
+		},
+	] = scan.errors.as_slice()
+	else {
+		panic!("{:?}", scan.errors);
+	};
+	let gaps = scan.gaps.all().unwrap();
+	let [gap] = gaps else {
+		panic!("{gaps:?}");
+	};
+	let ScanGapCause::Unreadable { cause, .. } = gap.cause else {
+		panic!("{:?}", gap.cause);
+	};
+	assert_eq!(gap.rel_path, *rel_path);
+	(rel_path.as_str(), source.raw_os_error(), cause)
+}
+
+/// A file another program holds open without sharing it fails to open (`ERROR_SHARING_VIOLATION`).
+/// It is no denial: the gap is in use by another program, which the next pass reads once the
+/// program lets go.
+#[cfg(windows)]
+#[test]
+fn a_file_another_program_holds_is_a_gap_in_use() {
+	let root = temp_root();
+	fs::write(root.join("held.txt"), b"x").unwrap();
+	let held = fs::OpenOptions::new()
+		.read(true)
+		.share_mode(0)
+		.open(root.join("held.txt"))
+		.unwrap();
+
+	let scan = scan_plain(&root, &HashMap::new());
+	drop(held);
+
+	assert_eq!(
+		unreadable_alone(&scan),
+		("held.txt", Some(32), SyncProblemCause::FileInUse)
+	);
+	fs::remove_dir_all(&root).ok();
+}
+
+/// A file another program holds locked fails to read (`ERROR_LOCK_VIOLATION`): in use as well.
+#[cfg(windows)]
+#[test]
+fn a_file_another_program_locks_is_a_gap_in_use() {
+	let root = temp_root();
+	fs::write(root.join("locked.txt"), b"y").unwrap();
+	let locked = fs::File::open(root.join("locked.txt")).unwrap();
+	locked.lock().unwrap();
+
+	let scan = scan_plain(&root, &HashMap::new());
+	drop(locked);
+
+	assert_eq!(
+		unreadable_alone(&scan),
+		("locked.txt", Some(33), SyncProblemCause::FileInUse)
+	);
 	fs::remove_dir_all(&root).ok();
 }
 

@@ -39,13 +39,13 @@ use uuid::Uuid;
 use super::{
 	baseline::{
 		BaselineChange, BaselineEntry, BaselineState, MismatchedVersion, NodeKind, PairId,
-		PendingRow,
+		PathFailure, PendingRow,
 	},
 	bin::quarantine_local,
 	changes::FullPassReason,
 	engine::{
-		CaughtPanic, LockBudget, Observations, PASS_LOCK_MAX_SLEEP, PendingKind, PendingWrites,
-		SYNC_BULK_CHUNK, SharedStore, locked, off_store,
+		CaughtPanic, LockBudget, MAX_PATH_FAILURES, Observations, PASS_LOCK_MAX_SLEEP, PendingKind,
+		PendingWrites, SYNC_BULK_CHUNK, SharedStore, locked, off_store,
 	},
 	events::{SyncEvent, TransferDirection},
 	guard::GuardReason,
@@ -298,9 +298,36 @@ pub struct SyncReport {
 	/// What this pass met that is wrong with the pair as a whole, one per cause, for
 	/// [`problems`](Self::problems).
 	pub(super) pair_wide: Vec<PairWide>,
-	/// The paths that failed the two passes before this one, or more, where a file that changes under
-	/// its transfer again is one that keeps changing ([`SyncProblemCause::FileChanging`]).
-	pub(super) failed_twice: HashSet<String>,
+	/// The failure streaks the paths came into this pass with, which say whether a file that changes
+	/// under its transfer keeps doing so.
+	pub(super) streaks: HashMap<String, Streak>,
+}
+
+/// A path's failure streak, before this pass (see [`SyncReport::streaks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Streak {
+	attempts: u32,
+	/// Every one of them failed on a file that changed under its transfer.
+	changing: bool,
+}
+
+impl From<&PathFailure> for Streak {
+	fn from(failure: &PathFailure) -> Self {
+		Self {
+			attempts: failure.attempts,
+			changing: failure.cause == SyncProblemCause::FileChanging,
+		}
+	}
+}
+
+/// Why an action failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailureCause {
+	/// As its path's streak records it: a file that changed is
+	/// [`FileChanging`](SyncProblemCause::FileChanging) where every failure of the streak is one.
+	recorded: SyncProblemCause,
+	/// As it is reported, where a file is `FileChanging` only from the third time running on.
+	shown: SyncProblemCause,
 }
 
 /// An action that failed (see [`SyncReport::failed_paths`]).
@@ -309,15 +336,23 @@ pub(super) struct FailedPath {
 	pub(super) rel_path: String,
 	/// The action's own error.
 	pub(super) error: String,
+	/// Why, as the path's streak records it.
+	pub(super) cause: SyncProblemCause,
 	/// What it is as a problem of its path; `None` where it is none, or the whole pair's.
 	pub(super) problem: Option<ActionProblem>,
 }
 
 impl FailedPath {
-	fn new(rel_path: &str, error: &crate::Error, problem: Option<ActionProblem>) -> Self {
+	fn new(
+		rel_path: &str,
+		error: &crate::Error,
+		cause: SyncProblemCause,
+		problem: Option<ActionProblem>,
+	) -> Self {
 		Self {
 			rel_path: rel_path.to_string(),
 			error: error.to_string(),
+			cause,
 			problem,
 		}
 	}
@@ -419,13 +454,26 @@ impl SyncReport {
 		action: &SyncAction,
 		error: &crate::Error,
 		verdict: Verdict,
-	) -> SyncProblemCause {
+	) -> FailureCause {
 		let halt = match verdict {
 			Verdict::Own | Verdict::Spaced => None,
 			Verdict::Halts(reason) => Some(reason),
 		};
-		let failed_twice = self.failed_twice.contains(action.rel_path());
-		problem::of_action(error, action, halt, failed_twice)
+		let cause = problem::of_action(error, action, halt);
+		if cause != SyncProblemCause::FileChanging {
+			return FailureCause {
+				recorded: cause,
+				shown: cause,
+			};
+		}
+		let (recorded, shown) = match self.streaks.get(action.rel_path()) {
+			Some(streak) if !streak.changing => {
+				(SyncProblemCause::Unknown, SyncProblemCause::Unknown)
+			}
+			Some(streak) if streak.attempts >= MAX_PATH_FAILURES - 1 => (cause, cause),
+			Some(_) | None => (cause, SyncProblemCause::Unknown),
+		};
+		FailureCause { recorded, shown }
 	}
 }
 
@@ -1512,22 +1560,25 @@ fn note_action_failed(
 	observer: &mut (dyn FnMut(SyncEvent) + Send),
 ) {
 	tracing::debug!("apply: {} FAILED — {error}", action.describe());
+	let cause = report.cause_of(action, error, verdict);
 	if superseded(error) {
 		tracing::debug!(
 			"apply: {} left to the next pass: the server holds a newer version of that file than \
 			 this pass read",
 			action.describe()
 		);
-		report
-			.failed_paths
-			.push(FailedPath::new(action.rel_path(), error, None));
+		report.failed_paths.push(FailedPath::new(
+			action.rel_path(),
+			error,
+			cause.recorded,
+			None,
+		));
 		return;
 	}
-	let cause = report.cause_of(action, error, verdict);
 	observer(SyncEvent::ActionFailed {
 		rel_path: action.rel_path().to_string(),
 		error: error.to_string(),
-		cause,
+		cause: cause.shown,
 	});
 	if let SyncAction::DownloadFile {
 		rel_path,
@@ -1826,7 +1877,7 @@ impl FailedDirMoves {
 		observer(SyncEvent::ActionFailed {
 			rel_path: action.rel_path().to_string(),
 			error: error.to_string(),
-			cause,
+			cause: cause.shown,
 		});
 		note_failure(report, action, &error, Verdict::Own, cause);
 		true
@@ -3277,8 +3328,12 @@ fn note_failure(
 	action: &SyncAction,
 	error: &crate::Error,
 	verdict: Verdict,
-	cause: SyncProblemCause,
+	cause: FailureCause,
 ) -> Option<HaltReason> {
+	let FailureCause {
+		recorded,
+		shown: cause,
+	} = cause;
 	let rel_path = action.rel_path();
 	report.errors.push(format!("{rel_path}: {error}"));
 	let unrecorded = record_not_written(error);
@@ -3295,13 +3350,13 @@ fn note_failure(
 		Verdict::Own => {
 			report
 				.failed_paths
-				.push(FailedPath::new(rel_path, error, problem));
+				.push(FailedPath::new(rel_path, error, recorded, problem));
 			return None;
 		}
 		Verdict::Spaced => {
 			report
 				.transient_failures
-				.push(FailedPath::new(rel_path, error, problem));
+				.push(FailedPath::new(rel_path, error, recorded, problem));
 			return None;
 		}
 		Verdict::Halts(reason) => reason,
@@ -3309,7 +3364,7 @@ fn note_failure(
 	if reason.is_remote_outage() {
 		report
 			.transient_failures
-			.push(FailedPath::new(rel_path, error, None));
+			.push(FailedPath::new(rel_path, error, recorded, None));
 	}
 	note_halted(report, reason, cause, error);
 	Some(reason)

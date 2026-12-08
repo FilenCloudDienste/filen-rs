@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::{
 	SyncProblemCause::{
 		AccessDenied, ContentMismatch, FileInUse, NameCollision, NameNotAllowed, NameUnusableHere,
-		ReadOnlyDisk, RemoteItemUnreadable, Unknown, WriteRefused,
+		ReadOnlyDisk, RemoteItemUnreadable, ServerError, WriteRefused,
 	},
 	SyncSide::{Local, Remote},
 	cause::{Access, Os, of_io},
@@ -47,6 +47,7 @@ fn read(scan: Vec<ScanError>) -> ReadProblems {
 		rules: Vec::new(),
 		root_unavailable: false,
 		blocked: HashMap::new(),
+		failed_over_mismatch: HashMap::new(),
 		mode: SyncMode::TwoWay,
 	}
 }
@@ -75,6 +76,7 @@ fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
 	FailedPath {
 		rel_path: action.rel_path().to_owned(),
 		error: "no".to_owned(),
+		cause,
 		problem: Some(ActionProblem::new(action, cause)),
 	}
 }
@@ -87,11 +89,17 @@ fn unsyncable(rel_path: &str, reason: UnsyncableReason) -> UnsyncablePath {
 }
 
 fn blocked(rel_path: &str) -> UnsyncablePath {
+	blocked_for(rel_path, SyncProblemCause::AccessDenied)
+}
+
+fn blocked_for(rel_path: &str, cause: SyncProblemCause) -> UnsyncablePath {
 	unsyncable(
 		rel_path,
 		UnsyncableReason::RepeatedFailure {
 			attempts: 3,
 			last_error: "no".to_owned(),
+			cause,
+			retries_at_ms: 1,
 		},
 	)
 }
@@ -143,12 +151,12 @@ fn an_os_error_is_read_by_the_codes_of_its_own_os() {
 #[cfg(not(windows))]
 #[test]
 fn a_denied_local_file_is_told_from_one_denied_under_a_servers_error() {
-	let of = |error: &Error| of_action(error, &upload("a"), None, false);
+	let of = |error: &Error| of_action(error, &upload("a"), None);
 
 	let local = Error::from(denied()).with_context("opening the file");
 	assert_eq!(of(&local), SyncProblemCause::AccessDenied);
 	assert_eq!(
-		of_action(&local, &download("a"), None, false),
+		of_action(&local, &download("a"), None),
 		SyncProblemCause::AccessDenied
 	);
 
@@ -171,16 +179,11 @@ async fn a_servers_failure_is_an_outage_only_where_the_pass_halted_on_it() {
 		Error::from(status_error(503).await),
 	] {
 		assert_eq!(
-			of_action(&error, &upload("a"), None, false),
+			of_action(&error, &upload("a"), None),
 			SyncProblemCause::ServerError
 		);
 		assert_eq!(
-			of_action(
-				&error,
-				&upload("a"),
-				Some(HaltReason::RemoteUnavailable),
-				false
-			),
+			of_action(&error, &upload("a"), Some(HaltReason::RemoteUnavailable)),
 			SyncProblemCause::ServerUnreachable
 		);
 		assert_eq!(of_pass(&error), SyncProblemCause::ServerUnreachable);
@@ -197,12 +200,7 @@ async fn a_servers_failure_is_an_outage_only_where_the_pass_halted_on_it() {
 		Some("the certificate"),
 	);
 	assert_eq!(
-		of_action(
-			&rejected,
-			&upload("a"),
-			Some(HaltReason::RemoteUnavailable),
-			false
-		),
+		of_action(&rejected, &upload("a"), Some(HaltReason::RemoteUnavailable)),
 		SyncProblemCause::CertificateRejected
 	);
 	assert_eq!(of_lock(&rejected), SyncProblemCause::CertificateRejected);
@@ -210,7 +208,7 @@ async fn a_servers_failure_is_an_outage_only_where_the_pass_halted_on_it() {
 
 #[test]
 fn an_internal_error_is_the_engines_fault_only_where_it_panicked_or_its_database_failed() {
-	let of = |error: Error| of_action(&error, &download("a/b"), None, false);
+	let of = |error: Error| of_action(&error, &download("a/b"), None);
 
 	assert_eq!(
 		of(Error::custom(ErrorKind::Internal, "anything")),
@@ -280,21 +278,8 @@ fn a_failed_pass_is_named_by_what_failed_it() {
 	assert_eq!(of_lock(&held_elsewhere), SyncProblemCause::DriveBusy);
 	// As an action that takes the lock itself fails.
 	assert_eq!(
-		of_action(&held_elsewhere, &upload("a"), None, false),
+		of_action(&held_elsewhere, &upload("a"), None),
 		SyncProblemCause::DriveBusy
-	);
-}
-
-#[test]
-fn a_file_keeps_changing_once_it_failed_three_passes_running() {
-	let changed = Error::custom(ErrorKind::FileChangedDuringSync, "changed");
-	assert_eq!(
-		of_action(&changed, &upload("a"), None, false),
-		SyncProblemCause::Unknown
-	);
-	assert_eq!(
-		of_action(&changed, &upload("a"), None, true),
-		SyncProblemCause::FileChanging
 	);
 }
 
@@ -605,6 +590,8 @@ fn a_directorys_problem_covers_what_is_under_it() {
 	assert_eq!(total, 4);
 	assert_eq!(paths(&problems), ["new", "newer", "old", "old/b."]);
 	assert_eq!(problems[0].subject, SyncProblemSubject::Directory);
+	// Whatever it is blocked for.
+	assert_eq!(problems[2].cause, SyncProblemCause::AccessDenied);
 	assert_eq!(problems[2].retry, SyncProblemRetry::Useful);
 }
 
@@ -649,6 +636,38 @@ fn a_path_not_tried_any_more_is_the_item_a_side_holds_there() {
 	);
 }
 
+/// What a path last failed on may be over by the time it is tried again, and where it was the whole
+/// pair's, the list says whether it still is.
+#[test]
+fn a_path_not_tried_any_more_is_not_said_to_wait_for_the_pairs_problem() {
+	let read = ReadProblems {
+		failed_over_mismatch: HashMap::from([("c".to_owned(), SyncProblemCause::DriveBusy)]),
+		..read(Vec::new())
+	};
+	let report = SyncReport {
+		unsyncable: vec![
+			blocked_for("a", SyncProblemCause::SignedOut),
+			blocked_for("b", SyncProblemCause::ServerUnreachable),
+			unsyncable(
+				"c",
+				UnsyncableReason::RemoteContentHashMismatch {
+					last_error: "no".to_owned(),
+				},
+			),
+		],
+		..SyncReport::default()
+	};
+	let (problems, total) = read.list(&report);
+	assert_eq!(total, 3);
+	for problem in problems {
+		assert_eq!(problem.cause, SyncProblemCause::Unknown);
+		assert_eq!(problem.outlook, SyncProblemOutlook::Unclear);
+		assert_eq!(problem.retry, SyncProblemRetry::Useful);
+		assert!(problem.ignorable);
+		assert_eq!(problem.detail, "no");
+	}
+}
+
 /// An undecodable item is reported at its directory and a misplaced one by its bare name, and neither
 /// is a problem of what is there.
 #[test]
@@ -670,7 +689,7 @@ fn a_cloud_item_with_no_path_of_its_own_is_no_problem_of_the_path_it_is_reported
 		[
 			AccessDenied,
 			RemoteItemUnreadable,
-			Unknown,
+			AccessDenied,
 			RemoteItemUnreadable
 		]
 	);
@@ -824,8 +843,10 @@ fn every_unsyncable_path_but_an_alias_is_a_problem() {
 			UnsyncableReason::RepeatedFailure {
 				attempts: 3,
 				last_error: text(),
+				cause: ServerError,
+				retries_at_ms: 1,
 			},
-			Some((Unknown, None, true)),
+			Some((ServerError, None, true)),
 		),
 		(
 			UnsyncableReason::RemoteUndecodable,

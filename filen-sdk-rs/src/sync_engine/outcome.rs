@@ -20,6 +20,7 @@ use super::{
 	guard::GuardReason,
 	ignore::IgnoredPath,
 	plan::{RemoteNode, SyncAction},
+	problem::SyncProblemCause,
 	scan::LocalNode,
 	side::NodesAt,
 };
@@ -337,7 +338,15 @@ pub enum UnsyncableReason {
 	/// once more on its own every
 	/// [`PATH_FAILURE_RETRY_INTERVAL`](super::PATH_FAILURE_RETRY_INTERVAL), so a path that was only
 	/// broken for a while (a file another process held locked) syncs again without a retry call.
-	RepeatedFailure { attempts: u32, last_error: String },
+	RepeatedFailure {
+		attempts: u32,
+		last_error: String,
+		/// Why the last of them failed.
+		cause: SyncProblemCause,
+		/// When the engine may try the path again on its own, in unix millis: at the first pass from
+		/// then on.
+		retries_at_ms: u64,
+	},
 	/// The remote item's metadata could not be decrypted or decoded (only a non-conforming client
 	/// writes such an item), so nothing is known about it but that it exists. It is never pulled,
 	/// and its absence from the remote view is NOT a deletion: a synced path whose item this became
@@ -443,6 +452,7 @@ impl fmt::Display for UnsyncableReason {
 			Self::RepeatedFailure {
 				attempts,
 				last_error,
+				..
 			} => write!(
 				f,
 				"failed {attempts} time(s) in a row; last error: {last_error}"

@@ -1,13 +1,19 @@
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{borrow::Cow, sync::Mutex, time::Duration};
 
 use filen_types::crypto::Blake3Hash;
 use tokio::{net::TcpListener, runtime::Runtime};
 use uuid::Uuid;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use super::{
 	test_support::{refuse_every_request, refused_error, session_refused, status_error},
 	*,
 };
+#[cfg(windows)]
+use crate::io::client_impl::TmpFileGuard;
 use crate::{
 	ErrorKind, alloc_meter,
 	auth::{
@@ -4621,10 +4627,15 @@ async fn an_outage_is_one_problem_whatever_it_caught_and_an_answered_failure_is_
 			);
 		}
 		assert_eq!(causes, [cause; 3]);
-		let of_paths = report
+		let failed: Vec<_> = report
 			.failed_paths
 			.iter()
 			.chain(&report.transient_failures)
+			.collect();
+		assert_eq!(failed.len(), 3);
+		assert!(failed.iter().all(|failed| failed.cause == cause));
+		let of_paths = failed
+			.iter()
 			.filter(|failed| failed.problem.is_some())
 			.count();
 		let of_pair: Vec<_> = report.pair_wide.iter().map(|wide| wide.cause).collect();
@@ -4700,32 +4711,381 @@ fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 	);
 }
 
-/// A file that changed under its transfer is one that keeps changing once its path failed the two
-/// passes before, which the pass's event says as well.
+/// A file that changed under its transfer keeps changing once it did three times running, which the
+/// streak remembers: any other failure on the way is none of them.
 #[test]
-fn a_file_that_changed_again_after_two_failed_passes_keeps_changing() {
-	let changed = crate::Error::custom(ErrorKind::FileChangedDuringSync, "changed");
-	let mut report = SyncReport {
-		failed_twice: HashSet::from(["b".to_string()]),
-		..SyncReport::default()
-	};
-	let mut causes = Vec::new();
-	for path in ["a", "b"] {
-		note_action_failed(
-			&upload(path),
-			&changed,
-			Verdict::Own,
-			&FullSides::default(),
-			&mut report,
-			&mut |event| {
-				if let SyncEvent::ActionFailed { cause, .. } = event {
-					causes.push(cause);
-				}
-			},
-		);
+fn a_file_that_changed_three_times_running_keeps_changing() {
+	let changed = || crate::Error::custom(ErrorKind::FileChangedDuringSync, "changed");
+	let other = || crate::Error::custom(ErrorKind::Internal, "other");
+	for (errors, shown) in [
+		(
+			vec![changed(), changed(), changed(), changed()],
+			[false, false, true, true],
+		),
+		(
+			vec![other(), other(), changed(), changed()],
+			[false, false, false, false],
+		),
+		(
+			vec![changed(), other(), changed(), changed()],
+			[false, false, false, false],
+		),
+	] {
+		let mut streak: Option<PathFailure> = None;
+		for (error, keeps_changing) in errors.iter().zip(shown) {
+			let mut report = SyncReport {
+				streaks: streak
+					.iter()
+					.map(|streak| ("a".to_string(), streak.into()))
+					.collect(),
+				..SyncReport::default()
+			};
+			let mut seen = None;
+			note_action_failed(
+				&upload("a"),
+				error,
+				Verdict::Own,
+				&FullSides::default(),
+				&mut report,
+				&mut |event| {
+					if let SyncEvent::ActionFailed { cause, .. } = event {
+						seen = Some(cause);
+					}
+				},
+			);
+			let cause = if keeps_changing {
+				SyncProblemCause::FileChanging
+			} else {
+				SyncProblemCause::Unknown
+			};
+			assert_eq!(seen, Some(cause), "{errors:?}");
+			let [failed] = report.failed_paths.as_slice() else {
+				panic!("{:?}", report.failed_paths);
+			};
+			assert_eq!(
+				failed.problem,
+				Some(ActionProblem::new(&upload("a"), cause))
+			);
+			streak = Some(PathFailure {
+				attempts: streak.map_or(0, |streak| streak.attempts) + 1,
+				last_error: failed.error.clone(),
+				last_failure_at: 0,
+				cause: failed.cause,
+				mismatched: None,
+			});
+		}
 	}
+}
+
+/// [`Borrowed`], on a client whose every request fails without leaving the machine.
+#[cfg(windows)]
+fn borrowed_offline() -> Borrowed {
+	Borrowed::with_client(unauth::test_support::offline_client())
+}
+
+/// What a pass over `borrowed`'s tree that carries out `action` alone reports.
+#[cfg(windows)]
+async fn applied_alone(borrowed: &Borrowed, action: SyncAction) -> SyncReport {
+	let (_dir, stage) = Stage::in_temp_dir();
+	let mut writer = PlanWriter::new(stage).unwrap();
+	writer.push(&PlannedEntry::bare(action)).unwrap();
+	let mut report = SyncReport::default();
+	apply(
+		borrowed.ctx(Uuid::from_u128(1), None),
+		writer.finish().unwrap(),
+		&mut report,
+		&mut |_| {},
+	)
+	.await;
+	report
+}
+
+/// The one path `report` failed, with its cause and the OS error code its error names.
+#[cfg(windows)]
+fn failed_alone(report: &SyncReport) -> (&str, SyncProblemCause, &str) {
+	let [failed] = report.failed_paths.as_slice() else {
+		panic!("{:?}", report.failed_paths);
+	};
+	let code = failed
+		.error
+		.rsplit_once("(os error ")
+		.and_then(|(_, code)| code.split(')').next())
+		.unwrap_or("");
+	(failed.rel_path.as_str(), failed.cause, code)
+}
+
+/// The OS error code of the IO error in `error`'s chain.
+#[cfg(windows)]
+fn os_code(error: &crate::Error) -> Option<i32> {
+	links(error).find_map(|link| link.downcast_ref::<std::io::Error>()?.raw_os_error())
+}
+
+/// Run `icacls` on `path` with `args`, as a user changing its permissions would.
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) {
+	let status = std::process::Command::new("icacls")
+		.arg(path)
+		.args(args)
+		.stdout(std::process::Stdio::null())
+		.status()
+		.unwrap();
+	assert!(status.success(), "icacls {} {args:?}", path.display());
+}
+
+/// Denies Everyone `right` on a path while it lives, so a failing test still leaves a temp
+/// directory it can delete.
+#[cfg(windows)]
+struct Denied<'a>(&'a Path);
+
+#[cfg(windows)]
+impl<'a> Denied<'a> {
+	fn new(path: &'a Path, right: &str) -> Self {
+		icacls(path, &["/deny", &format!("*S-1-1-0:({right})")]);
+		Self(path)
+	}
+}
+
+#[cfg(windows)]
+impl Drop for Denied<'_> {
+	fn drop(&mut self) {
+		// Not `icacls`, whose assertion would abort a test already panicking.
+		let removed = std::process::Command::new("icacls")
+			.arg(self.0)
+			.args(["/remove:d", "*S-1-1-0"])
+			.stdout(std::process::Stdio::null())
+			.status();
+		if !removed.as_ref().is_ok_and(|status| status.success()) {
+			eprintln!("the deny rule on {} is left: {removed:?}", self.0.display());
+		}
+	}
+}
+
+/// An upload opens its file before it sends anything: one another program holds open without
+/// sharing it fails there (`ERROR_SHARING_VIOLATION`), as in use.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_upload_of_a_file_another_program_holds_is_held_up_by_it() {
+	let borrowed = borrowed_offline();
+	let root = Uuid::from_u128(1);
+	let ctx = borrowed.ctx(root, None);
+	let path = borrowed.local.path().join("held.txt");
+	std::fs::write(&path, b"new").unwrap();
+	let held = std::fs::OpenOptions::new()
+		.read(true)
+		.share_mode(0)
+		.open(&path)
+		.unwrap();
+	let entry = PlannedEntry {
+		action: upload("held.txt"),
+		start: PassStart::Upload {
+			local: Some(Box::new(local_node("held.txt", 1_000, None))),
+			remote: None,
+			base: None,
+			parent_uuid: Some(root),
+		},
+	};
+	let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
+
+	let Err(error) = apply_transfer(
+		&ctx,
+		&entry,
+		TransferTarget {
+			file: None,
+			parent: Some(root),
+		},
+		&progress,
+		&mut None,
+	)
+	.await
+	else {
+		panic!("the offline client uploaded a file another program holds");
+	};
+	drop(held);
+
+	assert_eq!(os_code(&error), Some(32), "{error}");
 	assert_eq!(
-		causes,
-		[SyncProblemCause::Unknown, SyncProblemCause::FileChanging]
+		problem::of_action(&error, &entry.action, None),
+		SyncProblemCause::FileInUse
 	);
+}
+
+/// A program that holds a file open without letting others delete it (as an editor does) keeps
+/// it from being moved into the bin: in use, not refused.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_local_deletion_of_a_file_another_program_holds_waits_for_it() {
+	let borrowed = borrowed_offline();
+	let path = borrowed.local.path().join("held.txt");
+	std::fs::write(&path, b"x").unwrap();
+	let held = std::fs::OpenOptions::new()
+		.read(true)
+		.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+		.open(&path)
+		.unwrap();
+
+	let report = applied_alone(&borrowed, delete_local("held.txt", NodeKind::File)).await;
+	drop(held);
+
+	assert_eq!(
+		failed_alone(&report),
+		("held.txt", SyncProblemCause::FileInUse, "32")
+	);
+	assert!(path.exists());
+}
+
+/// A local move of a file another program holds open without letting others delete it fails the
+/// same way.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_local_move_of_a_file_another_program_holds_waits_for_it() {
+	let borrowed = borrowed_offline();
+	let path = borrowed.local.path().join("a.txt");
+	std::fs::write(&path, b"x").unwrap();
+	let held = std::fs::OpenOptions::new()
+		.read(true)
+		.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+		.open(&path)
+		.unwrap();
+
+	let report = applied_alone(
+		&borrowed,
+		SyncAction::MoveLocal {
+			from_path: "a.txt".to_string(),
+			to_path: "b.txt".to_string(),
+			kind: NodeKind::File,
+		},
+	)
+	.await;
+	drop(held);
+
+	let (_, cause, code) = failed_alone(&report);
+	assert_eq!((cause, code), (SyncProblemCause::FileInUse, "32"));
+	assert!(path.exists());
+}
+
+/// Windows refuses to move a directory while a file in it is open, however freely the file is
+/// shared, and says so as a denial (`ERROR_ACCESS_DENIED`): refused, which names that code
+/// whether it comes from permissions or, as here, from a file in use.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_local_deletion_of_a_directory_with_a_file_open_inside_is_refused() {
+	let borrowed = borrowed_offline();
+	let dir = borrowed.local.path().join("d");
+	std::fs::create_dir(&dir).unwrap();
+	std::fs::write(dir.join("a.txt"), b"x").unwrap();
+	let open = std::fs::File::open(dir.join("a.txt")).unwrap();
+
+	let report = applied_alone(&borrowed, delete_local("d", NodeKind::Dir)).await;
+	drop(open);
+
+	assert_eq!(
+		failed_alone(&report),
+		("d", SyncProblemCause::WriteRefused, "5")
+	);
+	assert!(dir.join("a.txt").exists());
+}
+
+/// A file whose permissions forbid deleting it, in a directory whose permissions forbid deleting
+/// what is in it, cannot be moved into the bin.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_local_deletion_the_permissions_forbid_is_refused() {
+	let borrowed = borrowed_offline();
+	let dir = borrowed.local.path().join("d");
+	std::fs::create_dir(&dir).unwrap();
+	let path = dir.join("a.txt");
+	std::fs::write(&path, b"x").unwrap();
+	// Everyone, the owner included.
+	let dir_denied = Denied::new(&dir, "DC");
+	let file_denied = Denied::new(&path, "DE");
+
+	let report = applied_alone(&borrowed, delete_local("d/a.txt", NodeKind::File)).await;
+	drop((file_denied, dir_denied));
+
+	assert_eq!(
+		failed_alone(&report),
+		("d/a.txt", SyncProblemCause::WriteRefused, "5")
+	);
+	assert!(path.exists());
+}
+
+/// The read-only attribute does not keep a file out of the bin: a deletion moves it, which the
+/// attribute allows.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_read_only_file_is_still_moved_into_the_bin() {
+	let borrowed = borrowed_offline();
+	let path = borrowed.local.path().join("a.txt");
+	std::fs::write(&path, b"x").unwrap();
+	let mut read_only = std::fs::metadata(&path).unwrap().permissions();
+	read_only.set_readonly(true);
+	std::fs::set_permissions(&path, read_only).unwrap();
+
+	let report = applied_alone(&borrowed, delete_local("a.txt", NodeKind::File)).await;
+
+	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
+	assert_eq!(report.locally_deleted, 1);
+	assert!(bucket(borrowed.local.path(), day()).join("a.txt").exists());
+}
+
+/// What a download that landed does last, renaming its temp file onto `target`, as it fails. Only
+/// a copy the pair's baseline vouches for is replaced this way: the engine first moves any other
+/// into the bin, which a held file refuses as a deletion does (`ERROR_SHARING_VIOLATION`).
+#[cfg(windows)]
+async fn download_landing_on(target: &Path) -> crate::Error {
+	let (guard, file) = TmpFileGuard::create_beside(target, "landing.filendl")
+		.await
+		.unwrap();
+	drop(file);
+	let landed = guard.commit(target).await;
+	crate::Error::from(landed.expect_err("the download replaced its target"))
+}
+
+/// A download replaces the copy at its path only once it has landed, by a rename: a read-only copy
+/// refuses that (`ERROR_ACCESS_DENIED`).
+#[cfg(windows)]
+#[tokio::test]
+async fn a_download_onto_a_read_only_file_is_refused() {
+	let dir = tempfile::tempdir().unwrap();
+	let target = dir.path().join("a.txt");
+	std::fs::write(&target, b"old").unwrap();
+	let mut read_only = std::fs::metadata(&target).unwrap().permissions();
+	read_only.set_readonly(true);
+	std::fs::set_permissions(&target, read_only).unwrap();
+
+	let error = download_landing_on(&target).await;
+
+	assert_eq!(os_code(&error), Some(5), "{error}");
+	assert_eq!(
+		problem::of_action(&error, &download("a.txt"), None),
+		SyncProblemCause::WriteRefused
+	);
+	assert_eq!(std::fs::read(&target).unwrap(), b"old");
+}
+
+/// A copy another program holds open without letting others delete it cannot be replaced either,
+/// and Windows says so as a denial (`ERROR_ACCESS_DENIED`) where a move or deletion of the same
+/// file is a sharing violation: refused. A copy the baseline cannot vouch for is moved into the bin
+/// first instead (see [`download_landing_on`]).
+#[cfg(windows)]
+#[tokio::test]
+async fn a_download_onto_a_file_another_program_holds_is_refused() {
+	let dir = tempfile::tempdir().unwrap();
+	let target = dir.path().join("a.txt");
+	std::fs::write(&target, b"old").unwrap();
+	let held = std::fs::OpenOptions::new()
+		.read(true)
+		.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+		.open(&target)
+		.unwrap();
+
+	let error = download_landing_on(&target).await;
+	drop(held);
+
+	assert_eq!(os_code(&error), Some(5), "{error}");
+	assert_eq!(
+		problem::of_action(&error, &download("a.txt"), None),
+		SyncProblemCause::WriteRefused
+	);
+	assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }
