@@ -32,7 +32,7 @@ pub use self::prepare::{
 use self::{prepare::Preparations, settled::settled_streaks, unread::Unread};
 use super::{
 	Backlog, SyncEvent, SyncMode,
-	apply::{self, ApplyContext, PlannedEntry, SyncReport},
+	apply::{self, ApplyContext, FailedPath, PlannedEntry, SyncReport},
 	baseline::{
 		BaselineEntry, BaselineState, BaselineStore, MismatchedVersion, NodeKind, PairId,
 		PairRecord, PathFailure, PendingRow, SyncedPaths,
@@ -3483,7 +3483,7 @@ fn cleared_streaks(ends: Vec<(String, String)>, report: &SyncReport) -> Vec<Stri
 	let failed: HashSet<&str> = report
 		.failed_paths
 		.iter()
-		.map(|(path, _)| path.as_str())
+		.map(|failed| failed.rel_path.as_str())
 		.chain(mismatched.iter().copied())
 		.collect();
 	ends.into_iter()
@@ -6869,17 +6869,15 @@ impl SyncEngine {
 		ends: Vec<(String, String)>,
 		report: &mut SyncReport,
 	) {
-		let failed: HashMap<&str, &str> = report
+		// One per path, the last one.
+		let failed: HashMap<&str, &FailedPath> = report
 			.failed_paths
 			.iter()
-			.map(|(path, error)| (path.as_str(), error.as_str()))
+			.map(|failed| (failed.rel_path.as_str(), failed))
 			.collect();
 		let cleared = cleared_streaks(ends, report);
-		let recorded: Vec<(String, String)> = failed
-			.iter()
-			.map(|(path, error)| ((*path).to_string(), (*error).to_string()))
-			.collect();
-		// Owned for the closure that writes them, as `recorded` is.
+		// Owned for the closure that writes them, as the lists after it are.
+		let recorded: Vec<FailedPath> = failed.into_values().cloned().collect();
 		let transient = report.transient_failures.clone();
 		let mismatched = report.mismatched.clone();
 		let spacing = i64::try_from(TRANSIENT_FAILURE_SPACING.as_millis()).unwrap_or(i64::MAX);
@@ -6897,14 +6895,18 @@ impl SyncEngine {
 		// Off the runtime thread, with the paths owned by the closure that writes them.
 		let outcome = off_store(&store, move |store| {
 			let mut problems = Vec::new();
-			for (path, error) in &recorded {
-				if let Err(e) = store.record_failure(pair, path, error, now) {
-					problems.push(format!("{path}: recording the failure count failed: {e}"));
+			for FailedPath { rel_path, error } in &recorded {
+				if let Err(e) = store.record_failure(pair, rel_path, error, now) {
+					problems.push(format!(
+						"{rel_path}: recording the failure count failed: {e}"
+					));
 				}
 			}
-			for (path, error) in &transient {
-				if let Err(e) = store.record_spaced_failure(pair, path, error, now, spacing) {
-					problems.push(format!("{path}: recording the failure count failed: {e}"));
+			for FailedPath { rel_path, error } in &transient {
+				if let Err(e) = store.record_spaced_failure(pair, rel_path, error, now, spacing) {
+					problems.push(format!(
+						"{rel_path}: recording the failure count failed: {e}"
+					));
 				}
 			}
 			for download in &mismatched {

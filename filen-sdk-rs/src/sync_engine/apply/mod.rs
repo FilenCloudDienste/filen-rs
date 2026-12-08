@@ -189,11 +189,10 @@ pub struct SyncReport {
 	/// never dropped before its row — and the next pass re-plans them. Zero on a pass that ran to
 	/// the end, including one that was merely SUSPENDED and resumed.
 	pub interrupted: usize,
-	/// Set, to the kind of the lock's own error, when the pass could not take the drive lock, so it
-	/// applied nothing. The report is still returned (conflicts and held deletions were recorded
-	/// before the lock was asked for), but a watch loop must count the pass as failed rather than
-	/// healthy. The error itself is the entry in `errors` that starts with [`LOCK_FAILURE`].
-	pub(super) lock_failed: Option<ErrorKind>,
+	/// Set when the pass could not take the drive lock, so it applied nothing. The report is still
+	/// returned (conflicts and held deletions were recorded before the lock was asked for), but a
+	/// watch loop must count the pass as failed rather than healthy.
+	pub(super) lock_failed: Option<LockFailure>,
 	/// Set when a write that RECORDS work already done could not be persisted: a baseline row, a
 	/// journal row, a journal retirement, or the pass's own record in its stage of a directory it
 	/// created or of a write a later deletion must not take down. The act itself stands — the
@@ -257,20 +256,19 @@ pub struct SyncReport {
 	/// for the drive-write lock and any stretch a suspension parked it in, none of which say
 	/// anything about how expensive the tree is to read.
 	pub(super) read_cost: Duration,
-	/// The `(rel_path, error)` of every action that failed, for the engine's per-path failure
-	/// bookkeeping. `errors` is the human-facing rendering of the same failures plus the pass-level
-	/// ones (a refusal, a lock that could not be taken) that belong to no path, less the actions on
-	/// a file another device has since replaced, which only the next pass can re-plan (see
-	/// `note_action_failed`).
-	pub(super) failed_paths: Vec<(String, String)>,
-	/// The `(rel_path, error)` of every action that failed because the remote was out of reach or
-	/// refused the session ([`HaltReason::is_remote_outage`]): the failures that halted the pass,
-	/// and those that came in after it with the server still not shown answering. Not in
+	/// Every action that failed, for the engine's per-path failure bookkeeping. `errors` is the
+	/// human-facing rendering of the same failures plus the pass-level ones (a refusal, a lock that
+	/// could not be taken) that belong to no path, less the actions on a file another device has
+	/// since replaced, which only the next pass can re-plan (see `note_action_failed`).
+	pub(super) failed_paths: Vec<FailedPath>,
+	/// Every action that failed because the remote was out of reach or refused the session
+	/// ([`HaltReason::is_remote_outage`]): the failures that halted the pass, and those that came in
+	/// after it with the server still not shown answering. Not in
 	/// [`failed_paths`](Self::failed_paths): the engine counts these against their paths' streaks
 	/// only spaced out (see its `TRANSIENT_FAILURE_SPACING`), so an outage does not block the paths
 	/// it happened to catch. A transient failure while the server was shown answering is in
 	/// `failed_paths` instead (see the apply's `reach` module).
-	pub(super) transient_failures: Vec<(String, String)>,
+	pub(super) transient_failures: Vec<FailedPath>,
 	/// The paths of the actions that landed this pass, among those whose success ends a failure
 	/// streak ([`ApplyContext::streaked`]): what the engine clears the streaks of. Only those, so a
 	/// pass of a million actions keeps a list as long as its paths with a streak, not its actions.
@@ -280,6 +278,41 @@ pub struct SyncReport {
 	/// changes (see [`UnsyncableReason::RemoteContentHashMismatch`]). Not in
 	/// [`failed_paths`](Self::failed_paths): such a version is not retried at all.
 	pub(super) mismatched: Vec<MismatchedDownload>,
+}
+
+/// An action that failed (see [`SyncReport::failed_paths`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FailedPath {
+	pub(super) rel_path: String,
+	/// The action's own error.
+	pub(super) error: String,
+}
+
+impl FailedPath {
+	fn new(rel_path: &str, error: &crate::Error) -> Self {
+		Self {
+			rel_path: rel_path.to_string(),
+			error: error.to_string(),
+		}
+	}
+}
+
+/// A drive lock the pass could not take (see [`SyncReport::lock_failed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LockFailure {
+	/// The lock's line in [`SyncReport::errors`].
+	line: String,
+	/// The kind of the lock's own error.
+	kind: ErrorKind,
+}
+
+impl LockFailure {
+	pub(super) fn new(error: &crate::Error) -> Self {
+		Self {
+			line: format!("{LOCK_FAILURE}: {error}"),
+			kind: error.kind(),
+		}
+	}
 }
 
 /// A download whose content did not match its hash (see [`SyncReport::mismatched`]).
@@ -322,13 +355,9 @@ impl SyncReport {
 	/// [`pass_error`](Self::pass_error) and the [`ErrorKind`] of what failed the pass: the lock's
 	/// own error, the halt's kind ([`HaltReason::error_kind`]), or the store's own error.
 	pub(super) fn pass_failure(&self) -> Option<(String, ErrorKind)> {
-		if let Some(kind) = self.lock_failed {
-			let line = self
-				.errors
-				.iter()
-				.find(|error| error.starts_with(LOCK_FAILURE))
-				.map_or_else(|| LOCK_FAILURE.to_string(), String::clone);
-			return Some((line, kind));
+		if let Some(LockFailure { line, kind }) = &self.lock_failed {
+			// Owned by the caller, like the other lines.
+			return Some((line.clone(), *kind));
 		}
 		self.halted
 			.map(|halt| (halt.held_line(), halt.error_kind()))
@@ -1434,7 +1463,7 @@ fn note_action_failed(
 		);
 		report
 			.failed_paths
-			.push((action.rel_path().to_string(), error.to_string()));
+			.push(FailedPath::new(action.rel_path(), error));
 		return;
 	}
 	observer(SyncEvent::ActionFailed {
@@ -1806,8 +1835,10 @@ pub(super) fn note_lock_failure(
 	error: &crate::Error,
 	observer: &mut (dyn FnMut(SyncEvent) + Send),
 ) {
-	report.errors.push(format!("{LOCK_FAILURE}: {error}"));
-	report.lock_failed = Some(error.kind());
+	let failure = LockFailure::new(error);
+	// Owned by `errors` and by the failure, which is what the pass's own error is read from.
+	report.errors.push(failure.line.clone());
+	report.lock_failed = Some(failure);
 	note_interrupted(report, remaining, observer);
 }
 
@@ -3171,8 +3202,8 @@ fn note_written(
 	}
 }
 
-/// Record one action failure: the human-readable line AND the `(path, error)` pair the engine's
-/// per-path failure counter consumes, so a path that fails every pass is eventually reported as
+/// Record one action failure: the human-readable line AND the [`FailedPath`] the engine's per-path
+/// failure counter consumes, so a path that fails every pass is eventually reported as
 /// unsyncable instead of retried forever.
 ///
 /// `verdict` is what the failure counts as: [`pass_halt`]'s condition for an error no request was
@@ -3195,15 +3226,13 @@ fn note_failure(
 	}
 	let reason = match verdict {
 		Verdict::Own => {
-			report
-				.failed_paths
-				.push((rel_path.to_string(), error.to_string()));
+			report.failed_paths.push(FailedPath::new(rel_path, error));
 			return None;
 		}
 		Verdict::Spaced => {
 			report
 				.transient_failures
-				.push((rel_path.to_string(), error.to_string()));
+				.push(FailedPath::new(rel_path, error));
 			return None;
 		}
 		Verdict::Halts(reason) => reason,
@@ -3211,7 +3240,7 @@ fn note_failure(
 	if reason.is_remote_outage() {
 		report
 			.transient_failures
-			.push((rel_path.to_string(), error.to_string()));
+			.push(FailedPath::new(rel_path, error));
 	}
 	note_halted(report, reason);
 	Some(reason)

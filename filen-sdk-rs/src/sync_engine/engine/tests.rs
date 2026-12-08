@@ -26,7 +26,7 @@ use crate::{
 	sync::lock::MAX_SLEEP_TIME_DEFAULT,
 	sync_engine::{
 		PauseMode, PlannedActionKind,
-		apply::{MismatchedDownload, PassStart},
+		apply::{LockFailure, MismatchedDownload, PassStart},
 		baseline::{BaselineChange, LegacyItem, LegacySide, NodeKind},
 		bin::{
 			PruneSummary,
@@ -48,6 +48,20 @@ use crate::{
 		watch::{WatchStatus, WatchedRoot},
 	},
 };
+
+fn failed_path(rel_path: &str, error: &str) -> FailedPath {
+	FailedPath {
+		rel_path: rel_path.to_string(),
+		error: error.to_string(),
+	}
+}
+
+fn lock_failure() -> LockFailure {
+	LockFailure::new(&Error::custom(
+		ErrorKind::RetryFailed,
+		"held by another device",
+	))
+}
 
 /// A pass reconciled and screened as a list, in memory: what [`reconcile_and_screen`] screens in
 /// the stage is held to this.
@@ -362,7 +376,7 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 	assert_eq!(
 		next_pass_scope(&SyncReport {
 			interrupted: 3,
-			failed_paths: vec![("a.txt".to_string(), "boom".to_string())],
+			failed_paths: vec![failed_path("a.txt", "boom")],
 			..SyncReport::default()
 		}),
 		Some(FullPassReason::UnappliedWork),
@@ -398,7 +412,7 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 		(
 			"a drive lock it could not take",
 			SyncReport {
-				lock_failed: Some(ErrorKind::RetryFailed),
+				lock_failed: Some(lock_failure()),
 				..SyncReport::default()
 			},
 		),
@@ -419,7 +433,7 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 		(
 			"an action that failed",
 			SyncReport {
-				failed_paths: vec![("a.txt".to_string(), "boom".to_string())],
+				failed_paths: vec![failed_path("a.txt", "boom")],
 				..SyncReport::default()
 			},
 		),
@@ -4151,7 +4165,7 @@ async fn a_pass_cut_short_forgets_no_failures() {
 		..SyncReport::default()
 	};
 	let lock_failed = SyncReport {
-		lock_failed: Some(ErrorKind::RetryFailed),
+		lock_failed: Some(lock_failure()),
 		..SyncReport::default()
 	};
 	for mut report in [halted, interrupted, lock_failed] {
@@ -6515,7 +6529,7 @@ fn the_mark_ends_with_the_upload_that_landed_over_it() {
 	};
 	assert_eq!(cleared_streaks(ends(), &landed), vec!["a.txt".to_string()]);
 	let failed = SyncReport {
-		failed_paths: vec![("a.txt".to_string(), "the upload failed".to_string())],
+		failed_paths: vec![failed_path("a.txt", "the upload failed")],
 		..SyncReport::default()
 	};
 	assert!(cleared_streaks(ends(), &failed).is_empty());
@@ -9101,7 +9115,7 @@ fn a_restoration_lands_only_on_a_whole_clean_pass_that_deletes_nothing() {
 		(
 			"a failed download",
 			SyncReport {
-				failed_paths: vec![("top.txt".to_string(), "404".to_string())],
+				failed_paths: vec![failed_path("top.txt", "404")],
 				..clean.clone()
 			},
 		),
@@ -10222,7 +10236,7 @@ async fn a_directory_deletion_that_fails_leaves_the_streaks_of_the_deletions_it_
 		.unwrap();
 
 	let mut report = SyncReport {
-		failed_paths: vec![("docs".to_string(), "boom".to_string())],
+		failed_paths: vec![failed_path("docs", "boom")],
 		..SyncReport::default()
 	};
 	engine.note_path_outcomes(pair, ends, &mut report).await;
@@ -10244,7 +10258,7 @@ async fn a_pass_that_ends_no_streak_still_records_its_failures() {
 	let (_root, engine, pair, path) = engine_with_pair("first_failure_recorded").await;
 
 	let mut report = SyncReport {
-		failed_paths: vec![("broken.txt".to_string(), "boom".to_string())],
+		failed_paths: vec![failed_path("broken.txt", "boom")],
 		..SyncReport::default()
 	};
 	engine
@@ -10274,8 +10288,8 @@ async fn a_remote_outage_counts_against_its_path_only_once_per_spacing() {
 
 	for _ in 0..2 {
 		let mut report = SyncReport {
-			failed_paths: vec![("broken.txt".to_string(), "refused".to_string())],
-			transient_failures: vec![("caught.txt".to_string(), "unreachable".to_string())],
+			failed_paths: vec![failed_path("broken.txt", "refused")],
+			transient_failures: vec![failed_path("caught.txt", "unreachable")],
 			..SyncReport::default()
 		};
 		engine
@@ -13951,7 +13965,7 @@ fn a_first_pass_completes_only_when_nothing_cut_it_short_or_made_its_read_untrus
 		(
 			"no drive lock",
 			SyncReport {
-				lock_failed: Some(ErrorKind::RetryFailed),
+				lock_failed: Some(lock_failure()),
 				..SyncReport::default()
 			},
 		),
@@ -14027,7 +14041,7 @@ fn a_first_pass_completes_only_when_nothing_cut_it_short_or_made_its_read_untrus
 			remote: None,
 			reason: ConflictReason::Diverged,
 		}],
-		failed_paths: vec![("a.bin".to_string(), "boom".to_string())],
+		failed_paths: vec![failed_path("a.bin", "boom")],
 		errors: vec!["a.bin: boom".to_string()],
 		..SyncReport::default()
 	};
@@ -16062,7 +16076,7 @@ async fn a_success_in_a_halted_pass_ends_its_streak_and_a_held_action_keeps_its_
 		.to_vec();
 	let mut report = SyncReport {
 		halted: Some(super::super::HaltReason::RemoteUnavailable),
-		transient_failures: vec![("caught.txt".to_string(), "unreachable".to_string())],
+		transient_failures: vec![failed_path("caught.txt", "unreachable")],
 		landed: vec!["landed.txt".to_string()],
 		..SyncReport::default()
 	};
@@ -16095,7 +16109,7 @@ async fn an_action_that_never_ran_keeps_its_streak_in_a_pass_that_went_on() {
 	}
 	let ends = vec![("a/f.txt".to_string(), "a/f.txt".to_string())];
 	let mut report = SyncReport {
-		failed_paths: vec![("a".to_string(), "HTTP 503".to_string())],
+		failed_paths: vec![failed_path("a", "HTTP 503")],
 		..SyncReport::default()
 	};
 	engine.note_path_outcomes(pair, ends, &mut report).await;

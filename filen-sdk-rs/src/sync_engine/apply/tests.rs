@@ -419,7 +419,7 @@ fn a_storage_full_failure_halts_the_pass_instead_of_counting_against_its_path() 
 		report
 			.failed_paths
 			.iter()
-			.map(|(path, _)| path.as_str())
+			.map(|failed| failed.rel_path.as_str())
 			.collect::<Vec<_>>(),
 		["locked.txt"],
 		"only the failure that is the path's own counts towards a streak"
@@ -476,7 +476,7 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 		report
 			.failed_paths
 			.iter()
-			.map(|(path, _)| path.as_str())
+			.map(|failed| failed.rel_path.as_str())
 			.collect::<Vec<_>>(),
 		["sub/e.txt"]
 	);
@@ -1566,7 +1566,7 @@ async fn a_failed_local_move_puts_the_destination_occupant_back() {
 		report
 			.failed_paths
 			.iter()
-			.map(|(path, _)| path.as_str())
+			.map(|failed| failed.rel_path.as_str())
 			.collect::<Vec<_>>(),
 		["b.txt"]
 	);
@@ -2479,7 +2479,7 @@ fn a_landing_the_stage_cannot_read_fails_the_upload_and_the_pass() {
 		[SyncEvent::ActionFailed { rel_path, .. }] if rel_path == "made/x.txt"
 	));
 	assert_eq!(report.failed_paths.len(), 1);
-	assert_eq!(report.failed_paths[0].0, "made/x.txt");
+	assert_eq!(report.failed_paths[0].rel_path, "made/x.txt");
 	assert_eq!(report.halted, None);
 	assert_eq!(
 		report.store_failed,
@@ -2533,7 +2533,7 @@ async fn a_page_the_stage_cannot_read_fails_the_pass_once_the_transfers_in_fligh
 	let mut failed: Vec<&str> = report
 		.failed_paths
 		.iter()
-		.map(|(path, _)| path.as_str())
+		.map(|failed| failed.rel_path.as_str())
 		.collect();
 	failed.sort_unstable();
 	let mut started: Vec<String> = (0..PAGE_ROWS).map(rel_path).collect();
@@ -2566,34 +2566,23 @@ async fn a_page_the_stage_cannot_read_fails_the_pass_once_the_transfers_in_fligh
 	);
 }
 
-/// A pass that could not take the drive lock fails with the lock's own answer, found among
-/// the per-path failures it carries alongside.
+/// A pass that could not take the drive lock fails with the lock's own answer, whatever the
+/// per-path failures it carries alongside say.
 #[test]
 fn a_pass_that_could_not_take_the_drive_lock_fails_with_the_locks_answer() {
 	let mut report = SyncReport {
-		errors: vec!["docs/a.txt: upload failed".to_string()],
+		errors: vec!["failed to acquire the drive lock.txt: upload failed".to_string()],
 		..SyncReport::default()
 	};
 	let cause = crate::Error::custom(ErrorKind::RetryFailed, "held by another device");
 	note_lock_failure(&mut report, 2, &cause, &mut |_| {});
+	let line = "failed to acquire the drive lock: Error of kind RetryFailed: context: held by \
+	            another device";
 	assert_eq!(
-		report.pass_error(),
-		Some(format!("failed to acquire the drive lock: {cause}"))
+		report.pass_failure(),
+		Some((line.to_string(), ErrorKind::RetryFailed))
 	);
-}
-
-/// A lock failure whose line is missing from `errors` still fails the pass, with the bare
-/// lock line.
-#[test]
-fn a_lock_failure_without_its_line_fails_with_the_bare_lock_line() {
-	let report = SyncReport {
-		lock_failed: Some(ErrorKind::RetryFailed),
-		..SyncReport::default()
-	};
-	assert_eq!(
-		report.pass_error().as_deref(),
-		Some("failed to acquire the drive lock")
-	);
+	assert_eq!(report.errors.last().map(String::as_str), Some(line));
 }
 
 /// A pass that found a side full fails with the line saying which transfers it held back.
@@ -2625,15 +2614,16 @@ fn a_pass_whose_record_did_not_land_fails_with_the_store_line() {
 /// A lock failure outranks a full side, and a full side outranks a lost record.
 #[test]
 fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
+	let cause = crate::Error::custom(ErrorKind::RetryFailed, "held by another device");
 	let mut report = SyncReport {
-		lock_failed: Some(ErrorKind::RetryFailed),
+		lock_failed: Some(LockFailure::new(&cause)),
 		halted: Some(HaltReason::RemoteStorageFull),
 		store_failed: Some(StoreFailure::UnreadPlan(ErrorKind::IO)),
 		..SyncReport::default()
 	};
 	assert_eq!(
-		report.pass_error().as_deref(),
-		Some("failed to acquire the drive lock")
+		report.pass_error(),
+		Some(format!("failed to acquire the drive lock: {cause}"))
 	);
 	report.lock_failed = None;
 	assert_eq!(
@@ -2917,12 +2907,7 @@ fn a_create_with_no_parent_fails_alone_and_takes_its_children() {
 	let landed = run_chunk(&borrowed, &hold, &[], &chunk, &mut plan, None);
 	assert_eq!(landed.composed, [NewDirParent::Existing(ROOT)]);
 	assert_eq!(landed.settled, 2);
-	let failed: Vec<(&str, &str)> = landed
-		.report
-		.failed_paths
-		.iter()
-		.map(|(path, error)| (path.as_str(), error.as_str()))
-		.collect();
+	let failed = failed_paths(&landed.report);
 	let error = internal("remote parent dir not yet created").to_string();
 	assert_eq!(failed, [("x/y", error.as_str()), ("x/y/z", error.as_str())]);
 	assert_eq!(failures(&landed.events), 2);
@@ -2946,12 +2931,7 @@ fn a_failed_lookup_fails_every_create_under_its_directory_before_anything_is_sen
 	let landed = run_chunk_looked_up(&borrowed, &hold, &[], &chunk, &mut plan, None, looked_up);
 	assert_eq!(landed.composed, [NewDirParent::Existing(ROOT)]);
 	assert_eq!(landed.settled, 3);
-	let failed: Vec<(&str, &str)> = landed
-		.report
-		.failed_paths
-		.iter()
-		.map(|(path, error)| (path.as_str(), error.as_str()))
-		.collect();
+	let failed = failed_paths(&landed.report);
 	let error = internal("lookup refused").to_string();
 	assert_eq!(
 		failed,
@@ -3122,7 +3102,7 @@ fn a_failed_create_records_nothing() {
 		.report
 		.failed_paths
 		.iter()
-		.map(|(path, _)| path.as_str())
+		.map(|failed| failed.rel_path.as_str())
 		.collect();
 	assert_eq!(failed, ["a", "a/b"]);
 	assert_eq!(failures(&landed.events), 2);
@@ -3158,7 +3138,7 @@ fn a_create_merged_into_filen_syncs_trash_folder_records_nothing() {
 		.report
 		.failed_paths
 		.iter()
-		.map(|(path, _)| path.as_str())
+		.map(|failed| failed.rel_path.as_str())
 		.collect();
 	assert_eq!(failed, [".Filen.Trash.Local", ".Filen.Trash.Local/sub"]);
 	assert_eq!(landed.report.remote_dirs_created, 0);
@@ -3207,12 +3187,7 @@ fn a_whole_request_failure_fails_each_item_once() {
 		Some(all_failed(internal("lock refused"), chunk.len())),
 	);
 	assert_eq!(landed.settled, 3);
-	let failed: Vec<(&str, &str)> = landed
-		.report
-		.failed_paths
-		.iter()
-		.map(|(path, error)| (path.as_str(), error.as_str()))
-		.collect();
+	let failed = failed_paths(&landed.report);
 	let error = internal("lock refused").to_string();
 	assert_eq!(
 		failed,
@@ -3460,7 +3435,7 @@ fn failed_paths(report: &SyncReport) -> Vec<(&str, &str)> {
 	report
 		.failed_paths
 		.iter()
-		.map(|(path, error)| (path.as_str(), error.as_str()))
+		.map(|failed| (failed.rel_path.as_str(), failed.error.as_str()))
 		.collect()
 }
 
@@ -3810,11 +3785,8 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	);
 
 	assert_eq!(report.halted, Some(HaltReason::RemoteUnavailable));
-	let paths = |failures: &[(String, String)]| -> Vec<String> {
-		failures.iter().map(|(path, _)| path.clone()).collect()
-	};
-	assert_eq!(paths(&report.failed_paths), ["locked.txt"]);
-	assert_eq!(paths(&report.transient_failures), ["a.bin", "b.bin"]);
+	assert_eq!(paths_of(&report.failed_paths), ["locked.txt"]);
+	assert_eq!(paths_of(&report.transient_failures), ["a.bin", "b.bin"]);
 	let line = "the remote could not be reached or is unavailable: no further remote actions were \
 	            started this pass";
 	assert_eq!(
@@ -3833,7 +3805,7 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	note_failure_unshown(&mut report, "c.bin", &session_refused());
 	assert_eq!(report.halted, Some(HaltReason::Unauthenticated));
 	assert!(report.failed_paths.is_empty());
-	assert_eq!(paths(&report.transient_failures), ["c.bin"]);
+	assert_eq!(paths_of(&report.transient_failures), ["c.bin"]);
 	assert_eq!(
 		report.pass_failure(),
 		Some((
@@ -4058,8 +4030,11 @@ async fn refused_pass(
 	(report, events)
 }
 
-fn paths_of(failures: &[(String, String)]) -> Vec<&str> {
-	failures.iter().map(|(path, _)| path.as_str()).collect()
+fn paths_of(failures: &[FailedPath]) -> Vec<&str> {
+	failures
+		.iter()
+		.map(|failed| failed.rel_path.as_str())
+		.collect()
 }
 
 /// A transfer the server turns away while it answers the client's other requests is a failure
