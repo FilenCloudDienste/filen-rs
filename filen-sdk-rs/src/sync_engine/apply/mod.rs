@@ -75,7 +75,7 @@ use crate::{
 	},
 	cache::{SearchResult, hydrate_cached_items_at},
 	connect::ParentTargets,
-	error::ContentHashMismatchError,
+	error::{ContentHashMismatchError, ResultExt},
 	fs::{
 		HasName, HasUUID,
 		bulk::create_dirs::{CreatedDir, NewDir, NewDirParent},
@@ -2216,8 +2216,9 @@ impl PageObjects {
 /// The remote file `uuid` an action acts on: `hydrated`, the copy its page read from the cache, or
 /// else the server's. The cache lacks a file this engine wrote that it has not listed yet, and the
 /// server is authoritative about those (it minted them). Asked by the action itself, never at a page
-/// turn (see [`PageObjects::hydrate`]). A file that cannot be fetched fails the action with
-/// `missing`, and the pass carries on.
+/// turn (see [`PageObjects::hydrate`]). A file that cannot be fetched fails the action with the
+/// request's own error, under `missing` as its context, so a remote out of reach halts the pass
+/// here as it does anywhere else (see [`Reach::halt`]).
 async fn file_or_fetch(
 	ctx: &ApplyContext<'_>,
 	hydrated: Option<RemoteFile>,
@@ -2227,12 +2228,7 @@ async fn file_or_fetch(
 	if let Some(file) = hydrated {
 		return Ok(file);
 	}
-	ctx.client.get_file(uuid).await.map_err(|error| {
-		tracing::debug!(
-			"apply: cannot resolve the file {uuid} this engine wrote ({error}); its action fails this pass"
-		);
-		internal(missing)
-	})
+	ctx.client.get_file(uuid).await.context(missing)
 }
 
 /// The remote directory `uuid` an action acts on, as [`file_or_fetch`] finds a file. `None` for
@@ -2247,12 +2243,7 @@ async fn dir_or_fetch(
 		return Ok(dir);
 	}
 	let uuid = uuid.ok_or_else(|| internal(missing))?;
-	ctx.client.get_dir(uuid).await.map_err(|error| {
-		tracing::debug!(
-			"apply: cannot resolve the remote dir {uuid} this engine wrote ({error}); its action fails this pass"
-		);
-		internal(missing)
-	})
+	ctx.client.get_dir(uuid).await.context(missing)
 }
 
 /// Whether an action touches the remote at all: a remote write, or a download.

@@ -4364,6 +4364,102 @@ async fn a_transfer_taken_for_its_servers_outage_holds_the_other_servers_work_to
 	assert_eq!(report.interrupted, 0);
 }
 
+/// A remote out of reach found while asking the server for a file the cache lacks halts the pass,
+/// as it does anywhere else, and counts against no path.
+#[tokio::test(start_paused = true)]
+async fn a_remote_outage_met_asking_for_an_uncached_file_halts_the_pass() {
+	let root = Uuid::from_u128(u128::MAX);
+	let borrowed = Borrowed::with_client(unauth::test_support::offline_client());
+	let (_dir, stage) = Stage::in_temp_dir();
+	let mut writer = PlanWriter::new(stage).unwrap();
+	writer
+		.push(&PlannedEntry::bare(download_of(1, "a.bin")))
+		.unwrap();
+	let mut report = SyncReport::default();
+	let mut events = Vec::new();
+	apply(
+		// No cache, so the download asks the server for its file.
+		borrowed.ctx(root, None),
+		writer.finish().unwrap(),
+		&mut report,
+		&mut |event| events.push(event),
+	)
+	.await;
+
+	assert_eq!(report.halted, Some(HaltReason::RemoteUnavailable));
+	assert_eq!(paths_of(&report.transient_failures), ["a.bin"]);
+	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
+	assert_eq!(failures(&events), 1);
+	assert!(
+		report.errors.iter().any(|line| line.starts_with("a.bin: ")
+			&& line.contains("download target missing from the snapshot")),
+		"{:?}",
+		report.errors
+	);
+}
+
+/// What [`apply_serial`] of the remote move of `kind` from `a` to `b` left behind, of an item the
+/// cache lacks, on a client whose servers cannot be reached.
+async fn unreached_move(kind: NodeKind) -> (SyncReport, FailedDirMoves, FullSides) {
+	let borrowed = Borrowed::with_client(unauth::test_support::offline_client());
+	let ctx = borrowed.ctx(Uuid::from_u128(u128::MAX), None);
+	let moved = RemoteNode {
+		kind,
+		..remote_node("b", None)
+	};
+	let action = SyncAction::MoveRemote {
+		from_path: "a".to_string(),
+		to_path: "b".to_string(),
+		kind,
+		remote_uuid: moved.remote_uuid,
+	};
+	let start = match kind {
+		NodeKind::File => PassStart::bare(&action),
+		NodeKind::Dir => PassStart::MoveRemoteDir {
+			remote: Some(Box::new(moved)),
+			parent_uuid: None,
+		},
+	};
+	let (_dir, mut plan) = paged([]);
+	let mut failed = FailedDirMoves::default();
+	let full = FullSides::default();
+	let mut report = SyncReport::default();
+	apply_serial(
+		&ctx,
+		&PlannedEntry { action, start },
+		&mut plan,
+		&mut failed,
+		Findings {
+			full: &full,
+			reach: &Reach::new(&borrowed.client),
+		},
+		&mut report,
+		&mut |_| {},
+	)
+	.await;
+	(report, failed, full)
+}
+
+/// A remote move that cannot ask the server for the item it moves fails as a remote out of reach
+/// does: it halts the pass, holds the remote actions after it and counts only spaced out.
+#[tokio::test(start_paused = true)]
+async fn a_remote_outage_met_asking_for_an_uncached_move_source_halts_the_pass() {
+	for kind in [NodeKind::File, NodeKind::Dir] {
+		let (report, _, full) = unreached_move(kind).await;
+		assert_eq!(report.halted, Some(HaltReason::RemoteUnavailable));
+		assert_eq!(paths_of(&report.transient_failures), ["b"]);
+		assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
+		assert!(full.holds(&upload("later.txt")), "{kind:?}");
+	}
+}
+
+/// What is under a directory whose move met that outage is held, not failed.
+#[tokio::test(start_paused = true)]
+async fn an_uncached_directory_move_that_meets_an_outage_holds_its_subtree() {
+	let (_, failed, _) = unreached_move(NodeKind::Dir).await;
+	assert!(holds_silently(&failed, &upload("b/x.txt")));
+}
+
 /// What one [`apply`] of a download per `(name, size)` in `files`, then a local deletion of
 /// `old.txt`, left behind on a client whose servers cannot be reached, measuring the local volume
 /// with `free_space`. Returns the report, the events and whether the pass found the local disk full.
