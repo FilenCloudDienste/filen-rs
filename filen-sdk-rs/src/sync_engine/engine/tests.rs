@@ -3396,12 +3396,13 @@ fn adopting_the_destination_is_refused_on_evidence_a_pass_would_not_act_on() {
 	};
 	assert_eq!(adoption_refusal(None, &healthy), None);
 
-	for (state, expected) in [
+	for (state, expected, line) in [
 		(
 			guard::ScreenState {
 				scan_complete: false,
 				..healthy
 			},
+			UntrustedAbsence::ScanIncomplete,
 			"the local scan is incomplete",
 		),
 		(
@@ -3409,6 +3410,7 @@ fn adopting_the_destination_is_refused_on_evidence_a_pass_would_not_act_on() {
 				remote: guard::RemoteEvidence::Unconverged,
 				..healthy
 			},
+			UntrustedAbsence::RemoteUnconverged,
 			"the remote view has never converged",
 		),
 		(
@@ -3416,17 +3418,25 @@ fn adopting_the_destination_is_refused_on_evidence_a_pass_would_not_act_on() {
 				remote: guard::RemoteEvidence::Emptied,
 				..healthy
 			},
+			UntrustedAbsence::RemoteEmpty,
 			"the remote view came back wholly empty",
 		),
 	] {
-		assert_eq!(adoption_refusal(None, &state).as_deref(), Some(expected));
+		let refusal = adoption_refusal(None, &state);
+		assert_eq!(refusal, Some(AdoptionRefusal::Untrusted(expected)));
+		assert_eq!(refusal.map(|r| r.to_string()).as_deref(), Some(line));
 	}
 
 	// A name collision makes a 1:1 mapping impossible, so it refuses the switch for the same
 	// reason it refuses a pass — even with everything else healthy.
+	let refusal = adoption_refusal(Some(RefuseReason::LocalCollision), &healthy);
 	assert_eq!(
-		adoption_refusal(Some(RefuseReason::LocalCollision), &healthy).as_deref(),
-		Some(RefuseReason::LocalCollision.to_string().as_str())
+		refusal,
+		Some(AdoptionRefusal::Collision(RefuseReason::LocalCollision))
+	);
+	assert_eq!(
+		refusal.map(|r| r.to_string()).as_deref(),
+		Some("two local items normalize to the same path")
 	);
 }
 
@@ -9237,23 +9247,47 @@ fn a_restoration_is_refused_for_a_batch_that_may_be_phantom() {
 			remote: guard::RemoteEvidence::Unconverged,
 			..healthy
 		};
+		let refusal = restore_refusal(Some(&reason), &unconverged);
 		assert_eq!(
-			restore_refusal(Some(&reason), &unconverged).as_deref(),
+			refusal,
+			Some(RestoreRefusal::Untrusted(
+				UntrustedAbsence::RemoteUnconverged
+			)),
+			"{reason:?}"
+		);
+		assert_eq!(
+			refusal.map(|r| r.to_string()).as_deref(),
 			Some("the remote view has never converged"),
 			"{reason:?}"
 		);
 	}
-	for reason in [
-		GuardReason::ScanIncomplete,
-		GuardReason::RemoteUnconverged { deletions: 3 },
-		GuardReason::RemoteEmptied { deletions: 3 },
+	for (reason, hold, line) in [
+		(
+			GuardReason::ScanIncomplete,
+			UnverifiedHold::ScanIncomplete,
+			"the local scan did not complete, so an apparently-deleted item may just be unread",
+		),
+		(
+			GuardReason::RemoteUnconverged { deletions: 3 },
+			UnverifiedHold::RemoteUnconverged { deletions: 3 },
+			"the remote view has never converged, so 3 apparent remote deletion(s) are untrustworthy",
+		),
+		(
+			GuardReason::RemoteEmptied { deletions: 3 },
+			UnverifiedHold::RemoteEmptied { deletions: 3 },
+			"the remote listed NOTHING at all while 3 item(s) are still tracked",
+		),
 	] {
-		assert_eq!(
-			restore_refusal(Some(&reason), &healthy),
-			Some(reason.to_string())
-		);
+		let refusal = restore_refusal(Some(&reason), &healthy);
+		assert_eq!(refusal, Some(RestoreRefusal::Guard(hold)));
+		assert_eq!(refusal.map(|r| r.to_string()).as_deref(), Some(line));
 	}
-	assert!(restore_refusal(None, &healthy).is_some());
+	let refusal = restore_refusal(None, &healthy);
+	assert_eq!(refusal, Some(RestoreRefusal::NoBatch));
+	assert_eq!(
+		refusal.map(|r| r.to_string()).as_deref(),
+		Some("the pass holds no batch")
+	);
 }
 
 /// An unfinished restoration is persisted with the pair: an engine opened on the same baseline

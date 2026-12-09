@@ -7,6 +7,7 @@
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+	fmt,
 	hash::Hash,
 	mem,
 	num::NonZeroUsize,
@@ -48,7 +49,7 @@ use super::{
 	},
 	derive,
 	facts::{self, PairFacts},
-	guard::{self, DeleteGuard, GuardReason},
+	guard::{self, DeleteGuard, GuardReason, RestoreRefusal, UntrustedAbsence, UnverifiedHold},
 	ignore::{
 		IgnoreDecision, IgnoreLevel, IgnoreRules, IgnoredPath, Origin, RemoteRules, RuleCandidates,
 		RuleError, load_remote_rules, parse_user_ignore, rule_file_dir, rule_file_paths,
@@ -8792,23 +8793,33 @@ fn collision_refusal(prep: &Prepared) -> Option<RefuseReason> {
 /// The bar is the pass's own: a 1:1 path mapping (no name collision on either side) plus
 /// [`absence_trusted`](guard::ScreenState::absence_trusted), since the adoption is entirely a
 /// judgement about which paths one side no longer has.
-fn adoption_refusal(refused: Option<RefuseReason>, state: &guard::ScreenState) -> Option<String> {
+fn adoption_refusal(
+	refused: Option<RefuseReason>,
+	state: &guard::ScreenState,
+) -> Option<AdoptionRefusal> {
 	if let Some(reason) = refused {
-		return Some(reason.to_string());
+		return Some(AdoptionRefusal::Collision(reason));
 	}
-	if state.absence_trusted() {
-		return None;
-	}
-	Some(
-		if !state.scan_complete {
-			"the local scan is incomplete"
-		} else if state.remote == guard::RemoteEvidence::Unconverged {
-			"the remote view has never converged"
-		} else {
-			"the remote view came back wholly empty"
+	state.untrusted_absence().map(AdoptionRefusal::Untrusted)
+}
+
+/// Why a [`Backlog::AdoptDestination`] switch will not act on the read it made (see
+/// [`adoption_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdoptionRefusal {
+	/// A name collision leaves the read with no 1:1 path mapping.
+	Collision(RefuseReason),
+	/// The read's evidence of absence cannot be acted on.
+	Untrusted(UntrustedAbsence),
+}
+
+impl fmt::Display for AdoptionRefusal {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Collision(reason) => reason.fmt(f),
+			Self::Untrusted(untrusted) => untrusted.fmt(f),
 		}
-		.to_string(),
-	)
+	}
 }
 
 /// What a caller decided about a held mass-delete batch (see
@@ -9670,15 +9681,30 @@ fn completes_first_pass(prep: &Prepared, state: &guard::ScreenState, report: &Sy
 /// unreadable subtree — and restoring would write the remote subtree into the bare mount point;
 /// an unconverged or wholly empty remote view's batch is most likely still there, and restoring
 /// would upload a new version over every remote file. Those stay held until the evidence returns.
-fn restore_refusal(reason: Option<&GuardReason>, state: &guard::ScreenState) -> Option<String> {
+fn restore_refusal(
+	reason: Option<&GuardReason>,
+	state: &guard::ScreenState,
+) -> Option<RestoreRefusal> {
 	match reason {
 		Some(
 			GuardReason::ExceededThreshold { .. }
 			| GuardReason::FirstSyncWithDeletions { .. }
 			| GuardReason::RestoreUnfinished { .. },
-		) => adoption_refusal(None, state),
-		Some(reason) => Some(reason.to_string()),
-		None => Some("the pass holds no batch".to_string()),
+		) => state.untrusted_absence().map(RestoreRefusal::Untrusted),
+		Some(GuardReason::ScanIncomplete) => {
+			Some(RestoreRefusal::Guard(UnverifiedHold::ScanIncomplete))
+		}
+		Some(&GuardReason::RemoteUnconverged { deletions }) => {
+			Some(RestoreRefusal::Guard(UnverifiedHold::RemoteUnconverged {
+				deletions,
+			}))
+		}
+		Some(&GuardReason::RemoteEmptied { deletions }) => {
+			Some(RestoreRefusal::Guard(UnverifiedHold::RemoteEmptied {
+				deletions,
+			}))
+		}
+		None => Some(RestoreRefusal::NoBatch),
 	}
 }
 

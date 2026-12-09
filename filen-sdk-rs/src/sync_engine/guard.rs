@@ -194,6 +194,84 @@ pub(crate) enum RemoteEvidence {
 	Listed,
 }
 
+/// Why a pass's evidence that something is absent cannot be acted on (see
+/// [`ScreenState::untrusted_absence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UntrustedAbsence {
+	/// The local scan did not complete.
+	ScanIncomplete,
+	/// The remote view has never converged.
+	RemoteUnconverged,
+	/// The remote view lists nothing at all while the pair still tracks remote items.
+	RemoteEmpty,
+}
+
+impl fmt::Display for UntrustedAbsence {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::ScanIncomplete => "the local scan is incomplete",
+			Self::RemoteUnconverged => "the remote view has never converged",
+			Self::RemoteEmpty => "the remote view came back wholly empty",
+		})
+	}
+}
+
+/// A reason the guard holds a batch for whose deletions may not be real, so that a restoration
+/// writes nothing of it back (see [`RestoreRefusal::Guard`]): the [`GuardReason`]s a restoration
+/// is refused for. Each reads as the guard reason it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnverifiedHold {
+	/// The local scan did not complete ([`GuardReason::ScanIncomplete`]).
+	ScanIncomplete,
+	/// The remote view has never converged ([`GuardReason::RemoteUnconverged`]); `deletions` is how
+	/// many deletions the batch holds.
+	RemoteUnconverged { deletions: usize },
+	/// The remote listed nothing at all while the pair tracks remote items
+	/// ([`GuardReason::RemoteEmptied`]); `deletions` is how many deletions the batch holds.
+	RemoteEmptied { deletions: usize },
+}
+
+impl From<UnverifiedHold> for GuardReason {
+	fn from(hold: UnverifiedHold) -> Self {
+		match hold {
+			UnverifiedHold::ScanIncomplete => Self::ScanIncomplete,
+			UnverifiedHold::RemoteUnconverged { deletions } => {
+				Self::RemoteUnconverged { deletions }
+			}
+			UnverifiedHold::RemoteEmptied { deletions } => Self::RemoteEmptied { deletions },
+		}
+	}
+}
+
+impl fmt::Display for UnverifiedHold {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		GuardReason::from(*self).fmt(f)
+	}
+}
+
+/// Why a restoration of a held batch is not carried out on a pass (see
+/// [`restore_deletions`](super::SyncEngine::restore_deletions)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreRefusal {
+	/// The batch is held for a reason whose deletions may not be real, so nothing of it is written
+	/// back: an incomplete scan, or a remote view that has never converged or lists nothing.
+	Guard(UnverifiedHold),
+	/// The batch's deletions are real, but this pass's evidence of absence cannot be acted on.
+	Untrusted(UntrustedAbsence),
+	/// The pass holds no batch.
+	NoBatch,
+}
+
+impl fmt::Display for RestoreRefusal {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Guard(reason) => reason.fmt(f),
+			Self::Untrusted(untrusted) => untrusted.fmt(f),
+			Self::NoBatch => f.write_str("the pass holds no batch"),
+		}
+	}
+}
+
 /// Inputs to [`reason_for`] describing how trustworthy this pass's state is.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScreenState {
@@ -223,7 +301,21 @@ impl ScreenState {
 	/// something again — dead bookkeeping that costs nothing, where the row the fault would have
 	/// dropped costs a resurrected file.
 	pub(crate) fn absence_trusted(&self) -> bool {
-		self.scan_complete && self.remote == RemoteEvidence::Listed
+		self.untrusted_absence().is_none()
+	}
+
+	/// Why this pass's evidence that something is ABSENT cannot be acted on, if it cannot (see
+	/// [`absence_trusted`](Self::absence_trusted)): an incomplete scan before an untrustworthy remote
+	/// view.
+	pub(crate) fn untrusted_absence(&self) -> Option<UntrustedAbsence> {
+		if !self.scan_complete {
+			return Some(UntrustedAbsence::ScanIncomplete);
+		}
+		match self.remote {
+			RemoteEvidence::Unconverged => Some(UntrustedAbsence::RemoteUnconverged),
+			RemoteEvidence::Emptied => Some(UntrustedAbsence::RemoteEmpty),
+			RemoteEvidence::Listed => None,
+		}
 	}
 
 	/// Why the remote view alone holds the `deletions` (at least one) of a pass, if it does: it has
@@ -475,6 +567,85 @@ mod tests {
 			!state.absence_trusted(),
 			"a wholly empty remote view may be a transient fault; the baseline row is the only \
 			 record that the item was ever synced"
+		);
+	}
+
+	#[test]
+	fn untrusted_absence_names_an_incomplete_scan_before_the_remote_view() {
+		let listed = established(4);
+		assert_eq!(listed.untrusted_absence(), None);
+		for (state, expected, line) in [
+			(
+				ScreenState {
+					scan_complete: false,
+					remote: RemoteEvidence::Unconverged,
+					..listed
+				},
+				UntrustedAbsence::ScanIncomplete,
+				"the local scan is incomplete",
+			),
+			(
+				ScreenState {
+					remote: RemoteEvidence::Unconverged,
+					..listed
+				},
+				UntrustedAbsence::RemoteUnconverged,
+				"the remote view has never converged",
+			),
+			(
+				ScreenState {
+					remote: RemoteEvidence::Emptied,
+					..listed
+				},
+				UntrustedAbsence::RemoteEmpty,
+				"the remote view came back wholly empty",
+			),
+		] {
+			assert_eq!(state.untrusted_absence(), Some(expected));
+			assert!(!state.absence_trusted(), "{expected:?}");
+			assert_eq!(expected.to_string(), line);
+		}
+	}
+
+	#[test]
+	fn an_unverified_hold_reads_as_the_guard_reason_it_is() {
+		for (hold, reason, line) in [
+			(
+				UnverifiedHold::ScanIncomplete,
+				GuardReason::ScanIncomplete,
+				"the local scan did not complete, so an apparently-deleted item may just be unread",
+			),
+			(
+				UnverifiedHold::RemoteUnconverged { deletions: 3 },
+				GuardReason::RemoteUnconverged { deletions: 3 },
+				"the remote view has never converged, so 3 apparent remote deletion(s) are \
+				 untrustworthy",
+			),
+			(
+				UnverifiedHold::RemoteEmptied { deletions: 2 },
+				GuardReason::RemoteEmptied { deletions: 2 },
+				"the remote listed NOTHING at all while 2 item(s) are still tracked",
+			),
+		] {
+			assert_eq!(GuardReason::from(hold), reason);
+			assert_eq!(hold.to_string(), line);
+			assert_eq!(RestoreRefusal::Guard(hold).to_string(), line);
+		}
+	}
+
+	#[test]
+	fn a_refused_restoration_reads_as_its_reason() {
+		assert_eq!(
+			RestoreRefusal::Guard(UnverifiedHold::RemoteEmptied { deletions: 2 }).to_string(),
+			"the remote listed NOTHING at all while 2 item(s) are still tracked"
+		);
+		assert_eq!(
+			RestoreRefusal::Untrusted(UntrustedAbsence::ScanIncomplete).to_string(),
+			"the local scan is incomplete"
+		);
+		assert_eq!(
+			RestoreRefusal::NoBatch.to_string(),
+			"the pass holds no batch"
 		);
 	}
 
