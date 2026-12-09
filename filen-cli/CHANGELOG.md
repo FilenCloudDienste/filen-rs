@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sync`: the deletions such an approval leaves held are printed as held until the sync can read those files, or trust the cloud's listing, and are not asked about at the terminal, instead of with the hint to answer the question or to re-run with `--approve-mass-deletions`, neither of which would apply them
 - `sync`: losing the connection while looking up an item to download or move counts as being offline, not as a failure of that item
 - `sync`: an item that kept failing is no longer listed as failing, or checked again and again, once it needs nothing any more, such as a file since deleted on both sides
+- `sync`: an approval of held deletions that a pass did not carry out is no longer counted among the pass's errors; the deletions it leaves held still fail the sync
 
 ## 0.3.1 - 2026-11-24
 

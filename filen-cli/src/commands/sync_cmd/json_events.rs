@@ -1,8 +1,10 @@
 //! `sync --json`: one JSON object per line for each event, which a program can read as it comes.
 
+use std::borrow::Cow;
+
 use filen_sdk_rs::sync_engine::{
-	ConflictReason, ConflictResolution, PairId, SyncEvent, TransferDirection, WatchState,
-	WatchStatus,
+	ConflictReason, ConflictResolution, HaltReason, PairId, SyncEvent, SyncReport,
+	TransferDirection, WatchState, WatchStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -18,6 +20,28 @@ pub(super) fn event_line(
 ) -> String {
 	let (name, fields) = event_fields(pair, event, transfers);
 	line(pair, label, name, fields)
+}
+
+/// The lines a completed pass's `errors` holds: what became of the caller's decision about its held
+/// batch, which the pass met before it applied anything, then its failures, then the condition it
+/// halted on.
+fn error_lines(report: &SyncReport) -> Vec<Cow<'_, str>> {
+	report
+		.deletion_decision
+		.iter()
+		.map(|decision| Cow::Owned(decision.to_string()))
+		.chain(
+			report
+				.errors
+				.iter()
+				.map(|error| Cow::Borrowed(error.as_str())),
+		)
+		.chain(
+			report
+				.halted
+				.map(|halt| Cow::Owned(HaltReason::held_line(halt))),
+		)
+		.collect()
 }
 
 /// A line the flags settled, as one line of JSON.
@@ -195,7 +219,7 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 				"downloaded_bytes": moved(TransferDirection::Download),
 				"conflicts": report.conflict_paths().collect::<Vec<_>>(),
 				"held_deletions": report.held_deletions(),
-				"errors": report.errors,
+				"errors": error_lines(report),
 				"unsyncable": report
 					.unsyncable
 					.iter()
@@ -233,8 +257,9 @@ mod tests {
 	use filen_sdk_rs::{
 		ErrorKind,
 		sync_engine::{
-			ConflictReason, SyncEvent, SyncMode, SyncReport, TransferDirection, UnsyncablePath,
-			UnsyncableReason, WatchState, WatchStatus,
+			ConflictReason, DeletionDecisionOutcome, HaltReason, RestoreRefusal, SyncEvent,
+			SyncMode, SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason, WatchState,
+			WatchStatus,
 		},
 	};
 	use serde_json::{Value, json};
@@ -365,6 +390,26 @@ mod tests {
 				"interrupted": 0,
 				"paused": false,
 			})
+		);
+	}
+
+	/// What became of an approval comes before the failures, and the halt after them.
+	#[test]
+	fn a_completed_pass_lists_a_refused_approval_and_its_halt_with_its_errors() {
+		let mut report = SyncReport::default();
+		report.errors = vec!["a: no space left on device".to_string()];
+		report.halted = Some(HaltReason::LocalStorageFull);
+		report.deletion_decision = Some(DeletionDecisionOutcome::RestoreRefused(
+			RestoreRefusal::NoBatch,
+		));
+
+		assert_eq!(
+			parsed(&SyncEvent::PassCompleted { report }, &Transfers::default())["errors"],
+			json!([
+				"the held deletions were not restored, since the pass holds no batch; they stay held",
+				"a: no space left on device",
+				"the local disk is full: no further downloads were started this pass",
+			])
 		);
 	}
 

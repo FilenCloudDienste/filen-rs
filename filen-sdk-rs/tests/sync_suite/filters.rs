@@ -118,6 +118,11 @@ async fn remote_bytes(sc: &SingleClient, rel: &str) -> Vec<u8> {
 
 fn clean(report: &SyncReport) {
 	assert!(report.errors.is_empty(), "pass errors: {report:?}");
+	assert!(report.halted.is_none(), "pass halted: {report:?}");
+	assert!(
+		report.deletion_decision.is_none(),
+		"deletion decision not carried out: {report:?}"
+	);
 	assert!(report.refused.is_none(), "pass refused: {report:?}");
 }
 

@@ -838,6 +838,14 @@ pub async fn converge(
 			"{label}: engine B errors {:?}",
 			rb.errors
 		);
+		for (engine, report) in [("A", &ra), ("B", &rb)] {
+			assert!(
+				report.halted.is_none() && report.deletion_decision.is_none(),
+				"{label}: engine {engine} halted ({:?}) or left a deletion decision undone ({:?})",
+				report.halted,
+				report.deletion_decision
+			);
+		}
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}

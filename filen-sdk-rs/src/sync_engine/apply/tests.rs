@@ -407,8 +407,8 @@ fn storage_full_is_found_anywhere_in_the_error_chain() {
 	assert_eq!(pass_halt(&internal("boom")), None);
 }
 
-/// A storage-full failure halts the pass once, with one line saying why, and counts against no
-/// path; an ordinary failure next to it still counts against its own.
+/// A storage-full failure halts the pass once, which `halted` says rather than a line of its own,
+/// and counts against no path; an ordinary failure next to it still counts against its own.
 #[test]
 fn a_storage_full_failure_halts_the_pass_instead_of_counting_against_its_path() {
 	let mut report = SyncReport::default();
@@ -439,19 +439,15 @@ fn a_storage_full_failure_halts_the_pass_instead_of_counting_against_its_path() 
 		["locked.txt"],
 		"only the failure that is the path's own counts towards a streak"
 	);
-	for reason in [HaltReason::LocalStorageFull, HaltReason::RemoteStorageFull] {
-		assert_eq!(
-			report
-				.errors
-				.iter()
-				.filter(|line| **line == reason.held_line())
-				.count(),
-			1,
-			"one line per full side: {:?}",
-			report.errors
-		);
-	}
-	assert_eq!(report.errors.len(), 6, "{:?}", report.errors);
+	assert_eq!(
+		report
+			.errors
+			.iter()
+			.map(|line| line.split(':').next().unwrap_or_default())
+			.collect::<Vec<_>>(),
+		["locked.txt", "big.bin", "again.bin", "other.bin"],
+		"one line per failed action, none for the halt"
+	);
 	assert_eq!(report.interrupted, 0);
 }
 
@@ -3796,8 +3792,8 @@ async fn a_failure_that_is_the_paths_own_is_no_remote_outage() {
 	);
 }
 
-/// A remote outage halts the pass once, with one line saying why, and fails it with a kind a host
-/// can show; the failure goes to the spaced-out count rather than the path's streak, while an
+/// A remote outage halts the pass once, which `halted` says rather than a line of its own, and
+/// fails it with a kind a host can show; the failure goes to the spaced-out count rather than the path's streak, while an
 /// ordinary failure next to it still counts against its own.
 #[tokio::test]
 async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
@@ -3824,12 +3820,14 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	let line = "the remote could not be reached or is unavailable: no further remote actions were \
 	            started this pass";
 	assert_eq!(
-		report.errors.iter().filter(|error| *error == line).count(),
-		1,
-		"{:?}",
-		report.errors
+		report
+			.errors
+			.iter()
+			.map(|line| line.split(':').next().unwrap_or_default())
+			.collect::<Vec<_>>(),
+		["locked.txt", "a.bin", "b.bin"],
+		"one line per failed action, none for the halt"
 	);
-	assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
 	assert_eq!(
 		report.pass_failure(),
 		Some((line.to_string(), ErrorKind::Reqwest))
@@ -4534,10 +4532,10 @@ async fn a_retry_with_too_little_room_starts_no_download_and_stays_halted() {
 
 	assert!(local_full);
 	assert_eq!(report.halted, Some(HaltReason::LocalStorageFull));
-	assert_eq!(
-		report.errors,
-		[HaltReason::LocalStorageFull.held_line()],
-		"nothing was sent, so nothing else failed"
+	assert!(
+		report.errors.is_empty(),
+		"nothing was sent, so nothing failed: {:?}",
+		report.errors
 	);
 	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
 	assert!(report.transient_failures.is_empty());

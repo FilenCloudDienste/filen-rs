@@ -7,6 +7,17 @@ use std::{
 
 use filen_sdk_rs::sync_engine::{PairId, SyncEvent, SyncReport};
 
+use crate::ui::UI;
+
+/// How many errors `report`'s pass counts: its failures, and the condition it halted on, which held
+/// back actions no failure may name.
+pub(super) fn error_count(report: &SyncReport) -> usize {
+	report
+		.errors
+		.len()
+		.saturating_add(usize::from(report.halted.is_some()))
+}
+
 /// What `report`'s pass left undone, each as a short phrase; empty when it left nothing.
 /// `resolved` are the conflicts it found that were resolved since, which the next pass applies.
 pub(super) fn pass_problems(report: &SyncReport, resolved: &HashSet<String>) -> Vec<String> {
@@ -35,7 +46,7 @@ impl PassLeft {
 				.map(str::to_owned)
 				.collect(),
 			held: report.held_deletions(),
-			errors: report.errors.len(),
+			errors: error_count(report),
 			interrupted: report.interrupted,
 		}
 	}
@@ -78,7 +89,7 @@ pub(super) fn failed_pass_problems() -> Vec<String> {
 
 /// The message a sync fails with when one of `pairs`, each a label and its problems, has any;
 /// `None` when none has.
-pub(super) fn problems_summary(pairs: &[(Cow<'_, str>, Vec<String>)]) -> Option<String> {
+fn problems_summary(pairs: &[(Cow<'_, str>, Vec<String>)]) -> Option<String> {
 	let with_problems = pairs
 		.iter()
 		.filter(|(_, problems)| !problems.is_empty())
@@ -90,6 +101,15 @@ pub(super) fn problems_summary(pairs: &[(Cow<'_, str>, Vec<String>)]) -> Option<
 			with_problems.join(", ")
 		)
 	})
+}
+
+/// How a sync of `pairs`, each a label and its problems, ends: failed with [`problems_summary`] when
+/// one has any, which exits with status 1, or succeeded.
+pub(super) fn sync_result(pairs: &[(Cow<'_, str>, Vec<String>)]) -> anyhow::Result<()> {
+	match problems_summary(pairs) {
+		Some(summary) => Err(UI::failure(&summary)),
+		None => Ok(()),
+	}
 }
 
 /// What the last pass of each watched pair left undone, as its events tell.
@@ -173,11 +193,14 @@ mod tests {
 	use filen_sdk_rs::{
 		ErrorKind,
 		sync_engine::{
-			ConflictReason, PlannedConflict, SyncEvent, SyncMode, SyncProblemCause, SyncReport,
+			ConflictReason, DeletionDecisionOutcome, GuardReason, HaltReason, PlannedAction,
+			PlannedActionKind, PlannedConflict, PlannedNodeKind, RestoreRefusal, SyncEvent,
+			SyncMode, SyncProblemCause, SyncReport, UntrustedAbsence,
 		},
 	};
 
-	use super::{LastPasses, pass_problems, problems_summary};
+	use super::{LastPasses, pass_problems, problems_summary, sync_result};
+	use crate::error;
 
 	fn conflict(rel_path: &str) -> PlannedConflict {
 		PlannedConflict {
@@ -204,6 +227,129 @@ mod tests {
 			pass_problems(&report, &HashSet::new()),
 			["2 conflict(s)", "1 error(s)", "3 action(s) not carried out"]
 		);
+	}
+
+	fn trash(rel_path: &str) -> PlannedAction {
+		PlannedAction {
+			kind: PlannedActionKind::TrashRemote,
+			rel_path: rel_path.to_owned(),
+			node: PlannedNodeKind::File,
+			size: None,
+			transfer: None,
+		}
+	}
+
+	/// A report of a pass that holds `held` for `reason`, as the engine gives it.
+	fn holding(held: &[&str], reason: GuardReason) -> SyncReport {
+		let mut report = SyncReport::default();
+		report.held = held.iter().map(|rel_path| trash(rel_path)).collect();
+		report.guard = Some(reason);
+		report.deletion_token = Some("token-1".to_owned());
+		report
+	}
+
+	/// How a sync of the one pair `/a <(twoWay)> /a`, whose pass gave `report`, ends: its exit status
+	/// and the message it fails with, or `None` for a sync that succeeded.
+	fn ended(report: &SyncReport) -> Option<(i32, String)> {
+		let problems = pass_problems(report, &HashSet::new());
+		sync_result(&[(Cow::Borrowed("/a <(twoWay)> /a"), problems)])
+			.err()
+			.map(|failure| (error::exit_code(&failure), failure.to_string()))
+	}
+
+	/// An approval the pass refused leaves the batch held, which fails the sync.
+	#[test]
+	fn a_sync_whose_approval_was_refused_fails_on_its_held_deletions() {
+		let mut report = holding(&["a", "b", "c"], GuardReason::ScanIncomplete);
+		report.deletion_decision = Some(DeletionDecisionOutcome::ApprovalRefused(
+			GuardReason::RemoteEmptied { deletions: 4 },
+		));
+
+		assert_eq!(
+			ended(&report),
+			Some((
+				1,
+				"Sync finished with problems in /a <(twoWay)> /a (3 held deletion(s))".to_owned()
+			))
+		);
+	}
+
+	/// What an approval did not release stays held, which fails the sync.
+	#[test]
+	fn a_sync_whose_approval_was_carried_out_in_part_fails_on_the_rest() {
+		let mut report = holding(&["locked/in.txt"], GuardReason::ScanIncomplete);
+		report.locally_deleted = 1;
+		report.deletion_decision = Some(DeletionDecisionOutcome::ApprovalPartial(
+			GuardReason::ScanIncomplete,
+		));
+
+		assert_eq!(
+			ended(&report),
+			Some((
+				1,
+				"Sync finished with problems in /a <(twoWay)> /a (1 held deletion(s))".to_owned()
+			))
+		);
+	}
+
+	/// A restoration the pass refused leaves the batch held, which fails the sync.
+	#[test]
+	fn a_sync_whose_restoration_was_refused_fails_on_its_held_deletions() {
+		let mut report = holding(
+			&["a", "b"],
+			GuardReason::ExceededThreshold {
+				deletions: 2,
+				limit: 1,
+			},
+		);
+		report.deletion_decision = Some(DeletionDecisionOutcome::RestoreRefused(
+			RestoreRefusal::Untrusted(UntrustedAbsence::RemoteUnconverged),
+		));
+
+		assert_eq!(
+			ended(&report),
+			Some((
+				1,
+				"Sync finished with problems in /a <(twoWay)> /a (2 held deletion(s))".to_owned()
+			))
+		);
+	}
+
+	/// A pass that halted counts the halt as an error beside the failure that halted it.
+	#[test]
+	fn a_sync_whose_pass_halted_fails_on_the_halt_and_its_failure() {
+		let mut report = SyncReport::default();
+		report.errors = vec!["a.txt: no space left on device".to_owned()];
+		report.halted = Some(HaltReason::LocalStorageFull);
+
+		assert_eq!(
+			ended(&report),
+			Some((
+				1,
+				"Sync finished with problems in /a <(twoWay)> /a (2 error(s))".to_owned()
+			))
+		);
+	}
+
+	/// A pass that held its downloads for room it read before starting them failed no action, and
+	/// fails the sync all the same.
+	#[test]
+	fn a_sync_whose_pass_halted_before_any_action_failed_fails() {
+		let mut report = SyncReport::default();
+		report.halted = Some(HaltReason::LocalStorageFull);
+
+		assert_eq!(
+			ended(&report),
+			Some((
+				1,
+				"Sync finished with problems in /a <(twoWay)> /a (1 error(s))".to_owned()
+			))
+		);
+	}
+
+	#[test]
+	fn a_sync_whose_pass_left_nothing_succeeds() {
+		assert_eq!(ended(&SyncReport::default()), None);
 	}
 
 	#[test]

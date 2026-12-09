@@ -228,6 +228,8 @@ describe("exports", () => {
 			"SharingRole_Tags",
 			"SocketEventTags",
 			"SocketEvent_Tags",
+			"SyncDeletionDecisionOutcomeTags",
+			"SyncDeletionDecisionOutcome_Tags",
 			"SyncEventMessageTags",
 			"SyncEventMessage_Tags",
 			"SyncGuardReasonTags",
@@ -248,15 +250,21 @@ describe("exports", () => {
 			"SyncRefusal_Tags",
 			"SyncRemoteRootCheckTags",
 			"SyncRemoteRootCheck_Tags",
+			"SyncRestoreRefusalTags",
+			"SyncRestoreRefusal_Tags",
 			"SyncScanGapCauseTags",
 			"SyncScanGapCause_Tags",
 			"SyncSide",
 			"SyncSideNapi",
+			"SyncUnverifiedHoldTags",
+			"SyncUnverifiedHold_Tags",
 			"TransferDirection",
 			"TransferDirectionNapi",
 			"UnauthJsClient",
 			"UnsyncableReasonTags",
 			"UnsyncableReason_Tags",
+			"UntrustedAbsence",
+			"UntrustedAbsenceNapi",
 			"WatchState",
 			"WatchStateNapi",
 			"__napiBindingTarget",
@@ -477,6 +485,10 @@ describe("exports", () => {
 				"ExceededThreshold",
 				"RestoreUnfinished"
 			])
+		)
+		assert.deepEqual(
+			{ ...sdk.SyncUnverifiedHold_Tags },
+			tags(["ScanIncomplete", "RemoteUnconverged", "RemoteEmptied"])
 		)
 		assert.deepEqual(
 			{ ...SyncRefusal_Tags },

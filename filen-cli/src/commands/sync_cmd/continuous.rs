@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
 	EventLog, LineKind, Settlement, approved_deletions_line,
-	outcome::{LastPasses, problems_summary},
+	outcome::{LastPasses, sync_result},
 	paused_message,
 	questions::{Answered, Decision, Questions},
 	resolved_conflict_lines,
@@ -157,10 +157,7 @@ pub(super) async fn sync_continuously(
 			(log.label(pair.id), problems)
 		})
 		.collect::<Vec<_>>();
-	match problems_summary(&outcomes) {
-		Some(summary) => Err(UI::failure(&summary)),
-		None => Ok(()),
-	}
+	sync_result(&outcomes)
 }
 
 /// What a continuous sync says when it could not have a watch apply a resolution at once.

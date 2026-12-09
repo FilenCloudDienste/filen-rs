@@ -529,7 +529,7 @@ pub(super) struct PairWide {
 pub(super) enum PairDetail {
 	/// The error of an action that met it, shared with the action's failure.
 	Error(SharedError),
-	/// A line of [`SyncReport::errors`] that is no action's: a failure of the pass's own, or what a
+	/// A line that is no action's: a failure of the pass's own in [`SyncReport::errors`], or what a
 	/// side found full holds back.
 	Line(String),
 }

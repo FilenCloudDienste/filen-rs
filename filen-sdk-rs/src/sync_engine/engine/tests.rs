@@ -8434,7 +8434,7 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 	                   complete, so an apparently-deleted item may just be unread; the rest stay held";
 	assert_eq!(held.guard, Some(GuardReason::ScanIncomplete));
 	assert_eq!(held.held_deletions(), 2, "{:?}", held.held);
-	assert!(!held.errors.iter().any(|error| error == not_applied));
+	assert_eq!(held.deletion_decision, None);
 
 	assert_eq!(approved.locally_deleted, 1, "{:?}", approved.errors);
 	assert!(!local.join("gone.txt").exists());
@@ -8445,8 +8445,19 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 	assert_eq!(paths(&again), ["locked/in.txt"]);
 	assert_eq!(again.deletion_token, Some(rest));
 	for report in [&approved, &again] {
+		let decision = report.deletion_decision.as_ref();
+		assert_eq!(
+			decision,
+			Some(&DeletionDecisionOutcome::ApprovalPartial(
+				GuardReason::ScanIncomplete
+			))
+		);
+		assert_eq!(
+			decision.map(ToString::to_string).as_deref(),
+			Some(not_applied)
+		);
 		assert!(
-			report.errors.iter().any(|error| error == not_applied),
+			report.errors.iter().all(|error| error != not_applied),
 			"{:?}",
 			report.errors
 		);
@@ -8533,7 +8544,7 @@ async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_ba
 			format!("the approved deletions were not applied, since {refusal}; they stay held");
 		assert_eq!(held.guard, Some(GuardReason::ScanIncomplete), "{refusal}");
 		assert_eq!(held.held_deletions(), 3, "{refusal}: {:?}", held.held);
-		assert!(!held.errors.contains(&not_applied), "{refusal}");
+		assert_eq!(held.deletion_decision, None, "{refusal}");
 		assert_eq!(
 			approved.guard,
 			Some(GuardReason::ScanIncomplete),
@@ -8546,8 +8557,16 @@ async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_ba
 			"{refusal}: {:?}",
 			approved.errors
 		);
+		assert_eq!(
+			approved.deletion_decision,
+			Some(DeletionDecisionOutcome::ApprovalRefused(refusal.clone())),
+		);
+		assert_eq!(
+			approved.deletion_decision.as_ref().map(ToString::to_string),
+			Some(not_applied.clone())
+		);
 		assert!(
-			approved.errors.contains(&not_applied),
+			!approved.errors.contains(&not_applied),
 			"{:?}",
 			approved.errors
 		);
@@ -8559,6 +8578,45 @@ async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_ba
 			"{refusal}"
 		);
 	}
+}
+
+/// A restoration of a batch held for an incomplete scan, whose deletions may be phantoms, is not
+/// carried out: the pass says why in its report, not among its failures, and the batch stays held
+/// under the same token.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_refuses_to_restore_a_batch_held_for_its_incomplete_scan() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _cache, _registered) =
+		a_pair_whose_cloud_lists_nothing(dir.path(), true).await;
+	set_locked_readable(dir.path(), false);
+	let held = engine.sync_once(pair).await;
+	let token = held.as_ref().unwrap().deletion_token.clone().unwrap();
+	engine.restore_deletions(pair, &token).await;
+	let refused = engine.sync_once(pair).await;
+	set_locked_readable(dir.path(), true);
+	let (held, refused) = (held.unwrap(), refused.unwrap());
+
+	let decision = DeletionDecisionOutcome::RestoreRefused(RestoreRefusal::Guard(
+		UnverifiedHold::ScanIncomplete,
+	));
+	assert_eq!(held.deletion_decision, None);
+	assert_eq!(refused.deletion_decision.as_ref(), Some(&decision));
+	assert_eq!(
+		decision.to_string(),
+		"the held deletions were not restored, since the local scan did not complete, so an \
+		 apparently-deleted item may just be unread; they stay held"
+	);
+	assert!(
+		refused
+			.errors
+			.iter()
+			.all(|error| !error.starts_with("the held deletions were not restored")),
+		"{:?}",
+		refused.errors
+	);
+	assert_eq!(refused.held, held.held);
+	assert_eq!(refused.deletion_token, Some(token));
 }
 
 /// An approval a pass refused for its cloud view is applied by the next pass that holds the same

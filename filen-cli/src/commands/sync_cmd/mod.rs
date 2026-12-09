@@ -275,6 +275,7 @@ mod watch_timings;
 
 use conflict_resolutions::ConflictResolutions;
 use failures::Failures;
+use outcome::error_count;
 use questions::{Decision, Question, Questions};
 use status_line::{StatusLine, Throttle};
 use sync_pairs::SyncDirs;
@@ -1565,7 +1566,7 @@ fn format_sync_event(event: &SyncEvent) -> Option<String> {
 			report.moved_remote,
 			report.moved_local,
 			report.conflicts.len(),
-			report.errors.len(),
+			error_count(report),
 		),
 		SyncEvent::PassFailed { error, .. } => format!("Sync pass failed: {error}"),
 		SyncEvent::AwaitingRemote => "Waiting for the remote folder to finish indexing".to_string(),
@@ -1592,9 +1593,10 @@ mod tests {
 	use filen_sdk_rs::{
 		Error, ErrorKind,
 		sync_engine::{
-			BaselineInUse, ConflictReason, ConflictResolution, GuardReason, PlannedAction,
-			PlannedActionKind, PlannedNodeKind, ResolutionRefused, SyncMode, SyncProblemCause,
-			SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
+			BaselineInUse, ConflictReason, ConflictResolution, DeletionDecisionOutcome,
+			GuardReason, HaltReason, PlannedAction, PlannedActionKind, PlannedNodeKind,
+			ResolutionRefused, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
+			UnsyncablePath, UnsyncableReason,
 		},
 	};
 	use serde_json::{Value, json};
@@ -1854,6 +1856,27 @@ mod tests {
 			})
 			.as_deref(),
 			Some("Downloaded b.txt")
+		);
+	}
+
+	/// A pass's summary counts its failures and the condition it halted on, not what became of an
+	/// approval of its held batch, which its held deletions tell of.
+	#[test]
+	fn a_pass_summary_counts_a_halt_but_not_a_refused_approval() {
+		let mut report = SyncReport::default();
+		report.errors = vec!["a.txt: no space left on device".to_owned()];
+		report.halted = Some(HaltReason::LocalStorageFull);
+		report.deletion_decision = Some(DeletionDecisionOutcome::ApprovalRefused(
+			GuardReason::RemoteUnconverged { deletions: 2 },
+		));
+
+		assert_eq!(
+			format_sync_event(&SyncEvent::PassCompleted { report }).as_deref(),
+			Some(
+				"Sync pass completed: 0 uploaded, 0 downloaded, 0 remote / 0 local dir(s) created, 0 \
+				 trashed remotely, 0 deleted locally, 0 moved remotely, 0 moved locally, 0 \
+				 conflict(s), 2 error(s)"
+			)
 		);
 	}
 

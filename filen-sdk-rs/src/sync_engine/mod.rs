@@ -106,7 +106,10 @@ pub use engine::{
 	PreparationRefused, RemoteRootCheck, ResolutionRefused, SyncEngine,
 };
 pub use events::{LocalScanProgress, SyncEvent, SyncObserver, TransferDirection};
-pub use guard::{DeleteGuard, GuardReason};
+pub use guard::{
+	DeleteGuard, DeletionDecisionOutcome, GuardReason, RestoreRefusal, UntrustedAbsence,
+	UnverifiedHold,
+};
 #[cfg(feature = "uniffi")]
 pub use js_impl::{
 	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, JsSyncWatch, SyncEngineListener,

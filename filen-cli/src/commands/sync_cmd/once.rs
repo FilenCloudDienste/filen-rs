@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::{
 	EventLog, Settle, approved_deletions_line,
-	outcome::{failed_pass_problems, pass_problems, problems_summary},
+	outcome::{failed_pass_problems, pass_problems, sync_result},
 	paused_message,
 	questions::{Decision, Questions},
 	resolved_conflict_lines,
@@ -122,10 +122,7 @@ pub(super) async fn sync_once(
 			(log.label(pair.id), problems)
 		})
 		.collect::<Vec<_>>();
-	match problems_summary(&outcomes) {
-		Some(summary) => Err(UI::failure(&summary)),
-		None => Ok(()),
-	}
+	sync_result(&outcomes)
 }
 
 /// Ctrl-C, while `sync --once` runs.

@@ -49,7 +49,7 @@ use super::{
 		PendingWrites, SYNC_BULK_CHUNK, SharedStore, locked, off_store,
 	},
 	events::{SyncEvent, TransferDirection},
-	guard::GuardReason,
+	guard::{DeletionDecisionOutcome, GuardReason},
 	ignore::IgnoredPath,
 	names::{self, Leaf},
 	outcome::{
@@ -151,6 +151,11 @@ pub struct SyncReport {
 	/// can never leak onto a different set of deletions, nor onto the same ones held for a reason
 	/// the caller was never shown.
 	pub deletion_token: Option<String>,
+	/// Set when this pass took up the caller's approval or restoration of a held batch and did not
+	/// carry it out whole: what became of it. The batch, or what is left of it, stays held, under
+	/// [`deletion_token`](Self::deletion_token). `None` when the pass took up no such decision, or
+	/// carried it out.
+	pub deletion_decision: Option<DeletionDecisionOutcome>,
 	/// Per-action failures (the pass continues past them; one that ran out of room or found the
 	/// remote out of reach also holds back the actions behind it, see [`halted`](Self::halted)).
 	pub errors: Vec<String>,
@@ -232,8 +237,9 @@ pub struct SyncReport {
 	/// that ran into it — and any action already running that did too — is in
 	/// [`errors`](Self::errors) but counts against no path's failure streak, since the path itself
 	/// is not what is broken (a remote outage counts only spaced out, see
-	/// [`HaltReason::RemoteUnavailable`] and the engine's `TRANSIENT_FAILURE_SPACING`). Each
-	/// condition found has its own line there, so a pass that fills both sides says so.
+	/// [`HaltReason::RemoteUnavailable`] and the engine's `TRANSIENT_FAILURE_SPACING`). A pass that
+	/// halted on room it read before starting a download, with no action failed, has nothing in
+	/// `errors`: this field alone says it halted.
 	///
 	/// A server answering 5xx, 408 or 429, or not at all, halts the pass only while it was not
 	/// shown answering other requests as the failing action ran; once it was, the failure is the
@@ -3386,8 +3392,8 @@ fn note_written(
 /// `verdict` is what the failure counts as: [`pass_halt`]'s condition for an error no request was
 /// sent for, [`Reach::halt`]'s for one that may have been (see [`Verdict`]). A failure that halts
 /// the pass — a side with no room left, or a remote out of reach or refusing the session — is not
-/// the path's fault: it sets [`halted`](SyncReport::halted) instead (if nothing did yet), with one
-/// line per condition saying so, and is returned so the caller holds back the actions it stops. A
+/// the path's fault: it sets [`halted`](SyncReport::halted) instead (if nothing did yet), and is
+/// returned so the caller holds back the actions it stops. A
 /// full side counts against no streak; a remote outage, and a failure that is only
 /// [`Spaced`](Verdict::Spaced), go to [`transient_failures`](SyncReport::transient_failures),
 /// which the engine counts only spaced out.
@@ -3452,8 +3458,8 @@ fn note_failure(
 	Some(reason)
 }
 
-/// Halt the pass on `reason` (see [`SyncReport::halted`]), if nothing did yet, with one line saying
-/// so per condition. `cause` is what it is as a problem of the pair, which `detail` tells of.
+/// Halt the pass on `reason` (see [`SyncReport::halted`]), if nothing did yet. `cause` is what it is
+/// as a problem of the pair, which `detail` tells of.
 fn note_halted(
 	report: &mut SyncReport,
 	reason: HaltReason,
@@ -3461,10 +3467,6 @@ fn note_halted(
 	detail: impl FnOnce() -> PairDetail,
 ) {
 	report.note_pair_wide(cause, detail);
-	let line = reason.held_line();
-	if !report.errors.contains(&line) {
-		report.errors.push(line);
-	}
 	report.halted.get_or_insert(reason);
 }
 

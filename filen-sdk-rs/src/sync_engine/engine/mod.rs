@@ -49,7 +49,10 @@ use super::{
 	},
 	derive,
 	facts::{self, PairFacts},
-	guard::{self, DeleteGuard, GuardReason, RestoreRefusal, UntrustedAbsence, UnverifiedHold},
+	guard::{
+		self, DeleteGuard, DeletionDecisionOutcome, GuardReason, RestoreRefusal, UntrustedAbsence,
+		UnverifiedHold,
+	},
 	ignore::{
 		IgnoreDecision, IgnoreLevel, IgnoreRules, IgnoredPath, Origin, RemoteRules, RuleCandidates,
 		RuleError, load_remote_rules, parse_user_ignore, rule_file_dir, rule_file_paths,
@@ -6934,7 +6937,7 @@ impl SyncEngine {
 	/// no path.
 	///
 	/// What is not applied stays held until a scan reads those paths, and the pass says so in its
-	/// [`errors`](SyncReport::errors). It has a token of its own, which is the approved one where that
+	/// [`deletion_decision`](SyncReport::deletion_decision). It has a token of its own, which is the approved one where that
 	/// is the whole batch. An item that was itself renamed while it could not be read, or moved into a
 	/// directory that cannot be, is not told from a deleted one, and an approval does apply its
 	/// deletion from the cloud.
@@ -6944,8 +6947,8 @@ impl SyncEngine {
 	/// one that lists nothing at all while the pair tracks more than one item, any of which a
 	/// complete scan may find there to delete ([`GuardReason::RemoteEmptied`]). The hold names only
 	/// the scan, so the caller approving it was never told that the cloud's side of it may not be
-	/// real. The whole batch stays held for the scan, under the same token, and the pass's errors
-	/// say why. That pass does not use the approval up: the next pass that holds the same batch
+	/// real. The whole batch stays held for the scan, under the same token, and the pass's
+	/// [`deletion_decision`](SyncReport::deletion_decision) says why. That pass does not use the approval up: the next pass that holds the same batch
 	/// acts on it, and applies it, as above, once its remote view is one it can trust.
 	///
 	/// An approval also ends an unfinished restoration of the pair
@@ -6977,7 +6980,8 @@ impl SyncEngine {
 	/// whose remote view has converged and lists something. A batch held for an incomplete scan or
 	/// an untrustworthy remote view may be deletions that never happened, and restoring them would
 	/// write a whole subtree into an unmounted volume's mount point, or a new version over every
-	/// remote file; that pass holds it again and says why in its report's errors.
+	/// remote file; that pass holds it again and says why in its report's
+	/// [`deletion_decision`](SyncReport::deletion_decision).
 	///
 	/// Once the restoring pass starts putting items back, the pair's restoration is recorded in the
 	/// baseline until a pass shows it landed: one that read both sides whole, ran to its end with
@@ -8319,10 +8323,8 @@ impl SyncEngine {
 							tracing::warn!(
 								"sync_once[pair {pair}]: approval {token} not carried out — {refusal}"
 							);
-							report.errors.push(format!(
-								"the approved deletions were not applied, since {refusal}; they stay \
-								 held"
-							));
+							report.deletion_decision =
+								Some(DeletionDecisionOutcome::ApprovalRefused(refusal));
 							// Kept for a pass that can trust its cloud view, unless the caller decided
 							// anew meanwhile. The token names this batch held for this reason alone,
 							// so it reaches nothing else, and a pass that holds it again re-checks the
@@ -8345,10 +8347,9 @@ impl SyncEngine {
 									"sync_once[pair {pair}]: approval {token} did not release all it \
 									 named — {reason}"
 								);
-								report.errors.push(format!(
-									"the approved deletions were not all applied, since {reason}; the \
-									 rest stay held"
-								));
+								// A copy of a few counts: `screened.reason` stays the report's guard.
+								report.deletion_decision =
+									Some(DeletionDecisionOutcome::ApprovalPartial(reason.clone()));
 							} else if let Err(error) = self.note_restoring(pair, false).await {
 								tracing::warn!("sync pair {pair}: {error}");
 								report.fail_pair(error.to_string(), problem::of_pass(&error));
@@ -8361,9 +8362,8 @@ impl SyncEngine {
 						tracing::warn!(
 							"sync_once[pair {pair}]: restoration {token} not carried out — {refusal}"
 						);
-						report.errors.push(format!(
-							"the held deletions were not restored, since {refusal}; they stay held"
-						));
+						report.deletion_decision =
+							Some(DeletionDecisionOutcome::RestoreRefused(refusal));
 					// Recorded before anything is put back, so a pass that does not land all of it —
 					// cut short, crashed, a transfer failed — leaves the rest held, not deleted.
 					} else if let Err(error) = self.note_restoring(pair, true).await {

@@ -19,6 +19,7 @@
 
 use std::fmt;
 
+use filen_macros::js_type;
 use num_traits::ToPrimitive;
 
 use crate::{Error, ErrorKind};
@@ -194,10 +195,11 @@ pub(crate) enum RemoteEvidence {
 	Listed,
 }
 
-/// Why a pass's evidence that something is absent cannot be acted on (see
-/// [`ScreenState::untrusted_absence`]).
+/// Why a pass's evidence that something is absent cannot be acted on: why a restoration of a held
+/// batch is not carried out on it (see [`RestoreRefusal::Untrusted`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UntrustedAbsence {
+#[js_type(export, no_deser, no_default, napi)]
+pub enum UntrustedAbsence {
 	/// The local scan did not complete.
 	ScanIncomplete,
 	/// The remote view has never converged.
@@ -220,7 +222,7 @@ impl fmt::Display for UntrustedAbsence {
 /// writes nothing of it back (see [`RestoreRefusal::Guard`]): the [`GuardReason`]s a restoration
 /// is refused for. Each reads as the guard reason it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnverifiedHold {
+pub enum UnverifiedHold {
 	/// The local scan did not complete ([`GuardReason::ScanIncomplete`]).
 	ScanIncomplete,
 	/// The remote view has never converged ([`GuardReason::RemoteUnconverged`]); `deletions` is how
@@ -250,9 +252,9 @@ impl fmt::Display for UnverifiedHold {
 }
 
 /// Why a restoration of a held batch is not carried out on a pass (see
-/// [`restore_deletions`](super::SyncEngine::restore_deletions)).
+/// [`restore_deletions`](super::SyncEngine::restore_deletions)). The batch stays held.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RestoreRefusal {
+pub enum RestoreRefusal {
 	/// The batch is held for a reason whose deletions may not be real, so nothing of it is written
 	/// back: an incomplete scan, or a remote view that has never converged or lists nothing.
 	Guard(UnverifiedHold),
@@ -268,6 +270,43 @@ impl fmt::Display for RestoreRefusal {
 			Self::Guard(reason) => reason.fmt(f),
 			Self::Untrusted(untrusted) => untrusted.fmt(f),
 			Self::NoBatch => f.write_str("the pass holds no batch"),
+		}
+	}
+}
+
+/// What became of a caller's decision about a held batch on the pass that took it up, when the
+/// pass did not carry it out whole (see [`SyncReport::deletion_decision`]). Either way the batch,
+/// or what is left of it, stays held, under a token the pass reports.
+///
+/// [`SyncReport::deletion_decision`]: super::SyncReport::deletion_decision
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletionDecisionOutcome {
+	/// An approval ([`approve_deletions`](super::SyncEngine::approve_deletions)) released none of
+	/// the batch, since the pass's remote view would hold it for this reason. The approval is kept
+	/// for a later pass.
+	ApprovalRefused(GuardReason),
+	/// An approval released part of the batch; the rest stays held for this reason.
+	ApprovalPartial(GuardReason),
+	/// A restoration ([`restore_deletions`](super::SyncEngine::restore_deletions)) was not carried
+	/// out, for this reason.
+	RestoreRefused(RestoreRefusal),
+}
+
+impl fmt::Display for DeletionDecisionOutcome {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::ApprovalRefused(reason) => write!(
+				f,
+				"the approved deletions were not applied, since {reason}; they stay held"
+			),
+			Self::ApprovalPartial(reason) => write!(
+				f,
+				"the approved deletions were not all applied, since {reason}; the rest stay held"
+			),
+			Self::RestoreRefused(refusal) => write!(
+				f,
+				"the held deletions were not restored, since {refusal}; they stay held"
+			),
 		}
 	}
 }
@@ -646,6 +685,27 @@ mod tests {
 		assert_eq!(
 			RestoreRefusal::NoBatch.to_string(),
 			"the pass holds no batch"
+		);
+	}
+
+	#[test]
+	fn a_deletion_decision_not_carried_out_reads_as_what_became_of_it() {
+		assert_eq!(
+			DeletionDecisionOutcome::ApprovalRefused(GuardReason::RemoteUnconverged {
+				deletions: 3
+			})
+			.to_string(),
+			"the approved deletions were not applied, since the remote view has never converged, so \
+			 3 apparent remote deletion(s) are untrustworthy; they stay held"
+		);
+		assert_eq!(
+			DeletionDecisionOutcome::ApprovalPartial(GuardReason::ScanIncomplete).to_string(),
+			"the approved deletions were not all applied, since the local scan did not complete, \
+			 so an apparently-deleted item may just be unread; the rest stay held"
+		);
+		assert_eq!(
+			DeletionDecisionOutcome::RestoreRefused(RestoreRefusal::NoBatch).to_string(),
+			"the held deletions were not restored, since the pass holds no batch; they stay held"
 		);
 	}
 

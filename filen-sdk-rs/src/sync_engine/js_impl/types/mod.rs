@@ -25,12 +25,13 @@ use crate::{
 	job::millis,
 	sync_engine::{
 		BaselineInUse, BaselineSchemaMismatch, ConflictReason, ConflictResolution,
-		ConflictResolved, DeleteGuard, GuardReason, HaltReason, IgnoredPath, LocalScanProgress,
-		PairId, PairOverlap, PairRecord, PairRefusal, PauseMode, PauseOptions, PlanOutcome,
-		PlannedAction, PlannedActionKind, PlannedConflict, PreparationRefused, RefuseReason,
-		ResolutionRefused, ScanGap, ScanGapCause, SyncEvent, SyncMode, SyncProblem,
-		SyncProblemCause, SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
-		WatchConfig, WatchStatus,
+		ConflictResolved, DeleteGuard, DeletionDecisionOutcome, GuardReason, HaltReason,
+		IgnoredPath, LocalScanProgress, PairId, PairOverlap, PairRecord, PairRefusal, PauseMode,
+		PauseOptions, PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict,
+		PreparationRefused, RefuseReason, ResolutionRefused, RestoreRefusal, ScanGap, ScanGapCause,
+		SyncEvent, SyncMode, SyncProblem, SyncProblemCause, SyncReport, TransferDirection,
+		UnsyncablePath, UnsyncableReason, UntrustedAbsence, UnverifiedHold, WatchConfig,
+		WatchStatus,
 	},
 };
 
@@ -122,6 +123,84 @@ impl From<GuardReason> for SyncGuardReason {
 			},
 			GuardReason::RestoreUnfinished { deletions } => Self::RestoreUnfinished {
 				deletions: deletions as u64,
+			},
+		}
+	}
+}
+
+/// Mirror of [`UnverifiedHold`], with its counts widened from `usize`.
+#[js_type(export, no_deser, tagged, napi)]
+pub enum SyncUnverifiedHold {
+	/// The local scan did not complete.
+	ScanIncomplete,
+	/// The remote view has never converged.
+	RemoteUnconverged { deletions: u64 },
+	/// The remote listed nothing at all while the pair tracks remote items.
+	RemoteEmptied { deletions: u64 },
+}
+
+impl From<UnverifiedHold> for SyncUnverifiedHold {
+	fn from(hold: UnverifiedHold) -> Self {
+		match hold {
+			UnverifiedHold::ScanIncomplete => Self::ScanIncomplete,
+			UnverifiedHold::RemoteUnconverged { deletions } => Self::RemoteUnconverged {
+				deletions: deletions as u64,
+			},
+			UnverifiedHold::RemoteEmptied { deletions } => Self::RemoteEmptied {
+				deletions: deletions as u64,
+			},
+		}
+	}
+}
+
+/// Mirror of [`RestoreRefusal`], with the guard's counts widened from `usize`.
+#[js_type(export, no_deser, tagged, napi)]
+pub enum SyncRestoreRefusal {
+	/// The batch is held for a reason whose deletions may not be real, so nothing of it is written
+	/// back: an incomplete scan, or a remote view that has never converged or lists nothing.
+	Guard { reason: SyncUnverifiedHold },
+	/// The batch's deletions are real, but the pass's evidence of absence cannot be acted on.
+	Untrusted { absence: UntrustedAbsence },
+	/// The pass holds no batch.
+	NoBatch,
+}
+
+impl From<RestoreRefusal> for SyncRestoreRefusal {
+	fn from(refusal: RestoreRefusal) -> Self {
+		match refusal {
+			RestoreRefusal::Guard(reason) => Self::Guard {
+				reason: reason.into(),
+			},
+			RestoreRefusal::Untrusted(absence) => Self::Untrusted { absence },
+			RestoreRefusal::NoBatch => Self::NoBatch,
+		}
+	}
+}
+
+/// Mirror of [`DeletionDecisionOutcome`]: what became of an approval or a restoration of a held
+/// batch that the pass did not carry out whole. The batch, or what is left of it, stays held.
+#[js_type(export, no_deser, tagged, napi)]
+pub enum SyncDeletionDecisionOutcome {
+	/// The approval released none of the batch, since the pass's remote view would hold it for
+	/// this reason; it is kept for a later pass.
+	ApprovalRefused { reason: SyncGuardReason },
+	/// The approval released part of the batch; the rest stays held for this reason.
+	ApprovalPartial { reason: SyncGuardReason },
+	/// The restoration was not carried out, for this reason.
+	RestoreRefused { refusal: SyncRestoreRefusal },
+}
+
+impl From<DeletionDecisionOutcome> for SyncDeletionDecisionOutcome {
+	fn from(outcome: DeletionDecisionOutcome) -> Self {
+		match outcome {
+			DeletionDecisionOutcome::ApprovalRefused(reason) => Self::ApprovalRefused {
+				reason: reason.into(),
+			},
+			DeletionDecisionOutcome::ApprovalPartial(reason) => Self::ApprovalPartial {
+				reason: reason.into(),
+			},
+			DeletionDecisionOutcome::RestoreRefused(refusal) => Self::RestoreRefused {
+				refusal: refusal.into(),
 			},
 		}
 	}
@@ -346,6 +425,9 @@ pub struct SyncPassReport {
 	pub guard: Option<SyncGuardReason>,
 	/// The token to approve the held deletions with, when the guard held some.
 	pub deletion_token: Option<String>,
+	/// What became of an approval or a restoration of the held batch that this pass took up and
+	/// did not carry out whole; `None` when it took up none, or carried it out.
+	pub deletion_decision: Option<SyncDeletionDecisionOutcome>,
 	/// The pass's failures, one line each.
 	pub errors: Vec<String>,
 	pub errors_total: u64,
@@ -441,6 +523,7 @@ impl From<SyncReport> for SyncPassReport {
 			deferred_paths,
 			guard,
 			deletion_token,
+			deletion_decision,
 			errors,
 			problems,
 			problems_total,
@@ -500,6 +583,7 @@ impl From<SyncReport> for SyncPassReport {
 			deferred_paths: deferred_paths as u64,
 			guard: guard.map(Into::into),
 			deletion_token,
+			deletion_decision: deletion_decision.map(Into::into),
 			errors,
 			errors_total,
 			quarantined,

@@ -1437,7 +1437,7 @@ impl JsSyncEngine {
 	/// `scanGaps`, or above or under one, and applies none at all where those paths are not all known,
 	/// or where the pass's cloud view is one the guard holds deletions for (`RemoteUnconverged`, or
 	/// `RemoteEmptied` while the pair tracks more than one item). What it leaves out stays held,
-	/// under the same token if that is all of it, and `errors` says so. Refused for the cloud view,
+	/// under the same token if that is all of it, and the pass's `deletionDecision` says so. Refused for the cloud view,
 	/// it stays pending: the next pass that holds the same batch on a view it can trust applies it.
 	/// In memory only: lost when the process ends.
 	#[napi_export]

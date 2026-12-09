@@ -163,6 +163,67 @@ fn a_report_carries_its_counts_and_why_its_pass_failed() {
 	assert_eq!(healthy.pass_error_kind, None);
 }
 
+/// What became of a decision about the held batch crosses with the guard's counts widened.
+#[test]
+fn a_report_carries_what_became_of_a_decision_about_its_held_batch() {
+	let mirrored = |decision| {
+		SyncPassReport::from(SyncReport {
+			deletion_decision: Some(decision),
+			..SyncReport::default()
+		})
+		.deletion_decision
+	};
+
+	assert_eq!(
+		mirrored(DeletionDecisionOutcome::ApprovalRefused(
+			GuardReason::RemoteUnconverged { deletions: 3 }
+		)),
+		Some(SyncDeletionDecisionOutcome::ApprovalRefused {
+			reason: SyncGuardReason::RemoteUnconverged { deletions: 3 }
+		})
+	);
+	assert_eq!(
+		mirrored(DeletionDecisionOutcome::ApprovalPartial(
+			GuardReason::ScanIncomplete
+		)),
+		Some(SyncDeletionDecisionOutcome::ApprovalPartial {
+			reason: SyncGuardReason::ScanIncomplete
+		})
+	);
+	assert_eq!(
+		mirrored(DeletionDecisionOutcome::RestoreRefused(
+			RestoreRefusal::Guard(UnverifiedHold::RemoteEmptied { deletions: 4 })
+		)),
+		Some(SyncDeletionDecisionOutcome::RestoreRefused {
+			refusal: SyncRestoreRefusal::Guard {
+				reason: SyncUnverifiedHold::RemoteEmptied { deletions: 4 }
+			}
+		})
+	);
+	assert_eq!(
+		mirrored(DeletionDecisionOutcome::RestoreRefused(
+			RestoreRefusal::Untrusted(UntrustedAbsence::RemoteEmpty)
+		)),
+		Some(SyncDeletionDecisionOutcome::RestoreRefused {
+			refusal: SyncRestoreRefusal::Untrusted {
+				absence: UntrustedAbsence::RemoteEmpty
+			}
+		})
+	);
+	assert_eq!(
+		mirrored(DeletionDecisionOutcome::RestoreRefused(
+			RestoreRefusal::NoBatch
+		)),
+		Some(SyncDeletionDecisionOutcome::RestoreRefused {
+			refusal: SyncRestoreRefusal::NoBatch
+		})
+	);
+	assert_eq!(
+		SyncPassReport::from(SyncReport::default()).deletion_decision,
+		None
+	);
+}
+
 /// The engine's own count, not how many it listed or how many cross.
 #[test]
 fn a_report_lists_the_first_problems_and_counts_them_all() {
@@ -238,6 +299,31 @@ fn a_report_names_the_paths_its_scan_could_not_read_and_why() {
 		]
 	);
 	assert_eq!(mirrored.scan_gaps_total, 250);
+}
+
+#[test]
+fn unverified_holds_map_with_their_counts() {
+	let cases = [
+		(
+			UnverifiedHold::ScanIncomplete,
+			SyncUnverifiedHold::ScanIncomplete,
+		),
+		(
+			UnverifiedHold::RemoteUnconverged { deletions: 2 },
+			SyncUnverifiedHold::RemoteUnconverged { deletions: 2 },
+		),
+		(
+			UnverifiedHold::RemoteEmptied { deletions: 3 },
+			SyncUnverifiedHold::RemoteEmptied { deletions: 3 },
+		),
+	];
+	for (hold, expected) in cases {
+		assert_eq!(SyncUnverifiedHold::from(hold), expected);
+		assert_eq!(
+			SyncRestoreRefusal::from(RestoreRefusal::Guard(hold)),
+			SyncRestoreRefusal::Guard { reason: expected }
+		);
+	}
 }
 
 #[test]
