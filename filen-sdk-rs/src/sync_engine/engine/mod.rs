@@ -7075,19 +7075,16 @@ impl SyncEngine {
 		// One statement per failure and per streak ended, so this scales with the failing paths.
 		// Off the runtime thread, with the paths owned by the closure that writes them.
 		let outcome = off_store(&store, move |store| {
-			let mut problems = Vec::new();
+			let mut unrecorded = Vec::new();
 			for FailedPath {
 				rel_path,
 				error,
 				cause,
 				..
-			} in &recorded
+			} in recorded
 			{
-				if let Err(e) = store.record_failure(pair, rel_path, error, *cause, now) {
-					problems.push((
-						format!("{rel_path}: recording the failure count failed: {e}"),
-						problem::of_database(&e),
-					));
+				if let Err(error) = store.record_failure(pair, &rel_path, &error, cause, now) {
+					unrecorded.push(NotRecorded::FailureCount { rel_path, error });
 				}
 			}
 			for FailedPath {
@@ -7095,53 +7092,44 @@ impl SyncEngine {
 				error,
 				cause,
 				..
-			} in &transient
+			} in transient
 			{
-				if let Err(e) =
-					store.record_spaced_failure(pair, rel_path, error, *cause, now, spacing)
+				if let Err(error) =
+					store.record_spaced_failure(pair, &rel_path, &error, cause, now, spacing)
 				{
-					problems.push((
-						format!("{rel_path}: recording the failure count failed: {e}"),
-						problem::of_database(&e),
-					));
+					unrecorded.push(NotRecorded::FailureCount { rel_path, error });
 				}
 			}
-			for download in &mismatched {
-				if let Err(e) = store.record_mismatch(
+			for download in mismatched {
+				if let Err(error) = store.record_mismatch(
 					pair,
 					&download.rel_path,
 					download.version,
 					&download.error,
 					now,
 				) {
-					problems.push((
-						format!(
-							"{}: recording that its remote content does not match its hash failed: {e}",
-							download.rel_path
-						),
-						problem::of_database(&e),
-					));
+					unrecorded.push(NotRecorded::Mismatch {
+						rel_path: download.rel_path,
+						error,
+					});
 				}
 			}
 			if !cleared.is_empty() {
 				let cleared: Vec<&str> = cleared.iter().map(String::as_str).collect();
-				if let Err(e) = store.clear_failures(pair, &cleared) {
-					problems.push((
-						format!(
-							"clearing the failure count of {} applied path(s) failed: {e}",
-							cleared.len()
-						),
-						problem::of_database(&e),
-					));
+				if let Err(error) = store.clear_failures(pair, &cleared) {
+					unrecorded.push(NotRecorded::ClearedFailures {
+						paths: cleared.len(),
+						error,
+					});
 				}
 			}
-			problems
+			unrecorded
 		})
 		.await;
 		match outcome {
-			Ok(problems) => {
-				for (line, cause) in problems {
-					report.fail_pair(line, cause);
+			Ok(unrecorded) => {
+				for failure in unrecorded {
+					report.fail_pair(failure.to_string(), failure.cause());
 				}
 			}
 			Err(error) => report.fail_pair(
@@ -7674,30 +7662,24 @@ impl SyncEngine {
 		// Two seeking statements per ignored root, and the roots are whatever the rules matched:
 		// off the runtime thread, with both sets owned by the closure that writes them.
 		let outcome = off_store(&store, move |store| {
-			let mut problems = Vec::new();
+			let mut unrecorded = Vec::new();
 			if !roots.is_empty()
 				&& let Err(error) = store.delete_subtrees(pair, &roots)
 			{
-				problems.push((
-					format!("untracking ignored paths: {error}"),
-					problem::of_database(&error),
-				));
+				unrecorded.push(NotRecorded::Untracked { error });
 			}
 			if let Some(record) = record
 				&& let Err(error) = store.set_ignored_roots(pair, &record)
 			{
-				problems.push((
-					format!("recording the ignored paths: {error}"),
-					problem::of_database(&error),
-				));
+				unrecorded.push(NotRecorded::IgnoredRoots { error });
 			}
-			problems
+			unrecorded
 		})
 		.await;
 		match outcome {
-			Ok(problems) => {
-				for (line, cause) in problems {
-					report.fail_pair(line, cause);
+			Ok(unrecorded) => {
+				for failure in unrecorded {
+					report.fail_pair(failure.to_string(), failure.cause());
 				}
 			}
 			Err(error) => report.fail_pair(
@@ -9732,6 +9714,66 @@ fn overlap_error(overlap: PairOverlap) -> Error {
 		overlap,
 		Some("registering a sync pair whose roots overlap an existing one".to_string()),
 	)
+}
+
+/// A write of what a pass learned about its paths that the pair's store refused, with the store's
+/// own answer as its source: the failure the pass reports for it, as one of the pair as a whole. Its
+/// message is the line the pass reports it by.
+#[derive(Debug, thiserror::Error)]
+enum NotRecorded {
+	/// The failure streak of `rel_path` was not extended.
+	#[error("{rel_path}: recording the failure count failed: {error}")]
+	FailureCount {
+		rel_path: String,
+		#[source]
+		error: rusqlite::Error,
+	},
+	/// That the remote content of `rel_path` does not match its hash was not recorded.
+	#[error(
+		"{rel_path}: recording that its remote content does not match its hash failed: {error}"
+	)]
+	Mismatch {
+		rel_path: String,
+		#[source]
+		error: rusqlite::Error,
+	},
+	/// The failure streaks of `paths` paths that landed were not cleared.
+	#[error("clearing the failure count of {paths} applied path(s) failed: {error}")]
+	ClearedFailures {
+		paths: usize,
+		#[source]
+		error: rusqlite::Error,
+	},
+	/// The rows at and under the paths the pass found ignored were not dropped.
+	#[error("untracking ignored paths: {error}")]
+	Untracked {
+		#[source]
+		error: rusqlite::Error,
+	},
+	/// The ignored roots the next pass compares against were not recorded.
+	#[error("recording the ignored paths: {error}")]
+	IgnoredRoots {
+		#[source]
+		error: rusqlite::Error,
+	},
+}
+
+impl NotRecorded {
+	/// The store's own answer.
+	fn store_error(&self) -> &rusqlite::Error {
+		match self {
+			Self::FailureCount { error, .. }
+			| Self::Mismatch { error, .. }
+			| Self::ClearedFailures { error, .. }
+			| Self::Untracked { error }
+			| Self::IgnoredRoots { error } => error,
+		}
+	}
+
+	/// What it is as a problem of the pair.
+	fn cause(&self) -> SyncProblemCause {
+		problem::of_database(self.store_error())
+	}
 }
 
 /// A failed SQLite call on a sync database, as the engine's error, with the `rusqlite::Error` kept

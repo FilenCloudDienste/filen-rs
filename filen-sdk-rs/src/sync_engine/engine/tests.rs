@@ -17837,3 +17837,64 @@ async fn a_pairs_problems_come_and_go_with_it() {
 	drop(engine);
 	std::fs::remove_file(&path).ok();
 }
+
+/// A pass's write about its paths that the store refused reads as the line the pass has always
+/// reported it by, and is a problem of the kind the store's answer says.
+#[test]
+fn a_write_the_store_refused_reads_as_its_line() {
+	let full = || {
+		rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None)
+	};
+	let answer = full().to_string();
+	let cases = [
+		(
+			NotRecorded::FailureCount {
+				rel_path: "docs/a.txt".to_string(),
+				error: full(),
+			},
+			format!("docs/a.txt: recording the failure count failed: {answer}"),
+		),
+		(
+			NotRecorded::Mismatch {
+				rel_path: "a.bin".to_string(),
+				error: full(),
+			},
+			format!(
+				"a.bin: recording that its remote content does not match its hash failed: {answer}"
+			),
+		),
+		(
+			NotRecorded::ClearedFailures {
+				paths: 3,
+				error: full(),
+			},
+			format!("clearing the failure count of 3 applied path(s) failed: {answer}"),
+		),
+		(
+			NotRecorded::Untracked { error: full() },
+			format!("untracking ignored paths: {answer}"),
+		),
+		(
+			NotRecorded::IgnoredRoots { error: full() },
+			format!("recording the ignored paths: {answer}"),
+		),
+	];
+	for (failure, line) in cases {
+		assert_eq!(failure.to_string(), line);
+		assert_eq!(failure.cause(), SyncProblemCause::DeviceFull, "{line}");
+		let source = std::error::Error::source(&failure)
+			.and_then(|source| source.downcast_ref::<rusqlite::Error>());
+		assert_eq!(
+			source.and_then(rusqlite::Error::sqlite_error_code),
+			Some(rusqlite::ErrorCode::DiskFull),
+			"{line}"
+		);
+	}
+	assert_eq!(
+		NotRecorded::Untracked {
+			error: rusqlite::Error::QueryReturnedNoRows,
+		}
+		.cause(),
+		SyncProblemCause::Internal
+	);
+}
