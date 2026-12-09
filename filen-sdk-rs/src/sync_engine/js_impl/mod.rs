@@ -94,8 +94,18 @@ const RECENT_EVENTS: usize = 500;
 /// for that pass to return.
 const CLOSE_POLL: Duration = Duration::from_secs(1);
 
-/// What a watch whose loop ended without saying how reports as its last error.
-const LOOP_ENDED: &str = "the watch loop ended unexpectedly";
+/// What a watch whose loop ended without saying how reports as its last failure's error: a broken
+/// invariant, so its kind is [`ErrorKind::Internal`]. It is the error's inner error, so its sentence
+/// is the error's inner message, as the words of the other failures a watch publishes are.
+#[derive(Debug, thiserror::Error)]
+#[error("the watch loop ended unexpectedly")]
+struct LoopEnded;
+
+impl From<LoopEnded> for Error {
+	fn from(ended: LoopEnded) -> Self {
+		Self::custom_with_source(ErrorKind::Internal, ended, None::<&str>)
+	}
+}
 
 /// Every core in the process, by the baseline DB it has open (see [`claim_key`]). An entry lives
 /// exactly as long as its [`BaselineClaim`], which may outlive the core while its engine shuts
@@ -1084,9 +1094,13 @@ fn ended(latest: WatchStatus) -> WatchStatus {
 	}
 	WatchStatus {
 		state: WatchState::Stopped,
-		last_error: Some(LOOP_ENDED.to_owned()),
 		// A loop that ended without saying so died, a panic for one: a broken invariant.
-		last_error_kind: Some(ErrorKind::Internal),
+		last_failure: Some(SyncFailure::new(
+			"",
+			SyncFailureStep::Watch,
+			SyncProblemCause::Internal,
+			Arc::new(LoopEnded.into()),
+		)),
 		..latest
 	}
 }

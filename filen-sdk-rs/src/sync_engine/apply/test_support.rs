@@ -198,6 +198,14 @@ pub(in crate::sync_engine) fn store_stop(report: &SyncReport) -> Option<(&'stati
 	})
 }
 
+/// The failure a watch publishes for `report`, its [`SyncReport::pass_failure`], as the line it
+/// reads as and the kind of its error.
+pub(in crate::sync_engine) fn watch_line(report: &SyncReport) -> Option<(String, ErrorKind)> {
+	report
+		.pass_failure()
+		.map(|failure| (failure.to_string(), failure.error.kind()))
+}
+
 /// The lines `report`'s failures read as, in order.
 pub(in crate::sync_engine) fn failure_lines(report: &SyncReport) -> Vec<String> {
 	report.failures.iter().map(ToString::to_string).collect()

@@ -104,7 +104,8 @@
 //! again), and when it cannot hear about local or remote changes as they happen, which the
 //! periodic full pass then picks up instead. On Linux, a tree with more directories than
 //! `fs.inotify.max_user_watches` allows is one cause. With `--json`, each change of a watch's
-//! health is a `watch_status` object.
+//! health is a `watch_status` object, which gives why the last pass failed as `last_failure`, an
+//! object like those of a completed pass's `failures` (see below).
 //!
 //! With `--json`, `sync` prints one JSON object per line for each event instead, such as
 //! `{"pair":1,"label":"...","event":"uploaded","path":"a.txt"}`. A transfer's `progress` comes at
@@ -128,11 +129,11 @@
 //! of `upload`, `download`, `create_remote_dir`, `create_local_dir`, `move_remote`, `move_local`,
 //! `trash_remote`, `delete_local`, `adopt_baseline`, `drive_lock`, `read_plan`, `record_written`,
 //! `record_outcome`, `local_scan`, `ignore_rules`, `forget_mismatch`, `forget_failures`,
-//! `untrack_ignored`, `first_pass`, `restore`, `end_restore`, `record_conflict` and `pass`, and its
-//! `cause` one of `access_denied`, `file_in_use`, `write_refused`, `read_only_disk`,
-//! `file_changing`, `link_unusable`, `outside_link`, `name_not_allowed`, `name_collision`,
-//! `name_unusable_here`, `remote_item_unreadable`, `content_mismatch`, `server_error`,
-//! `ignore_line_invalid`, `ignore_file_unusable`, `sync_folder_unavailable`,
+//! `untrack_ignored`, `first_pass`, `restore`, `end_restore`, `record_conflict`, `pass` and
+//! `watch`, and its `cause` one of `access_denied`, `file_in_use`, `write_refused`,
+//! `read_only_disk`, `file_changing`, `link_unusable`, `outside_link`, `name_not_allowed`,
+//! `name_collision`, `name_unusable_here`, `remote_item_unreadable`, `content_mismatch`,
+//! `server_error`, `ignore_line_invalid`, `ignore_file_unusable`, `sync_folder_unavailable`,
 //! `cloud_folder_missing`, `device_full`, `account_full`, `server_unreachable`,
 //! `certificate_rejected`, `signed_out`, `drive_busy`, `cloud_loading`, `internal` and `unknown`.
 //! `uploaded` and `downloaded` come once a file has landed; the other actions
@@ -1312,7 +1313,7 @@ impl<'a> EventLog<'a> {
 		last: &WatchStatus,
 		current: &WatchStatus,
 	) {
-		if last == current {
+		if watch_status::unchanged(last, current) {
 			return;
 		}
 		if let Output::Json { .. } = self.output {

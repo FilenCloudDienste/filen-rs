@@ -685,9 +685,10 @@ async fn a_watch_syncs_a_local_change_and_a_requested_pass_then_reports_stopped(
 		statuses.first().map(|(_, status)| &status.state),
 		Some(&WatchState::Running)
 	);
-	assert_eq!(
-		scene.engine.list_pairs().await.unwrap()[0].watch_status,
-		None,
+	assert!(
+		scene.engine.list_pairs().await.unwrap()[0]
+			.watch_status
+			.is_none(),
 		"a stopped watch still shows on its pair"
 	);
 	scene.engine.close().await.unwrap();

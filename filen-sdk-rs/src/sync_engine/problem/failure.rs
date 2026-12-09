@@ -99,6 +99,9 @@ pub enum SyncFailureStep {
 	/// The pass as a whole, which failed outright (see
 	/// [`SyncEvent::PassFailed`](crate::sync_engine::SyncEvent::PassFailed)).
 	Pass,
+	/// Watching the pair: a watch loop that ended without saying how, as the bindings report it in
+	/// the watch's status.
+	Watch,
 }
 
 impl SyncFailureStep {
@@ -250,7 +253,8 @@ impl fmt::Display for SyncFailure {
 			| SyncFailureStep::FirstPass
 			| SyncFailureStep::EndRestore
 			| SyncFailureStep::RecordConflict
-			| SyncFailureStep::Pass => {
+			| SyncFailureStep::Pass
+			| SyncFailureStep::Watch => {
 				if rel_path.is_empty() {
 					write!(f, "{error}")
 				} else {
@@ -484,6 +488,7 @@ mod tests {
 				format!("c.txt: {ERROR}"),
 			),
 			(at("", SyncFailureStep::Pass), ERROR.to_owned()),
+			(at("", SyncFailureStep::Watch), ERROR.to_owned()),
 		];
 		for (failure, line) in cases {
 			assert_eq!(failure.to_string(), line, "{:?}", failure.step);

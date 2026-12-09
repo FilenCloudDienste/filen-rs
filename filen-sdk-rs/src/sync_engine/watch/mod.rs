@@ -75,6 +75,7 @@ use super::{
 	baseline::PairId,
 	changes::{FullPassReason, PairChanges, WatchId, removes_root},
 	engine::SyncEngine,
+	problem::{self, SyncFailure, SyncFailureStep},
 	scan::{PairRoot, QUARANTINE_DIR, is_account_data, is_legacy_trash},
 };
 use crate::{
@@ -238,16 +239,20 @@ pub enum WatchState {
 /// The health of a running watch, published after every pass. A pass failing outright (as opposed
 /// to a single action inside it, which surfaces as [`SyncEvent::ActionFailed`]) is otherwise
 /// invisible: the loop logs it and retries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Not comparable: its failure holds an [`Error`], which is not.
+#[derive(Debug, Clone, Default)]
 #[js_type(export, no_deser, no_default, napi)]
 pub struct WatchStatus {
 	/// Passes that failed back to back; reset to zero by the next successful pass.
 	pub consecutive_failures: u32,
-	/// Why the last pass failed, or `None` while the watch is healthy.
-	pub last_error: Option<String>,
-	/// The [`ErrorKind`] of that failure, set exactly while `last_error` is: `Unauthenticated` when
-	/// the server no longer accepts the session.
-	pub last_error_kind: Option<ErrorKind>,
+	/// Why the last pass failed, or `None` while the watch is healthy. A pass that returned a report
+	/// has the failure the report gives as its pass's ([`SyncReport::pass_failure`]): the lock's
+	/// failure, or the failure it halted on or that stopped it at the store, which reads as what
+	/// stopped it; the same failure as the pair's last pass failure in the bindings. One that failed
+	/// outright has its error, at `""` and step [`Pass`](SyncFailureStep::Pass). Its error's
+	/// [`kind`](Error::kind) is `Unauthenticated` when the server no longer accepts the session.
+	pub last_failure: Option<SyncFailure>,
 	/// What the loop is doing — including the two ways it can END, which a caller has no other way
 	/// to tell apart.
 	pub state: WatchState,
@@ -747,8 +752,8 @@ async fn wait_for_next_pass(
 /// halted because the remote was unavailable, or a lock request that got no answer, which all
 /// carry a kind that [`ErrorKind::reached_no_server`]. Such a failure's retry also waits for the network to come back
 /// (see [`Reconnects`]); every other one waits out its backoff.
-fn reached_no_server(error: Option<&(String, ErrorKind)>) -> bool {
-	error.is_some_and(|(_, kind)| kind.reached_no_server())
+fn reached_no_server(failure: Option<&SyncFailure>) -> bool {
+	failure.is_some_and(|failure| failure.error.kind().reached_no_server())
 }
 
 /// The wait after a failed pass (see [`wait_for_next_pass`]).
@@ -1031,7 +1036,12 @@ async fn run_pass(
 			// A pass that failed outright read nothing it could finish with, so the net is still
 			// owed a whole-tree read; the engine has already forced the next pass full.
 			PassEnd {
-				error: Some((e.to_string(), e.kind())),
+				error: Some(SyncFailure::new(
+					"",
+					SyncFailureStep::Pass,
+					problem::of_pass(&e),
+					Arc::new(e),
+				)),
 				owed: false,
 				read_whole: false,
 				read_cost: Duration::ZERO,
@@ -1042,8 +1052,8 @@ async fn run_pass(
 
 /// What one finished pass means for the loop.
 struct PassEnd {
-	/// The pass's own failure, if any, and its kind.
-	error: Option<(String, ErrorKind)>,
+	/// The pass's own failure, if any.
+	error: Option<SyncFailure>,
 	/// Whether a pause cut it short, leaving the loop owing a pass (see [`owes_a_pass`]).
 	owed: bool,
 	/// Whether it read both sides whole (see [`read_both_sides_whole`]).
@@ -1100,11 +1110,11 @@ pub fn net_interval(floor: Duration, cost: Duration) -> Duration {
 /// A pass [`halted`](SyncReport::halted) for want of space is a failed pass too, so it backs off.
 /// So is one whose baseline or journal write did not land, or whose staged plan could not be read
 /// (`store_failed`): the act that write was recording stands, and the next pass would run straight
-/// into the same wedged store, or stage its plan beside it on the same disk. Each publishes a line
-/// of its own ([`StoreFailure::line`](super::apply::StoreFailure::line)).
+/// into the same wedged store, or stage its plan beside it on the same disk. Each publishes the
+/// failure the report gives as its pass's ([`SyncReport::pass_failure`]).
 fn pass_outcome(report: &SyncReport) -> PassEnd {
 	PassEnd {
-		error: report.pass_error_line(),
+		error: report.pass_failure().cloned(),
 		owed: report.lock_failed.is_none() && owes_a_pass(report),
 		// A pass that could not take the drive lock still READ both sides: the lock is only asked
 		// for once there is a plan to apply.
@@ -1164,13 +1174,11 @@ fn is_engine_staging(root: &Path, pair_root: PairRoot, path: &Path) -> bool {
 fn publish_pass(
 	status: &tokio::sync::watch::Sender<WatchStatus>,
 	failures: u32,
-	error: Option<(String, ErrorKind)>,
+	failure: Option<SyncFailure>,
 ) {
-	let (error, kind) = error.unzip();
 	status.send_modify(|status| {
 		status.consecutive_failures = failures;
-		status.last_error = error;
-		status.last_error_kind = kind;
+		status.last_failure = failure;
 		status.state = WatchState::Running;
 	});
 }
@@ -1188,14 +1196,14 @@ async fn settle_pass<H, F, Fut>(
 	subscribe: F,
 	status: &tokio::sync::watch::Sender<WatchStatus>,
 	failures: u32,
-	error: Option<(String, ErrorKind)>,
+	failure: Option<SyncFailure>,
 ) where
 	H: RemoteLiveness,
 	F: FnOnce(SyncRootCallback) -> Fut,
 	Fut: Future<Output = Result<H, Error>>,
 {
-	let succeeded = error.is_none();
-	publish_pass(status, failures, error);
+	let succeeded = failure.is_none();
+	publish_pass(status, failures, failure);
 	if succeeded {
 		remote.subscribe(subscribe, status).await;
 	}

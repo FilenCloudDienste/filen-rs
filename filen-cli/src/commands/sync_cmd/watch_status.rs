@@ -3,7 +3,7 @@
 
 use filen_sdk_rs::{
 	ErrorKind,
-	sync_engine::{FullPassReason, WatchState, WatchStatus},
+	sync_engine::{FullPassReason, SyncFailure, WatchState, WatchStatus},
 };
 
 /// A line about a change of a watch's health.
@@ -30,6 +30,39 @@ impl Notice {
 	}
 }
 
+/// Whether `last` and `current`, statuses of one watch, say the same: their failures alike where
+/// they are, at what step, why, of what kind of error and as what line, which is all `--json` shows
+/// of one.
+pub(super) fn unchanged(last: &WatchStatus, current: &WatchStatus) -> bool {
+	let WatchStatus {
+		consecutive_failures,
+		last_failure,
+		state,
+		local_events_degraded,
+		remote_events_degraded,
+	} = last;
+	*consecutive_failures == current.consecutive_failures
+		&& same_failure(last_failure.as_ref(), current.last_failure.as_ref())
+		&& *state == current.state
+		&& *local_events_degraded == current.local_events_degraded
+		&& *remote_events_degraded == current.remote_events_degraded
+}
+
+/// Whether `a` and `b` say the same (see [`unchanged`]).
+fn same_failure(a: Option<&SyncFailure>, b: Option<&SyncFailure>) -> bool {
+	match (a, b) {
+		(None, None) => true,
+		(Some(a), Some(b)) => {
+			a.rel_path == b.rel_path
+				&& a.step == b.step
+				&& a.cause == b.cause
+				&& a.error.kind() == b.error.kind()
+				&& a.to_string() == b.to_string()
+		}
+		(Some(_), None) | (None, Some(_)) => false,
+	}
+}
+
 /// What changed from `last` to `current`, the status of one watch. `on_linux` adds the hint that
 /// applies to Linux's file watcher, to every lost local watcher but one whose root was renamed or
 /// removed, which no watch limit explains.
@@ -39,10 +72,16 @@ impl Notice {
 /// which no retry fixes. A lost change source is named once, as the watch never gets it back.
 pub(super) fn notices(last: &WatchStatus, current: &WatchStatus, on_linux: bool) -> Vec<Notice> {
 	let mut notices = Vec::new();
-	let unauthenticated = current.last_error_kind == Some(ErrorKind::Unauthenticated);
+	let unauthenticated = current
+		.last_failure
+		.as_ref()
+		.is_some_and(|failure| failure.error.kind() == ErrorKind::Unauthenticated);
 	let failures = current.consecutive_failures;
 	if failures > last.consecutive_failures && (failures >= 2 || unauthenticated) {
-		let error = current.last_error.as_deref().unwrap_or("unknown error");
+		let error = current
+			.last_failure
+			.as_ref()
+			.map_or_else(|| "unknown error".to_owned(), ToString::to_string);
 		let hint = if unauthenticated {
 			". The session is no longer accepted: run `filen logout` and log in again"
 		} else {
@@ -94,18 +133,28 @@ pub(super) fn notices(last: &WatchStatus, current: &WatchStatus, on_linux: bool)
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+
 	use filen_sdk_rs::{
-		ErrorKind,
-		sync_engine::{FullPassReason, WatchState, WatchStatus},
+		Error, ErrorKind,
+		sync_engine::{
+			FullPassReason, SyncFailure, SyncFailureStep, SyncProblemCause, WatchState, WatchStatus,
+		},
 	};
 
-	use super::{Notice, notices};
+	use super::{Notice, notices, unchanged};
 
+	/// What a watch whose last `failures` passes failed with an error of `kind`, at the pair as a
+	/// whole, says.
 	fn failing(failures: u32, kind: ErrorKind) -> WatchStatus {
 		WatchStatus {
 			consecutive_failures: failures,
-			last_error: Some("offline".to_owned()),
-			last_error_kind: Some(kind),
+			last_failure: Some(SyncFailure {
+				rel_path: String::new(),
+				step: SyncFailureStep::Pass,
+				cause: SyncProblemCause::ServerUnreachable,
+				error: Arc::new(Error::custom(kind, "offline")),
+			}),
 			..WatchStatus::default()
 		}
 	}
@@ -115,6 +164,32 @@ mod tests {
 			.into_iter()
 			.map(|notice| (notice.failure, notice.text))
 			.collect()
+	}
+
+	#[test]
+	fn statuses_whose_failures_say_the_same_are_unchanged() {
+		assert!(unchanged(
+			&failing(2, ErrorKind::IO),
+			&failing(2, ErrorKind::IO)
+		));
+		assert!(unchanged(&WatchStatus::default(), &WatchStatus::default()));
+		assert!(!unchanged(
+			&failing(2, ErrorKind::IO),
+			&failing(2, ErrorKind::Reqwest)
+		));
+		assert!(!unchanged(
+			&failing(2, ErrorKind::IO),
+			&failing(3, ErrorKind::IO)
+		));
+		assert!(!unchanged(
+			&WatchStatus::default(),
+			&failing(0, ErrorKind::IO)
+		));
+		let mut elsewhere = failing(2, ErrorKind::IO);
+		if let Some(failure) = &mut elsewhere.last_failure {
+			failure.rel_path = "a.txt".to_owned();
+		}
+		assert!(!unchanged(&failing(2, ErrorKind::IO), &elsewhere));
 	}
 
 	#[test]
@@ -137,7 +212,8 @@ mod tests {
 			)),
 			[(
 				true,
-				"Sync failing (2 pass(es) in a row): offline, retrying after a growing delay"
+				"Sync failing (2 pass(es) in a row): Error of kind IO: context: offline, retrying \
+				 after a growing delay"
 					.to_owned()
 			)]
 		);
@@ -153,8 +229,8 @@ mod tests {
 			)),
 			[(
 				true,
-				"Sync failing (1 pass(es) in a row): offline. The session is no longer accepted: \
-				 run `filen logout` and log in again"
+				"Sync failing (1 pass(es) in a row): Error of kind Unauthenticated: context: \
+				 offline. The session is no longer accepted: run `filen logout` and log in again"
 					.to_owned()
 			)]
 		);

@@ -29,7 +29,7 @@ use crate::{
 	Error, ErrorKind,
 	cache::SyncRootCallback,
 	sync_engine::{
-		HaltReason, SyncFailureStep,
+		HaltReason, SyncFailure, SyncFailureStep,
 		apply::{
 			LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure,
 			test_support::{failure, halt_failure},
@@ -765,18 +765,32 @@ async fn a_watcher_error_wakes_the_loop_and_marks_the_watch_degraded() {
 	);
 
 	// A pass finishing afterwards does not clear it: the lost coverage does not come back.
-	publish_pass(&status, 1, Some(("boom".to_string(), ErrorKind::Reqwest)));
-	let after = health.borrow().clone();
+	let boom = failure("", SyncFailureStep::Pass, ErrorKind::Reqwest, "boom");
+	publish_pass(&status, 1, Some(boom.clone()));
+	let WatchStatus {
+		consecutive_failures,
+		last_failure,
+		state,
+		local_events_degraded,
+		remote_events_degraded,
+	} = health.borrow().clone();
 	assert_eq!(
-		after,
-		WatchStatus {
-			consecutive_failures: 1,
-			last_error: Some("boom".to_string()),
-			last_error_kind: Some(ErrorKind::Reqwest),
-			state: WatchState::Running,
-			local_events_degraded: Some("OS file watch limit reached.".to_string()),
-			remote_events_degraded: None,
-		}
+		(
+			consecutive_failures,
+			state,
+			local_events_degraded.as_deref(),
+			remote_events_degraded
+		),
+		(
+			1,
+			WatchState::Running,
+			Some("OS file watch limit reached."),
+			None
+		)
+	);
+	assert!(
+		last_failure.is_some_and(|published| Arc::ptr_eq(&published.error, &boom.error)),
+		"the pass's failure is published"
 	);
 }
 
@@ -1296,7 +1310,12 @@ async fn a_pass_that_succeeds_publishes_its_result_before_the_subscription_it_gr
 	publish_pass(
 		&status,
 		4,
-		Some(("error sending request".to_owned(), ErrorKind::Reqwest)),
+		Some(failure(
+			"",
+			SyncFailureStep::Pass,
+			ErrorKind::Reqwest,
+			"error sending request",
+		)),
 	);
 
 	// Every value published from here on. The grant is published right after the cache answers,
@@ -1322,13 +1341,13 @@ async fn a_pass_that_succeeds_publishes_its_result_before_the_subscription_it_gr
 	for value in &published {
 		assert!(
 			value.remote_events_degraded.is_some()
-				|| (value.consecutive_failures == 0 && value.last_error.is_none()),
+				|| (value.consecutive_failures == 0 && value.last_failure.is_none()),
 			"a granted subscription published with the previous failure: {value:?}"
 		);
 	}
 	let last = published.last().expect("the pass's result is published");
 	assert_eq!(last.consecutive_failures, 0);
-	assert_eq!(last.last_error, None);
+	assert!(last.last_failure.is_none());
 	assert_eq!(last.remote_events_degraded, None);
 }
 
@@ -1337,8 +1356,13 @@ async fn a_pass_that_succeeds_publishes_its_result_before_the_subscription_it_gr
 /// error, a pass halted on an unavailable remote, and a lock request that got no answer.
 #[test]
 fn only_a_server_out_of_reach_waits_for_the_network() {
-	let failed_outright = Some(("error sending request".to_owned(), ErrorKind::Reqwest));
-	assert!(reached_no_server(failed_outright.as_ref()));
+	let failed_outright = failure(
+		"",
+		SyncFailureStep::Pass,
+		ErrorKind::Reqwest,
+		"error sending request",
+	);
+	assert!(reached_no_server(Some(&failed_outright)));
 
 	let unavailable = SyncReport {
 		halted: Some(HaltReason::RemoteUnavailable),
@@ -1368,8 +1392,13 @@ fn only_a_server_out_of_reach_waits_for_the_network() {
 		assert!(end.error.is_some(), "{halted:?} failed the pass");
 		assert!(!reached_no_server(end.error.as_ref()), "{halted:?}");
 	}
-	let invalid = Some(("unknown sync pair".to_owned(), ErrorKind::InvalidState));
-	assert!(!reached_no_server(invalid.as_ref()));
+	let invalid = failure(
+		"",
+		SyncFailureStep::Pass,
+		ErrorKind::InvalidState,
+		"unknown sync pair",
+	);
+	assert!(!reached_no_server(Some(&invalid)));
 	assert!(!reached_no_server(None));
 }
 
@@ -1721,6 +1750,11 @@ async fn a_pause_that_beat_the_plan_still_owes_a_pass() {
 	}));
 }
 
+/// `failure`, a failure a watch publishes, as the line it reads as and the kind of its error.
+fn line_of(failure: Option<&SyncFailure>) -> Option<(String, ErrorKind)> {
+	failure.map(|failure| (failure.to_string(), failure.error.kind()))
+}
+
 /// A pass that could not take the drive lock still returns a report, but it applied nothing.
 /// The loop must count it as a failed pass — so the health shows it and the next pass waits out
 /// the backoff — instead of resetting its failure count as though the pass had run. The backoff
@@ -1738,9 +1772,18 @@ fn a_pass_that_could_not_take_the_drive_lock_counts_as_a_failure() {
 	note_lock_failure(&mut report, 3, &cause, &mut |_| {});
 	let end = pass_outcome(&report);
 	assert_eq!(
-		end.error,
+		line_of(end.error.as_ref()),
 		Some((format!("{LOCK_FAILURE}: {cause}"), ErrorKind::RetryFailed)),
 		"a pass that could not take the drive lock must publish its cause"
+	);
+	let published = end.error.as_ref().expect("the lock failed the pass");
+	assert_eq!(
+		(published.rel_path.as_str(), published.step),
+		("", SyncFailureStep::DriveLock)
+	);
+	assert!(
+		Arc::ptr_eq(&published.error, &cause),
+		"the lock's own error is published"
 	);
 	assert!(
 		!end.owed,
@@ -1765,29 +1808,33 @@ fn a_pass_failing_unauthenticated_reports_the_kind() {
 	}));
 	note_lock_failure(&mut report, 1, &cause, &mut |_| {});
 	let end = pass_outcome(&report);
-	assert_eq!(
-		end.error,
-		Some((
-			format!("{LOCK_FAILURE}: {cause}"),
-			ErrorKind::Unauthenticated
-		))
-	);
+	let line = Some((
+		format!("{LOCK_FAILURE}: {cause}"),
+		ErrorKind::Unauthenticated,
+	));
+	assert_eq!(line_of(end.error.as_ref()), line);
 
 	let (status, health) = tokio::sync::watch::channel(WatchStatus::default());
 	publish_pass(&status, 1, end.error);
-	assert_eq!(
-		*health.borrow(),
-		WatchStatus {
-			consecutive_failures: 1,
-			last_error: Some(format!("{LOCK_FAILURE}: {cause}")),
-			last_error_kind: Some(ErrorKind::Unauthenticated),
-			..WatchStatus::default()
-		}
-	);
+	{
+		let published = health.borrow();
+		assert_eq!(published.consecutive_failures, 1);
+		assert_eq!(line_of(published.last_failure.as_ref()), line);
+		assert_eq!(
+			published
+				.last_failure
+				.as_ref()
+				.and_then(|failure| failure.error.server_code()),
+			Some("api_key_not_found".to_owned()),
+			"the server's answer is still in it"
+		);
+	}
 
-	// The next pass that succeeds clears both.
+	// The next pass that succeeds clears it.
 	publish_pass(&status, 0, None);
-	assert_eq!(*health.borrow(), WatchStatus::default());
+	let published = health.borrow();
+	assert_eq!(published.consecutive_failures, 0);
+	assert!(published.last_failure.is_none());
 }
 
 /// A pass that applied its actions but could not RECORD one of them ran the act without its
@@ -1808,9 +1855,22 @@ fn a_pass_whose_record_did_not_land_counts_as_a_failure() {
 	};
 	let end = pass_outcome(&report);
 	assert_eq!(
-		end.error,
+		line_of(end.error.as_ref()),
 		Some((STORE_FAILURE.to_string(), ErrorKind::IO)),
 		"a pass that lost a record must publish a cause, not read as healthy"
+	);
+	let published = end.error.as_ref().expect("the lost record failed the pass");
+	assert_eq!(
+		(published.rel_path.as_str(), published.step),
+		("a.txt", SyncFailureStep::Upload),
+		"it is published at the failure that stopped the pass"
+	);
+	assert_eq!(
+		std::error::Error::source(published.error.as_ref())
+			.and_then(std::error::Error::source)
+			.map(ToString::to_string),
+		Some("Error of kind IO: context: disk I/O error".to_owned()),
+		"the store's own error is in it"
 	);
 	assert!(
 		!end.owed,
@@ -1833,7 +1893,10 @@ fn a_pass_whose_plan_could_not_be_read_counts_as_a_failure_of_its_own() {
 		..SyncReport::default()
 	};
 	let end = pass_outcome(&report);
-	assert_eq!(end.error, Some((UNREAD_PLAN.to_string(), ErrorKind::IO)));
+	assert_eq!(
+		line_of(end.error.as_ref()),
+		Some((UNREAD_PLAN.to_string(), ErrorKind::IO))
+	);
 	assert!(
 		!end.owed,
 		"a failed pass is retried on the backoff, not re-armed at the debounce"

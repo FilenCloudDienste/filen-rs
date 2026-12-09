@@ -11,7 +11,7 @@ use tokio::sync::{
 };
 
 use super::{
-	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, LOOP_ENDED, LiveState, OPEN_ENGINES, PairSlot,
+	JsSyncEngine, JsSyncPairPreparation, JsSyncPlan, LiveState, LoopEnded, OPEN_ENGINES, PairSlot,
 	PauseRecord, RECENT_EVENTS, StatusPump, SyncEngineCore, claim_key,
 	delivery::Delivery,
 	lock, pump_status,
@@ -716,10 +716,24 @@ async fn next_status(received: &mut tokio::sync::mpsc::UnboundedReceiver<Deliver
 	}
 }
 
+/// Whether `status` is that of a watch that is running and has not failed.
+fn is_healthy(status: &WatchStatus) -> bool {
+	matches!(
+		status,
+		WatchStatus {
+			consecutive_failures: 0,
+			last_failure: None,
+			state: WatchState::Running,
+			local_events_degraded: None,
+			remote_events_degraded: None,
+		}
+	)
+}
+
 #[tokio::test]
 async fn a_loop_that_ends_without_a_terminal_status_is_reported_stopped() {
 	let (status_tx, loop_alive, mut received, pumping) = pump();
-	assert_eq!(next_status(&mut received).await, WatchStatus::default());
+	assert!(is_healthy(&next_status(&mut received).await));
 	status_tx.send_modify(|status| status.consecutive_failures = 1);
 	assert_eq!(next_status(&mut received).await.consecutive_failures, 1);
 
@@ -728,15 +742,25 @@ async fn a_loop_that_ends_without_a_terminal_status_is_reported_stopped() {
 	drop(loop_alive);
 	pumping.await.unwrap();
 
+	let ended = next_status(&mut received).await;
 	assert_eq!(
-		next_status(&mut received).await,
-		WatchStatus {
-			consecutive_failures: 1,
-			last_error: Some(LOOP_ENDED.to_owned()),
-			last_error_kind: Some(ErrorKind::Internal),
-			state: WatchState::Stopped,
-			..WatchStatus::default()
-		}
+		(ended.consecutive_failures, ended.state),
+		(1, WatchState::Stopped)
+	);
+	let failure = ended.last_failure.expect("the loop's end is its failure");
+	assert_eq!(
+		(failure.rel_path.as_str(), failure.step, failure.cause),
+		("", SyncFailureStep::Watch, SyncProblemCause::Internal)
+	);
+	assert_eq!(failure.error.kind(), ErrorKind::Internal);
+	assert!(failure.error.downcast_ref::<LoopEnded>().is_some());
+	assert_eq!(
+		failure.error.inner_message().as_deref(),
+		Some("the watch loop ended unexpectedly")
+	);
+	assert_eq!(
+		failure.to_string(),
+		"Error of kind Internal: error: the watch loop ended unexpectedly"
 	);
 	assert!(received.recv().await.is_none(), "the pump ends after it");
 	drop(status_tx);
@@ -745,7 +769,7 @@ async fn a_loop_that_ends_without_a_terminal_status_is_reported_stopped() {
 #[tokio::test]
 async fn a_loop_that_ends_with_a_terminal_status_is_reported_as_it_said() {
 	let (status_tx, loop_alive, mut received, pumping) = pump();
-	assert_eq!(next_status(&mut received).await, WatchStatus::default());
+	assert!(is_healthy(&next_status(&mut received).await));
 
 	status_tx.send_modify(|status| status.state = WatchState::PairRemoved);
 	drop(loop_alive);

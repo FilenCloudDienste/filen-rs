@@ -1226,7 +1226,7 @@ async fn watch_stop_awaits_loop_and_reports_health() {
 		"healthy watch reported failures: {health:?}"
 	);
 	assert!(
-		health.last_error.is_none(),
+		health.last_failure.is_none(),
 		"healthy watch reported an error: {health:?}"
 	);
 

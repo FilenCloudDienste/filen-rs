@@ -421,13 +421,6 @@ impl SyncReport {
 			.or_else(|| self.store_failed.as_ref().map(StoreFailure::failure))
 	}
 
-	/// The line and the [`ErrorKind`] a watch publishes as the pair's error for this pass, which
-	/// failed as [`pass_failure`](Self::pass_failure) says: that failure's.
-	pub(super) fn pass_error_line(&self) -> Option<(String, ErrorKind)> {
-		self.pass_failure()
-			.map(|failure| (failure.to_string(), failure.error.kind()))
-	}
-
 	/// Add a failure that is no action's: in [`failures`](Self::failures), and its cause as a
 	/// problem of the whole pair.
 	pub(super) fn fail_pair(&mut self, failure: SyncFailure) {

@@ -342,7 +342,11 @@ pub struct SyncPairInfo {
 	/// Why the last pass this process saw end failed: for a `PassFailed`, a failure of the pass as a
 	/// whole (step `Pass`) with its error and cause, or for a `PassCompleted`, its
 	/// [`SyncPassReport::pass_failure`]: the drive lock's failure, the one it halted on, or what
-	/// stopped it recording its work. `None` when it succeeded.
+	/// stopped it recording its work. A watch of the pair publishes the failure of a completed pass
+	/// as its [`WatchStatus::last_failure`](crate::sync_engine::WatchStatus::last_failure) too, the
+	/// same value; for a pass that failed outright it builds its own around the error the pass
+	/// returned, with the same path, step, cause, kind and text but not the same shared error.
+	/// `None` when it succeeded.
 	pub last_pass_failure: Option<SyncFailure>,
 	/// When (Unix epoch milliseconds) this process paused the pair; `None` while it runs, and for
 	/// a pause from before this process started (the engine persists only the flag).

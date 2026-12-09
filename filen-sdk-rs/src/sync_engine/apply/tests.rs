@@ -11,7 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE}
 use super::{
 	test_support::{
 		failure, failure_lines, refuse_every_request, refused_error, session_refused, status_error,
-		store_stop,
+		store_stop, watch_line,
 	},
 	*,
 };
@@ -2651,7 +2651,7 @@ fn a_pass_that_could_not_take_the_drive_lock_fails_with_the_locks_answer() {
 	assert!(Arc::ptr_eq(&failed.error, &cause));
 	assert_eq!(failed.to_string(), line);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((line.to_string(), ErrorKind::RetryFailed))
 	);
 	assert_eq!(
@@ -2697,7 +2697,7 @@ fn a_halted_pass_fails_with_what_it_held_back() {
 		"the action's own error is in it"
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((
 			"the local disk is full: no further downloads were started this pass".to_string(),
 			ErrorKind::IO
@@ -2766,7 +2766,7 @@ fn a_pass_whose_record_did_not_land_fails_with_the_store_line() {
 		"a record of work already done could not be written"
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((
 			"a record of work already done could not be written".to_string(),
 			ErrorKind::IO
@@ -2800,7 +2800,7 @@ fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
 		Some((SyncFailureStep::DriveLock, ErrorKind::RetryFailed))
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((
 			format!("failed to acquire the drive lock: {cause}"),
 			ErrorKind::RetryFailed
@@ -2812,7 +2812,7 @@ fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
 		Some((SyncFailureStep::Upload, ErrorKind::MaxStorageReached))
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((
 			"the account's storage is full: no further uploads were started this pass".to_string(),
 			ErrorKind::MaxStorageReached
@@ -2838,7 +2838,7 @@ fn a_pass_with_only_per_path_failures_has_no_pass_error() {
 		..SyncReport::default()
 	};
 	assert!(report.pass_failure().is_none());
-	assert_eq!(report.pass_error_line(), None);
+	assert_eq!(watch_line(&report), None);
 }
 
 /// A hold of the drive lock for tests that never reach a server: built in a runtime only the
@@ -4005,7 +4005,7 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 		"the failure that halted the pass, of the kind the halt names"
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((line.to_string(), ErrorKind::Reqwest))
 	);
 
@@ -4021,7 +4021,7 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 		Some(("c.bin", ErrorKind::Unauthenticated))
 	);
 	assert_eq!(
-		report.pass_error_line(),
+		watch_line(&report),
 		Some((
 			"the server no longer accepts this session: no further remote actions were started \
 			 this pass"

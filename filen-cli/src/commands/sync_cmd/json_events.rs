@@ -60,6 +60,7 @@ fn failure_step_str(step: SyncFailureStep) -> &'static str {
 		SyncFailureStep::EndRestore => "end_restore",
 		SyncFailureStep::RecordConflict => "record_conflict",
 		SyncFailureStep::Pass => "pass",
+		SyncFailureStep::Watch => "watch",
 	}
 }
 
@@ -221,8 +222,7 @@ pub(super) fn watch_status_line(pair: PairId, label: &str, status: &WatchStatus)
 		json!({
 			"state": state,
 			"consecutive_failures": status.consecutive_failures,
-			"last_error": status.last_error,
-			"last_error_kind": status.last_error_kind.map(|kind| format!("{kind:?}")),
+			"last_failure": status.last_failure.as_ref().map(failure_object),
 			"local_events_degraded": status.local_events_degraded,
 			"remote_events_degraded": status.remote_events_degraded,
 		}),
@@ -413,8 +413,12 @@ mod tests {
 	fn a_watch_status_is_one_line_with_every_field() {
 		let status = WatchStatus {
 			consecutive_failures: 2,
-			last_error: Some("offline".to_owned()),
-			last_error_kind: Some(ErrorKind::IO),
+			last_failure: Some(SyncFailure {
+				rel_path: String::new(),
+				step: SyncFailureStep::Pass,
+				cause: SyncProblemCause::ServerUnreachable,
+				error: Arc::new(Error::custom(ErrorKind::Reqwest, "offline")),
+			}),
 			state: WatchState::Running,
 			local_events_degraded: Some("too many watches".to_owned()),
 			remote_events_degraded: None,
@@ -426,7 +430,11 @@ mod tests {
 			serde_json::from_str::<Value>(&line).unwrap(),
 			json!({
 				"pair": 7, "label": "L", "event": "watch_status", "state": "running",
-				"consecutive_failures": 2, "last_error": "offline", "last_error_kind": "IO",
+				"consecutive_failures": 2,
+				"last_failure": {
+					"path": "", "step": "pass", "cause": "server_unreachable", "kind": "Reqwest",
+					"message": "Error of kind Reqwest: context: offline",
+				},
 				"local_events_degraded": "too many watches", "remote_events_degraded": null,
 			})
 		);
@@ -772,6 +780,7 @@ mod tests {
 			SyncFailureStep::EndRestore,
 			SyncFailureStep::RecordConflict,
 			SyncFailureStep::Pass,
+			SyncFailureStep::Watch,
 		];
 		let names: std::collections::HashSet<_> =
 			steps.iter().map(|s| failure_step_str(*s)).collect();
