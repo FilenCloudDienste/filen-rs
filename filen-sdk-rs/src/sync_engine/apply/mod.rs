@@ -1604,54 +1604,37 @@ fn note_action_failed(
 		));
 		return;
 	}
-	observer(SyncEvent::ActionFailed {
-		rel_path: action.rel_path().to_string(),
-		error: error.to_string(),
-		cause: cause.shown,
-	});
-	if let SyncAction::DownloadFile {
-		rel_path,
-		remote_uuid,
-	} = action
+	let failure = SyncFailure::of_action(action, cause.shown, error);
+	// The event's copy: its path and a handle on the error the report's entry holds.
+	observer(SyncEvent::ActionFailed(failure.clone()));
+	if let SyncAction::DownloadFile { remote_uuid, .. } = action
 		&& let Some(mismatch) = error.downcast_ref::<ContentHashMismatchError>()
 	{
 		let version = MismatchedVersion {
 			remote_uuid: *remote_uuid,
 			declared_hash: mismatch.expected,
 		};
-		note_mismatched(report, rel_path, version, error, cause.shown);
+		note_mismatched(report, failure, version);
 		return;
 	}
-	if let Some(reason) = note_failure(report, action, error, verdict, cause) {
+	if let Some(reason) = note_failure(report, action, failure, verdict, cause.recorded) {
 		full.note(reason);
 	}
 }
 
-/// Record a download of `version` to `rel_path` whose content did not hash to the BLAKE3 its
-/// metadata declares: its failure, which says `cause` is wrong, the entry the engine records it by
+/// Record a download of `version` whose content did not hash to the BLAKE3 its metadata declares:
+/// its `failure`, at the path it downloaded to, the entry the engine records it by
 /// ([`SyncReport::mismatched`]), and the path reported as
 /// [`UnsyncableReason::RemoteContentHashMismatch`] from this pass on, as every pass after it that
 /// skips the path reports it.
 ///
 /// It is the file's failure, not the pass's: it halts nothing and counts against no failure
 /// streak, since retrying cannot help while the remote file is that version.
-fn note_mismatched(
-	report: &mut SyncReport,
-	rel_path: &str,
-	version: MismatchedVersion,
-	error: &Arc<crate::Error>,
-	cause: SyncProblemCause,
-) {
-	report.failures.push(SyncFailure::new(
-		rel_path,
-		SyncFailureStep::Download,
-		cause,
-		Arc::clone(error),
-	));
+fn note_mismatched(report: &mut SyncReport, failure: SyncFailure, version: MismatchedVersion) {
 	let skipped = UnsyncablePath {
-		rel_path: rel_path.to_string(),
+		rel_path: failure.rel_path.clone(),
 		reason: UnsyncableReason::RemoteContentHashMismatch {
-			last_error: error.to_string(),
+			last_error: failure.error.to_string(),
 		},
 	};
 	// The pass reports its unsyncable paths in path order; this keeps it.
@@ -1660,10 +1643,11 @@ fn note_mismatched(
 		.partition_point(|reported| reported.rel_path <= skipped.rel_path);
 	report.unsyncable.insert(at, skipped);
 	report.mismatched.push(MismatchedDownload {
-		rel_path: rel_path.to_string(),
+		rel_path: failure.rel_path.clone(),
 		version,
-		error: Arc::clone(error),
+		error: Arc::clone(&failure.error),
 	});
+	report.failures.push(failure);
 }
 
 /// Whether the server refused an action because the file it names is no longer the current one:
@@ -1907,12 +1891,10 @@ impl FailedDirMoves {
 		};
 		let error = Arc::new(crate::Error::from(Refusal::UnderFailedDir(dir.to_string())));
 		let cause = report.cause_of(action, &error, Verdict::Own);
-		observer(SyncEvent::ActionFailed {
-			rel_path: action.rel_path().to_string(),
-			error: error.to_string(),
-			cause: cause.shown,
-		});
-		note_failure(report, action, &error, Verdict::Own, cause);
+		let failure = SyncFailure::of_action(action, cause.shown, &error);
+		// The event's copy, as in `note_action_failed`.
+		observer(SyncEvent::ActionFailed(failure.clone()));
+		note_failure(report, action, failure, Verdict::Own, cause.recorded);
 		true
 	}
 }
@@ -3368,8 +3350,8 @@ fn note_written(
 	}
 }
 
-/// Record one action failure: its [`SyncFailure`] AND the [`FailedPath`] the engine's per-path
-/// failure counter consumes, so a path that fails every pass is eventually reported as
+/// Record one action failure: its `failure` of `action` AND the [`FailedPath`] the engine's
+/// per-path failure counter consumes, so a path that fails every pass is eventually reported as
 /// unsyncable instead of retried forever.
 ///
 /// `verdict` is what the failure counts as: [`pass_halt`]'s condition for an error no request was
@@ -3381,22 +3363,20 @@ fn note_written(
 /// [`Spaced`](Verdict::Spaced), go to [`transient_failures`](SyncReport::transient_failures),
 /// which the engine counts only spaced out.
 ///
-/// `cause` is what it is as a problem (see [`SyncReport::cause_of`]): the path's, or the whole pair's
-/// where no action can get past it, and then once, however many actions met it.
+/// The failure's cause is what it is as a problem (see [`SyncReport::cause_of`]): the path's, or the
+/// whole pair's where no action can get past it, and then once, however many actions met it.
+/// `recorded` is the cause its path's streak records.
 fn note_failure(
 	report: &mut SyncReport,
 	action: &SyncAction,
-	error: &Arc<crate::Error>,
+	failure: SyncFailure,
 	verdict: Verdict,
-	cause: FailureCause,
+	recorded: SyncProblemCause,
 ) -> Option<HaltReason> {
-	let FailureCause {
-		recorded,
-		shown: cause,
-	} = cause;
 	let rel_path = action.rel_path();
-	let step = SyncFailureStep::of(action);
-	let failure = SyncFailure::new(rel_path, step, cause, Arc::clone(error));
+	let (step, cause) = (failure.step, failure.cause);
+	// A handle of its own: the failure itself goes into the report below.
+	let error = &Arc::clone(&failure.error);
 	let unrecorded = record_not_written(error);
 	if unrecorded {
 		report.store_failed = Some(StoreFailure::record_not_written(&failure));
@@ -3513,7 +3493,8 @@ fn note_overwrote(
 		);
 		let verdict = Verdict::local(&error);
 		let cause = report.cause_of(action, &error, verdict);
-		note_failure(report, action, &error, verdict, cause);
+		let failure = SyncFailure::of_action(action, cause.shown, &error);
+		note_failure(report, action, failure, verdict, cause.recorded);
 	}
 }
 

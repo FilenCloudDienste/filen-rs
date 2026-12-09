@@ -822,14 +822,11 @@ impl PassProblems {
 
 	/// The pass reports `event`: what it failed at is listed before anybody hears of it.
 	pub(in crate::sync_engine) fn note_event(&self, event: &SyncEvent) {
-		if let SyncEvent::ActionFailed {
-			rel_path,
-			error,
-			cause,
-		} = event
-		{
-			self.problems
-				.change(|known| known.note_failing(rel_path, error, *cause, self.pass(false)));
+		if let SyncEvent::ActionFailed(failure) = event {
+			let error = failure.error.to_string();
+			self.problems.change(|known| {
+				known.note_failing(&failure.rel_path, &error, failure.cause, self.pass(false))
+			});
 		}
 	}
 

@@ -387,6 +387,13 @@ fn guard_reasons_map_with_their_counts() {
 
 #[test]
 fn events_map_with_their_payloads() {
+	let gone = Arc::new(Error::custom(ErrorKind::Unauthenticated, "gone"));
+	let denied = SyncFailure::new(
+		"a/b.txt",
+		SyncFailureStep::Upload,
+		SyncProblemCause::AccessDenied,
+		Arc::new(Error::custom(ErrorKind::IO, "denied")),
+	);
 	let cases = [
 		(
 			SyncEvent::Planned { actions: 7 },
@@ -395,12 +402,18 @@ fn events_map_with_their_payloads() {
 		(
 			SyncEvent::DeletionsHeld {
 				count: 12,
-				reason: "too many".to_owned(),
+				reason: GuardReason::ExceededThreshold {
+					deletions: 12,
+					limit: 10,
+				},
 				pass_token: "token".to_owned(),
 			},
 			SyncEventMessage::DeletionsHeld {
 				count: 12,
-				reason: "too many".to_owned(),
+				reason: SyncGuardReason::ExceededThreshold {
+					deletions: 12,
+					limit: 10,
+				},
 				pass_token: "token".to_owned(),
 			},
 		),
@@ -463,14 +476,18 @@ fn events_map_with_their_payloads() {
 			SyncEventMessage::Interrupted { actions: 3 },
 		),
 		(
+			SyncEvent::ActionFailed(denied.clone()),
+			SyncEventMessage::ActionFailed {
+				failure: denied.clone(),
+			},
+		),
+		(
 			SyncEvent::PassFailed {
-				error: "gone".to_owned(),
-				kind: ErrorKind::Unauthenticated,
+				error: Arc::clone(&gone),
 				cause: SyncProblemCause::SignedOut,
 			},
 			SyncEventMessage::PassFailed {
-				error: "gone".to_owned(),
-				kind: ErrorKind::Unauthenticated,
+				error: Arc::clone(&gone),
 				cause: SyncProblemCause::SignedOut,
 			},
 		),
@@ -481,6 +498,32 @@ fn events_map_with_their_payloads() {
 			format!("{:?}", expected)
 		);
 	}
+}
+
+/// A failure's error reaches JS as the error the engine reported, not a copy of it.
+#[test]
+fn failure_events_hand_js_the_error_they_carry() {
+	let gone = Arc::new(Error::custom(ErrorKind::Unauthenticated, "gone"));
+	let message = SyncEventMessage::from(SyncEvent::PassFailed {
+		error: Arc::clone(&gone),
+		cause: SyncProblemCause::SignedOut,
+	});
+	let SyncEventMessage::PassFailed { error, .. } = &message else {
+		panic!("{message:?}");
+	};
+	assert!(Arc::ptr_eq(error, &gone));
+
+	let failure = SyncFailure::new(
+		"a.txt",
+		SyncFailureStep::Download,
+		SyncProblemCause::DeviceFull,
+		Arc::clone(&gone),
+	);
+	let message = SyncEventMessage::from(SyncEvent::ActionFailed(failure));
+	let SyncEventMessage::ActionFailed { failure } = &message else {
+		panic!("{message:?}");
+	};
+	assert!(Arc::ptr_eq(&failure.error, &gone));
 }
 
 #[test]

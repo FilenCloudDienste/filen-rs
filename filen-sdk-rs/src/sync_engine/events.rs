@@ -10,22 +10,27 @@
 use std::{
 	panic::{AssertUnwindSafe, catch_unwind},
 	path::PathBuf,
+	sync::Arc,
 };
 
 use filen_macros::js_type;
 
-use super::{ConflictReason, SyncMode, apply::SyncReport, problem::SyncProblemCause};
-use crate::ErrorKind;
+use super::{
+	ConflictReason, GuardReason, SyncMode,
+	apply::SyncReport,
+	problem::{SyncFailure, SyncProblemCause},
+};
+use crate::Error;
 
 /// A single event from a sync pass, delivered to a [`SyncObserver`] in the order it happens.
 ///
-/// The lifecycle of one pass is: [`PassStarted`](Self::PassStarted) → (either
-/// [`Refused`](Self::Refused), or any number of [`Conflict`](Self::Conflict) /
-/// [`DeletionsHeld`](Self::DeletionsHeld) then [`Planned`](Self::Planned) followed by one
-/// in-progress event per applied action, each possibly trailed by
+/// The lifecycle of one pass is: [`PassStarted`](Self::PassStarted) → any number of
+/// [`Conflict`](Self::Conflict) / [`DeletionsHeld`](Self::DeletionsHeld) then
+/// [`Planned`](Self::Planned) followed by one in-progress event per applied action, each possibly
+/// trailed by
 /// [`ActionFailed`](Self::ActionFailed) or accompanied by
-/// [`Quarantined`](Self::Quarantined) where the action moved a local copy aside)
-/// → [`PassCompleted`](Self::PassCompleted). A pass the pair's
+/// [`Quarantined`](Self::Quarantined) where the action moved a local copy aside →
+/// [`PassCompleted`](Self::PassCompleted). A pass the pair's
 /// pause cut short, or that could not take the drive lock, reports one
 /// [`Interrupted`](Self::Interrupted) before it completes. A file
 /// transfer ticks [`Progress`](Self::Progress) while it runs.
@@ -40,15 +45,13 @@ use crate::ErrorKind;
 // The report inline makes every event as large as `PassCompleted`, a copy of a few hundred bytes per
 // action event, which is noise beside the transfer it reports. Boxing it would make callers match
 // through a `Box` for a variant delivered once per pass.
+//
+// Not comparable: the errors it carries are not.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
 	/// A pass began (after the read-only prepare), in this mode.
 	PassStarted { mode: SyncMode },
-	/// The pass refused to run; no actions were applied. No pass sends it any more: a name
-	/// collision holds back only the colliding paths (see
-	/// [`UnsyncableReason::LocalNameCollision`](super::UnsyncableReason::LocalNameCollision)).
-	Refused { reason: String },
 	/// How many executable actions this pass will apply (after guard screening) — the denominator
 	/// for progress; the in-progress events below tick through it.
 	Planned { actions: usize },
@@ -58,13 +61,12 @@ pub enum SyncEvent {
 		rel_path: String,
 		reason: ConflictReason,
 	},
-	/// The guard held some deletions back this pass (see [`GuardReason`](super::GuardReason) for
-	/// why it can). `reason` is that reason as a sentence (its `Display`); `pass_token` identifies
-	/// this exact batch, held for this kind of reason, for
+	/// The guard held some deletions back this pass, for `reason` (its `Display` says it as a
+	/// sentence); `pass_token` identifies this exact batch, held for this kind of reason, for
 	/// [`SyncEngine::approve_deletions`](super::SyncEngine::approve_deletions).
 	DeletionsHeld {
 		count: usize,
-		reason: String,
+		reason: GuardReason,
 		pass_token: String,
 	},
 	/// A local file was uploaded to the remote. File transfers run concurrently and report this
@@ -135,18 +137,15 @@ pub enum SyncEvent {
 	/// Not [`DeletingLocal`](Self::DeletingLocal): that is a propagated remote deletion the pass
 	/// carries out and counts, while this accompanies a WRITE to the same path.
 	Quarantined { rel_path: String, bin_path: PathBuf },
-	/// An individual action failed; the pass continues past it (the failure is also in the report),
-	/// and a failure no transfer to that side can get past — a full disk or a full account — also
-	/// holds back the transfers that write there (see
-	/// [`SyncReport::halted`](super::SyncReport::halted)). `cause` is what the error says is wrong, as
-	/// the pass's [`SyncReport::problems`](super::SyncReport::problems) have it; one that stops the
-	/// pass, or that a directory's failure brings on everything under it, is one problem there and an
-	/// event per action here.
-	ActionFailed {
-		rel_path: String,
-		error: String,
-		cause: SyncProblemCause,
-	},
+	/// An individual action failed; the pass continues past it, and the failure is also its entry
+	/// in [`SyncReport::failures`](super::SyncReport::failures), sharing its error. A failure no
+	/// transfer to that side can get past — a full disk or a full account — also holds back the
+	/// transfers that write there (see [`SyncReport::halted`](super::SyncReport::halted)). Its
+	/// `cause` is what the error says is wrong, as the pass's
+	/// [`SyncReport::problems`](super::SyncReport::problems) have it; one that stops the pass, or
+	/// that a directory's failure brings on everything under it, is one problem there and an event
+	/// per action here.
+	ActionFailed(SyncFailure),
 	/// The pass was cut short: the pair was paused with
 	/// [`PauseMode::Cancel`](super::PauseMode::Cancel) while it ran, so `actions` of its planned
 	/// actions were not carried out — the transfer dropped in flight plus everything behind it — or
@@ -159,16 +158,16 @@ pub enum SyncEvent {
 	AdoptedBaseline { rel_path: String },
 	/// The pass finished; carries the full [`SyncReport`].
 	PassCompleted { report: SyncReport },
-	/// The pass failed outright, so there is no report: `error` is the rendering of the error
+	/// The pass failed outright, so there is no report: `error` is the error
 	/// [`sync_once_observed`](super::SyncEngine::sync_once_observed) returns (an unknown or
-	/// removed pair, an unreadable baseline, a sync root the server no longer has). The last event
-	/// of that pass; no [`PassCompleted`](Self::PassCompleted) follows. Failures of single actions
-	/// are [`ActionFailed`](Self::ActionFailed) instead. `kind` is that error's [`ErrorKind`], so a
-	/// caller can tell a session the server no longer accepts (`Unauthenticated`) from the rest
-	/// without reading `error`, and `cause` is what it says is wrong.
+	/// removed pair, an unreadable baseline, a sync root the server no longer has), shared with it
+	/// once nothing else holds this one. The last event of that pass; no
+	/// [`PassCompleted`](Self::PassCompleted) follows. Failures of single actions are
+	/// [`ActionFailed`](Self::ActionFailed) instead. Its [`kind`](Error::kind) tells a session the
+	/// server no longer accepts ([`Unauthenticated`](crate::ErrorKind::Unauthenticated)) from the
+	/// rest, and `cause` is what it says is wrong.
 	PassFailed {
-		error: String,
-		kind: ErrorKind,
+		error: Arc<Error>,
 		cause: SyncProblemCause,
 	},
 	/// The cache has not finished listing the pair's remote folder — its first listing, or a
@@ -177,8 +176,8 @@ pub enum SyncEvent {
 	/// it could not read) — so the pass waits for it before it reads either
 	/// side, as a plan against part of the remote would upload over what the listing has not
 	/// reached. Sent once, before [`PassStarted`](Self::PassStarted); a wait that runs out ends
-	/// in [`PassFailed`](Self::PassFailed) with [`ErrorKind::StaleState`] instead, and the next
-	/// pass waits again.
+	/// in [`PassFailed`](Self::PassFailed) with an error of kind
+	/// [`StaleState`](crate::ErrorKind::StaleState) instead, and the next pass waits again.
 	AwaitingRemote,
 	/// How far the pass's walk of the whole local tree has got. Delivered BEFORE
 	/// [`PassStarted`](Self::PassStarted): the walk is part of the read that a pass starts once it

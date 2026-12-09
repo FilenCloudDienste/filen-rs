@@ -16,7 +16,7 @@ use crate::{
 		baseline::{BaselineStore, MismatchedVersion, NodeKind},
 		ignore::{IgnoreLevel, IgnoreParseError, RuleError},
 		outcome::HaltReason,
-		problem::{ActionProblem, PairDetail, PairWide},
+		problem::{ActionProblem, PairDetail, PairWide, SyncFailure, SyncFailureStep},
 	},
 };
 
@@ -122,11 +122,12 @@ fn at(problems: &PairProblems, rel_path: &str) -> SyncKnownProblem {
 }
 
 fn fail(pass: &PassProblems, rel_path: &str, cause: SyncProblemCause) {
-	pass.note_event(&SyncEvent::ActionFailed {
-		rel_path: rel_path.to_owned(),
-		error: "now".to_owned(),
+	pass.note_event(&SyncEvent::ActionFailed(SyncFailure::new(
+		rel_path,
+		SyncFailureStep::Upload,
 		cause,
-	});
+		Arc::new(Error::custom(ErrorKind::IO, "now")),
+	)));
 }
 
 #[test]
@@ -440,7 +441,11 @@ fn what_a_pass_fails_at_is_listed_as_it_fails() {
 	fail(&pass, "e", SyncProblemCause::ServerError);
 	fail(&pass, "f", SyncProblemCause::AccountFull);
 	assert_eq!(keys(&problems), ["pair:account_full", "at:d", "at:e"]);
-	assert_eq!(at(&problems, "d").problem.detail, "now");
+	// The error's own words, not the failure's line, which names the path as well.
+	assert_eq!(
+		at(&problems, "d").problem.detail,
+		"Error of kind IO: context: now"
+	);
 	assert_eq!(at(&problems, "d").attempts, 1);
 
 	// `e` turned out to be no problem of its own, and the pass was cut short besides.

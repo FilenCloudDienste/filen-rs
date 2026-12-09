@@ -36,11 +36,12 @@ use crate::{
 	sync::lock::test_support::test_lock_on,
 	sync_engine::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, GuardReason,
-		LegacyImport, LocalScanProgress, LocalSurvey, PairPreparation, PairSurvey, PauseMode,
-		PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict, PlannedNodeKind,
-		SurveyLoop, SyncEvent, SyncMode, SyncProblem, SyncProblemCause, SyncProblemGroup,
-		SyncProblemPage, SyncProblemSubject, SyncReport, TransferDirection, WatchState,
-		WatchStatus,
+		HaltReason, LegacyImport, LocalScanProgress, LocalSurvey, PairPreparation, PairSurvey,
+		PauseMode, PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict, PlannedNodeKind,
+		SurveyLoop, SyncEvent, SyncFailureStep, SyncMode, SyncProblem, SyncProblemCause,
+		SyncProblemGroup, SyncProblemPage, SyncProblemSubject, SyncReport, TransferDirection,
+		WatchState, WatchStatus,
+		apply::test_support::halt_failure,
 		baseline::{BaselineEntry, BaselineState, BaselineStore, NodeKind},
 		engine::closing,
 		problem::{Kind, ProblemChange, StoredProblem},
@@ -492,8 +493,7 @@ fn planned() -> SyncEvent {
 
 fn failed() -> SyncEvent {
 	SyncEvent::PassFailed {
-		error: "offline".to_owned(),
-		kind: ErrorKind::Reqwest,
+		error: Arc::new(Error::custom(ErrorKind::Reqwest, "offline")),
 		cause: SyncProblemCause::ServerUnreachable,
 	}
 }
@@ -587,25 +587,61 @@ fn a_pairs_live_state_follows_its_passes() {
 		let pair = &pairs[&1];
 		assert_eq!(pair.pass_in_flight, None);
 		assert!(pair.last_pass_completed_at_ms.is_some());
-		assert_eq!(pair.last_pass_error, None);
-		assert_eq!(pair.last_pass_error_kind, None);
+		assert!(pair.last_pass_failure.is_none());
 		assert_eq!(
 			pair.last_report.as_ref().map(|report| report.uploaded),
 			Some(2)
 		);
 	}
 
+	let error = Arc::new(Error::custom(ErrorKind::Reqwest, "offline"));
 	observer(started());
-	observer(failed());
+	observer(SyncEvent::PassFailed {
+		error: Arc::clone(&error),
+		cause: SyncProblemCause::ServerUnreachable,
+	});
+	{
+		let pairs = lock(&live.pairs);
+		assert_eq!(pairs[&1].pass_in_flight, None);
+		let Some(failure) = &pairs[&1].last_pass_failure else {
+			panic!("a failed pass leaves no failure");
+		};
+		assert_eq!(
+			(failure.rel_path.as_str(), failure.step, failure.cause),
+			(
+				"",
+				SyncFailureStep::Pass,
+				SyncProblemCause::ServerUnreachable
+			)
+		);
+		assert!(Arc::ptr_eq(&failure.error, &error));
+		assert_eq!(
+			failure.to_string(),
+			"Error of kind Reqwest: context: offline"
+		);
+		assert_eq!(
+			pairs[&1].last_report.as_ref().map(|report| report.uploaded),
+			Some(2),
+			"a failed pass leaves the last report alone"
+		);
+	}
+
+	// A pass that completes but failed takes what failed it.
+	let halted = halt_failure(HaltReason::RemoteUnavailable);
+	observer(started());
+	observer(SyncEvent::PassCompleted {
+		report: SyncReport {
+			halted: Some(HaltReason::RemoteUnavailable),
+			halted_by: Some(halted.clone()),
+			..SyncReport::default()
+		},
+	});
 	let pairs = lock(&live.pairs);
-	assert_eq!(pairs[&1].pass_in_flight, None);
-	assert_eq!(pairs[&1].last_pass_error.as_deref(), Some("offline"));
-	assert_eq!(pairs[&1].last_pass_error_kind, Some(ErrorKind::Reqwest));
-	assert_eq!(
-		pairs[&1].last_report.as_ref().map(|report| report.uploaded),
-		Some(2),
-		"a failed pass leaves the last report alone"
-	);
+	let Some(failure) = &pairs[&1].last_pass_failure else {
+		panic!("a halted pass leaves no failure");
+	};
+	assert_eq!(failure.step, SyncFailureStep::Download);
+	assert!(Arc::ptr_eq(&failure.error, &halted.error));
 }
 
 #[test]

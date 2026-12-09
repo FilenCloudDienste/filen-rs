@@ -308,7 +308,8 @@ fn note_failure_unshown(
 	let error = Arc::new(error);
 	let verdict = Verdict::local(&error);
 	let cause = report.cause_of(&action, &error, verdict);
-	note_failure(report, &action, &error, verdict, cause)
+	let failure = SyncFailure::of_action(&action, cause.shown, &error);
+	note_failure(report, &action, failure, verdict, cause.recorded)
 }
 
 fn over_quota() -> crate::Error {
@@ -548,13 +549,17 @@ fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 		&mut report,
 		&mut |event| events.push(event),
 	);
-	assert!(matches!(
-		events.as_slice(),
-		[SyncEvent::ActionFailed { rel_path, error, .. }] if rel_path == "b.txt" && *error == line
-	));
 	assert_eq!(failure_lines(&report), vec![format!("b.txt: {line}")]);
 	assert_eq!(report.failures[0].step, SyncFailureStep::Download);
 	assert!(Arc::ptr_eq(&report.failures[0].error, &error));
+	// The event is the report's entry, its error shared rather than rendered again.
+	assert!(matches!(
+		events.as_slice(),
+		[SyncEvent::ActionFailed(failure)] if failure.rel_path == "b.txt"
+			&& failure.step == SyncFailureStep::Download
+			&& failure.cause == report.failures[0].cause
+			&& Arc::ptr_eq(&failure.error, &error)
+	));
 	let [mismatched] = report.mismatched.as_slice() else {
 		panic!("{:?}", report.mismatched);
 	};
@@ -2481,7 +2486,8 @@ async fn a_download_that_does_not_match_its_hash_leaves_the_local_copy_in_place(
 	assert!(
 		events.iter().any(|event| matches!(
 			event,
-			SyncEvent::ActionFailed { rel_path, error, .. } if rel_path == "a.txt" && *error == line
+			SyncEvent::ActionFailed(failure)
+				if failure.rel_path == "a.txt" && failure.error.to_string() == line
 		)),
 		"{events:?}"
 	);
@@ -2523,7 +2529,7 @@ fn a_landing_the_stage_cannot_read_fails_the_upload_and_the_pass() {
 	);
 	assert!(matches!(
 		events.as_slice(),
-		[SyncEvent::ActionFailed { rel_path, .. }] if rel_path == "made/x.txt"
+		[SyncEvent::ActionFailed(failure)] if failure.rel_path == "made/x.txt"
 	));
 	assert_eq!(report.failed_paths.len(), 1);
 	assert_eq!(report.failed_paths[0].rel_path, "made/x.txt");
@@ -4815,8 +4821,8 @@ async fn an_outage_is_one_problem_whatever_it_caught_and_an_answered_failure_is_
 				&FullSides::default(),
 				&mut report,
 				&mut |event| {
-					if let SyncEvent::ActionFailed { cause, .. } = event {
-						causes.push(cause);
+					if let SyncEvent::ActionFailed(failure) = event {
+						causes.push(failure.cause);
 					}
 				},
 			);
@@ -4861,7 +4867,8 @@ fn a_spaced_failure_is_no_more_attempts_than_its_path_has_on_record() {
 			let error = Arc::new(crate::Error::custom(crate::ErrorKind::Internal, "no"));
 			let action = upload("a");
 			let cause = report.cause_of(&action, &error, verdict);
-			note_failure(&mut report, &action, &error, verdict, cause);
+			let failure = SyncFailure::of_action(&action, cause.shown, &error);
+			note_failure(&mut report, &action, failure, verdict, cause.recorded);
 			let problems: Vec<_> = report
 				.failed_paths
 				.iter()
@@ -4989,8 +4996,8 @@ fn a_file_that_changed_three_times_running_keeps_changing() {
 				&FullSides::default(),
 				&mut report,
 				&mut |event| {
-					if let SyncEvent::ActionFailed { cause, .. } = event {
-						seen = Some(cause);
+					if let SyncEvent::ActionFailed(failure) = event {
+						seen = Some(failure.cause);
 					}
 				},
 			);

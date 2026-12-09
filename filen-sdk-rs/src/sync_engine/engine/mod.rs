@@ -7482,24 +7482,27 @@ impl SyncEngine {
 			Some(reason) => self.force_full_pass(pair, reason).await,
 			None => {}
 		}
-		if let Err(error) = &result {
-			// A pass cut off by the pair's removal is no problem of the pair, should that fail.
-			let retired = self
-				.paused
-				.lock()
-				.await
-				.get(&pair)
-				.is_some_and(|control| *control.borrow() == PassControl::Retired);
-			if !retired {
-				known.fail(error);
-			}
-			observer(SyncEvent::PassFailed {
-				error: error.to_string(),
-				kind: error.kind(),
-				cause: problem::of_pass(error),
-			});
+		let error = match result {
+			Ok(report) => return Ok(report),
+			Err(error) => Arc::new(error),
+		};
+		// A pass cut off by the pair's removal is no problem of the pair, should that fail.
+		let retired = self
+			.paused
+			.lock()
+			.await
+			.get(&pair)
+			.is_some_and(|control| *control.borrow() == PassControl::Retired);
+		if !retired {
+			known.fail(&error);
 		}
-		result
+		observer(SyncEvent::PassFailed {
+			cause: problem::of_pass(&error),
+			error: Arc::clone(&error),
+		});
+		// The error itself once the observer let go of the event's handle, which reads as it either
+		// way.
+		Err(Error::unshared(error))
 	}
 
 	/// List the problems an earlier engine kept of `pair`. Without them, where they cannot be read, the
@@ -8469,16 +8472,21 @@ impl SyncEngine {
 		report.conflicts = conflicts;
 		// Every conflict row this pass will write is written: a resolution may land from here on.
 		drop(recording);
-		if report.held_deletions() > 0 {
-			observer(SyncEvent::DeletionsHeld {
-				count: report.held_deletions(),
-				reason: report
-					.guard
-					.as_ref()
-					.map(GuardReason::to_string)
-					.unwrap_or_default(),
-				pass_token: report.deletion_token.clone().unwrap_or_default(),
-			});
+		let held = report.held_deletions();
+		if held > 0 {
+			// The guard sets its reason with every hold, so a pass that held deletions has one; were
+			// it ever missing, the event would have nothing to name, and the log says so instead.
+			match &report.guard {
+				Some(reason) => observer(SyncEvent::DeletionsHeld {
+					count: held,
+					reason: reason.clone(),
+					pass_token: report.deletion_token.clone().unwrap_or_default(),
+				}),
+				None => tracing::warn!(
+					"sync_once[pair {pair}]: {held} deletion(s) held without a reason, so no \
+					 DeletionsHeld event"
+				),
+			}
 		}
 		// The UNFILTERED streaks, not `Prepared::failures`: a path whose attempts are below the
 		// blocking threshold is filtered out of the pass, and filtering it out of the carry-over too

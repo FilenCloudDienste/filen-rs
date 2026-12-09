@@ -54,10 +54,10 @@ impl PassTransfers {
 			SyncEvent::Downloading { rel_path } => {
 				self.download.in_flight.remove(rel_path);
 			}
-			// the event does not say which way the failed action went
-			SyncEvent::ActionFailed { rel_path, .. } => {
-				self.upload.in_flight.remove(rel_path);
-				self.download.in_flight.remove(rel_path);
+			// at most one transfer of a path runs, whichever way
+			SyncEvent::ActionFailed(failure) => {
+				self.upload.in_flight.remove(&failure.rel_path);
+				self.download.in_flight.remove(&failure.rel_path);
 			}
 			// what the pass moved stays for its summary
 			SyncEvent::Interrupted { .. }
@@ -66,8 +66,7 @@ impl PassTransfers {
 				self.upload.in_flight.clear();
 				self.download.in_flight.clear();
 			}
-			SyncEvent::Refused { .. }
-			| SyncEvent::Planned { .. }
+			SyncEvent::Planned { .. }
 			| SyncEvent::Conflict { .. }
 			| SyncEvent::DeletionsHeld { .. }
 			| SyncEvent::CreatingRemoteDir { .. }
@@ -159,8 +158,14 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
-	use filen_sdk_rs::sync_engine::{
-		SyncEvent, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
+	use std::sync::Arc;
+
+	use filen_sdk_rs::{
+		Error, ErrorKind,
+		sync_engine::{
+			SyncEvent, SyncFailure, SyncFailureStep, SyncMode, SyncProblemCause, SyncReport,
+			TransferDirection,
+		},
 	};
 
 	use super::{Running, Transfers};
@@ -220,11 +225,12 @@ mod tests {
 		transfers.note(1, &progress("a", TransferDirection::Upload, 30));
 		transfers.note(
 			1,
-			&SyncEvent::ActionFailed {
+			&SyncEvent::ActionFailed(SyncFailure {
 				rel_path: "a".to_string(),
-				error: "gone".to_string(),
+				step: SyncFailureStep::Upload,
 				cause: SyncProblemCause::Unknown,
-			},
+				error: Arc::new(Error::custom(ErrorKind::IO, "gone")),
+			}),
 		);
 
 		assert_eq!(

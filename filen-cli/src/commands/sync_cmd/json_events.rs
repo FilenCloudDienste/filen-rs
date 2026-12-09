@@ -59,6 +59,7 @@ fn failure_step_str(step: SyncFailureStep) -> &'static str {
 		SyncFailureStep::Restore => "restore",
 		SyncFailureStep::EndRestore => "end_restore",
 		SyncFailureStep::RecordConflict => "record_conflict",
+		SyncFailureStep::Pass => "pass",
 	}
 }
 
@@ -254,7 +255,6 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 		SyncEvent::PassStarted { mode } => {
 			("pass_started", json!({ "mode": sync_mode_str(*mode) }))
 		}
-		SyncEvent::Refused { reason } => ("refused", json!({ "reason": reason })),
 		SyncEvent::Planned { actions } => ("planned", json!({ "actions": actions })),
 		SyncEvent::Conflict { rel_path, reason } => (
 			"conflict",
@@ -270,7 +270,7 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 			pass_token: _,
 		} => (
 			"deletions_held",
-			json!({ "count": count, "reason": reason }),
+			json!({ "count": count, "reason": reason.to_string() }),
 		),
 		// The engine reports a transfer once it has landed.
 		SyncEvent::Uploading { rel_path } => ("uploaded", json!({ "path": rel_path })),
@@ -308,11 +308,14 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 			"moved_aside",
 			json!({ "path": rel_path, "to": bin_path.display().to_string() }),
 		),
-		SyncEvent::ActionFailed {
-			rel_path,
-			error,
-			cause: _,
-		} => ("action_failed", json!({ "path": rel_path, "error": error })),
+		SyncEvent::ActionFailed(failure) => (
+			"action_failed",
+			json!({
+				"path": failure.rel_path,
+				"error": failure.error.to_string(),
+				"cause": problem_cause_str(failure.cause),
+			}),
+		),
 		SyncEvent::Interrupted { actions } => ("interrupted", json!({ "actions": actions })),
 		SyncEvent::AdoptedBaseline { rel_path } => ("already_in_sync", json!({ "path": rel_path })),
 		SyncEvent::PassCompleted { report } => (
@@ -346,11 +349,14 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 				"paused": report.paused,
 			}),
 		),
-		SyncEvent::PassFailed {
-			error,
-			kind: _,
-			cause: _,
-		} => ("pass_failed", json!({ "error": error })),
+		SyncEvent::PassFailed { error, cause } => (
+			"pass_failed",
+			json!({
+				"error": error.to_string(),
+				"kind": format!("{:?}", error.kind()),
+				"cause": problem_cause_str(*cause),
+			}),
+		),
 		SyncEvent::AwaitingRemote => ("awaiting_remote", json!({})),
 		SyncEvent::Scanning { progress } => (
 			"scanning",
@@ -765,6 +771,7 @@ mod tests {
 			SyncFailureStep::Restore,
 			SyncFailureStep::EndRestore,
 			SyncFailureStep::RecordConflict,
+			SyncFailureStep::Pass,
 		];
 		let names: std::collections::HashSet<_> =
 			steps.iter().map(|s| failure_step_str(*s)).collect();
@@ -813,12 +820,45 @@ mod tests {
 			parsed(
 				&SyncEvent::DeletionsHeld {
 					count: 3,
-					reason: "many".to_string(),
+					reason: GuardReason::RemoteEmptied { deletions: 3 },
 					pass_token: "token-1".to_string(),
 				},
 				&Transfers::default()
 			),
-			json!({"pair": 7, "label": "L", "event": "deletions_held", "count": 3, "reason": "many"})
+			json!({
+				"pair": 7, "label": "L", "event": "deletions_held", "count": 3,
+				"reason": GuardReason::RemoteEmptied { deletions: 3 }.to_string(),
+			})
+		);
+	}
+
+	/// A failed action names its path, its error and what the error says is wrong.
+	#[test]
+	fn a_failed_action_names_its_error_and_its_cause() {
+		let failure = upload_failed("a/b.txt", ErrorKind::IO, "denied");
+		assert_eq!(
+			parsed(&SyncEvent::ActionFailed(failure), &Transfers::default()),
+			json!({
+				"pair": 7, "label": "L", "event": "action_failed", "path": "a/b.txt",
+				"error": "Error of kind IO: context: denied", "cause": "access_denied",
+			})
+		);
+	}
+
+	/// A pass that failed outright names its error, the error's kind and what it says is wrong.
+	#[test]
+	fn a_failed_pass_names_its_error_its_kind_and_its_cause() {
+		let event = SyncEvent::PassFailed {
+			error: Arc::new(Error::custom(ErrorKind::Unauthenticated, "signed out")),
+			cause: SyncProblemCause::SignedOut,
+		};
+		assert_eq!(
+			parsed(&event, &Transfers::default()),
+			json!({
+				"pair": 7, "label": "L", "event": "pass_failed",
+				"error": "Error of kind Unauthenticated: context: signed out",
+				"kind": "Unauthenticated", "cause": "signed_out",
+			})
 		);
 	}
 

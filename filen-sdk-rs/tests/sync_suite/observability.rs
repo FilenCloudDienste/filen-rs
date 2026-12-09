@@ -54,7 +54,7 @@ fn is_action_event(e: &SyncEvent) -> bool {
 }
 
 /// Count the per-ACTION (in-progress) events, excluding lifecycle/metadata events
-/// (`PassStarted`/`Planned`/`Conflict`/`DeletionsHeld`/`Refused`/`PassCompleted`).
+/// (`PassStarted`/`Planned`/`Conflict`/`DeletionsHeld`/`PassCompleted`).
 fn action_event_count(events: &[SyncEvent]) -> usize {
 	events.iter().filter(|e| is_action_event(e)).count()
 }

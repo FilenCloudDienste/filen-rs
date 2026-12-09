@@ -9898,17 +9898,40 @@ async fn a_pass_that_fails_outright_reports_pass_failed() {
 		.sync_once_observed(pair, &mut |event| events.push(event))
 		.await
 		.unwrap_err();
-	assert_eq!(
-		format!("{:?}", events),
-		format!(
-			"{:?}",
-			vec![SyncEvent::PassFailed {
-				error: error.to_string(),
-				kind: ErrorKind::InvalidState,
-				cause: SyncProblemCause::Unknown,
-			}]
-		)
+	let [
+		SyncEvent::PassFailed {
+			error: heard,
+			cause,
+		},
+	] = events.as_slice()
+	else {
+		panic!("{events:?}");
+	};
+	assert_eq!(*cause, SyncProblemCause::Unknown);
+	assert_eq!(heard.kind(), ErrorKind::InvalidState);
+	// The event still holds the error, so the call returns one that reads as it.
+	assert_eq!(error.to_string(), heard.to_string());
+	assert_eq!(error.kind(), ErrorKind::InvalidState);
+	assert!(
+		error
+			.downcast_ref::<Arc<Error>>()
+			.is_some_and(|shared| Arc::ptr_eq(shared, heard)),
+		"{error:?}"
 	);
+
+	// An observer that lets go of the event leaves the call the error itself.
+	let mut cause = None;
+	let error = engine
+		.sync_once_observed(pair, &mut |event| {
+			if let SyncEvent::PassFailed { cause: heard, .. } = event {
+				cause = Some(heard);
+			}
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(cause, Some(SyncProblemCause::Unknown));
+	assert_eq!(error.kind(), ErrorKind::InvalidState);
+	assert!(error.downcast_ref::<Arc<Error>>().is_none(), "{error:?}");
 
 	drop(engine);
 	std::fs::remove_file(&path).ok();
@@ -17946,7 +17969,7 @@ async fn a_pairs_problems_come_and_go_with_it() {
 		panic!("{page:?}");
 	};
 	assert_eq!(known.problem.cause, cause);
-	assert_eq!(known.problem.detail, error);
+	assert_eq!(known.problem.detail, error.to_string());
 	assert_eq!(known.problem.subject, SyncProblemSubject::Pair);
 
 	engine.retry_all(pair).await.unwrap();

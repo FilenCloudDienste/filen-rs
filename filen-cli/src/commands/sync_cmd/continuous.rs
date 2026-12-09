@@ -194,13 +194,12 @@ impl Update {
 				| SyncEvent::DeletingLocal { .. }
 				| SyncEvent::MovingRemote { .. }
 				| SyncEvent::MovingLocal { .. }
-				| SyncEvent::ActionFailed { .. }
+				| SyncEvent::ActionFailed(_)
 				| SyncEvent::AdoptedBaseline { .. }
 				| SyncEvent::Scanning { .. },
 			) => true,
 			Self::Event(
 				SyncEvent::PassStarted { .. }
-				| SyncEvent::Refused { .. }
 				| SyncEvent::Planned { .. }
 				| SyncEvent::DeletionsHeld { .. }
 				| SyncEvent::Quarantined { .. }

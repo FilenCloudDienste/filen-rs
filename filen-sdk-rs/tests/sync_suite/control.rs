@@ -160,8 +160,11 @@ fn unfinished_uploads(log: &EventLog) -> usize {
 			} => {
 				running.insert(rel_path);
 			}
-			SyncEvent::Uploading { rel_path } | SyncEvent::ActionFailed { rel_path, .. } => {
+			SyncEvent::Uploading { rel_path } => {
 				running.remove(rel_path);
+			}
+			SyncEvent::ActionFailed(failure) => {
+				running.remove(&failure.rel_path);
 			}
 			_ => {}
 		}
@@ -1144,10 +1147,9 @@ async fn control_05_remove_pair_leaves_both_sides_intact() {
 			matches!(
 				events.as_slice(),
 				[SyncEvent::PassFailed {
-					error: message,
-					kind,
+					error: heard,
 					cause: SyncProblemCause::Unknown,
-				}] if *message == error.to_string() && *kind == error.kind()
+				}] if heard.to_string() == error.to_string() && heard.kind() == error.kind()
 			),
 			"a pass that fails outright must report it: {events:?}"
 		);

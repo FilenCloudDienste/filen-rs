@@ -28,11 +28,9 @@ impl Failures {
 				self.repeated.remove(&pair);
 				false
 			}
-			SyncEvent::ActionFailed {
-				rel_path, error, ..
-			} => {
+			SyncEvent::ActionFailed(failure) => {
 				let printed = self.printed.entry(pair).or_default();
-				let failure = format!("{rel_path}: {error}");
+				let failure = format!("{}: {}", failure.rel_path, failure.error);
 				if printed.contains(&failure) {
 					let repeated = self.repeated.entry(pair).or_default();
 					*repeated = repeated.saturating_add(1);
@@ -56,16 +54,22 @@ impl Failures {
 
 #[cfg(test)]
 mod tests {
-	use filen_sdk_rs::sync_engine::{SyncEvent, SyncMode, SyncProblemCause};
+	use std::sync::Arc;
+
+	use filen_sdk_rs::{
+		Error, ErrorKind,
+		sync_engine::{SyncEvent, SyncFailure, SyncFailureStep, SyncMode, SyncProblemCause},
+	};
 
 	use super::{Failures, MAX_REMEMBERED};
 
 	fn failed(rel_path: &str, error: &str) -> SyncEvent {
-		SyncEvent::ActionFailed {
+		SyncEvent::ActionFailed(SyncFailure {
 			rel_path: rel_path.to_owned(),
-			error: error.to_owned(),
+			step: SyncFailureStep::Upload,
 			cause: SyncProblemCause::Unknown,
-		}
+			error: Arc::new(Error::custom(ErrorKind::IO, error.to_owned())),
+		})
 	}
 
 	fn started() -> SyncEvent {

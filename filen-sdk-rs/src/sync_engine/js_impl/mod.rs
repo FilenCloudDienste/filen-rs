@@ -75,8 +75,8 @@ use crate::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, IgnoredPath,
 		LegacyImport, LocalScanProgress, PairId, PairParams, PairPreparation, PauseMode,
 		PauseOptions, PlanOutcome, PlannedAction, PlannedConflict, SyncEngine, SyncEvent,
-		SyncKnownProblem, SyncMode, SyncObserver, SyncProblemCause, SyncProblemPage,
-		UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
+		SyncFailure, SyncFailureStep, SyncKnownProblem, SyncMode, SyncObserver, SyncProblemCause,
+		SyncProblemPage, UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
 		engine::{closing, unknown_pair},
 	},
 };
@@ -269,8 +269,7 @@ struct PairLive {
 	pass_in_flight: Option<u64>,
 	last_report: Option<SyncPassReport>,
 	last_pass_completed_at_ms: Option<u64>,
-	last_pass_error: Option<String>,
-	last_pass_error_kind: Option<ErrorKind>,
+	last_pass_failure: Option<SyncFailure>,
 	/// The last pause this process made, until a resume clears it.
 	pause: Option<PauseRecord>,
 }
@@ -349,26 +348,19 @@ impl LiveState {
 			}
 			_ => PassTag::Started(pass_id),
 		};
-		// What failed a completed pass, as a watch publishes it, read before the report becomes
-		// JS's.
-		let pass_error = match &event {
-			SyncEvent::PassCompleted { report } => report.pass_error_line(),
-			_ => None,
-		};
 		let event = SyncPassEvent {
 			pair_id,
 			pass_id,
 			emitted_at_ms: now_ms(),
 			event: event.into(),
 		};
-		self.record(pair, &event, pass_error);
+		self.record(pair, &event);
 		// Gone only once the delivery thread is, with nobody left to deliver to.
 		let _ = self.deliveries.send(Delivery::Event(event));
 	}
 
-	/// Keep what `event` tells of `pair` for a screen that mounts later; `pass_error` is the line
-	/// and kind of what failed it, for a `PassCompleted`.
-	fn record(&self, pair: PairId, event: &SyncPassEvent, pass_error: Option<(String, ErrorKind)>) {
+	/// Keep what `event` tells of `pair` for a screen that mounts later.
+	fn record(&self, pair: PairId, event: &SyncPassEvent) {
 		{
 			let mut pairs = lock(&self.pairs);
 			let live = pairs.entry(pair).or_default();
@@ -377,16 +369,20 @@ impl LiveState {
 				SyncEventMessage::PassCompleted { report } => {
 					live.pass_in_flight = None;
 					live.last_pass_completed_at_ms = Some(event.emitted_at_ms);
-					(live.last_pass_error, live.last_pass_error_kind) = pass_error.unzip();
+					live.last_pass_failure.clone_from(&report.pass_failure);
 					// The binding keeps its own copy for `last_report`; the listener gets the
 					// event's. Capped, so at most a few thousand entries.
 					live.last_report = Some(report.clone());
 					return;
 				}
-				SyncEventMessage::PassFailed { error, kind, .. } => {
+				SyncEventMessage::PassFailed { error, cause } => {
 					live.pass_in_flight = None;
-					live.last_pass_error = Some(error.clone());
-					live.last_pass_error_kind = Some(*kind);
+					live.last_pass_failure = Some(SyncFailure::new(
+						"",
+						SyncFailureStep::Pass,
+						*cause,
+						Arc::clone(error),
+					));
 				}
 				SyncEventMessage::Progress { .. } | SyncEventMessage::Scanning { .. } => return,
 				_ => {}
@@ -689,8 +685,7 @@ impl SyncEngineCore {
 			if let Some(live) = lock(&self.live.pairs).get(&pair) {
 				info.pass_in_flight = live.pass_in_flight;
 				info.last_pass_completed_at_ms = live.last_pass_completed_at_ms;
-				info.last_pass_error.clone_from(&live.last_pass_error);
-				info.last_pass_error_kind = live.last_pass_error_kind;
+				info.last_pass_failure.clone_from(&live.last_pass_failure);
 				// Only while the engine says the pair is paused: a resume whose sweep failed after
 				// the pair had resumed leaves the record behind.
 				if info.paused

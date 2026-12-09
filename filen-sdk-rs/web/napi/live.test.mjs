@@ -16,7 +16,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -44,7 +44,9 @@ import {
 	ServeProtocol,
 	SyncEventMessage_Tags,
 	SocketEvent_Tags,
+	SyncFailureStep,
 	SyncMode,
+	SyncProblemCause,
 	SyncRemoteRootCheck_Tags,
 	UnauthJsClient,
 	WatchState
@@ -129,7 +131,7 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 			}
 		}
 	}
-	let lent, remoteRoot, dir, local, engine, pair
+	let lent, remoteRoot, dir, local, client, engine, pair
 
 	const write = (relPath, text) => {
 		const path = join(local, relPath)
@@ -155,7 +157,7 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 			dir = realpathSync.native(mkdtempSync(join(tmpdir(), "filen-sdk-rs-live-")))
 			local = join(dir, "local")
 			mkdirSync(local)
-			const client = await UnauthJsClient.fromConfig({}).login({ email, password, twoFactorCode: undefined })
+			client = await UnauthJsClient.fromConfig({}).login({ email, password, twoFactorCode: undefined })
 			await client.configureCache(join(dir, "cache.db"), {
 				onMessages(messages) {
 					cacheMessages.push(...messages)
@@ -342,6 +344,61 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 		assert.deepEqual(unbound, [])
 		assert.equal((await engine.listPairs())[0].watchStatus, undefined, "a stopped watch still shows on its pair")
 	})
+
+	// A download into a local directory the process may not write to fails on that one item. An
+	// unreadable local file would not do: the scan reads a new file to hash it, so it fails there,
+	// as a scan error with no action and no ActionFailed. Root writes into such a directory anyway.
+	test(
+		"a pass that fails on one item reports the failure as an object, with the error itself, and announces it",
+		{ skip: process.platform === "win32" || process.getuid?.() === 0 ? "needs a directory its owner cannot write to (unix, not root)" : false },
+		async () => {
+			const locked = join(local, "locked")
+			mkdirSync(locked)
+			const created = await engine.syncOnce(pair)
+			assert.deepEqual([created.remoteDirsCreated, created.failures], [1n, []])
+			const remoteDir = await client.getDir(remoteRoot)
+			const { dirs } = await client.listDir({ tag: AnyNormalDir_Tags.Dir, inner: [remoteDir] })
+			const lockedRemote = dirs.find(listed => listed.meta.inner[0]?.name === "locked")
+			assert.ok(lockedRemote, "the pass did not create locked/ on the remote")
+			chmodSync(locked, 0o555)
+			try {
+				await client.uploadFileFromBytes(randomBytes(16), {
+					fileBuilderParams: { parent: { tag: AnyNormalDir_Tags.Dir, inner: [lockedRemote] }, name: "remote.bin" },
+					managedFuture: { abortSignal: undefined, pauseSignal: undefined }
+				})
+				// The pass plans against the cache, which hears of the upload from the socket.
+				const from = events.length
+				const deadline = performance.now() + CONVERGE_TIMEOUT_MS
+				let report = await engine.syncOnce(pair)
+				while (report.failures.length === 0) {
+					assert.ok(performance.now() < deadline, "no pass met the remote file")
+					await sleep(1_000)
+					report = await engine.syncOnce(pair)
+				}
+				assert.equal(report.failuresTotal, 1n)
+				const [failure] = report.failures
+				assert.deepEqual(
+					[failure.relPath, failure.step, failure.cause],
+					["locked/remote.bin", SyncFailureStep.Download, SyncProblemCause.AccessDenied]
+				)
+				assert.ok(FilenSdkError.instanceOf(failure.error), "the failure's error is not a FilenSdkError")
+				assert.equal(failure.error.kind(), ErrorKind.Io)
+				assert.match(failure.error.message(), /denied/i)
+
+				const done = await completed(from, completedReport => completedReport.failures.length > 0)
+				const announced = pass(done.passId).filter(event => event.event.tag === SyncEventMessage_Tags.ActionFailed)
+				assert.equal(announced.length, 1)
+				const { failure: event } = announced[0].event.inner
+				assert.deepEqual(
+					[event.relPath, event.step, event.cause, event.error.kind(), event.error.message()],
+					[failure.relPath, failure.step, failure.cause, failure.error.kind(), failure.error.message()]
+				)
+				assert.ok(FilenSdkError.instanceOf(event.error), "the event's error is not a FilenSdkError")
+			} finally {
+				chmodSync(locked, 0o755)
+			}
+		}
+	)
 
 	test("close ends the engine", async () => {
 		await engine.close()

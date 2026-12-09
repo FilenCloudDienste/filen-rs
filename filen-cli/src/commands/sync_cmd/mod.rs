@@ -128,22 +128,23 @@
 //! of `upload`, `download`, `create_remote_dir`, `create_local_dir`, `move_remote`, `move_local`,
 //! `trash_remote`, `delete_local`, `adopt_baseline`, `drive_lock`, `read_plan`, `record_written`,
 //! `record_outcome`, `local_scan`, `ignore_rules`, `forget_mismatch`, `forget_failures`,
-//! `untrack_ignored`, `first_pass`, `restore`, `end_restore` and `record_conflict`, and its `cause`
-//! one of `access_denied`, `file_in_use`, `write_refused`, `read_only_disk`, `file_changing`,
-//! `link_unusable`, `outside_link`, `name_not_allowed`, `name_collision`, `name_unusable_here`,
-//! `remote_item_unreadable`, `content_mismatch`, `server_error`, `ignore_line_invalid`,
-//! `ignore_file_unusable`, `sync_folder_unavailable`, `cloud_folder_missing`, `device_full`,
-//! `account_full`, `server_unreachable`, `certificate_rejected`, `signed_out`, `drive_busy`,
-//! `cloud_loading`, `internal` and `unknown`. `uploaded` and `downloaded` come once a file has
-//! landed; the other actions (`creating_remote_dir`, `trashing_remote`, `deleting_local`,
-//! `moving_remote` and so on) as they start. What the flags settle is an `approved` object with a
-//! `message`, and a conflict they could not resolve a `resolve_failed` object with its `path` and a
-//! `message`. A `conflict` object carries its `reason` (`diverged`, `remote_keeps_dir`,
-//! `remote_keeps_file`, `local_keeps_dir` or `local_keeps_file`) and the `resolutions` that can
-//! resolve it (`keep_local`, `keep_remote`, `keep_both`). There is no banner and no status line. A
-//! failed action, a failed pass and a refused pass are their objects on stdout, like every other
-//! event, and nothing of them goes to stderr; failures that are not an event's still go to stderr
-//! as text. `--json` takes precedence over `--quiet`: every event is printed.
+//! `untrack_ignored`, `first_pass`, `restore`, `end_restore`, `record_conflict` and `pass`, and its
+//! `cause` one of `access_denied`, `file_in_use`, `write_refused`, `read_only_disk`,
+//! `file_changing`, `link_unusable`, `outside_link`, `name_not_allowed`, `name_collision`,
+//! `name_unusable_here`, `remote_item_unreadable`, `content_mismatch`, `server_error`,
+//! `ignore_line_invalid`, `ignore_file_unusable`, `sync_folder_unavailable`,
+//! `cloud_folder_missing`, `device_full`, `account_full`, `server_unreachable`,
+//! `certificate_rejected`, `signed_out`, `drive_busy`, `cloud_loading`, `internal` and `unknown`.
+//! `uploaded` and `downloaded` come once a file has landed; the other actions
+//! (`creating_remote_dir`, `trashing_remote`, `deleting_local`, `moving_remote` and so on) as they
+//! start. What the flags settle is an `approved` object with a `message`, and a conflict they could
+//! not resolve a `resolve_failed` object with its `path` and a `message`. A `conflict` object
+//! carries its `reason` (`diverged`, `remote_keeps_dir`, `remote_keeps_file`, `local_keeps_dir` or
+//! `local_keeps_file`) and the `resolutions` that can resolve it (`keep_local`, `keep_remote`,
+//! `keep_both`). There is no banner and no status line. A failed action, a failed pass and a
+//! refused pass are their objects on stdout, like every other event, and nothing of them goes to
+//! stderr; failures that are not an event's still go to stderr as text. `--json` takes precedence
+//! over `--quiet`: every event is printed.
 //!
 //! With `--dry-run`, `sync` prints what a pass of each sync pair would do: what it would transfer,
 //! create, move or delete, the deletions the delete guard would hold back and why, the conflicts it
@@ -829,9 +830,7 @@ enum LineKind {
 /// What a line of an event is to a reader.
 fn line_kind(event: &SyncEvent) -> LineKind {
 	match event {
-		SyncEvent::Refused { .. }
-		| SyncEvent::ActionFailed { .. }
-		| SyncEvent::PassFailed { .. } => LineKind::Failure,
+		SyncEvent::ActionFailed(_) | SyncEvent::PassFailed { .. } => LineKind::Failure,
 		// a copy moved aside is named nowhere else
 		SyncEvent::PassCompleted { .. }
 		| SyncEvent::Interrupted { .. }
@@ -1161,11 +1160,11 @@ impl<'a> EventLog<'a> {
 	/// the rest of it: the first batch held back under another token that holds fewer deletions,
 	/// each of them one of the approved ones, which only the pass's report lists, and that batch
 	/// when a later pass holds it back again.
-	fn held_as(&self, pair: PairId, reason: &str, token: &str, count: usize) -> HeldAs {
+	fn held_as(&self, pair: PairId, reason: &GuardReason, token: &str, count: usize) -> HeldAs {
 		let Some(approved) = self.approved.get(&pair) else {
 			return HeldAs::Batch;
 		};
-		if !approved.pass_started || reason != GuardReason::ScanIncomplete.to_string() {
+		if !approved.pass_started || *reason != GuardReason::ScanIncomplete {
 			return HeldAs::Batch;
 		}
 		if approved.token == token {
@@ -1527,7 +1526,6 @@ fn unsyncable_notices(unsyncable: &[UnsyncablePath]) -> Vec<String> {
 fn format_sync_event(event: &SyncEvent) -> Option<String> {
 	Some(match event {
 		SyncEvent::PassStarted { .. } => "Sync pass started".to_string(),
-		SyncEvent::Refused { reason } => format!("Sync pass refused: {reason}"),
 		SyncEvent::Planned { actions } => format!("Planned {actions} action(s)"),
 		SyncEvent::Conflict { rel_path, reason } => match reason {
 			ConflictReason::Diverged => {
@@ -1565,10 +1563,8 @@ fn format_sync_event(event: &SyncEvent) -> Option<String> {
 			"Moved the local copy of {rel_path} aside to {}",
 			bin_path.display()
 		),
-		SyncEvent::ActionFailed {
-			rel_path, error, ..
-		} => {
-			format!("Failed to sync {rel_path}: {error}")
+		SyncEvent::ActionFailed(failure) => {
+			format!("Failed to sync {}: {}", failure.rel_path, failure.error)
 		}
 		SyncEvent::Interrupted { actions } => {
 			format!("Sync pass interrupted, {actions} action(s) not carried out")
@@ -1967,6 +1963,19 @@ mod tests {
 		(lines(&out), lines(&err))
 	}
 
+	/// The upload of `b` failed, denied.
+	fn b_denied() -> SyncEvent {
+		SyncEvent::ActionFailed(SyncFailure {
+			rel_path: "b".to_string(),
+			step: SyncFailureStep::Upload,
+			cause: SyncProblemCause::Unknown,
+			error: Arc::new(Error::custom(ErrorKind::IO, "denied")),
+		})
+	}
+
+	/// The line [`b_denied`] prints.
+	const B_DENIED: &str = "[L]: Failed to sync b: Error of kind IO: context: denied";
+
 	/// A pass that uploaded a file, failed another and held back a conflict.
 	fn a_pass() -> Vec<SyncEvent> {
 		vec![
@@ -1980,11 +1989,7 @@ mod tests {
 			SyncEvent::Uploading {
 				rel_path: "a".to_string(),
 			},
-			SyncEvent::ActionFailed {
-				rel_path: "b".to_string(),
-				error: "denied".to_string(),
-				cause: SyncProblemCause::Unknown,
-			},
+			b_denied(),
 			SyncEvent::PassCompleted {
 				report: SyncReport::default(),
 			},
@@ -2014,23 +2019,18 @@ mod tests {
 				 0 conflict(s), 0 error(s)",
 			]
 		);
-		assert_eq!(err, ["[L]: Failed to sync b: denied"]);
+		assert_eq!(err, [B_DENIED]);
 	}
 
 	/// A path that fails the same way on the next pass is not named again, but counted.
 	#[test]
 	fn a_failure_that_comes_back_is_printed_once_and_counted() {
-		let failed = || SyncEvent::ActionFailed {
-			rel_path: "b".to_string(),
-			error: "denied".to_string(),
-			cause: SyncProblemCause::Unknown,
-		};
 		let pass = || {
 			[
 				SyncEvent::PassStarted {
 					mode: SyncMode::TwoWay,
 				},
-				failed(),
+				b_denied(),
 				SyncEvent::PassCompleted {
 					report: SyncReport::default(),
 				},
@@ -2056,7 +2056,7 @@ mod tests {
 				format!("{summary} (1 not printed again, as an earlier pass failed the same way)"),
 			]
 		);
-		assert_eq!(err, ["[L]: Failed to sync b: denied"]);
+		assert_eq!(err, [B_DENIED]);
 	}
 
 	/// When the sync can ask at the terminal, what needs attention says that it will.
@@ -2086,7 +2086,7 @@ mod tests {
 			},
 			SyncEvent::DeletionsHeld {
 				count: 3,
-				reason: "first sync".to_string(),
+				reason: GuardReason::FirstSyncWithDeletions { deletions: 3 },
 				pass_token: "t".to_string(),
 			},
 		] {
@@ -2128,7 +2128,7 @@ mod tests {
 				 0 conflict(s), 0 error(s)",
 			]
 		);
-		assert_eq!(err, ["[L]: Failed to sync b: denied"]);
+		assert_eq!(err, [B_DENIED]);
 	}
 
 	/// With `--json`, each event is a line of JSON, a transfer's progress at most once a second for
@@ -2220,18 +2220,7 @@ mod tests {
 				progress: HashMap::new(),
 			},
 		);
-		for event in [
-			SyncEvent::ActionFailed {
-				rel_path: "b".to_string(),
-				error: "denied".to_string(),
-				cause: SyncProblemCause::Unknown,
-			},
-			SyncEvent::PassFailed {
-				error: "offline".to_string(),
-				kind: ErrorKind::IO,
-				cause: SyncProblemCause::Unknown,
-			},
-		] {
+		for event in [b_denied(), pass_failed()] {
 			let _ = log.print(&mut ui, 1, &event);
 		}
 
@@ -2263,7 +2252,10 @@ mod tests {
 		);
 		let held = SyncEvent::DeletionsHeld {
 			count: 3,
-			reason: "mass deletion".to_string(),
+			reason: GuardReason::ExceededThreshold {
+				deletions: 3,
+				limit: 2,
+			},
 			pass_token: "t".to_string(),
 		};
 
@@ -2281,8 +2273,7 @@ mod tests {
 
 	fn pass_failed() -> SyncEvent {
 		SyncEvent::PassFailed {
-			error: "offline".to_string(),
-			kind: ErrorKind::IO,
+			error: Arc::new(Error::custom(ErrorKind::IO, "offline")),
 			cause: SyncProblemCause::Unknown,
 		}
 	}
@@ -2443,7 +2434,7 @@ mod tests {
 	fn held(count: usize, reason: &GuardReason, token: &str) -> Step {
 		Step::Event(Box::new(SyncEvent::DeletionsHeld {
 			count,
-			reason: reason.to_string(),
+			reason: reason.clone(),
 			pass_token: token.to_string(),
 		}))
 	}

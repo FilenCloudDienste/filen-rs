@@ -416,8 +416,7 @@ mod tests {
 		passes.note(
 			1,
 			&SyncEvent::PassFailed {
-				error: "offline".to_owned(),
-				kind: ErrorKind::IO,
+				error: Arc::new(Error::custom(ErrorKind::IO, "offline")),
 				cause: SyncProblemCause::Unknown,
 			},
 		);
@@ -455,8 +454,10 @@ mod tests {
 
 	fn failed() -> SyncEvent {
 		SyncEvent::PassFailed {
-			error: "the remote listing did not finish".to_owned(),
-			kind: ErrorKind::StaleState,
+			error: Arc::new(Error::custom(
+				ErrorKind::StaleState,
+				"the remote listing did not finish",
+			)),
 			cause: SyncProblemCause::CloudLoading,
 		}
 	}
@@ -511,8 +512,7 @@ mod tests {
 		passes.note(
 			1,
 			&SyncEvent::PassFailed {
-				error: "offline".to_owned(),
-				kind: ErrorKind::IO,
+				error: Arc::new(Error::custom(ErrorKind::IO, "offline")),
 				cause: SyncProblemCause::Unknown,
 			},
 		);

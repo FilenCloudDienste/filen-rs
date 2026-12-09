@@ -450,7 +450,6 @@ describe("exports", () => {
 			{ ...sdk.SyncEventMessage_Tags },
 			tags([
 				"PassStarted",
-				"Refused",
 				"Planned",
 				"Conflict",
 				"DeletionsHeld",
@@ -1839,8 +1838,7 @@ describe("sync engine, offline", () => {
 			"watchStatus",
 			"passInFlight",
 			"lastPassCompletedAtMs",
-			"lastPassError",
-			"lastPassErrorKind",
+			"lastPassFailure",
 			"pausedAtMs",
 			"pauseOptions"
 		]) {

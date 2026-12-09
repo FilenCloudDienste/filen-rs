@@ -96,6 +96,9 @@ pub enum SyncFailureStep {
 	EndRestore,
 	/// Recording a conflict, which holds its path until it is resolved.
 	RecordConflict,
+	/// The pass as a whole, which failed outright (see
+	/// [`SyncEvent::PassFailed`](crate::sync_engine::SyncEvent::PassFailed)).
+	Pass,
 }
 
 impl SyncFailureStep {
@@ -130,6 +133,20 @@ impl SyncFailure {
 			cause,
 			error,
 		}
+	}
+
+	/// The failure of `action`, of `error`, which says `cause` is wrong.
+	pub(in crate::sync_engine) fn of_action(
+		action: &SyncAction,
+		cause: SyncProblemCause,
+		error: &Arc<Error>,
+	) -> Self {
+		Self::new(
+			action.rel_path(),
+			SyncFailureStep::of(action),
+			cause,
+			Arc::clone(error),
+		)
 	}
 
 	/// A failure of `step` the pass words itself, `line` saying what it could not do (see
@@ -232,7 +249,8 @@ impl fmt::Display for SyncFailure {
 			| SyncFailureStep::ForgetFailures
 			| SyncFailureStep::FirstPass
 			| SyncFailureStep::EndRestore
-			| SyncFailureStep::RecordConflict => {
+			| SyncFailureStep::RecordConflict
+			| SyncFailureStep::Pass => {
 				if rel_path.is_empty() {
 					write!(f, "{error}")
 				} else {
@@ -465,6 +483,7 @@ mod tests {
 				at("c.txt", SyncFailureStep::RecordConflict),
 				format!("c.txt: {ERROR}"),
 			),
+			(at("", SyncFailureStep::Pass), ERROR.to_owned()),
 		];
 		for (failure, line) in cases {
 			assert_eq!(failure.to_string(), line, "{:?}", failure.step);

@@ -6,6 +6,7 @@
 use std::{
 	fmt::Display,
 	path::{Path, PathBuf},
+	sync::Arc,
 	time::Duration,
 };
 
@@ -312,7 +313,8 @@ impl From<SyncWatchConfig> for WatchConfig {
 
 /// Mirror of [`PairRecord`], plus what the binding knows live about the pair, so a screen mounted
 /// mid-pass, or after a JS reload, learns what the listener would have told it.
-#[derive(Debug, Clone, PartialEq)]
+// Not comparable: a failure is not.
+#[derive(Debug, Clone)]
 #[js_type(export, no_deser, no_default, napi)]
 pub struct SyncPairInfo {
 	/// The pair's id, as every pair-taking call takes it.
@@ -337,13 +339,11 @@ pub struct SyncPairInfo {
 	pub pass_in_flight: Option<u64>,
 	/// When (Unix epoch milliseconds) the last pass this process saw complete did so.
 	pub last_pass_completed_at_ms: Option<u64>,
-	/// Why the last pass this process saw end failed: its `PassFailed` error, or for a
-	/// `PassCompleted` whose [`SyncPassReport::pass_failure`] is set, the line of what failed it: the
-	/// drive lock's failure, the condition it halted on, or what stopped it recording its work.
-	/// `None` when it succeeded.
-	pub last_pass_error: Option<String>,
-	/// The [`ErrorKind`] of that failure, set exactly while `last_pass_error` is.
-	pub last_pass_error_kind: Option<ErrorKind>,
+	/// Why the last pass this process saw end failed: for a `PassFailed`, a failure of the pass as a
+	/// whole (step `Pass`) with its error and cause, or for a `PassCompleted`, its
+	/// [`SyncPassReport::pass_failure`]: the drive lock's failure, the one it halted on, or what
+	/// stopped it recording its work. `None` when it succeeded.
+	pub last_pass_failure: Option<SyncFailure>,
 	/// When (Unix epoch milliseconds) this process paused the pair; `None` while it runs, and for
 	/// a pause from before this process started (the engine persists only the flag).
 	pub paused_at_ms: Option<u64>,
@@ -377,8 +377,7 @@ impl TryFrom<PairRecord> for SyncPairInfo {
 			watch_status: None,
 			pass_in_flight: None,
 			last_pass_completed_at_ms: None,
-			last_pass_error: None,
-			last_pass_error_kind: None,
+			last_pass_failure: None,
 			paused_at_ms: None,
 			pause_options: None,
 		})
@@ -615,9 +614,6 @@ pub enum SyncEventMessage {
 	PassStarted {
 		mode: SyncMode,
 	},
-	Refused {
-		reason: String,
-	},
 	/// How many actions the pass will apply: the denominator of its progress.
 	Planned {
 		actions: u64,
@@ -628,7 +624,7 @@ pub enum SyncEventMessage {
 	},
 	DeletionsHeld {
 		count: u64,
-		reason: String,
+		reason: SyncGuardReason,
 		pass_token: String,
 	},
 	/// Sent when the upload FINISHED, after its `Progress`.
@@ -673,10 +669,9 @@ pub enum SyncEventMessage {
 		rel_path: String,
 		bin_path: String,
 	},
+	/// An action failed: its entry in the pass's `failures`, sharing its error.
 	ActionFailed {
-		rel_path: String,
-		error: String,
-		cause: SyncProblemCause,
+		failure: SyncFailure,
 	},
 	Interrupted {
 		actions: u64,
@@ -687,9 +682,9 @@ pub enum SyncEventMessage {
 	PassCompleted {
 		report: SyncPassReport,
 	},
+	/// The pass failed outright with `error`, which says `cause` is wrong.
 	PassFailed {
-		error: String,
-		kind: ErrorKind,
+		error: Arc<Error>,
 		cause: SyncProblemCause,
 	},
 	/// The pass waits for the cache to finish listing the pair's remote folder; sent before its
@@ -706,7 +701,6 @@ impl From<SyncEvent> for SyncEventMessage {
 	fn from(event: SyncEvent) -> Self {
 		match event {
 			SyncEvent::PassStarted { mode } => Self::PassStarted { mode },
-			SyncEvent::Refused { reason } => Self::Refused { reason },
 			SyncEvent::Planned { actions } => Self::Planned {
 				actions: actions as u64,
 			},
@@ -717,7 +711,7 @@ impl From<SyncEvent> for SyncEventMessage {
 				pass_token,
 			} => Self::DeletionsHeld {
 				count: count as u64,
-				reason,
+				reason: reason.into(),
 				pass_token,
 			},
 			SyncEvent::Uploading { rel_path } => Self::Uploading { rel_path },
@@ -743,15 +737,7 @@ impl From<SyncEvent> for SyncEventMessage {
 				rel_path,
 				bin_path: path_string(bin_path),
 			},
-			SyncEvent::ActionFailed {
-				rel_path,
-				error,
-				cause,
-			} => Self::ActionFailed {
-				rel_path,
-				error,
-				cause,
-			},
+			SyncEvent::ActionFailed(failure) => Self::ActionFailed { failure },
 			SyncEvent::Interrupted { actions } => Self::Interrupted {
 				actions: actions as u64,
 			},
@@ -759,7 +745,7 @@ impl From<SyncEvent> for SyncEventMessage {
 			SyncEvent::PassCompleted { report } => Self::PassCompleted {
 				report: report.into(),
 			},
-			SyncEvent::PassFailed { error, kind, cause } => Self::PassFailed { error, kind, cause },
+			SyncEvent::PassFailed { error, cause } => Self::PassFailed { error, cause },
 			SyncEvent::AwaitingRemote => Self::AwaitingRemote,
 			SyncEvent::Scanning { progress } => Self::Scanning { progress },
 		}
