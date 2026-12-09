@@ -829,14 +829,14 @@ pub async fn converge(
 	for _ in 0..MAX_ROUNDS {
 		let (ra, rb) = sync_round(a.engine, a.pair, b.engine, b.pair, order).await;
 		assert!(
-			ra.errors.is_empty(),
+			ra.failures.is_empty(),
 			"{label}: engine A errors {:?}",
-			ra.errors
+			ra.failures
 		);
 		assert!(
-			rb.errors.is_empty(),
+			rb.failures.is_empty(),
 			"{label}: engine B errors {:?}",
-			rb.errors
+			rb.failures
 		);
 		for (engine, report) in [("A", &ra), ("B", &rb)] {
 			assert!(

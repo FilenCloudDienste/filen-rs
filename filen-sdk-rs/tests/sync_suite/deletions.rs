@@ -79,7 +79,7 @@ async fn delete_01_single_local_file_deletion_propagates() {
 	write_file(&sc.local, "note.txt", b"hello-1");
 	write_file(&sc.local, "other.txt", b"untouched");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Remote has note.txt with the right content.
@@ -89,7 +89,7 @@ async fn delete_01_single_local_file_deletion_propagates() {
 
 	std::fs::remove_file(sc.local.join("note.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "exactly one delete applied: {r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
@@ -121,7 +121,7 @@ async fn delete_02_single_remote_file_deletion_propagates() {
 	sc.cache_sees(keep.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 2, "{r1:?}");
 	assert!(
 		read_eq(&sc.local, "report.pdf", &payload),
@@ -132,7 +132,7 @@ async fn delete_02_single_remote_file_deletion_propagates() {
 	sc.cache_drops(gone.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 1, "exactly one delete applied: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert!(
@@ -156,7 +156,7 @@ async fn delete_03_nonempty_directory_subtree_removed() {
 	write_file(&sc.local, "docs/sub/c.txt", b"C");
 	write_file(&sc.local, "outside.txt", b"O");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 4, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 2, "docs + docs/sub: {r1:?}");
 	let (dirs, _) = sc.list_root().await;
@@ -182,7 +182,7 @@ async fn delete_03_nonempty_directory_subtree_removed() {
 		.unwrap();
 	std::fs::remove_dir_all(sc.local.join("docs")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 1,
 		"the directory is trashed whole, its subtree with it: {r2:?}"
@@ -241,14 +241,14 @@ async fn delete_04_mass_delete_guard_holds_large_fraction() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, TOTAL, "{r1:?}");
 
 	for i in 0..DELETE {
 		std::fs::remove_file(sc.local.join(format!("file{i:03}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.held_deletions() > 0 || r2.guard.is_some(),
 		"guard must engage for {DELETE}/{TOTAL}: {r2:?}"
@@ -300,7 +300,7 @@ async fn delete_05_mass_delete_guard_applies_after_confirmation() {
 
 	// Pass 1 holds the whole batch and names it with a token.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.held_deletions(),
 		DELETE,
@@ -315,7 +315,7 @@ async fn delete_05_mass_delete_guard_applies_after_confirmation() {
 	// GRANT the confirmation; the next pass applies exactly that batch.
 	sc.engine.approve_deletions(sc.pair, &token).await;
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, DELETE,
 		"approved batch applied: {r3:?}"
@@ -383,7 +383,7 @@ async fn delete_05b_configured_threshold_decides_the_same_batch() {
 		std::fs::remove_file(sc.local.join(format!("f{i}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.held_deletions(),
 		3,
@@ -423,7 +423,7 @@ async fn delete_05b_configured_threshold_decides_the_same_batch() {
 		std::fs::remove_file(sc.local.join(format!("f{i}.txt"))).unwrap();
 	}
 	let r4 = sc.sync().await;
-	assert!(r4.errors.is_empty(), "{r4:?}");
+	assert!(r4.failures.is_empty(), "{r4:?}");
 	assert_eq!(
 		r4.remotely_trashed, 3,
 		"the default threshold applies the same batch outright: {r4:?}"
@@ -459,7 +459,7 @@ async fn delete_06_small_fraction_applies_without_confirmation() {
 		std::fs::remove_file(sc.local.join(format!("file{i:03}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 3,
 		"3 deletes applied immediately: {r2:?}"
@@ -504,7 +504,7 @@ async fn delete_07_first_sync_empty_local_does_not_wipe_remote() {
 	sc.cache_sees(w.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.remotely_trashed, 0,
 		"first sync must not delete remote: {r1:?}"
@@ -538,7 +538,7 @@ async fn delete_08_first_sync_empty_remote_does_not_wipe_local() {
 	write_file(&sc.local, "sub/r.txt", b"R");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.locally_deleted, 0,
 		"first sync must not delete local: {r1:?}"
@@ -573,7 +573,7 @@ async fn delete_09_mirrored_remote_delete_quarantines_local_copy() {
 	sc.cache_drops(keep.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 1, "{r2:?}");
 	assert!(
 		!sc.local.join("keep.dat").exists(),
@@ -610,7 +610,7 @@ async fn delete_10_restore_quarantined_file_reuploads() {
 	// Restore: write the file back at its original path (a fresh local create).
 	write_file(&sc.local, "keep.dat", content);
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.uploaded, 1,
 		"restore must re-upload as a new create: {r3:?}"
@@ -649,7 +649,7 @@ async fn delete_11_delete_then_recreate_is_new_file() {
 
 	write_file(&sc.local, "v.txt", b"new");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 1, "recreate must upload, not no-op: {r3:?}");
 	assert_eq!(r3.remotely_trashed, 0, "no leftover delete: {r3:?}");
 	assert_eq!(r3.conflicts.len(), 0, "{r3:?}");
@@ -686,7 +686,7 @@ async fn delete_12_local_backup_does_not_mirror_local_delete() {
 
 	std::fs::remove_file(sc.local.join("archived.log")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup must not mirror delete: {r2:?}"
@@ -727,7 +727,7 @@ async fn delete_13_remote_backup_does_not_mirror_remote_delete() {
 	sc.cache_drops(snap.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, 0,
 		"remote-backup must not delete local: {r2:?}"
@@ -889,7 +889,7 @@ async fn delete_17_partial_child_deletion_keeps_siblings_and_dir() {
 
 	std::fs::remove_file(sc.local.join("mixed/f2.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "exactly one delete: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 
@@ -925,7 +925,7 @@ async fn delete_18_baselined_full_delete_is_mirrored() {
 		std::fs::remove_file(sc.local.join(format!("g{i}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 4,
 		"a baselined full-delete (under the guard floor) must mirror: {r2:?}"
@@ -977,7 +977,7 @@ async fn delete_19_watch_single_delete_propagates_once_no_loop() {
 	// records w.txt, so the later delete is screened as a tracked deletion rather than held as a
 	// first sync against a non-empty destination.
 	let r_adopt = engine.sync_once(pair).await.unwrap();
-	assert!(r_adopt.errors.is_empty(), "{r_adopt:?}");
+	assert!(r_adopt.failures.is_empty(), "{r_adopt:?}");
 	assert_eq!(
 		r_adopt.uploaded, 0,
 		"adoption transfers nothing: {r_adopt:?}"
@@ -1049,7 +1049,7 @@ async fn delete_20_twoway_guard_fires_on_local_side_fraction() {
 	}
 	// A single A-pass without any confirmation must hold the deletions, not apply them.
 	let ra = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-	assert!(ra.errors.is_empty(), "{ra:?}");
+	assert!(ra.failures.is_empty(), "{ra:?}");
 	assert!(
 		ra.held_deletions() > 0 || ra.guard.is_some(),
 		"two-way guard must engage for {DELETE}/{TOTAL} local-side deletions: {ra:?}"
@@ -1118,7 +1118,7 @@ async fn delete_22_one_way_ignores_non_authoritative_remote_delete() {
 	sc.cache_drops(peer.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Local is authoritative: the local copy must never be deleted by a remote-side delete.
 	assert_eq!(
 		r2.locally_deleted, 0,
@@ -1165,7 +1165,7 @@ async fn delete_23_dir_replaced_by_file_same_name() {
 	std::fs::remove_dir_all(sc.local.join("item")).unwrap();
 	write_file(&sc.local, "item", b"now-a-file");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "clean local type-change: {r2:?}");
 
 	let (dirs, files) = sc.list_root().await;
@@ -1196,7 +1196,7 @@ async fn delete_24_post_deletion_passes_are_stable_noops() {
 
 	for label in ["extra-1", "extra-2"] {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "{label}: {r:?}");
+		assert!(r.failures.is_empty(), "{label}: {r:?}");
 		assert_eq!(r.remotely_trashed, 0, "{label}: re-deleted: {r:?}");
 		assert_eq!(r.locally_deleted, 0, "{label}: {r:?}");
 		assert_eq!(
@@ -1224,7 +1224,7 @@ async fn delete_25_guard_does_not_block_mass_creations() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	// Establish an empty baseline first.
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 0, "{r0:?}");
 
 	const N: usize = 100;
@@ -1236,7 +1236,7 @@ async fn delete_25_guard_does_not_block_mass_creations() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "all creations must upload: {r1:?}");
 	assert_eq!(
 		r1.held_deletions(),
@@ -1280,7 +1280,7 @@ async fn delete_26_more_topmost_trashes_than_a_chunk() {
 		write_file(&sc.local, &format!("{dir}/sub/y.txt"), dir.as_bytes());
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, FILES + 2 * GONE.len(), "{r1:?}");
 	let (dirs, _) = sc.list_root().await;
 	let keep = find_dir(&dirs, "keep").expect("keep was created").uuid();
@@ -1300,7 +1300,7 @@ async fn delete_26_more_topmost_trashes_than_a_chunk() {
 		std::fs::remove_dir_all(sc.local.join(dir)).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "nothing deleted unapproved: {r2:?}");
 	let token = r2
 		.deletion_token
@@ -1318,7 +1318,7 @@ async fn delete_26_more_topmost_trashes_than_a_chunk() {
 		.unwrap();
 	sc.engine.approve_deletions(sc.pair, &token).await;
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.remotely_trashed, FILES + GONE.len(), "{r3:?}");
 	assert_eq!(r3.held_deletions(), 0, "{r3:?}");
 
@@ -1360,7 +1360,7 @@ async fn delete_26_more_topmost_trashes_than_a_chunk() {
 	}
 
 	let r4 = sc.sync().await;
-	assert!(r4.errors.is_empty(), "{r4:?}");
+	assert!(r4.failures.is_empty(), "{r4:?}");
 	assert_eq!(r4.remotely_trashed, 0, "{r4:?}");
 	assert_eq!(r4.locally_deleted, 0, "{r4:?}");
 	assert_eq!(r4.uploaded, 0, "{r4:?}");
@@ -1382,7 +1382,7 @@ async fn delete_a1_empty_directory_removal_propagates() {
 	std::fs::create_dir_all(sc.local.join("empty_dir")).unwrap();
 	write_file(&sc.local, "anchor.txt", b"anchor");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "{r1:?}");
 
 	let (dirs0, _f) = sc.list_root().await;
@@ -1393,7 +1393,7 @@ async fn delete_a1_empty_directory_removal_propagates() {
 
 	std::fs::remove_dir(sc.local.join("empty_dir")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.remotely_trashed >= 1,
 		"the empty-dir removal must propagate: {r2:?}"
@@ -1515,7 +1515,7 @@ async fn delete_a3_twoway_guard_fires_on_remote_side_fraction() {
 		"A's cache never saw the {DELETE} trashed files go"
 	);
 	let ra = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-	assert!(ra.errors.is_empty(), "{ra:?}");
+	assert!(ra.failures.is_empty(), "{ra:?}");
 	assert!(
 		ra.held_deletions() > 0 || ra.guard.is_some(),
 		"guard must engage for {DELETE}/{TOTAL} remote-side deletions: {ra:?}"
@@ -1554,7 +1554,7 @@ async fn delete_a4_move_is_not_a_deletion() {
 
 	move_file(&sc.local, "orig.txt", "renamed.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"a move must NOT count as a deletion: {r2:?}"
@@ -1636,7 +1636,7 @@ async fn delete_a5_quarantine_name_collision_both_recoverable() {
 	sc.cache_drops(bf.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 2, "{r2:?}");
 	assert!(
 		!sc.local.join("a/note.txt").exists(),
@@ -1687,7 +1687,7 @@ async fn delete_a6_held_deletion_does_not_block_creations() {
 	write_file(&sc.local, "file099.txt", b"modified-survivor-content");
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.held_deletions() > 0 || r2.guard.is_some(),
 		"deletions must be held: {r2:?}"
@@ -1733,7 +1733,7 @@ async fn delete_a7_first_sync_two_populated_trees_no_wipe() {
 	write_file(&sc.local, "local_only.txt", b"LOnly");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	// No-wipe: nothing deleted on either side from first reconciliation.
 	assert_eq!(r1.remotely_trashed, 0, "first sync trashed remote: {r1:?}");
 	assert_eq!(r1.locally_deleted, 0, "first sync deleted local: {r1:?}");
@@ -1783,7 +1783,7 @@ async fn delete_during_a_pass_propagates_on_the_next_one() {
 	write_file(&sc.local, "gone.txt", b"doomed");
 	write_file(&sc.local, "stays.txt", b"kept");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "both files uploaded: {r1:?}");
 
 	// Remove the file the moment the pass says it has finished reading.
@@ -1807,7 +1807,7 @@ async fn delete_during_a_pass_propagates_on_the_next_one() {
 		.await
 		.expect("the pass racing the delete");
 	deleter.await.expect("the deleting task");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"a pass must not act on a deletion that landed after it read the tree: {r2:?}"
@@ -1815,7 +1815,7 @@ async fn delete_during_a_pass_propagates_on_the_next_one() {
 
 	// The next pass owes it, and owes it as a deletion to APPLY rather than one to hold.
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 1,
 		"the deletion did not propagate on the next pass: {r3:?}"
@@ -1850,7 +1850,7 @@ async fn delete_bin_a_pass_files_an_undated_bin_under_today() {
 	write_file(&bin, "loose.txt", b"loose");
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, 0, "the bin was synced: {report:?}");
 
 	let photo = binned(&sc.local, "2019-07-14/photo.jpg")
@@ -1904,7 +1904,7 @@ async fn delete_bin_a_first_pass_bins_filen_syncs_trash() {
 	write_file(&sc.local, "top.txt", b"top");
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	let old = binned(&sc.local, ".filen.trash.local/old.txt")
 		.expect("the root trash folder was not binned");
@@ -1974,7 +1974,7 @@ async fn delete_r1_restoring_local_deletions_downloads_them_again() {
 
 	sc.engine.restore_deletions(sc.pair, &token).await;
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.downloaded, DELETE_R,
 		"the deleted files come back: {r3:?}"
@@ -2021,7 +2021,7 @@ async fn delete_r2_restoring_cloud_deletions_uploads_them_again() {
 
 	sc.engine.restore_deletions(sc.pair, &token).await;
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.uploaded, DELETE_R,
 		"the deleted files go back up: {r3:?}"

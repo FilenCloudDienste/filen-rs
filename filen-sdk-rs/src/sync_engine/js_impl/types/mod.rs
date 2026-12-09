@@ -29,9 +29,9 @@ use crate::{
 		IgnoredPath, LocalScanProgress, PairId, PairOverlap, PairRecord, PairRefusal, PauseMode,
 		PauseOptions, PlanOutcome, PlannedAction, PlannedActionKind, PlannedConflict,
 		PreparationRefused, RefuseReason, ResolutionRefused, RestoreRefusal, ScanGap, ScanGapCause,
-		SyncEvent, SyncMode, SyncProblem, SyncProblemCause, SyncReport, TransferDirection,
-		UnsyncablePath, UnsyncableReason, UntrustedAbsence, UnverifiedHold, WatchConfig,
-		WatchStatus,
+		SyncEvent, SyncFailure, SyncMode, SyncProblem, SyncProblemCause, SyncReport,
+		TransferDirection, UnsyncablePath, UnsyncableReason, UntrustedAbsence, UnverifiedHold,
+		WatchConfig, WatchStatus,
 	},
 };
 
@@ -337,8 +337,10 @@ pub struct SyncPairInfo {
 	pub pass_in_flight: Option<u64>,
 	/// When (Unix epoch milliseconds) the last pass this process saw complete did so.
 	pub last_pass_completed_at_ms: Option<u64>,
-	/// Why the last pass this process saw end failed: its `PassFailed` error, or the
-	/// [`SyncPassReport::pass_error`] of its `PassCompleted`. `None` when it succeeded.
+	/// Why the last pass this process saw end failed: its `PassFailed` error, or for a
+	/// `PassCompleted` whose [`SyncPassReport::pass_failure`] is set, the line of what failed it: the
+	/// drive lock's failure, the condition it halted on, or what stopped it recording its work.
+	/// `None` when it succeeded.
 	pub last_pass_error: Option<String>,
 	/// The [`ErrorKind`] of that failure, set exactly while `last_pass_error` is.
 	pub last_pass_error_kind: Option<ErrorKind>,
@@ -385,7 +387,9 @@ impl TryFrom<PairRecord> for SyncPairInfo {
 
 /// Mirror of [`SyncReport`]. Every list holds at most 1000 entries (`REPORT_LIST_LIMIT`), the
 /// first ones in the engine's order; its `*_total` counts them all.
-#[js_type(export, no_deser, napi)]
+// Not comparable: a failure's error is not.
+#[derive(Debug, Clone)]
+#[js_type(export, no_deser, no_default, napi)]
 pub struct SyncPassReport {
 	pub downloaded: u64,
 	pub uploaded: u64,
@@ -428,9 +432,9 @@ pub struct SyncPassReport {
 	/// What became of an approval or a restoration of the held batch that this pass took up and
 	/// did not carry out whole; `None` when it took up none, or carried it out.
 	pub deletion_decision: Option<SyncDeletionDecisionOutcome>,
-	/// The pass's failures, one line each.
-	pub errors: Vec<String>,
-	pub errors_total: u64,
+	/// What the pass failed at, once per time it did, in the order it did.
+	pub failures: Vec<SyncFailure>,
+	pub failures_total: u64,
 	/// Paths whose local copy was moved into the quarantine bin to make way for a write.
 	pub quarantined: Vec<String>,
 	pub quarantined_total: u64,
@@ -444,10 +448,10 @@ pub struct SyncPassReport {
 	/// Why the pass read both sides whole; diagnostic text only.
 	pub full_pass_reason: Option<String>,
 	/// Why this pass FAILED although it returned a report, or `None` for a healthy one: the verdict
-	/// a watch backs off on.
-	pub pass_error: Option<String>,
-	/// The [`ErrorKind`] of that failure, set exactly while `pass_error` is.
-	pub pass_error_kind: Option<ErrorKind>,
+	/// a watch backs off on (see [`SyncReport::pass_failure`]). For a pass that halted, its error is
+	/// of the kind the condition names: `Reqwest` for a remote out of reach, `Unauthenticated` for a
+	/// session refused, `MaxStorageReached` for a full account and `IO` for a full disk.
+	pub pass_failure: Option<SyncFailure>,
 	/// The paths that left the local read incomplete, and why: the first 100 it met. Every deletion
 	/// of such a pass is held as `ScanIncomplete`.
 	pub scan_gaps: Vec<SyncScanGap>,
@@ -502,8 +506,8 @@ impl From<ScanGap> for SyncScanGap {
 
 impl From<SyncReport> for SyncPassReport {
 	fn from(report: SyncReport) -> Self {
-		// Both read lists the report gives up below.
-		let (pass_error, pass_error_kind) = report.pass_failure().unzip();
+		// Both read lists the report gives up below. A path and a handle on the error.
+		let pass_failure = report.pass_failure().cloned();
 		let held_deletions = report.held_deletions() as u64;
 		// Whole, so a field the engine adds does not silently stay behind.
 		let SyncReport {
@@ -524,7 +528,7 @@ impl From<SyncReport> for SyncPassReport {
 			guard,
 			deletion_token,
 			deletion_decision,
-			errors,
+			failures,
 			problems,
 			problems_total,
 			scan_gaps,
@@ -534,10 +538,11 @@ impl From<SyncReport> for SyncPassReport {
 			interrupted,
 			halted,
 			full_pass,
-			// What these say for JS is `pass_error` and its kind, read above.
+			// What these say for JS is `pass_failure`, read above.
 			lock_failed: _,
 			store_failed: _,
-			// The engine's own bookkeeping: `errors` renders the failures for people.
+			halted_by: _,
+			// The engine's own bookkeeping: `failures` has what they say for JS.
 			dropped_actions: _,
 			read_cost: _,
 			failed_paths: _,
@@ -556,7 +561,7 @@ impl From<SyncReport> for SyncPassReport {
 			.count() as u64;
 		let (unsyncable, unsyncable_total) = capped(unsyncable);
 		let (ignored, ignored_total) = capped(ignored);
-		let (errors, errors_total) = capped(errors);
+		let (failures, failures_total) = capped(failures);
 		let (quarantined, quarantined_total) = capped(quarantined);
 		// The engine's own total, as its list may be cut short already.
 		let (problems, _) = capped(problems);
@@ -584,16 +589,15 @@ impl From<SyncReport> for SyncPassReport {
 			guard: guard.map(Into::into),
 			deletion_token,
 			deletion_decision: deletion_decision.map(Into::into),
-			errors,
-			errors_total,
+			failures,
+			failures_total,
 			quarantined,
 			quarantined_total,
 			paused,
 			interrupted: interrupted as u64,
 			halted,
 			full_pass_reason: full_pass.map(|reason| reason.to_string()),
-			pass_error,
-			pass_error_kind,
+			pass_failure,
 			// Capped at the source already.
 			scan_gaps: scan_gaps.into_iter().map(Into::into).collect(),
 			scan_gaps_total: scan_gaps_total as u64,
@@ -604,7 +608,9 @@ impl From<SyncReport> for SyncPassReport {
 }
 
 /// Mirror of [`SyncEvent`]: the same variants in the same order, with the same meaning.
-#[js_type(export, no_deser, tagged, napi)]
+// Not comparable: a report's failures are not.
+#[derive(Debug, Clone)]
+#[js_type(export, no_deser, no_default, tagged, napi)]
 pub enum SyncEventMessage {
 	PassStarted {
 		mode: SyncMode,
@@ -761,7 +767,9 @@ impl From<SyncEvent> for SyncEventMessage {
 }
 
 /// One event of one pass of one pair.
-#[js_type(export, no_deser, napi)]
+// Not comparable: a report's failures are not.
+#[derive(Debug, Clone)]
+#[js_type(export, no_deser, no_default, napi)]
 pub struct SyncPassEvent {
 	/// The pair whose pass this is.
 	pub pair_id: u64,

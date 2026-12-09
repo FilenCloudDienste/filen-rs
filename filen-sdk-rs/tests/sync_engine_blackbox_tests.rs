@@ -15,6 +15,7 @@ use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
 
 use filen_macros::shared_test_runtime;
 use filen_sdk_rs::{
+	ErrorKind,
 	auth::Client,
 	fs::{
 		HasName, HasUUID,
@@ -219,7 +220,7 @@ async fn l2r_new_file_uploads() {
 	);
 	assert_eq!(report.downloaded, 0, "{report:?}");
 	assert_eq!(report.conflicts.len(), 0, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	let (_dirs, files) = fx.list_remote_root().await;
 	assert_eq!(files.len(), 1, "remote should have exactly 1 file");
@@ -254,7 +255,7 @@ async fn l2r_nested_dirs_and_files() {
 		report.remote_dirs_created, 3,
 		"expected dirs a, a/b, a/b/c: {report:?}"
 	);
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	// Verify the remote tree shape.
 	let (dirs, files) = fx.list_remote_root().await;
@@ -291,7 +292,7 @@ async fn l2r_empty_file() {
 	let report = engine.sync_once(pair).await.unwrap();
 
 	assert_eq!(report.uploaded, 1, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	let (_dirs, files) = fx.list_remote_root().await;
 	let f = find_file(&files, "empty.bin").expect("empty.bin missing");
@@ -399,7 +400,7 @@ async fn l2r_empty_directory() {
 		report.remote_dirs_created, 1,
 		"empty dir should be created on remote: {report:?}"
 	);
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	let (dirs, files) = fx.list_remote_root().await;
 	assert!(files.is_empty());
@@ -432,7 +433,7 @@ async fn r2l_download_byte_exact() {
 
 	assert_eq!(report.downloaded, 1, "{report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	assert!(local_exists(&fx.local, "blob.bin"), "local blob missing");
 	assert_eq!(read_local(&fx.local, "blob.bin"), payload, "byte mismatch");
@@ -480,7 +481,7 @@ async fn r2l_nested_and_empty_file() {
 		report.local_dirs_created, 1,
 		"sub dir should be created locally: {report:?}"
 	);
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	assert_eq!(read_local(&fx.local, "sub/inner.txt"), b"inner bytes");
 	assert!(local_exists(&fx.local, "sub/zero.bin"));
@@ -539,9 +540,9 @@ async fn r2l_remote_modification_redownloads() {
 	let deadline = std::time::Instant::now() + Duration::from_secs(30);
 	while r2.downloaded == 0
 		&& r2
-			.errors
+			.failures
 			.iter()
-			.any(|e| e.contains("FileChangedDuringSync"))
+			.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 		&& std::time::Instant::now() < deadline
 	{
 		tokio::time::sleep(Duration::from_millis(500)).await;
@@ -640,7 +641,7 @@ async fn r2l_deep_tree() {
 
 	assert_eq!(report.downloaded, 2, "{report:?}");
 	assert_eq!(report.local_dirs_created, 3, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(read_local(&fx.local, "d1/d2/mid.txt"), b"mid");
 	assert_eq!(
 		read_local(&fx.local, "d1/d2/d3/bottom.txt"),
@@ -671,7 +672,7 @@ async fn twoway_merge_both_sides_in_one_pass() {
 	assert_eq!(report.uploaded, 1, "{report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 	assert_eq!(report.conflicts.len(), 0, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	// Both sides end with both files.
 	assert!(local_exists(&fx.local, "local_only.txt"));
@@ -703,7 +704,7 @@ async fn twoway_same_content_both_sides_no_conflict() {
 		0,
 		"identical content must not conflict: {report:?}"
 	);
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	// Content unchanged on both sides.
 	assert_eq!(read_local(&fx.local, "same.txt"), same);
 	let (_dirs, files) = fx.list_remote_root().await;
@@ -819,7 +820,7 @@ async fn twoway_idempotent_second_pass() {
 	assert_eq!(r2.moved_local, 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	fx.cleanup();
 }
@@ -1365,15 +1366,18 @@ async fn a_remote_file_not_matching_its_hash_is_skipped_until_it_changes() {
 	let first = engine.sync_once(pair).await.unwrap();
 	assert_eq!(first.downloaded, 0, "{first:?}");
 	assert_eq!(skipped(&first), ["bad.txt"], "{first:?}");
-	assert_eq!(first.errors.len(), 1, "{first:?}");
-	assert!(first.errors[0].starts_with("bad.txt: "), "{first:?}");
+	assert_eq!(first.failures.len(), 1, "{first:?}");
+	assert_eq!(first.failures[0].rel_path, "bad.txt", "{first:?}");
 	assert!(first.quarantined.is_empty(), "{first:?}");
 	assert_eq!(read_local(&fx.local, "bad.txt"), local_copy);
 
 	let second = engine.sync_once(pair).await.unwrap();
 	assert_eq!(second.downloaded, 0, "{second:?}");
 	assert_eq!(skipped(&second), ["bad.txt"], "{second:?}");
-	assert!(second.errors.is_empty(), "nothing is attempted: {second:?}");
+	assert!(
+		second.failures.is_empty(),
+		"nothing is attempted: {second:?}"
+	);
 	assert!(second.quarantined.is_empty(), "{second:?}");
 	assert_eq!(read_local(&fx.local, "bad.txt"), local_copy);
 
@@ -1469,7 +1473,7 @@ async fn a_local_edit_uploads_over_a_remote_file_not_matching_its_hash() {
 		let left = engine.sync_once(pair).await.unwrap();
 		assert_eq!((left.uploaded, left.downloaded), (0, 0), "{left:?}");
 		assert_eq!(skipped(&left.unsyncable), ["bad.txt"], "{left:?}");
-		assert!(left.errors.is_empty(), "{left:?}");
+		assert!(left.failures.is_empty(), "{left:?}");
 		std::fs::File::options()
 			.write(true)
 			.open(fx.local.join("bad.txt"))
@@ -1509,7 +1513,7 @@ async fn a_local_edit_uploads_over_a_remote_file_not_matching_its_hash() {
 		assert_eq!(replaced.uploaded, 1, "{replaced:?}");
 		assert_eq!(replaced.downloaded, 0, "{replaced:?}");
 		assert!(replaced.conflicts.is_empty(), "{replaced:?}");
-		assert!(replaced.errors.is_empty(), "{replaced:?}");
+		assert!(replaced.failures.is_empty(), "{replaced:?}");
 		assert!(skipped(&replaced.unsyncable).is_empty(), "{replaced:?}");
 		assert_eq!(read_local(&fx.local, "bad.txt"), edit);
 
@@ -1531,7 +1535,7 @@ async fn a_local_edit_uploads_over_a_remote_file_not_matching_its_hash() {
 			"{settled:?}"
 		);
 		assert!(settled.conflicts.is_empty(), "{settled:?}");
-		assert!(settled.errors.is_empty(), "{settled:?}");
+		assert!(settled.failures.is_empty(), "{settled:?}");
 		assert!(skipped(&settled.unsyncable).is_empty(), "{settled:?}");
 	})
 	.await;
@@ -1903,7 +1907,10 @@ async fn a_watched_pairs_change_scoped_pass_keeps_the_skip_until_the_file_change
 		"{scoped:?}"
 	);
 	assert!(scoped.quarantined.is_empty(), "{scoped:?}");
-	assert!(scoped.errors.is_empty(), "nothing is attempted: {scoped:?}");
+	assert!(
+		scoped.failures.is_empty(),
+		"nothing is attempted: {scoped:?}"
+	);
 	assert_eq!(read_local(&fx.local, "bad.txt"), local_copy);
 
 	let fixed = b"the bytes uploaded afresh";

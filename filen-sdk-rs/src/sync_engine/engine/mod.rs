@@ -67,8 +67,9 @@ use super::{
 	pause::{PassControl, PassGate, PauseOptions, cancel_suspension},
 	plan::{self, RemoteNode, RemoteView, SyncAction},
 	problem::{
-		self, ItemOn, KnownProblems, Landed, PairEvidence, PassEnd, PassProblems, Ran,
-		ReadProblems, SyncKnownProblem, SyncProblemCause, SyncProblemPage, SyncSide,
+		self, FailureLine, ItemOn, KnownProblems, Landed, NotRecorded, PairEvidence, PassEnd,
+		PassProblems, Ran, ReadProblems, SyncFailure, SyncFailureStep, SyncKnownProblem,
+		SyncProblemCause, SyncProblemPage, SyncSide,
 	},
 	relpath::leaf,
 	remote::{
@@ -77,7 +78,7 @@ use super::{
 	},
 	rows::Baseline,
 	scan::{
-		self, LocalScan, PairRoot, RuleFiles, ScanGaps, ScanRoot, WalkProgress,
+		self, LocalScan, PairRoot, RuleFiles, ScanError, ScanGaps, ScanRoot, WalkProgress,
 		report_scan_progress,
 	},
 	seed::{self, SeedCounts, Seeding},
@@ -3513,7 +3514,7 @@ fn marked_versions(
 /// Forget, in `pair`'s store, the hash mismatches a pass let go of for good (see
 /// [`Prepared::release_changed_mismatches`]). A mark that could not be forgotten is let go of again
 /// by the next pass, which finds the same, so the store's answer is only reported in `report`'s
-/// errors.
+/// failures.
 async fn forget_released_mismatches(
 	pair: PairId,
 	store: &SharedStore,
@@ -3531,10 +3532,11 @@ async fn forget_released_mismatches(
 	)
 	.await;
 	if let Err(error) = forgotten {
-		report.fail_pair(
-			format!("forgetting the hash mismatch of {count} remote file(s) failed: {error}"),
-			problem::of_pass(&error),
-		);
+		report.fail_pair(SyncFailure::worded(
+			String::new(),
+			SyncFailureStep::ForgetMismatch,
+			FailureLine::MismatchesNotForgotten { count, error },
+		));
 	}
 }
 
@@ -7068,10 +7070,7 @@ impl SyncEngine {
 		let store = match self.pair_store(pair).await {
 			Ok(store) => store,
 			Err(error) => {
-				report.fail_pair(
-					format!("recording this pass's path outcomes: {error}"),
-					problem::of_pass(&error),
-				);
+				report.fail_pair(pass_step_failed(SyncFailureStep::RecordOutcome, error));
 				return;
 			}
 		};
@@ -7140,20 +7139,17 @@ impl SyncEngine {
 		match outcome {
 			Ok(unrecorded) => {
 				for failure in unrecorded {
-					report.fail_pair(failure.to_string(), failure.cause());
+					report.fail_pair(failure.into_failure(SyncFailureStep::RecordOutcome));
 				}
 			}
-			Err(error) => report.fail_pair(
-				format!("recording this pass's path outcomes: {error}"),
-				problem::of_pass(&error),
-			),
+			Err(error) => report.fail_pair(pass_step_failed(SyncFailureStep::RecordOutcome, error)),
 		}
 	}
 
 	/// Forget the failure streaks `settled`, whose paths the pass found to need nothing any more (see
 	/// [`settled_streaks`]), and report none of those paths as failing. A pass that was cut short or
 	/// failed as a whole, or whose pair is paused, leaves them to the next. So does one that could not
-	/// write to the store, which says so in `report`'s errors.
+	/// write to the store, which says so in `report`'s failures.
 	async fn forget_settled(
 		&self,
 		pair: PairId,
@@ -7192,10 +7188,11 @@ impl SyncEngine {
 						&& settled.contains(path.rel_path.as_str()))
 				});
 			}
-			Err(error) => report.fail_pair(
-				format!("forgetting the failure count of {count} path(s) failed: {error}"),
-				problem::of_pass(&error),
-			),
+			Err(error) => report.fail_pair(SyncFailure::worded(
+				String::new(),
+				SyncFailureStep::ForgetFailures,
+				FailureLine::FailuresNotForgotten { count, error },
+			)),
 		}
 	}
 
@@ -7602,7 +7599,7 @@ impl SyncEngine {
 		};
 		if let Err(error) = recorded.await {
 			tracing::warn!("sync pair {pair}: {error}");
-			report.fail_pair(error.to_string(), problem::of_pass(&error));
+			report.fail_pair(pass_step_failed(SyncFailureStep::FirstPass, error));
 		}
 	}
 
@@ -7643,7 +7640,7 @@ impl SyncEngine {
 		}
 		if let Err(error) = self.note_restoring(pair, false).await {
 			tracing::warn!("sync pair {pair}: {error}");
-			report.fail_pair(error.to_string(), problem::of_pass(&error));
+			report.fail_pair(pass_step_failed(SyncFailureStep::EndRestore, error));
 		}
 	}
 
@@ -7662,10 +7659,7 @@ impl SyncEngine {
 		let store = match self.pair_store(pair).await {
 			Ok(store) => store,
 			Err(error) => {
-				report.fail_pair(
-					format!("untracking ignored paths: {error}"),
-					problem::of_pass(&error),
-				);
+				report.fail_pair(pass_step_failed(SyncFailureStep::UntrackIgnored, error));
 				return;
 			}
 		};
@@ -7690,13 +7684,12 @@ impl SyncEngine {
 		match outcome {
 			Ok(unrecorded) => {
 				for failure in unrecorded {
-					report.fail_pair(failure.to_string(), failure.cause());
+					report.fail_pair(failure.into_failure(SyncFailureStep::UntrackIgnored));
 				}
 			}
-			Err(error) => report.fail_pair(
-				format!("untracking ignored paths: {error}"),
-				problem::of_pass(&error),
-			),
+			Err(error) => {
+				report.fail_pair(pass_step_failed(SyncFailureStep::UntrackIgnored, error))
+			}
 		}
 	}
 
@@ -8233,16 +8226,27 @@ impl SyncEngine {
 		)
 		.await;
 		report.ignored = prep.ignored();
-		report.errors.extend(prep.local_scan.reported_errors());
+		// Kept to the pass's end, when what is wrong with the pair is listed, and each a failure of
+		// the pass.
+		let scan: Vec<Arc<ScanError>> = mem::take(&mut prep.local_scan.errors)
+			.into_iter()
+			.map(Arc::new)
+			.collect();
+		let rules: Vec<Arc<RuleError>> = mem::take(&mut prep.remote_rule_errors)
+			.into_iter()
+			.map(Arc::new)
+			.collect();
+		report
+			.failures
+			.extend(scan.iter().map(SyncFailure::of_scan));
 		// Capped at the source, so this copies a hundred paths at most.
 		(report.scan_gaps, report.scan_gaps_total) = prep.local_scan.gaps.clone().into_parts();
 		report
-			.errors
-			.extend(prep.remote_rule_errors.iter().map(RuleError::to_string));
-		// Kept to the pass's end, when what is wrong with the pair is listed.
+			.failures
+			.extend(rules.iter().map(SyncFailure::of_rules));
 		let mut read_problems = ReadProblems {
-			scan: mem::take(&mut prep.local_scan.errors),
-			rules: mem::take(&mut prep.remote_rule_errors),
+			scan,
+			rules,
 			root_unavailable: false,
 			blocked: HashMap::new(),
 			failed_over_mismatch: prep.failed_over_mismatch(),
@@ -8285,7 +8289,7 @@ impl SyncEngine {
 		let extent = ReadExtent::of(&prep, read_problems.root_unavailable, read_at);
 		let questions = known.remembered().map(|remembered| Questions {
 			remembered,
-			unread: Unread::by_errors(&prep, &read_problems.scan),
+			unread: Unread::by_errors(&prep, read_problems.scan.iter().map(AsRef::as_ref)),
 			root_unavailable: read_problems.root_unavailable,
 		});
 		let screened;
@@ -8352,7 +8356,10 @@ impl SyncEngine {
 									Some(DeletionDecisionOutcome::ApprovalPartial(reason.clone()));
 							} else if let Err(error) = self.note_restoring(pair, false).await {
 								tracing::warn!("sync pair {pair}: {error}");
-								report.fail_pair(error.to_string(), problem::of_pass(&error));
+								report.fail_pair(pass_step_failed(
+									SyncFailureStep::EndRestore,
+									error,
+								));
 							}
 						}
 					}
@@ -8368,12 +8375,7 @@ impl SyncEngine {
 					// cut short, crashed, a transfer failed — leaves the rest held, not deleted.
 					} else if let Err(error) = self.note_restoring(pair, true).await {
 						tracing::warn!("sync pair {pair}: {error}");
-						report.fail_pair(
-							format!(
-								"the held deletions were not restored, since {error}; they stay held"
-							),
-							problem::of_pass(&error),
-						);
+						report.fail_pair(pass_step_failed(SyncFailureStep::Restore, error));
 					} else {
 						let bin = (
 							PathBuf::from(&prep.record.local_root),
@@ -8447,10 +8449,17 @@ impl SyncEngine {
 			{
 				// The conflict is not held, so the next pass surfaces it again — but a pass whose
 				// record did not land is a failed pass, not a healthy one that mentions a problem.
-				report.fail_pair(format!("{rel_path}: {error}"), problem::of_pass(&error));
-				if apply::record_not_written(&error) {
-					report.store_failed = Some(apply::StoreFailure::RecordNotWritten(error.into()));
+				let unrecorded = apply::record_not_written(&error);
+				let failure = SyncFailure::new(
+					rel_path,
+					SyncFailureStep::RecordConflict,
+					problem::of_pass(&error),
+					Arc::new(error),
+				);
+				if unrecorded {
+					report.store_failed = Some(apply::StoreFailure::record_not_written(&failure));
 				}
+				report.fail_pair(failure);
 			}
 			observer(SyncEvent::Conflict {
 				rel_path: rel_path.clone(),
@@ -8663,7 +8672,7 @@ impl SyncEngine {
 			report.held_deletions(),
 			report.deferred_paths,
 			report.interrupted,
-			report.errors.len(),
+			report.failures.len(),
 		);
 		observer(SyncEvent::PassCompleted {
 			report: report.clone(),
@@ -9634,7 +9643,7 @@ fn screen_state(prep: &Prepared) -> guard::ScreenState {
 /// Clean means the pass established the whole relationship between the two trees, so the next
 /// pass may read a deletion as one: it was not refused, paused or cancelled, nothing it planned was
 /// left undone ([`interrupted`](SyncReport::interrupted)), nothing failed it as a whole
-/// ([`pass_error`](SyncReport::pass_error): the drive lock, a full side, a record not written),
+/// ([`pass_failure`](SyncReport::pass_failure): the drive lock, a full side, a record not written),
 /// it read both sides WHOLE, what each said was absent could be trusted (a complete local scan and
 /// a converged, non-empty remote view), and the guard held none of its deletions. A pass short of
 /// any of these did not see, or did not act on, all of what a first sync must hold, so the next
@@ -9723,66 +9732,6 @@ fn overlap_error(overlap: PairOverlap) -> Error {
 	)
 }
 
-/// A write of what a pass learned about its paths that the pair's store refused, with the store's
-/// own answer as its source: the failure the pass reports for it, as one of the pair as a whole. Its
-/// message is the line the pass reports it by.
-#[derive(Debug, thiserror::Error)]
-enum NotRecorded {
-	/// The failure streak of `rel_path` was not extended.
-	#[error("{rel_path}: recording the failure count failed: {error}")]
-	FailureCount {
-		rel_path: String,
-		#[source]
-		error: rusqlite::Error,
-	},
-	/// That the remote content of `rel_path` does not match its hash was not recorded.
-	#[error(
-		"{rel_path}: recording that its remote content does not match its hash failed: {error}"
-	)]
-	Mismatch {
-		rel_path: String,
-		#[source]
-		error: rusqlite::Error,
-	},
-	/// The failure streaks of `paths` paths that landed were not cleared.
-	#[error("clearing the failure count of {paths} applied path(s) failed: {error}")]
-	ClearedFailures {
-		paths: usize,
-		#[source]
-		error: rusqlite::Error,
-	},
-	/// The rows at and under the paths the pass found ignored were not dropped.
-	#[error("untracking ignored paths: {error}")]
-	Untracked {
-		#[source]
-		error: rusqlite::Error,
-	},
-	/// The ignored roots the next pass compares against were not recorded.
-	#[error("recording the ignored paths: {error}")]
-	IgnoredRoots {
-		#[source]
-		error: rusqlite::Error,
-	},
-}
-
-impl NotRecorded {
-	/// The store's own answer.
-	fn store_error(&self) -> &rusqlite::Error {
-		match self {
-			Self::FailureCount { error, .. }
-			| Self::Mismatch { error, .. }
-			| Self::ClearedFailures { error, .. }
-			| Self::Untracked { error }
-			| Self::IgnoredRoots { error } => error,
-		}
-	}
-
-	/// What it is as a problem of the pair.
-	fn cause(&self) -> SyncProblemCause {
-		problem::of_database(self.store_error())
-	}
-}
-
 /// A failed SQLite call on a sync database, as the engine's error, with the `rusqlite::Error` kept
 /// as its source. Every rusqlite error the engine reports goes through here.
 ///
@@ -9792,7 +9741,17 @@ impl NotRecorded {
 /// 0444 file or one on a read-only mount, read-only and answers every write to it with the plain
 /// code. Everything else is [`ErrorKind::Internal`].
 pub(super) fn db_error(error: rusqlite::Error, context: &str) -> Error {
-	let kind = match error.sqlite_error_code() {
+	Error::custom_with_source(db_error_kind(&error), error, Some(context.to_string()))
+}
+
+/// The failure of `step`, a step of the pass's own that no action met, that is `error`.
+fn pass_step_failed(step: SyncFailureStep, error: Error) -> SyncFailure {
+	SyncFailure::new("", step, problem::of_pass(&error), Arc::new(error))
+}
+
+/// The kind of error [`db_error`] makes of `error`.
+pub(super) fn db_error_kind(error: &rusqlite::Error) -> ErrorKind {
+	match error.sqlite_error_code() {
 		Some(
 			rusqlite::ErrorCode::DiskFull
 			| rusqlite::ErrorCode::SystemIoFailure
@@ -9800,8 +9759,7 @@ pub(super) fn db_error(error: rusqlite::Error, context: &str) -> Error {
 			| rusqlite::ErrorCode::ReadOnly,
 		) => ErrorKind::IO,
 		_ => ErrorKind::Internal,
-	};
-	Error::custom_with_source(kind, error, Some(context.to_string()))
+	}
 }
 
 /// What a pass cancelled while still reading returns: no plan was made, so nothing was applied —

@@ -203,7 +203,7 @@ async fn migrate_01_reopened_baseline_first_pass_is_noop() {
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 
 	// Snapshot remote uuids + sizes (the byte-for-byte unchanged invariant).
@@ -283,7 +283,7 @@ async fn migrate_02_move_and_rename_detected_after_reopen() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.moved_remote, 2,
 		"move+rename should be 2 remote moves: {r2:?}"
@@ -373,7 +373,7 @@ async fn migrate_03_present_baseline_is_incremental_not_first_sync() {
 		.await
 		.unwrap();
 	let r3 = engine3.sync_once(pair3).await.unwrap();
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 0,
 		"first-sync must not trash remote: {r3:?}"
@@ -471,7 +471,7 @@ async fn migrate_07_real_change_after_reopen_is_applied() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "exactly the one local edit pushes: {r2:?}");
 	assert_eq!(r2.downloaded, 1, "exactly the one remote add pulls: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "no unrelated trash: {r2:?}");
@@ -675,7 +675,7 @@ async fn migrate_11_a_hashless_remote_matching_size_and_mtime_is_recorded_as_syn
 	let edited = b"edited after the migration";
 	write_file(&local, "f.bin", edited);
 	let r3 = engine.sync_once(pair).await.unwrap();
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 1, "the local edit must be pushed: {r3:?}");
 	assert_eq!(r3.downloaded, 0, "{r3:?}");
 	assert_eq!(r3.conflicts.len(), 0, "{r3:?}");
@@ -775,7 +775,7 @@ async fn migrate_15_a_dry_run_plans_no_upload_of_a_file_the_pass_records_as_sync
 	);
 
 	let r1 = engine.sync_once(pair).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_seeded(&db_path, "f.bin", data, staged.uuid());
 
@@ -807,7 +807,7 @@ async fn migrate_13_empty_files_are_recorded_whatever_their_mtimes_but_a_1ms_mis
 		.await
 		.unwrap();
 	let r1 = engine.sync_once(pair).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 	let conflicted: Vec<&str> = r1.conflicts.iter().map(|c| c.rel_path.as_str()).collect();
@@ -924,7 +924,7 @@ async fn migrate_14_imported_filen_sync_state_records_a_hashless_file_as_synced(
 		.await
 		.unwrap();
 	let r_ctrl = engine_ctrl.sync_once(pair_ctrl).await.unwrap();
-	assert!(r_ctrl.errors.is_empty(), "{r_ctrl:?}");
+	assert!(r_ctrl.failures.is_empty(), "{r_ctrl:?}");
 	assert_eq!(r_ctrl.uploaded, 0, "{r_ctrl:?}");
 	assert_eq!(r_ctrl.downloaded, 0, "{r_ctrl:?}");
 	let conflicted: Vec<&str> = r_ctrl

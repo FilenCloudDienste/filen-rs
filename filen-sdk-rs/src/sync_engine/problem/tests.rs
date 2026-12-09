@@ -17,10 +17,9 @@ use crate::{
 	sync_engine::{
 		apply::{
 			Refusal,
-			test_support::{refused_error, session_refused, shared_error, status_error},
+			test_support::{refused_error, session_refused, status_error},
 		},
 		engine::CaughtPanic,
-		outcome::HaltReason,
 	},
 };
 
@@ -41,9 +40,14 @@ fn denied() -> io::Error {
 	io::ErrorKind::PermissionDenied.into()
 }
 
+/// `list`, each entry shared as the pass shares the errors of its read.
+pub(super) fn shared<T>(list: Vec<T>) -> Vec<Arc<T>> {
+	list.into_iter().map(Arc::new).collect()
+}
+
 pub(super) fn read(scan: Vec<ScanError>) -> ReadProblems {
 	ReadProblems {
-		scan,
+		scan: shared(scan),
 		rules: Vec::new(),
 		root_unavailable: false,
 		blocked: HashMap::new(),
@@ -75,7 +79,7 @@ const DENIED: ScanGapCause = ScanGapCause::Unreadable {
 pub(super) fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
 	FailedPath {
 		rel_path: action.rel_path().to_owned(),
-		error: shared_error(ErrorKind::Internal, "no"),
+		error: Arc::new(Error::custom(ErrorKind::Internal, "no")),
 		cause,
 		problem: Some(ActionProblem::new(action, cause)),
 	}
@@ -461,7 +465,7 @@ fn an_ignore_file_is_one_problem_with_all_that_is_wrong_with_it() {
 		reason: "bad".to_owned(),
 	};
 	let read = ReadProblems {
-		rules: vec![
+		rules: shared(vec![
 			RuleError::Remote(parse("b", None)),
 			RuleError::User(IgnoreParseError {
 				level: IgnoreLevel::User,
@@ -485,7 +489,7 @@ fn an_ignore_file_is_one_problem_with_all_that_is_wrong_with_it() {
 					dir: "e".to_owned(),
 				},
 			},
-		],
+		]),
 		..read(vec![
 			ScanError::IgnoreRules(parse("", Some(2))),
 			ScanError::IgnoreRules(parse("", Some(7))),
@@ -705,14 +709,16 @@ fn a_cloud_item_with_no_path_of_its_own_is_no_problem_of_the_path_it_is_reported
 #[test]
 fn an_ignore_file_out_of_reach_is_the_connections_problem() {
 	let read = ReadProblems {
-		rules: ["", "a"]
-			.map(|dir| RuleError::NotDownloaded {
-				level: IgnoreLevel::File {
-					dir: dir.to_owned(),
-				},
-				error: Error::custom(ErrorKind::Reqwest, "offline"),
-			})
-			.into(),
+		rules: shared(
+			["", "a"]
+				.map(|dir| RuleError::NotDownloaded {
+					level: IgnoreLevel::File {
+						dir: dir.to_owned(),
+					},
+					error: Error::custom(ErrorKind::Reqwest, "offline"),
+				})
+				.into(),
+		),
 		..read(Vec::new())
 	};
 	let (problems, total) = read.list(&SyncReport::default()).into_report();
@@ -738,17 +744,17 @@ fn ignore_rules_that_block_the_whole_pair_are_listed_before_what_holds_its_delet
 		dir: "a".to_owned(),
 	}));
 	let remote = ReadProblems {
-		rules: vec![
+		rules: shared(vec![
 			in_dir,
 			RuleError::User(whole(IgnoreLevel::User)),
 			RuleError::Remote(whole(root())),
-		],
+		]),
 		..read(scan)
 	};
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::DriveBusy,
-			detail: PairDetail::Line("busy".to_owned()),
+			detail: PairDetail::Error(Arc::new(Error::custom(ErrorKind::Internal, "busy"))),
 		}],
 		..SyncReport::default()
 	};
@@ -781,10 +787,10 @@ fn a_rule_file_the_scan_missed_holds_the_deletions() {
 		reason: "bad".to_owned(),
 	};
 	let rules = || {
-		vec![
+		shared(vec![
 			RuleError::Remote(parse("")),
 			RuleError::Remote(parse("dir")),
-		]
+		])
 	};
 	let in_gaps = (
 		ReadProblems {
@@ -910,7 +916,7 @@ fn twelve_thousand_failures_are_counted_and_the_ones_that_matter_most_are_kept()
 			.collect(),
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::DeviceFull,
-			detail: PairDetail::Line("full".to_owned()),
+			detail: PairDetail::Halt(HaltReason::LocalStorageFull),
 		}],
 		// The last of the failures is one the read met too.
 		scan_gaps: vec![gap("11999", DENIED), gap("zzz", ScanGapCause::NonUtf8Name)],

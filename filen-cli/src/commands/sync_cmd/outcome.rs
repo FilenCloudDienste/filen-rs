@@ -13,7 +13,7 @@ use crate::ui::UI;
 /// back actions no failure may name.
 pub(super) fn error_count(report: &SyncReport) -> usize {
 	report
-		.errors
+		.failures
 		.len()
 		.saturating_add(usize::from(report.halted.is_some()))
 }
@@ -188,19 +188,29 @@ impl LastPasses {
 
 #[cfg(test)]
 mod tests {
-	use std::{borrow::Cow, collections::HashSet};
+	use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 	use filen_sdk_rs::{
-		ErrorKind,
+		Error, ErrorKind,
 		sync_engine::{
 			ConflictReason, DeletionDecisionOutcome, GuardReason, HaltReason, PlannedAction,
 			PlannedActionKind, PlannedConflict, PlannedNodeKind, RestoreRefusal, SyncEvent,
-			SyncMode, SyncProblemCause, SyncReport, UntrustedAbsence,
+			SyncFailure, SyncFailureStep, SyncMode, SyncProblemCause, SyncReport, UntrustedAbsence,
 		},
 	};
 
 	use super::{LastPasses, pass_problems, problems_summary, sync_result};
 	use crate::error;
+
+	/// A download of `rel_path` that failed on a full disk.
+	fn download_failed(rel_path: &str) -> SyncFailure {
+		SyncFailure {
+			rel_path: rel_path.to_owned(),
+			step: SyncFailureStep::Download,
+			cause: SyncProblemCause::DeviceFull,
+			error: Arc::new(Error::custom(ErrorKind::IO, "no space left on device")),
+		}
+	}
 
 	fn conflict(rel_path: &str) -> PlannedConflict {
 		PlannedConflict {
@@ -220,7 +230,7 @@ mod tests {
 	fn a_pass_names_its_conflicts_and_errors() {
 		let mut report = SyncReport::default();
 		report.conflicts = vec![conflict("a.txt"), conflict("b.txt")];
-		report.errors = vec!["Failed to upload c.txt".to_owned()];
+		report.failures = vec![download_failed("c.txt")];
 		report.interrupted = 3;
 
 		assert_eq!(
@@ -319,7 +329,7 @@ mod tests {
 	#[test]
 	fn a_sync_whose_pass_halted_fails_on_the_halt_and_its_failure() {
 		let mut report = SyncReport::default();
-		report.errors = vec!["a.txt: no space left on device".to_owned()];
+		report.failures = vec![download_failed("a.txt")];
 		report.halted = Some(HaltReason::LocalStorageFull);
 
 		assert_eq!(

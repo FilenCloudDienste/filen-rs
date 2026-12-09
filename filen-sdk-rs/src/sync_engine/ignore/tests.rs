@@ -1,7 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::*;
-use crate::ErrorKind;
+use crate::{
+	ErrorKind,
+	sync_engine::{SyncFailure, SyncFailureStep},
+};
 
 fn source(text: &str, origin: Origin<'_>) -> IgnoreSource {
 	let (source, errors) = IgnoreSource::parse(text, origin).unwrap();
@@ -846,4 +849,105 @@ fn a_path_pattern_that_does_not_compile_is_refused() {
 fn a_path_pattern_holding_a_line_break_is_refused() {
 	let error = PathPatterns::parse(["a\nb"]).unwrap_err();
 	assert_eq!(error.pattern(), "a\nb");
+}
+
+/// Rules a pass could not use are a failure at their file, with an error of a kind of its own, and
+/// read as the line the pass has always reported them by.
+#[test]
+fn a_rule_error_is_a_failure_of_its_kind_that_reads_as_its_line() {
+	let parse_error = || IgnoreParseError {
+		level: IgnoreLevel::File {
+			dir: "docs".to_string(),
+		},
+		line: None,
+		reason: "not valid UTF-8, not read".to_string(),
+	};
+	let cases = [
+		(
+			RuleError::User(IgnoreParseError {
+				level: IgnoreLevel::User,
+				line: Some(3),
+				reason: "unclosed character class".to_string(),
+			}),
+			ErrorKind::Conversion,
+			"user ignore patterns:3: unclosed character class",
+		),
+		(
+			RuleError::Remote(parse_error()),
+			ErrorKind::Conversion,
+			"remote docs/.filenignore: not valid UTF-8, not read",
+		),
+		(
+			RuleError::ListedTwice {
+				level: IgnoreLevel::File { dir: String::new() },
+			},
+			ErrorKind::StaleState,
+			"remote .filenignore: listed twice while the cache catches up, not read this pass",
+		),
+	];
+	let paths = ["", "docs/.filenignore", ".filenignore"];
+	for ((rule_error, kind, line), rel_path) in cases.into_iter().zip(paths) {
+		assert_eq!(rule_error.to_string(), line);
+		assert_eq!(rule_error.kind(), kind, "{line}");
+		let failure = SyncFailure::of_rules(&Arc::new(rule_error));
+		assert_eq!(failure.to_string(), line);
+		assert_eq!(failure.rel_path, rel_path);
+		assert_eq!(failure.step, SyncFailureStep::IgnoreRules);
+		assert_eq!(failure.error.kind(), kind, "{line}");
+		assert_eq!(failure.error.inner_message().as_deref(), Some(line));
+		assert!(
+			failure.error.downcast_ref::<RuleError>().is_some(),
+			"{line}"
+		);
+	}
+}
+
+/// A rule file that could not be downloaded is a failure of the download's kind, which reads as the
+/// line the pass has always reported it by, the download's own error in it, and keeps the server's
+/// code and what the download's error downcasts to.
+#[test]
+fn a_rule_file_not_downloaded_is_a_failure_of_the_downloads_kind() {
+	let download = Error::from(filen_types::error::ResponseError::ApiError {
+		message: Some("Not found".to_string()),
+		code: Some("file_not_found".to_string()),
+	});
+	let answer = "API Error, message: `Some(\"Not found\")`, code: `Some(\"file_not_found\")`";
+	assert_eq!(
+		download.to_string(),
+		format!("Error of kind FileNotFound: error: {answer}")
+	);
+	let rule_error = RuleError::NotDownloaded {
+		level: IgnoreLevel::File {
+			dir: "docs".to_string(),
+		},
+		error: download,
+	};
+	assert_eq!(rule_error.kind(), ErrorKind::FileNotFound);
+	assert_eq!(
+		rule_error.to_string(),
+		format!(
+			"remote docs/.filenignore: could not be downloaded: Error of kind FileNotFound: \
+			 error: {answer}"
+		)
+	);
+	let line = rule_error.to_string();
+	let failure = SyncFailure::of_rules(&Arc::new(rule_error));
+	assert_eq!(failure.error.kind(), ErrorKind::FileNotFound);
+	assert_eq!(failure.rel_path, "docs/.filenignore");
+	assert_eq!(failure.to_string(), line);
+	assert_eq!(failure.error.inner_message(), Some(line));
+	assert_eq!(
+		failure.error.server_code().as_deref(),
+		Some("file_not_found")
+	);
+	assert!(
+		failure
+			.error
+			.downcast_ref::<filen_types::error::ResponseError>()
+			.is_some()
+	);
+	assert!(matches!(
+		failure.error.downcast_ref::<RuleError>(),
+		Some(RuleError::NotDownloaded { .. })
+	));
 }

@@ -14,6 +14,7 @@ use chrono::{DateTime, TimeZone, Utc};
 
 use filen_macros::shared_test_runtime;
 use filen_sdk_rs::{
+	ErrorKind,
 	fs::{
 		HasName, HasUUID,
 		categories::{DirType, Normal},
@@ -68,7 +69,7 @@ async fn basic_01_single_small_file_push() {
 	let content = b"hello world";
 	write_file(&sc.local, "foo.txt", content);
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 1, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 0, "{report:?}");
 	assert_eq!(report.conflicts.len(), 0, "{report:?}");
@@ -90,7 +91,7 @@ async fn basic_01_single_small_file_pull() {
 	let rf = upload_remote(&sc, "foo.txt", content).await;
 	sc.cache_sees(rf.uuid()).await;
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 	assert!(
@@ -109,7 +110,7 @@ async fn basic_02_empty_file_push() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "empty.dat", b"");
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(
 		report.uploaded, 1,
 		"zero-byte file must count as 1 upload: {report:?}"
@@ -127,7 +128,7 @@ async fn basic_02_empty_file_pull() {
 	let rf = upload_remote(&sc, "empty.dat", b"").await;
 	sc.cache_sees(rf.uuid()).await;
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 	assert!(
 		read_eq(&sc.local, "empty.dat", b""),
@@ -145,7 +146,7 @@ async fn basic_03_empty_directory_push() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	std::fs::create_dir_all(sc.local.join("dir1")).unwrap();
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 1, "{report:?}");
 
@@ -169,7 +170,7 @@ async fn basic_04_deep_empty_tree_push() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	std::fs::create_dir_all(sc.local.join("a/b/c/d/e/f")).unwrap();
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 6, "6 levels: {report:?}");
 
@@ -208,7 +209,7 @@ async fn basic_05_nested_files_and_dirs_push() {
 	std::fs::create_dir_all(sc.local.join("a/b/empty")).unwrap();
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 3, "3 files: {report:?}");
 	// dirs: a, a/b, a/b/c, a/b/empty == 4
 	assert_eq!(report.remote_dirs_created, 4, "4 dirs: {report:?}");
@@ -247,7 +248,7 @@ async fn basic_06_idempotent_second_pass_push() {
 	write_file(&sc.local, "f1.txt", b"one");
 	write_file(&sc.local, "sub/f2.txt", b"two");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "{r1:?}");
 
@@ -262,7 +263,7 @@ async fn basic_06_idempotent_second_pass_push() {
 	assert_eq!(r2.moved_local, 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	sc.cleanup();
 }
 
@@ -274,7 +275,7 @@ async fn basic_06_idempotent_second_pass_push() {
 async fn basic_07_empty_pair_noop_local_to_remote() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 0, "{r1:?}");
@@ -294,7 +295,7 @@ async fn basic_07_empty_pair_noop_local_to_remote() {
 	let r2 = sc.sync().await;
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	sc.cleanup();
 }
 
@@ -302,7 +303,7 @@ async fn basic_07_empty_pair_noop_local_to_remote() {
 async fn basic_07_empty_pair_noop_two_way() {
 	let sc = single_client(SyncMode::TwoWay).await;
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 0, "{r1:?}");
@@ -346,7 +347,7 @@ async fn basic_08_nonempty_destination_not_wiped_push() {
 	write_file(&sc.local, "B.txt", b"bbb");
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	// Crucial: the absent-from-source pre-existing items must NOT be destroyed.
 	assert_eq!(
 		report.remotely_trashed, 0,
@@ -386,7 +387,7 @@ async fn basic_08_nonempty_destination_not_wiped_pull() {
 	sc.cache_sees(b.uuid()).await;
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(
 		report.locally_deleted, 0,
 		"first sync must not delete pre-existing local content: {report:?}"
@@ -420,7 +421,7 @@ async fn basic_09_mixed_batch_push() {
 	std::fs::create_dir_all(sc.local.join("d3_empty")).unwrap();
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 5, "5 files: {report:?}");
 	assert_eq!(report.remote_dirs_created, 3, "3 dirs: {report:?}");
 	assert_eq!(report.conflicts.len(), 0, "{report:?}");
@@ -477,7 +478,7 @@ async fn basic_10_assorted_sizes_roundtrip() {
 		.await
 		.unwrap();
 	let rpush = engine_a.sync_once(pair_a).await.unwrap();
-	assert!(rpush.errors.is_empty(), "push errors: {rpush:?}");
+	assert!(rpush.failures.is_empty(), "push errors: {rpush:?}");
 	assert_eq!(rpush.uploaded, sizes.len(), "all sizes uploaded: {rpush:?}");
 
 	// Pull side (separate client).
@@ -500,7 +501,7 @@ async fn basic_10_assorted_sizes_roundtrip() {
 		.await
 		.unwrap();
 	let rpull = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(rpull.errors.is_empty(), "pull errors: {rpull:?}");
+	assert!(rpull.failures.is_empty(), "pull errors: {rpull:?}");
 	assert_eq!(
 		rpull.downloaded,
 		sizes.len(),
@@ -551,7 +552,7 @@ async fn basic_11_ordinary_names_roundtrip() {
 		.await
 		.unwrap();
 	let rpush = engine_a.sync_once(pair_a).await.unwrap();
-	assert!(rpush.errors.is_empty(), "push errors: {rpush:?}");
+	assert!(rpush.failures.is_empty(), "push errors: {rpush:?}");
 	assert_eq!(rpush.uploaded, names.len(), "{rpush:?}");
 	assert_eq!(rpush.remote_dirs_created, dirnames.len(), "{rpush:?}");
 
@@ -574,7 +575,7 @@ async fn basic_11_ordinary_names_roundtrip() {
 		.await
 		.unwrap();
 	let rpull = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(rpull.errors.is_empty(), "pull errors: {rpull:?}");
+	assert!(rpull.failures.is_empty(), "pull errors: {rpull:?}");
 
 	// Every name appears byte-identically on the pulled side with byte-exact content.
 	for n in names {
@@ -604,7 +605,7 @@ async fn basic_12_modify_propagates_push() {
 
 	write_file(&sc.local, "foo.txt", b"version two is much longer than one");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "modified file re-uploads: {r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -640,7 +641,7 @@ async fn basic_13_truncate_to_empty_push() {
 
 	write_file(&sc.local, "data.bin", b"");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "truncate is an update: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "truncate is not a delete: {r2:?}");
 
@@ -664,7 +665,7 @@ async fn basic_14_grow_empty_file_push() {
 	let content = prng_bytes(11, 2048);
 	write_file(&sc.local, "empty.dat", &content);
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "grown file re-uploads: {r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
 
@@ -703,7 +704,7 @@ async fn basic_15_baseline_persists_across_restart() {
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
-		assert!(r1.errors.is_empty(), "{r1:?}");
+		assert!(r1.failures.is_empty(), "{r1:?}");
 		assert_eq!(r1.uploaded, 3, "{r1:?}");
 		// engine drops here -> "process exit"
 	}
@@ -718,7 +719,7 @@ async fn basic_15_baseline_persists_across_restart() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "no re-upload after restart: {r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -764,7 +765,7 @@ async fn basic_15b_restart_before_the_cache_catches_up_does_not_redo_writes() {
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
-		assert!(r1.errors.is_empty(), "{r1:?}");
+		assert!(r1.failures.is_empty(), "{r1:?}");
 		assert_eq!(r1.uploaded, 1, "{r1:?}");
 		assert_eq!(r1.remote_dirs_created, 1, "{r1:?}");
 		// Dropped with the cache still behind on both writes: no wait, no convergence poll.
@@ -777,7 +778,7 @@ async fn basic_15b_restart_before_the_cache_catches_up_does_not_redo_writes() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "the reopened engine re-uploaded: {r2:?}");
 	assert_eq!(
 		r2.remote_dirs_created, 0,
@@ -833,7 +834,7 @@ async fn basic_17_idempotent_after_real_change_push() {
 	// Single change: add one file.
 	write_file(&sc.local, "added.txt", b"newly added");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "exactly one create: {r1:?}");
 
 	let r2 = sc.sync().await;
@@ -846,7 +847,7 @@ async fn basic_17_idempotent_after_real_change_push() {
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
 	assert_eq!(r2.moved_remote, 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_dirs, files) = list_remote_root(&sc).await;
 	assert!(
@@ -869,7 +870,7 @@ async fn basic_18_file_and_dir_distinct_names_push() {
 	std::fs::create_dir_all(sc.local.join("reports")).unwrap();
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 2, "two files: {report:?}");
 	assert_eq!(report.remote_dirs_created, 2, "two dirs: {report:?}");
 
@@ -908,7 +909,7 @@ async fn basic_19_identical_content_distinct_paths_push() {
 	write_file(&sc.local, "sub/deep/copy3.bin", &shared);
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(
 		report.uploaded, 3,
 		"3 distinct files (no dedup-collapse): {report:?}"
@@ -946,7 +947,7 @@ async fn basic_20_fanout_many_files_push() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {r1:?}");
+	assert!(r1.failures.is_empty(), "errors: {r1:?}");
 	assert_eq!(r1.uploaded, N, "all {N} files uploaded: {r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "one dir: {r1:?}");
 
@@ -999,7 +1000,7 @@ async fn basic_21_binary_nulls_high_bytes_roundtrip() {
 		.await
 		.unwrap();
 	let rpush = engine_a.sync_once(pair_a).await.unwrap();
-	assert!(rpush.errors.is_empty(), "{rpush:?}");
+	assert!(rpush.failures.is_empty(), "{rpush:?}");
 	assert_eq!(rpush.uploaded, 1, "{rpush:?}");
 
 	let cache_b = TestCache::new(&resources.client, remote).await;
@@ -1020,7 +1021,7 @@ async fn basic_21_binary_nulls_high_bytes_roundtrip() {
 		.await
 		.unwrap();
 	let rpull = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(rpull.errors.is_empty(), "{rpull:?}");
+	assert!(rpull.failures.is_empty(), "{rpull:?}");
 	assert_eq!(rpull.downloaded, 1, "{rpull:?}");
 
 	// Byte-for-byte identical, full comparison (not just length).
@@ -1070,7 +1071,7 @@ async fn basic_22_dir_rename_preserves_children_push() {
 	// Rename old/ -> new/ (children unchanged).
 	move_file(&sc.local, "old", "new");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Children content must NOT be re-uploaded.
 	assert_eq!(
 		r2.uploaded, 0,
@@ -1106,13 +1107,13 @@ async fn basic_23_local_backup_does_not_mirror_delete() {
 	write_file(&sc.local, "b.txt", b"bbb");
 	write_file(&sc.local, "c.txt", b"ccc");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 
 	// Delete one local file; LocalBackup must NOT mirror the deletion to the remote.
 	std::fs::remove_file(sc.local.join("b.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup must not trash on source delete: {r2:?}"
@@ -1154,7 +1155,7 @@ async fn basic_24_report_matches_destination_push() {
 	write_file(&sc.local, "d2/big.bin", &prng_bytes(4, 2 << 20));
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 4, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 2, "{report:?}");
 	assert_eq!(report.conflicts.len(), 0, "{report:?}");
@@ -1256,7 +1257,7 @@ async fn basic_25_watch_no_self_resync_loop() {
 	);
 	assert_eq!(r.remotely_trashed, 0, "{r:?}");
 	assert_eq!(r.moved_remote, 0, "{r:?}");
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 
 	std::fs::remove_dir_all(&local).ok();
 }
@@ -1276,7 +1277,7 @@ async fn basic_add_delete_propagates_push() {
 
 	std::fs::remove_file(sc.local.join("b.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "exactly one delete: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(
@@ -1318,7 +1319,7 @@ async fn basic_add_empty_dir_delete_propagates_push() {
 
 	std::fs::remove_dir(sc.local.join("dir1")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "one dir removal: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 
@@ -1366,7 +1367,7 @@ async fn basic_add_full_roundtrip_integrity() {
 		.await
 		.unwrap();
 	let rpush = engine_a.sync_once(pair_a).await.unwrap();
-	assert!(rpush.errors.is_empty(), "{rpush:?}");
+	assert!(rpush.failures.is_empty(), "{rpush:?}");
 	assert_eq!(rpush.uploaded, 3, "{rpush:?}");
 
 	// Independent pull side, empty local + empty baseline.
@@ -1388,7 +1389,7 @@ async fn basic_add_full_roundtrip_integrity() {
 		.await
 		.unwrap();
 	let rpull = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(rpull.errors.is_empty(), "{rpull:?}");
+	assert!(rpull.failures.is_empty(), "{rpull:?}");
 	assert_eq!(rpull.downloaded, 3, "{rpull:?}");
 
 	// The full export+re-import cycle must preserve everything byte-for-byte.
@@ -1412,7 +1413,7 @@ async fn basic_add_remote_origin_pull_byte_exact() {
 	sc.cache_sees(f2.uuid()).await;
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.downloaded, 2, "{report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 
@@ -1445,7 +1446,7 @@ async fn basic_add_remote_update_pulls_down_two_way() {
 	let rf = upload_remote(&sc, "foo.txt", v1).await;
 	sc.cache_sees(rf.uuid()).await;
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "foo.txt", v1), "v1 not pulled");
 
@@ -1465,9 +1466,9 @@ async fn basic_add_remote_update_pulls_down_two_way() {
 	let deadline = std::time::Instant::now() + Duration::from_secs(30);
 	while r2.downloaded == 0
 		&& r2
-			.errors
+			.failures
 			.iter()
-			.any(|e| e.contains("FileChangedDuringSync"))
+			.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 		&& std::time::Instant::now() < deadline
 	{
 		tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1522,7 +1523,7 @@ async fn basic_add_recreate_after_delete_push() {
 	// Re-create a NEW foo.txt with different content at the same path.
 	write_file(&sc.local, "foo.txt", b"brand new different content here");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.uploaded, 1,
 		"re-created file must upload (1 create): {r3:?}"
@@ -1566,7 +1567,7 @@ async fn basic_photo_upload_keeps_the_local_mtime_not_the_exif_date() {
 		.unwrap();
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 1, "{report:?}");
 
 	let (_dirs, files) = list_remote_root(&sc).await;

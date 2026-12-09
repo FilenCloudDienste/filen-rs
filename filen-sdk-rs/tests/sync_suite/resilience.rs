@@ -29,7 +29,7 @@ use crate::helpers::*;
 /// Returns that pass's report.
 async fn approve_the_first_sync_deletion(sc: &SingleClient, first: &SyncReport) -> SyncReport {
 	fn assert_held(held: &SyncReport) {
-		assert!(held.errors.is_empty(), "{held:?}");
+		assert!(held.failures.is_empty(), "{held:?}");
 		assert!(
 			matches!(
 				held.guard,
@@ -48,7 +48,7 @@ async fn approve_the_first_sync_deletion(sc: &SingleClient, first: &SyncReport) 
 		.expect("the held deletion carries a token");
 	sc.engine.approve_deletions(sc.pair, &token).await;
 	let approved = sc.sync().await;
-	assert!(approved.errors.is_empty(), "{approved:?}");
+	assert!(approved.failures.is_empty(), "{approved:?}");
 	assert_eq!(
 		approved.remotely_trashed + approved.locally_deleted,
 		1,
@@ -70,7 +70,7 @@ async fn resil_11_read_after_write_no_duplicate_no_self_delete() {
 	write_file(&sc.local, "w.txt", b"written once");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Immediately re-run before anything could change: must be a clean no-op (no dup, no self-delete).
@@ -119,7 +119,7 @@ async fn resil_12_first_run_populated_destination_local_to_remote_mirrors_source
 	write_file(&sc.local, "common.txt", b"shared");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 
 	// The first sync pushes local's files and holds the mirror-delete of the remote-only q1.
 	let (_dirs, files) = sc.cache_list_root().await;
@@ -162,7 +162,7 @@ async fn resil_12_first_run_populated_destination_local_to_remote_mirrors_source
 	let mut last = approved;
 	for _ in 0..6 {
 		last = sc.sync().await;
-		assert!(last.errors.is_empty(), "{last:?}");
+		assert!(last.failures.is_empty(), "{last:?}");
 		if last.uploaded == 0
 			&& last.downloaded == 0
 			&& last.remotely_trashed == 0
@@ -198,7 +198,7 @@ async fn resil_12_first_run_populated_destination_remote_to_local_mirrors_source
 	write_file(&sc.local, "local_only.txt", b"keep me");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.downloaded, 2,
 		"both remote files should download: {r1:?}"
@@ -228,7 +228,7 @@ async fn resil_12_first_run_populated_destination_remote_to_local_mirrors_source
 	let mut last = approved;
 	for _ in 0..6 {
 		last = sc.sync().await;
-		assert!(last.errors.is_empty(), "{last:?}");
+		assert!(last.failures.is_empty(), "{last:?}");
 		if last.uploaded == 0
 			&& last.downloaded == 0
 			&& last.remotely_trashed == 0
@@ -268,7 +268,7 @@ async fn resil_12_first_run_populated_destination_two_way_union_no_conflict() {
 	// Converge over a few passes (two-way against a populated remote may need a second round to
 	// pull the remote-only file down once the upload of the local-only file settles).
 	let mut last = sc.sync().await;
-	assert!(last.errors.is_empty(), "{last:?}");
+	assert!(last.failures.is_empty(), "{last:?}");
 	for _ in 0..6 {
 		if read_eq(&sc.local, "q1.txt", b"remote-q1") && {
 			let (_d, files) = sc.cache_list_root().await;
@@ -278,7 +278,7 @@ async fn resil_12_first_run_populated_destination_two_way_union_no_conflict() {
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 		last = sc.sync().await;
-		assert!(last.errors.is_empty(), "{last:?}");
+		assert!(last.failures.is_empty(), "{last:?}");
 	}
 
 	// The identical overlap must never have been a destructive conflict.
@@ -343,7 +343,7 @@ async fn resil_17_mass_delete_hold_not_bypassed_by_rerun() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, TOTAL, "{r1:?}");
 
 	// Mass-delete everything locally.
@@ -415,7 +415,7 @@ async fn resil_21_baseline_reused_on_reopen_no_churn() {
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 6, "{r1:?}");
 	drop(engine1);
 
@@ -451,7 +451,7 @@ async fn resil_24_local_backup_delete_suppression_survives_rerun() {
 		write_file(&sc.local, name, format!("body-{name}").as_bytes());
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 4, "{r1:?}");
 
 	// Delete two locally.
@@ -460,7 +460,7 @@ async fn resil_24_local_backup_delete_suppression_survives_rerun() {
 
 	// First pass after delete: backup mode must NOT trash on the remote.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"LocalBackup must never mirror a local delete: {r2:?}"
@@ -468,7 +468,7 @@ async fn resil_24_local_backup_delete_suppression_survives_rerun() {
 
 	// Re-run (resume analogue): still must not trash.
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 0,
 		"re-run must not apply the suppressed backup deletion: {r3:?}"
@@ -532,8 +532,8 @@ async fn resil_25_two_way_conflict_persists_across_reruns_nondestructive() {
 			Order::AFirst,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "engine A errors: {ra:?}");
-		assert!(rb.errors.is_empty(), "engine B errors: {rb:?}");
+		assert!(ra.failures.is_empty(), "engine A errors: {ra:?}");
+		assert!(rb.failures.is_empty(), "engine B errors: {rb:?}");
 		// No destructive trashing/deletion of the conflicting file.
 		assert_eq!(ra.remotely_trashed, 0, "A trashed under conflict: {ra:?}");
 		assert_eq!(rb.remotely_trashed, 0, "B trashed under conflict: {rb:?}");
@@ -589,14 +589,14 @@ async fn resil_add_source_mutated_between_passes_uploads_current_truth() {
 
 	write_file(&sc.local, "u.txt", b"v1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Mutate the source between passes (the move-underneath analogue), then re-plan-from-truth.
 	tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 	write_file(&sc.local, "u.txt", b"v2-current");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "current content must re-upload: {r2:?}");
 
 	// Exactly one u.txt remotely, equal to the CURRENT local content (not the stale v1).
@@ -919,7 +919,7 @@ async fn resil_lock_released_between_batches() {
 		 between batches: {report:?}"
 	);
 	assert_eq!(report.uploaded, FILES, "{report:?}");
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.interrupted, 0, "{report:?}");
 	sc.cleanup();
 }

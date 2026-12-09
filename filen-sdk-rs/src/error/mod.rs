@@ -114,6 +114,20 @@ impl From<std::io::Error> for Error {
 		}
 	}
 }
+/// The kind `error` converts to (see `From<std::io::Error> for Error`): that of the SDK error it
+/// carries, or [`ErrorKind::IO`].
+#[cfg(feature = "sync-engine")]
+pub(crate) fn io_error_kind(error: &std::io::Error) -> ErrorKind {
+	let Some(inner) = error.get_ref() else {
+		return ErrorKind::IO;
+	};
+	if let Some(sdk_error) = inner.downcast_ref::<FilenSdkError>() {
+		return sdk_error.kind();
+	}
+	inner
+		.downcast_ref::<std::io::Error>()
+		.map_or(ErrorKind::IO, io_error_kind)
+}
 impl_from!(serde_json::Error, ErrorKind::Response);
 impl_from!(rmp_serde::decode::Error, ErrorKind::Response);
 impl_from!(ImageError, ErrorKind::ImageError);
@@ -428,6 +442,24 @@ impl FilenSdkError {
 		}
 	}
 
+	/// Creates an error of `kind` whose maker words what went wrong in its own terms: it reads as
+	/// `words` (its inner message included), and [`Self::downcast_ref`] reaches through them to the
+	/// errors they hold as their sources, as it reaches through a nested `FilenSdkError`, so the
+	/// server code of an error held under the words stays readable. Taking the error apart with
+	/// [`Self::downcast`] reaches only what it would reach without the words.
+	#[cfg(feature = "sync-engine")]
+	pub(crate) fn worded(
+		kind: ErrorKind,
+		words: impl std::error::Error + Send + Sync + 'static,
+	) -> Self {
+		Self {
+			kind,
+			inner: Some(Box::new(Worded(Box::new(words)))),
+			context: None,
+			inner_is_context: false,
+		}
+	}
+
 	/// The error `shared` holds: the original once nothing else holds it, or else an error of
 	/// the same kind wrapping the shared one, which reads as it (its message, debug text, inner
 	/// message and server code) and keeps its downcasting.
@@ -528,6 +560,10 @@ impl FilenSdkError {
 		if let Some(inner) = inner.downcast_ref::<T>() {
 			return Some(inner);
 		}
+		#[cfg(feature = "sync-engine")]
+		if let Some(worded) = inner.downcast_ref::<Worded>() {
+			return worded.downcast_ref::<T>();
+		}
 		let nested: &FilenSdkError = match inner.downcast_ref::<FilenSdkError>() {
 			Some(nested) => nested,
 			// An error shared between several owners, like a failed copy's error turned into an
@@ -535,6 +571,62 @@ impl FilenSdkError {
 			None => inner.downcast_ref::<Arc<FilenSdkError>>()?,
 		};
 		nested.downcast_ref::<T>()
+	}
+}
+
+/// The inner error of one made by [`FilenSdkError::worded`]: words around what went wrong, which it
+/// reads as, and the errors they hold as their sources, which downcasting reaches.
+#[cfg(feature = "sync-engine")]
+struct Worded(Box<dyn std::error::Error + Send + Sync>);
+
+#[cfg(feature = "sync-engine")]
+impl Worded {
+	/// The first `T` among the words and their sources, an `Arc<T>` read as the `T` it holds, or
+	/// what the first `FilenSdkError` among them downcasts to.
+	fn downcast_ref<T: std::error::Error + Send + Sync + 'static>(&self) -> Option<&T> {
+		let mut link: Option<&(dyn std::error::Error + 'static)> = Some(&*self.0);
+		while let Some(error) = link {
+			if let Some(found) = error.downcast_ref::<T>() {
+				return Some(found);
+			}
+			if let Some(found) = error.downcast_ref::<Arc<T>>() {
+				return Some(found);
+			}
+			let nested = error.downcast_ref::<FilenSdkError>().or_else(|| {
+				error
+					.downcast_ref::<Arc<FilenSdkError>>()
+					.map(|shared| &**shared)
+			});
+			if let Some(nested) = nested {
+				return nested.downcast_ref::<T>();
+			}
+			link = error.source();
+		}
+		None
+	}
+}
+
+// Not derived: it prints the words' own `Debug`, so a `FilenSdkError`'s debug text shows the words
+// as their type prints them, with no `Worded(..)` around them.
+#[cfg(feature = "sync-engine")]
+impl std::fmt::Debug for Worded {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+#[cfg(feature = "sync-engine")]
+impl std::fmt::Display for Worded {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+#[cfg(feature = "sync-engine")]
+impl std::error::Error for Worded {
+	// The words are what it is, so their sources are its own.
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		self.0.source()
 	}
 }
 

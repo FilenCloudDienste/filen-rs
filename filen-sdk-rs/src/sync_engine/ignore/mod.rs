@@ -53,7 +53,7 @@ use super::{
 	scan::collision_key,
 	side::{Nodes, NodesAt},
 };
-use crate::{Error, io::PathMatcher};
+use crate::{Error, ErrorKind, io::PathMatcher};
 
 mod backslash;
 
@@ -507,12 +507,36 @@ pub(crate) enum RuleError {
 	/// A remote `.filenignore` whose text cannot be used, or a bad line in one.
 	#[error("remote {0}")]
 	Remote(IgnoreParseError),
-	/// The remote `.filenignore` of `level` could not be downloaded.
+	/// The remote `.filenignore` of `level` could not be downloaded, the download's own error being
+	/// `error`.
 	#[error("remote {level}: could not be downloaded: {error}")]
-	NotDownloaded { level: IgnoreLevel, error: Error },
+	NotDownloaded {
+		level: IgnoreLevel,
+		#[source]
+		error: Error,
+	},
 	/// The view holds the remote `.filenignore` of `level` back as listed twice.
 	#[error("remote {level}: listed twice while the cache catches up, not read this pass")]
 	ListedTwice { level: IgnoreLevel },
+}
+
+impl RuleError {
+	/// The kind of error it is: rules that cannot be used are a
+	/// [`Conversion`](ErrorKind::Conversion) error, as a text that does not parse is, a download that
+	/// failed the kind of its own error, and a file the view lists twice a
+	/// [`StaleState`](ErrorKind::StaleState) one, as the view is behind the server there.
+	///
+	/// User patterns that no longer parse are a `Conversion` error like every other rule text that
+	/// does not parse, where [`set_user_ignore`](super::SyncEngine::set_user_ignore) refuses new
+	/// patterns that do not parse with an [`InvalidState`](ErrorKind::InvalidState) one: that is the
+	/// refusal of a call, as each of its refusals is.
+	pub(crate) fn kind(&self) -> ErrorKind {
+		match self {
+			Self::User(_) | Self::Remote(_) => ErrorKind::Conversion,
+			Self::NotDownloaded { error, .. } => error.kind(),
+			Self::ListedTwice { .. } => ErrorKind::StaleState,
+		}
+	}
 }
 
 /// The remote `.filenignore` files a pass reads, and what it could not read.

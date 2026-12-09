@@ -349,18 +349,26 @@ impl LiveState {
 			}
 			_ => PassTag::Started(pass_id),
 		};
+		// What failed a completed pass, as a watch publishes it, read before the report becomes
+		// JS's.
+		let pass_error = match &event {
+			SyncEvent::PassCompleted { report } => report.pass_error_line(),
+			_ => None,
+		};
 		let event = SyncPassEvent {
 			pair_id,
 			pass_id,
 			emitted_at_ms: now_ms(),
 			event: event.into(),
 		};
-		self.record(pair, &event);
+		self.record(pair, &event, pass_error);
 		// Gone only once the delivery thread is, with nobody left to deliver to.
 		let _ = self.deliveries.send(Delivery::Event(event));
 	}
 
-	fn record(&self, pair: PairId, event: &SyncPassEvent) {
+	/// Keep what `event` tells of `pair` for a screen that mounts later; `pass_error` is the line
+	/// and kind of what failed it, for a `PassCompleted`.
+	fn record(&self, pair: PairId, event: &SyncPassEvent, pass_error: Option<(String, ErrorKind)>) {
 		{
 			let mut pairs = lock(&self.pairs);
 			let live = pairs.entry(pair).or_default();
@@ -369,8 +377,7 @@ impl LiveState {
 				SyncEventMessage::PassCompleted { report } => {
 					live.pass_in_flight = None;
 					live.last_pass_completed_at_ms = Some(event.emitted_at_ms);
-					live.last_pass_error = report.pass_error.clone();
-					live.last_pass_error_kind = report.pass_error_kind;
+					(live.last_pass_error, live.last_pass_error_kind) = pass_error.unzip();
 					// The binding keeps its own copy for `last_report`; the listener gets the
 					// event's. Capped, so at most a few thousand entries.
 					live.last_report = Some(report.clone());

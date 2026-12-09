@@ -39,9 +39,9 @@ use crate::ErrorKind;
 /// [`Scanning`](Self::Scanning) while it runs, which is before `PassStarted`.
 // The report inline makes every event as large as `PassCompleted`, a copy of a few hundred bytes per
 // action event, which is noise beside the transfer it reports. Boxing it would make callers match
-// and compare through a `Box` for a variant delivered once per pass.
+// through a `Box` for a variant delivered once per pass.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum SyncEvent {
 	/// A pass began (after the read-only prepare), in this mode.
 	PassStarted { mode: SyncMode },

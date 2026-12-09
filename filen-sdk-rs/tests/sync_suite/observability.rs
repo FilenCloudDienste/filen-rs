@@ -106,7 +106,7 @@ async fn observ_01_upload_count_equals_new_files() {
 	}
 	let report = sc.sync().await;
 
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 5, "{report:?}");
 	assert_eq!(report.downloaded, 0, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 0, "{report:?}");
@@ -144,7 +144,7 @@ async fn observ_02_download_count_equals_new_remote_files() {
 	}
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.downloaded, 4, "{report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 	assert_eq!(applied_total(&report), 4, "{report:?}");
@@ -177,7 +177,7 @@ async fn observ_03_dir_created_distinct_from_uploads() {
 		.await
 		.unwrap();
 
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(
 		report.remote_dirs_created, 3,
 		"dirA, dirA/dirB, dirC: {report:?}"
@@ -216,7 +216,7 @@ async fn observ_04_delete_count_mirrored_local_to_remote() {
 	std::fs::remove_file(sc.local.join("d1.txt")).unwrap();
 	std::fs::remove_file(sc.local.join("d2.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// 2 of 3 deleted does not trip the mass-delete guard (floor 10).
 	assert_eq!(r2.remotely_trashed, 2, "{r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
@@ -244,7 +244,7 @@ async fn observ_04_backup_mode_does_not_mirror_deletes() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Backup mode never mirrors a source-side deletion.
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
@@ -285,7 +285,7 @@ async fn observ_05_rename_counted_as_single_move() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "rename must not re-upload: {r2:?}");
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
@@ -405,7 +405,7 @@ async fn observ_07_held_count_mass_delete_hold() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "a hold is not an error: {r2:?}");
+	assert!(r2.failures.is_empty(), "a hold is not an error: {r2:?}");
 	assert!(
 		r2.held_deletions() > 0,
 		"guard should hold deletions: {r2:?}"
@@ -472,7 +472,7 @@ async fn observ_09_counter_sum_invariant_mixed_changeset() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// 2 new + 1 modify = 3 uploads; 1 rename = 1 move; 1 delete = 1 trash; 1 empty dir = 1 dir.
 	assert_eq!(r2.uploaded, 3, "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "{r2:?}");
@@ -514,7 +514,7 @@ async fn observ_10_event_per_applied_action_exactly_once() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	// Event count == applied action count.
 	assert_eq!(
@@ -563,7 +563,7 @@ async fn observ_11_events_causal_ordering() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	let events = pass_events(&events);
 
 	// The dir-create for dirA must precede the upload of dirA/file.txt.
@@ -625,7 +625,7 @@ async fn observ_13_planned_denominator_matches_work() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 
 	let denom = planned_actions(&events).expect("a Planned event must be emitted");
 	let applied = applied_total(&report);
@@ -697,7 +697,7 @@ async fn observ_15_noop_pass_zero_counts_and_events() {
 	assert_eq!(r2.moved_local, 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	// Zero per-action events, but a PassStarted/PassCompleted bracket still fires.
 	assert_eq!(
@@ -754,8 +754,8 @@ async fn observ_17_per_pair_reports_isolated() {
 	// Run both pairs concurrently.
 	let (r1, r2) = tokio::join!(p1.sync(), p2.sync());
 
-	assert!(r1.errors.is_empty(), "{r1:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r1.uploaded, 3, "P1 uploads: {r1:?}");
 	assert_eq!(r1.remotely_trashed, 0, "P1 has no deletes: {r1:?}");
 	assert_eq!(r2.remotely_trashed, 2, "P2 deletes: {r2:?}");
@@ -790,7 +790,7 @@ async fn observ_18_first_sync_populated_destination_no_wipe() {
 	write_file(&sc.local, "S2.txt", content_for("S2.txt").as_slice());
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	// First sync of a populated destination must NOT wipe the destination-only files.
 	assert_eq!(
 		report.remotely_trashed, 0,
@@ -847,7 +847,7 @@ async fn observ_19_quarantine_counted_not_data_loss() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 1, "removal must be counted: {r2:?}");
 	// The deletion surfaced as a "DeletingLocal" (quarantine) event, not a hard-destroy claim.
 	assert!(
@@ -989,7 +989,7 @@ async fn observ_25_metadata_only_change_no_transfer() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Identical content must NOT re-transfer.
 	assert_eq!(
 		r2.uploaded, 0,
@@ -1039,7 +1039,7 @@ async fn observ_add_backup_ignored_delete_not_miscounted() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "only f3 re-push: {r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
@@ -1101,7 +1101,7 @@ async fn observ_add_no_phantom_dir_create_for_existing_dir() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Only dirB is net-new; dirA must NOT be re-counted.
 	assert_eq!(r2.remote_dirs_created, 1, "only dirB is new: {r2:?}");
 	assert_eq!(r2.uploaded, 1, "only new.txt: {r2:?}");
@@ -1151,7 +1151,7 @@ async fn observ_add_slow_listener_does_not_lose_events() {
 		.unwrap();
 
 	assert!(
-		report.errors.is_empty(),
+		report.failures.is_empty(),
 		"slow listener must not abort the pass: {report:?}"
 	);
 	assert_eq!(report.uploaded, 6, "{report:?}");
@@ -1182,7 +1182,7 @@ async fn observ_add_slow_listener_does_not_lose_events() {
 async fn observ_08_error_per_failed_action_pass_continues() {
 	// plan: 5 queued uploads, induce exactly 1 transfer failure; assert errors == 1, uploaded == 4,
 	// the pass does not abort, the 4 healthy files land byte-identical, the failing path is named in
-	// report.errors and its baseline is NOT advanced (retried next pass). Needs a fault injector to
+	// report.failures and its baseline is NOT advanced (retried next pass). Needs a fault injector to
 	// make exactly one transfer fail deterministically.
 }
 
@@ -1285,7 +1285,7 @@ async fn observ_14_dry_run_reports_intent_mutates_nothing() {
 
 	// The real pass applies exactly what was predicted.
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(applied_total(&report), actions.len(), "{report:?}");
 	assert_eq!(report.uploaded, 2, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 1, "{report:?}");
@@ -1382,7 +1382,7 @@ async fn observ_add_a_dry_run_beside_an_applying_pass_leaves_its_staged_plan_alo
 
 	engine.resume_pair(pair).await.unwrap();
 	let report = pass.await.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.remote_dirs_created, 1, "{report:?}");
 	assert_eq!(report.uploaded, FILES, "{report:?}");
 	assert_eq!(
@@ -1403,7 +1403,7 @@ async fn observ_add_plan_and_pass_report_the_same_ignored_paths() {
 	let sc = single_client(SyncMode::TwoWay).await;
 	write_file(&sc.local, "cache/f.bin", b"synced before the rule");
 	let first = sc.sync().await;
-	assert!(first.errors.is_empty(), "{first:?}");
+	assert!(first.failures.is_empty(), "{first:?}");
 	assert!(first.ignored.is_empty(), "{first:?}");
 
 	write_file(&sc.local, ".filenignore", b"build/\ncache/\n");
@@ -1430,7 +1430,7 @@ async fn observ_add_plan_and_pass_report_the_same_ignored_paths() {
 		"nothing is planned under an ignored directory: {plan}"
 	);
 	let untracking = sc.sync().await;
-	assert!(untracking.errors.is_empty(), "{untracking:?}");
+	assert!(untracking.failures.is_empty(), "{untracking:?}");
 	assert_eq!(untracking.ignored, plan.ignored, "{untracking:?}");
 
 	let plan = plan_settled(&sc.engine, sc.pair).await;
@@ -1440,7 +1440,7 @@ async fn observ_add_plan_and_pass_report_the_same_ignored_paths() {
 		"the pass stopped tracking cache: {plan}"
 	);
 	let steady = sc.sync().await;
-	assert!(steady.errors.is_empty(), "{steady:?}");
+	assert!(steady.failures.is_empty(), "{steady:?}");
 	assert_eq!(steady.ignored, plan.ignored, "{steady:?}");
 
 	let client = sc.cache.client.clone();
@@ -1564,7 +1564,7 @@ async fn observ_22_byte_size_accounting_matches_transferred() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 4, "{r1:?}");
 	assert_byte_progress(&events, &up, TransferDirection::Upload, |e| match e {
 		SyncEvent::Uploading { rel_path } => Some(rel_path),
@@ -1606,7 +1606,7 @@ async fn observ_22_byte_size_accounting_matches_transferred() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 4, "{r2:?}");
 	assert_byte_progress(&events, &down, TransferDirection::Download, |e| match e {
 		SyncEvent::Downloading { rel_path } => Some(rel_path),
@@ -1648,7 +1648,7 @@ async fn observ_23_held_then_confirmed_reported_as_deletes() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(held_report.errors.is_empty(), "{held_report:?}");
+	assert!(held_report.failures.is_empty(), "{held_report:?}");
 	assert_eq!(held_report.held_deletions(), DELETE, "{held_report:?}");
 	assert_eq!(held_report.remotely_trashed, 0, "{held_report:?}");
 	assert_eq!(
@@ -1685,7 +1685,7 @@ async fn observ_23_held_then_confirmed_reported_as_deletes() {
 		.sync_once_observed(sc.pair, &mut |e| events.push(e))
 		.await
 		.unwrap();
-	assert!(applied.errors.is_empty(), "{applied:?}");
+	assert!(applied.failures.is_empty(), "{applied:?}");
 	assert_eq!(applied.remotely_trashed, DELETE, "{applied:?}");
 	assert_eq!(applied.held_deletions(), 0, "{applied:?}");
 	assert!(applied.deletion_token.is_none(), "{applied:?}");
@@ -1780,7 +1780,7 @@ async fn observ_add_throwing_listener_does_not_corrupt() {
 		.await
 		.unwrap();
 	let first = std::mem::take(&mut *seen.lock().unwrap());
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, N, "{report:?}");
 	assert_eq!(list_remote_files(&sc).await.len(), N, "every upload landed");
 	assert!(
@@ -1804,7 +1804,7 @@ async fn observ_add_throwing_listener_does_not_corrupt() {
 		.await
 		.unwrap();
 	let next = std::mem::take(&mut *seen.lock().unwrap());
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "{r2:?}");
 	assert!(
 		matches!(
@@ -1943,7 +1943,7 @@ async fn observ_add_a_problem_is_listed_over_a_restart_until_it_is_fixed() {
 	assert!(pending.retry_pending, "{pending:?}");
 	engine.request_pass(pair).await.unwrap();
 	let fixed = engine.sync_once(pair).await.unwrap();
-	assert!(fixed.errors.is_empty(), "{fixed:?}");
+	assert!(fixed.failures.is_empty(), "{fixed:?}");
 	assert_eq!(engine.get_problem(pair, &known.key).unwrap(), None);
 	let page = engine.list_problems(pair, None, 0, 10).unwrap();
 	assert_eq!((page.total, page.deletions_on_hold), (0, false), "{page:?}");

@@ -100,15 +100,15 @@ async fn roundtrip_large_tree_local_to_remote_then_remote_to_local() {
 
 	let report = engine_a.sync_once(pair_a).await.unwrap();
 	assert!(
-		report.errors.is_empty(),
+		report.failures.is_empty(),
 		"push pass reported errors: {:?}",
-		report.errors
+		report.failures
 	);
 	// At this scale a single pass should upload everything in one go.
 	assert_eq!(
 		report.uploaded, num_files,
 		"expected to upload all {num_files} files in one pass, got {} (errors: {:?})",
-		report.uploaded, report.errors
+		report.uploaded, report.failures
 	);
 	assert_eq!(
 		report.remote_dirs_created, num_dirs,
@@ -155,9 +155,9 @@ async fn roundtrip_large_tree_local_to_remote_then_remote_to_local() {
 	let mut total_downloaded = 0usize;
 	let mut last_report = engine_b.sync_once(pair_b).await.unwrap();
 	assert!(
-		last_report.errors.is_empty(),
+		last_report.failures.is_empty(),
 		"pull pass reported errors: {:?}",
-		last_report.errors
+		last_report.failures
 	);
 	total_downloaded += last_report.downloaded;
 
@@ -168,9 +168,9 @@ async fn roundtrip_large_tree_local_to_remote_then_remote_to_local() {
 		while count_files(&local_b) < num_files && passes < MAX_PASSES {
 			last_report = engine_b.sync_once(pair_b).await.unwrap();
 			assert!(
-				last_report.errors.is_empty(),
+				last_report.failures.is_empty(),
 				"pull pass {passes} reported errors: {:?}",
-				last_report.errors
+				last_report.failures
 			);
 			total_downloaded += last_report.downloaded;
 			passes += 1;

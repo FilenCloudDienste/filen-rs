@@ -14,7 +14,7 @@ use filen_sdk_rs::fs::dir::RemoteDirectory;
 use filen_sdk_rs::fs::dir::meta::DirectoryMetaChanges;
 use filen_sdk_rs::fs::file::meta::FileMetaChanges;
 use filen_sdk_rs::fs::{HasName, HasUUID};
-use filen_sdk_rs::sync_engine::{SyncEvent, SyncMode, SyncReport};
+use filen_sdk_rs::sync_engine::{SyncEvent, SyncFailureStep, SyncMode, SyncReport};
 use uuid::Uuid;
 
 use crate::harness::*;
@@ -61,7 +61,7 @@ async fn move01_inplace_rename_is_metadata_only() {
 	let payload = vec![7u8; 256 * 1024];
 	write_file(&sc.local, "a/notes.txt", &payload);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Capture the remote uuid so we can prove identity is preserved across the rename.
@@ -72,7 +72,7 @@ async fn move01_inplace_rename_is_metadata_only() {
 
 	move_file(&sc.local, "a/notes.txt", "a/journal.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "rename must be a remote move: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "rename must not re-upload: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "rename must not trash: {r2:?}");
@@ -109,7 +109,7 @@ async fn move02_directory_rename_preserves_children() {
 	write_file(&sc.local, "docs/f2.txt", b"C2-two");
 	write_file(&sc.local, "docs/sub/f3.txt", b"C3-three");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 	let (dirs0, _) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let docs0 = find_dir(&dirs0, "docs").expect("docs/ missing");
@@ -121,7 +121,7 @@ async fn move02_directory_rename_preserves_children() {
 
 	move_file(&sc.local, "docs", "documents");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "children must not re-upload: {r2:?}");
 	assert_eq!(
 		r2.moved_remote, 1,
@@ -164,7 +164,7 @@ async fn move03_cross_directory_move() {
 	write_file(&sc.local, "a/x.bin", b"cross-dir-payload");
 	std::fs::create_dir_all(sc.local.join("b")).unwrap();
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	let (dirs0, _) = list_dir(&sc.resources.client, &sc.resources.dir).await;
@@ -174,7 +174,7 @@ async fn move03_cross_directory_move() {
 
 	move_file(&sc.local, "a/x.bin", "b/x.bin");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "cross-dir move: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 
@@ -201,7 +201,7 @@ async fn move04_remote_rename_pulled_down() {
 	sc.cache_sees(rf.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "report.pdf", b"PDF-bytes-C1"));
 
@@ -225,7 +225,7 @@ async fn move04_remote_rename_pulled_down() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_local, 1, "remote rename is a local move: {r2:?}");
 	assert_eq!(r2.downloaded, 0, "must not re-download: {r2:?}");
 	assert!(!sc.local.join("report.pdf").exists(), "old name remains");
@@ -250,7 +250,7 @@ async fn move05_move_and_edit_together() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "src/data.csv", b"a,b,c\n1,2,3\n");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Offline: move AND overwrite with new, differently-sized content.
@@ -258,7 +258,7 @@ async fn move05_move_and_edit_together() {
 	move_file(&sc.local, "src/data.csv", "dest/data.csv");
 	std::fs::write(sc.local.join("dest/data.csv"), &c2).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -293,13 +293,13 @@ async fn move06_whole_subtree_relocation() {
 	write_file(&sc.local, "proj/a/2.txt", b"two");
 	write_file(&sc.local, "proj/b/c/3.txt", b"three");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 
 	std::fs::create_dir_all(sc.local.join("archive")).unwrap();
 	move_file(&sc.local, "proj", "archive/proj");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "subtree move must not re-upload: {r2:?}");
 	// `mkdir archive; mv proj archive/proj` is one server-side move after the create of its new
 	// parent: nothing moved file by file, nothing trashed.
@@ -338,7 +338,7 @@ async fn move07_swap_two_file_names() {
 	write_file(&sc.local, "alpha.txt", &c_a);
 	write_file(&sc.local, "beta.txt", &c_b);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Swap: alpha now holds C_B, beta now holds C_A.
@@ -346,7 +346,7 @@ async fn move07_swap_two_file_names() {
 	move_file(&sc.local, "beta.txt", "alpha.txt");
 	move_file(&sc.local, "tmp.swap", "beta.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let alpha = find_file(&files, "alpha.txt").expect("alpha.txt missing");
@@ -373,7 +373,7 @@ async fn move08_swap_file_and_directory_names() {
 	write_file(&sc.local, "item", b"FILE-content-C1");
 	write_file(&sc.local, "box/inner.txt", b"DIR-child-C2");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Swap: item becomes the directory, box becomes the file.
@@ -381,7 +381,7 @@ async fn move08_swap_file_and_directory_names() {
 	move_file(&sc.local, "box", "item");
 	move_file(&sc.local, "tmpfile", "box");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (dirs, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let item_dir = find_dir(&dirs, "item").expect("item must now be a directory");
@@ -406,7 +406,7 @@ async fn move09_rename_emits_no_transfer_events() {
 	let payload = vec![0xABu8; 512 * 1024];
 	write_file(&sc.local, "big.iso", &payload);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	let (_, files0) = list_dir(&sc.resources.client, &sc.resources.dir).await;
@@ -426,7 +426,7 @@ async fn move09_rename_emits_no_transfer_events() {
 		.await
 		.expect("sync_once_observed");
 
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		uploads.is_empty(),
 		"a metadata move must emit NO Uploading events, saw: {uploads:?}"
@@ -461,14 +461,14 @@ async fn move10_duplicate_content_move_converges() {
 	write_file(&sc.local, "dup1.txt", &dup);
 	write_file(&sc.local, "dup2.txt", &dup);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Delete dup1, create dup3 with the same content: a content matcher cannot tell which.
 	std::fs::remove_file(sc.local.join("dup1.txt")).unwrap();
 	write_file(&sc.local, "dup3.txt", &dup);
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	assert!(
@@ -497,13 +497,13 @@ async fn move11_move_into_new_directory() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "loose.txt", b"loose-payload-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Offline: create newdir/ AND move loose.txt into it.
 	move_file(&sc.local, "loose.txt", "newdir/loose.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "no parent-missing failure: {r2:?}");
+	assert!(r2.failures.is_empty(), "no parent-missing failure: {r2:?}");
 
 	let (dirs, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	assert!(
@@ -528,14 +528,14 @@ async fn move12_rescue_before_directory_delete() {
 	write_file(&sc.local, "cage/keep.txt", b"rescued-C1");
 	write_file(&sc.local, "cage/junk.txt", b"doomed-C2");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Move keep.txt out, then delete the whole cage/ (junk.txt included).
 	move_file(&sc.local, "cage/keep.txt", "keep.txt");
 	std::fs::remove_dir_all(sc.local.join("cage")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (dirs, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let keep = find_file(&files, "keep.txt").expect("rescued keep.txt missing");
@@ -565,13 +565,13 @@ async fn move13_case_only_rename() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "Readme.md", b"case-only-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Case-only rename. On case-insensitive FS this is a same-inode rename; still a rename.
 	move_file(&sc.local, "Readme.md", "README.md");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let readme = find_file(&files, "README.md").expect("README.md (new casing) missing");
@@ -628,8 +628,8 @@ async fn move14_twoway_divergent_move_conflicts() {
 			Order::Concurrent,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -691,8 +691,8 @@ async fn move15_twoway_move_vs_edit() {
 			Order::Concurrent,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -722,14 +722,14 @@ async fn move16_local_backup_mirrors_a_rename_as_a_move() {
 	let sc = single_client(SyncMode::LocalBackup).await;
 	write_file(&sc.local, "mv.txt", b"backup-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Rename locally; LocalBackup re-parents/renames the remote item rather than uploading the new
 	// name beside the old one — and it still never trashes.
 	move_file(&sc.local, "mv.txt", "moved.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "the rename must be a move: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "no re-upload for a rename: {r2:?}");
 	assert_eq!(
@@ -756,7 +756,7 @@ async fn move16_remote_backup_mirrors_a_rename_as_a_move() {
 	let mut rf = sc.upload_root("mv.txt", b"backup-C1").await;
 	sc.cache_sees(rf.uuid()).await;
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "mv.txt", b"backup-C1"));
 
@@ -782,7 +782,7 @@ async fn move16_remote_backup_mirrors_a_rename_as_a_move() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_local, 1, "the rename must be a move: {r2:?}");
 	assert_eq!(r2.downloaded, 0, "no re-download for a rename: {r2:?}");
 	assert_eq!(
@@ -827,7 +827,7 @@ async fn move18_move_under_watch_does_not_loop() {
 
 	// Establish the baseline non-watched, then start watching.
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	let engine = Arc::new(
@@ -900,13 +900,13 @@ async fn move19_move_onto_occupied_destination() {
 	write_file(&sc.local, "from.txt", b"FROM-content-C1");
 	write_file(&sc.local, "occupied.txt", b"OCCUPIED-content-OTHER");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Rename from.txt onto occupied.txt (std::fs::rename overwrites the destination).
 	move_file(&sc.local, "from.txt", "occupied.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	assert!(
@@ -950,7 +950,7 @@ async fn move20_subtree_relocation_no_false_mass_delete_trip() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Relocate the whole subtree: naively this looks like N deletes + N creates.
@@ -964,7 +964,7 @@ async fn move20_subtree_relocation_no_false_mass_delete_trip() {
 	let mut total_moved = 0usize;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "{r:?}");
+		assert!(r.failures.is_empty(), "{r:?}");
 		total_uploaded += r.uploaded;
 		total_trashed += r.remotely_trashed;
 		total_held += r.held_deletions();
@@ -1022,14 +1022,14 @@ async fn move21_reuse_freed_name_in_one_pass() {
 	write_file(&sc.local, "one.txt", b"ONE-C1");
 	write_file(&sc.local, "two.txt", b"TWO-C2-different");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Offline: delete one.txt, then rename two.txt -> one.txt (one.txt now holds C2).
 	std::fs::remove_file(sc.local.join("one.txt")).unwrap();
 	move_file(&sc.local, "two.txt", "one.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	assert!(
@@ -1060,14 +1060,14 @@ async fn move22_move_then_move_back_is_noop() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "A/p.txt", b"net-noop-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Offline: move A/p.txt -> B/p.txt then back to A/p.txt.
 	move_file(&sc.local, "A/p.txt", "B/p.txt");
 	move_file(&sc.local, "B/p.txt", "A/p.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "net no-op must not re-upload: {r2:?}");
 	assert_eq!(r2.moved_remote, 0, "net no-op must not move: {r2:?}");
 
@@ -1097,12 +1097,12 @@ async fn move23_empty_directory_rename() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	std::fs::create_dir_all(sc.local.join("emptyA")).unwrap();
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "{r1:?}");
 
 	move_file(&sc.local, "emptyA", "emptyB");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"no file ops for an empty-dir rename: {r2:?}"
@@ -1157,18 +1157,18 @@ async fn move24_cross_pair_move() {
 	// g.txt starts in L1; sync both pairs to baseline.
 	write_file(&l1, "g.txt", b"cross-pair-C1");
 	let a1 = engine.sync_once(p1).await.unwrap();
-	assert!(a1.errors.is_empty(), "{a1:?}");
+	assert!(a1.failures.is_empty(), "{a1:?}");
 	assert_eq!(a1.uploaded, 1, "{a1:?}");
 	let b1 = engine.sync_once(p2).await.unwrap();
-	assert!(b1.errors.is_empty(), "{b1:?}");
+	assert!(b1.failures.is_empty(), "{b1:?}");
 
 	// Move g.txt OUT of L1 and INTO L2 (filesystem move across sync roots).
 	std::fs::rename(l1.join("g.txt"), l2.join("g.txt")).unwrap();
 
 	let a2 = engine.sync_once(p1).await.unwrap();
-	assert!(a2.errors.is_empty(), "{a2:?}");
+	assert!(a2.failures.is_empty(), "{a2:?}");
 	let b2 = engine.sync_once(p2).await.unwrap();
-	assert!(b2.errors.is_empty(), "{b2:?}");
+	assert!(b2.failures.is_empty(), "{b2:?}");
 	assert_eq!(b2.uploaded, 1, "P2 should upload g.txt: {b2:?}");
 
 	// P1's remote (R1) must no longer have g.txt.
@@ -1199,7 +1199,7 @@ async fn move25_mass_move_out_trips_guard() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Move ALL files OUT of the sync root entirely (to an external temp dir). Within the pair this
@@ -1210,7 +1210,7 @@ async fn move25_mass_move_out_trips_guard() {
 		std::fs::rename(sc.local.join("watched").join(&name), external.join(&name)).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.held_deletions() > 0 || r2.guard.is_some(),
 		"a genuine mass move-out (within-pair deletions) must trip the guard: {r2:?}"
@@ -1278,7 +1278,7 @@ async fn move_a1_remote_directory_rename_pulled_down() {
 	sc.cache_sees(f3.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 3, "{r1:?}");
 	assert!(read_eq(&sc.local, "docs/f1.txt", b"C1"));
 	assert!(read_eq(&sc.local, "docs/sub/f3.txt", b"C3"));
@@ -1304,7 +1304,7 @@ async fn move_a1_remote_directory_rename_pulled_down() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.downloaded, 0,
 		"children must NOT be re-downloaded: {r2:?}"
@@ -1379,13 +1379,14 @@ async fn move_a2_twoway_move_vs_delete() {
 		// the remote source is gone). Tolerate ONLY that, only on A — B performs no move, so any
 		// error B reports is real.
 		assert!(
-			ra.errors
+			ra.failures
 				.iter()
-				.all(|e| e.contains("cannot_move_this_file")),
+				.all(|f| f.step == SyncFailureStep::MoveRemote
+					&& f.error.server_code().as_deref() == Some("cannot_move_this_file")),
 			"A errors: {:?}",
-			ra.errors
+			ra.failures
 		);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -1414,14 +1415,14 @@ async fn move_a2_twoway_move_vs_delete() {
 	)
 	.await;
 	assert!(
-		ra.errors.is_empty(),
+		ra.failures.is_empty(),
 		"settled pass, A errors: {:?}",
-		ra.errors
+		ra.failures
 	);
 	assert!(
-		rb.errors.is_empty(),
+		rb.failures.is_empty(),
 		"settled pass, B errors: {:?}",
-		rb.errors
+		rb.failures
 	);
 	assert!(
 		settled(),
@@ -1504,8 +1505,8 @@ async fn move_a3_twoway_divergent_directory_rename() {
 			Order::Concurrent,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -1537,7 +1538,7 @@ async fn move_a3_twoway_divergent_directory_rename() {
 	)
 	.await;
 	for (side, report) in [("A", &ra), ("B", &rb)] {
-		assert!(report.errors.is_empty(), "{side}: {report:?}");
+		assert!(report.failures.is_empty(), "{side}: {report:?}");
 		assert_eq!(
 			report.uploaded + report.downloaded + report.moved_remote + report.moved_local,
 			0,
@@ -1570,12 +1571,12 @@ async fn move_a4_zero_byte_rename() {
 	write_file(&sc.local, "empty1.txt", b"");
 	write_file(&sc.local, "nonempty.txt", b"content-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	move_file(&sc.local, "empty1.txt", "empty2.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	let (_, files) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	assert!(
@@ -1612,13 +1613,13 @@ async fn move_a5_partial_subtree_move() {
 	write_file(&sc.local, "proj/a/2.txt", b"C2");
 	write_file(&sc.local, "proj/b/3.txt", b"C3");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 
 	// Move only proj/a/ -> proj/moved-a/, leaving proj/b/ in place.
 	move_file(&sc.local, "proj/a", "proj/moved-a");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"no child re-upload for a subtree move: {r2:?}"
@@ -1656,7 +1657,7 @@ async fn move_a6_move_into_simultaneously_renamed_dir() {
 	write_file(&sc.local, "olddir/seed.txt", b"seed-content");
 	write_file(&sc.local, "loose.txt", b"loose-C1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Offline: rename olddir -> newdir AND move loose.txt into newdir/.
@@ -1664,7 +1665,7 @@ async fn move_a6_move_into_simultaneously_renamed_dir() {
 	move_file(&sc.local, "loose.txt", "newdir/loose.txt");
 	let r2 = sc.sync().await;
 	assert!(
-		r2.errors.is_empty(),
+		r2.failures.is_empty(),
 		"no parent-missing / race failure: {r2:?}"
 	);
 
@@ -1701,7 +1702,7 @@ async fn move_a7_remote_move_with_edit_leaves_no_quarantine_copy() {
 	let mut rf = sc.upload_root("report.pdf", b"PDF-bytes-C1").await;
 	sc.cache_sees(rf.uuid()).await;
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "report.pdf", b"PDF-bytes-C1"));
 
@@ -1726,7 +1727,7 @@ async fn move_a7_remote_move_with_edit_leaves_no_quarantine_copy() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_local, 1, "the rename must be a local move: {r2:?}");
 	assert_eq!(r2.downloaded, 1, "the edit must be pulled onto it: {r2:?}");
 	assert!(
@@ -1831,7 +1832,10 @@ async fn assert_case_rename_converged(sc: &SingleClient, original: [Uuid; 4]) {
 async fn case_rename_passes(sc: &SingleClient, passes: usize, label: &str) {
 	for pass in 0..passes {
 		let report = sc.sync().await;
-		assert!(report.errors.is_empty(), "{label} pass {pass}: {report:?}");
+		assert!(
+			report.failures.is_empty(),
+			"{label} pass {pass}: {report:?}"
+		);
 		assert_eq!(
 			report.remotely_trashed, 0,
 			"{label} pass {pass}: {report:?}"
@@ -1848,7 +1852,7 @@ async fn local_case_only_dir_rename(mode: SyncMode) {
 	write_file(&sc.local, "Docs/a.txt", b"case-dir-A");
 	write_file(&sc.local, "Docs/sub/b.txt", b"case-dir-B");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 	let original = case_tree_uuids(&sc, "Docs").await;
 	for uuid in original {
@@ -1900,7 +1904,7 @@ async fn remote_case_only_dir_rename(mode: SyncMode) {
 		sc.cache_sees(uuid).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 2, "{r1:?}");
 	assert!(read_eq(&sc.local, "Docs/sub/b.txt", b"case-dir-B"));
 
@@ -1971,7 +1975,7 @@ async fn moved_subtree_uuids(sc: &SingleClient, dir: &RemoteDirectory) -> [Uuid;
 
 /// One pass that must have made exactly the given moves and nothing else.
 fn assert_moves_only(report: &SyncReport, moved_remote: usize, moved_local: usize, label: &str) {
-	assert!(report.errors.is_empty(), "{label}: {report:?}");
+	assert!(report.failures.is_empty(), "{label}: {report:?}");
 	assert_eq!(report.moved_remote, moved_remote, "{label}: {report:?}");
 	assert_eq!(report.moved_local, moved_local, "{label}: {report:?}");
 	assert_eq!(
@@ -2037,7 +2041,7 @@ async fn local_dir_move(mode: SyncMode) {
 	write_file(&sc.local, "docs/a.txt", MOVED_A);
 	write_file(&sc.local, "docs/sub/b.txt", MOVED_B);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 	let (dirs, _) = list_dir(&sc.resources.client, &sc.resources.dir).await;
 	let docs = find_dir(&dirs, "docs").expect("docs/ missing");
@@ -2106,7 +2110,7 @@ async fn remote_dir_move(mode: SyncMode) {
 		sc.cache_sees(uuid).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 3, "{r1:?}");
 	assert!(read_eq(&sc.local, "docs/sub/b.txt", MOVED_B));
 

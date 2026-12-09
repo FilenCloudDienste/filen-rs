@@ -8,8 +8,10 @@ use crate::{
 	sync_engine::{
 		IgnoreLevel, LocalSurvey, PairParams, PairPreparation, PairSurvey, PlannedActionKind,
 		PlannedNodeKind, RemoteRootCheck, SurveyCollision, SurveyCounts, SurveyLoop,
-		SurveyOutsideDir, SurveyUnreadable, SyncEngine, SyncProblemOutlook, SyncProblemRetry,
-		SyncProblemSubject, SyncSide, UnsyncableReason, engine::test_support::prepare_and_confirm,
+		SurveyOutsideDir, SurveyUnreadable, SyncEngine, SyncFailureStep, SyncProblemOutlook,
+		SyncProblemRetry, SyncProblemSubject, SyncSide, UnsyncableReason,
+		apply::test_support::{failure, halt_failure},
+		engine::test_support::prepare_and_confirm,
 	},
 };
 
@@ -50,7 +52,16 @@ fn report_with(entries: usize) -> SyncReport {
 				tracked: false,
 			})
 			.collect(),
-		errors: (0..entries).map(|index| format!("error-{index}")).collect(),
+		failures: (0..entries)
+			.map(|index| {
+				failure(
+					&format!("failure-{index}"),
+					SyncFailureStep::Upload,
+					ErrorKind::IO,
+					"denied",
+				)
+			})
+			.collect(),
 		quarantined: (0..entries)
 			.map(|index| format!("quarantined-{index}"))
 			.collect(),
@@ -64,7 +75,7 @@ fn list_lengths(report: &SyncPassReport) -> [usize; 6] {
 		report.held.len(),
 		report.unsyncable.len(),
 		report.ignored.len(),
-		report.errors.len(),
+		report.failures.len(),
 		report.quarantined.len(),
 	]
 }
@@ -75,7 +86,7 @@ fn totals(report: &SyncPassReport) -> [u64; 6] {
 		report.held_total,
 		report.unsyncable_total,
 		report.ignored_total,
-		report.errors_total,
+		report.failures_total,
 		report.quarantined_total,
 	]
 }
@@ -98,7 +109,13 @@ fn a_report_past_the_limit_keeps_the_first_entries_and_counts_them_all() {
 	assert_eq!(report.held_deletions, 1001);
 	assert_eq!(report.conflicts.first(), Some(&conflict(0)));
 	assert_eq!(report.conflicts.last(), Some(&conflict(999)));
-	assert_eq!(report.errors.last().map(String::as_str), Some("error-999"));
+	assert_eq!(
+		report
+			.failures
+			.last()
+			.map(|failure| failure.rel_path.as_str()),
+		Some("failure-999")
+	);
 }
 
 #[test]
@@ -138,6 +155,7 @@ fn a_report_carries_its_counts_and_why_its_pass_failed() {
 		uploaded: 3,
 		interrupted: 4,
 		halted: Some(HaltReason::LocalStorageFull),
+		halted_by: Some(halt_failure(HaltReason::LocalStorageFull)),
 		guard: Some(GuardReason::RemoteEmptied { deletions: 5 }),
 		deletion_token: Some("token".to_owned()),
 		..SyncReport::default()
@@ -153,14 +171,19 @@ fn a_report_carries_its_counts_and_why_its_pass_failed() {
 		Some(SyncGuardReason::RemoteEmptied { deletions: 5 })
 	);
 	assert_eq!(mirrored.deletion_token.as_deref(), Some("token"));
+	let pass_failure = mirrored.pass_failure.expect("the pass halted");
+	assert_eq!(pass_failure.rel_path, "held.bin");
+	assert_eq!(pass_failure.step, SyncFailureStep::Download);
 	assert_eq!(
-		mirrored.pass_error.as_deref(),
+		pass_failure.error.kind(),
+		HaltReason::LocalStorageFull.error_kind()
+	);
+	assert_eq!(
+		pass_failure.error.inner_message().as_deref(),
 		Some("the local disk is full: no further downloads were started this pass")
 	);
-	assert_eq!(mirrored.pass_error_kind, Some(ErrorKind::IO));
 	let healthy = SyncPassReport::from(SyncReport::default());
-	assert_eq!(healthy.pass_error, None);
-	assert_eq!(healthy.pass_error_kind, None);
+	assert!(healthy.pass_failure.is_none());
 }
 
 /// What became of a decision about the held batch crosses with the guard's counts widened.
@@ -453,21 +476,30 @@ fn events_map_with_their_payloads() {
 		),
 	];
 	for (event, expected) in cases {
-		assert_eq!(SyncEventMessage::from(event), expected);
+		assert_eq!(
+			format!("{:?}", SyncEventMessage::from(event)),
+			format!("{:?}", expected)
+		);
 	}
 }
 
 #[test]
 fn a_conflict_event_carries_its_reason() {
 	assert_eq!(
-		SyncEventMessage::from(SyncEvent::Conflict {
-			rel_path: "x".to_owned(),
-			reason: ConflictReason::RemoteKeepsDir,
-		}),
-		SyncEventMessage::Conflict {
-			rel_path: "x".to_owned(),
-			reason: ConflictReason::RemoteKeepsDir,
-		}
+		format!(
+			"{:?}",
+			SyncEventMessage::from(SyncEvent::Conflict {
+				rel_path: "x".to_owned(),
+				reason: ConflictReason::RemoteKeepsDir,
+			})
+		),
+		format!(
+			"{:?}",
+			SyncEventMessage::Conflict {
+				rel_path: "x".to_owned(),
+				reason: ConflictReason::RemoteKeepsDir,
+			}
+		)
 	);
 }
 

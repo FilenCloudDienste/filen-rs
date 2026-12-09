@@ -11,7 +11,10 @@ use std::{
 };
 
 use filen_macros::shared_test_runtime;
+#[cfg(unix)]
+use filen_sdk_rs::sync_engine::SyncProblemCause;
 use filen_sdk_rs::{
+	ErrorKind,
 	auth::Client,
 	fs::{
 		HasName, HasUUID,
@@ -21,8 +24,8 @@ use filen_sdk_rs::{
 	},
 	io::client_impl::IoSharedClientExt,
 	sync_engine::{
-		Backlog, GuardReason, IgnoreLevel, IgnoredPath, SyncEngine, SyncEvent, SyncMode,
-		SyncReport, WatchConfig,
+		Backlog, GuardReason, IgnoreLevel, IgnoredPath, SyncEngine, SyncEvent, SyncFailureStep,
+		SyncMode, SyncReport, WatchConfig,
 	},
 };
 use test_utils::with_versioning;
@@ -117,7 +120,7 @@ async fn remote_bytes(sc: &SingleClient, rel: &str) -> Vec<u8> {
 }
 
 fn clean(report: &SyncReport) {
-	assert!(report.errors.is_empty(), "pass errors: {report:?}");
+	assert!(report.failures.is_empty(), "pass errors: {report:?}");
 	assert!(report.halted.is_none(), "pass halted: {report:?}");
 	assert!(
 		report.deletion_decision.is_none(),
@@ -1272,9 +1275,15 @@ async fn filter_unreadable_local_filenignore_blocks_its_directory() {
 	let blocked = sc.sync().await;
 	drop(unreadable_rules);
 	assert!(blocked.refused.is_none(), "{blocked:?}");
-	assert_eq!(blocked.errors.len(), 1, "{blocked:?}");
-	assert!(
-		blocked.errors[0].starts_with("local scan: locked/.filenignore: "),
+	assert_eq!(blocked.failures.len(), 1, "{blocked:?}");
+	let failure = &blocked.failures[0];
+	assert_eq!(
+		(failure.step, failure.rel_path.as_str(), failure.cause),
+		(
+			SyncFailureStep::LocalScan,
+			"locked/.filenignore",
+			SyncProblemCause::IgnoreFileUnusable
+		),
 		"{blocked:?}"
 	);
 	assert_eq!(
@@ -1349,7 +1358,7 @@ async fn filter_unusable_remote_filenignore_blocks_its_directory() {
 
 	let blocked = sc.sync().await;
 	assert!(blocked.refused.is_none(), "{blocked:?}");
-	assert_eq!(blocked.errors.len(), 2, "{blocked:?}");
+	assert_eq!(blocked.failures.len(), 2, "{blocked:?}");
 	// The whole line, not the prefix: a rule file that merely failed to download reports under the
 	// same prefix, so a flaky fetch would otherwise stand in for the bodies this test staged.
 	for (dir, reason) in [
@@ -1358,7 +1367,12 @@ async fn filter_unusable_remote_filenignore_blocks_its_directory() {
 	] {
 		let expected = format!("remote {dir}/.filenignore: {reason}");
 		assert!(
-			blocked.errors.contains(&expected),
+			blocked.failures.iter().any(|failure| {
+				failure.step == SyncFailureStep::IgnoreRules
+					&& failure.rel_path == format!("{dir}/.filenignore")
+					&& failure.error.kind() == ErrorKind::Conversion
+					&& failure.to_string() == expected
+			}),
 			"{expected}: {blocked:?}"
 		);
 	}

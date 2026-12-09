@@ -47,7 +47,7 @@ async fn race_05_fast_path_same_size_mtime_advances_uploads() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "same.txt", b"AAAA");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Overwrite with the SAME size; the natural mtime advance must trigger detection. A short sleep
@@ -55,7 +55,7 @@ async fn race_05_fast_path_same_size_mtime_advances_uploads() {
 	tokio::time::sleep(Duration::from_millis(1100)).await;
 	write_file(&sc.local, "same.txt", b"BBBB");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 1,
 		"equal-size content change must re-upload via mtime fast-path: {r2:?}"
@@ -87,7 +87,7 @@ async fn race_06_fast_path_mtime_restored_to_baseline() {
 	write_file(&sc.local, "sneaky.txt", b"AAAA");
 	write_file(&sc.local, "other.txt", b"unrelated");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Capture the on-disk baseline mtime, rewrite same-size, force mtime back to it.
@@ -99,9 +99,9 @@ async fn race_06_fast_path_mtime_restored_to_baseline() {
 	set_mtime(&sc.local, "sneaky.txt", m);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 
 	let (_d, files) = sc.cache_list_root().await;
 	let sneaky = find_file(&files, "sneaky.txt").expect("sneaky.txt missing");
@@ -128,7 +128,7 @@ async fn race_07_clock_skew_backdated_edit_detected() {
 
 	let r1 = sc.sync().await;
 	assert!(
-		r1.errors.is_empty(),
+		r1.failures.is_empty(),
 		"future timestamp must not crash the pass: {r1:?}"
 	);
 	assert_eq!(
@@ -141,7 +141,7 @@ async fn race_07_clock_skew_backdated_edit_detected() {
 	set_mtime(&sc.local, "future.txt", SystemTime::now());
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 1,
 		"a backdated (mtime-decreased) content change must still be detected: {r2:?}"
@@ -166,7 +166,7 @@ async fn race_add_remote_fast_path_same_size_change_detected() {
 		"cache never observed rfast.txt"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "rfast.txt", b"AAAA"));
 
@@ -197,7 +197,7 @@ async fn race_add_remote_fast_path_same_size_change_detected() {
 	for _ in 0..8 {
 		let r = sc.sync().await;
 		if read_eq(&sc.local, "rfast.txt", b"BBBB") {
-			assert!(r.errors.is_empty(), "post-change pass errors: {r:?}");
+			assert!(r.failures.is_empty(), "post-change pass errors: {r:?}");
 			ok = true;
 			break;
 		}
@@ -220,7 +220,7 @@ async fn race_09_file_replaced_by_directory() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "node", b"A-file-content");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Flip the type: delete the file, create a directory of the same name with a child.
@@ -231,7 +231,7 @@ async fn race_09_file_replaced_by_directory() {
 	let mut converged = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "type-flip pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "type-flip pass errors: {r:?}");
 		let (dirs, files) = sc.cache_list_root().await;
 		let node_is_dir = find_dir(&dirs, "node").is_some();
 		let node_is_file = find_file(&files, "node").is_some();
@@ -260,7 +260,7 @@ async fn race_10_directory_replaced_by_file() {
 	write_file(&sc.local, "data/a.txt", b"A");
 	write_file(&sc.local, "data/b.txt", b"B");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 
 	// Flip the type: remove the dir tree, create a regular file of the same name.
@@ -270,7 +270,7 @@ async fn race_10_directory_replaced_by_file() {
 	let mut converged = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "type-flip pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "type-flip pass errors: {r:?}");
 		let (dirs, files) = sc.cache_list_root().await;
 		let data_is_file = find_file(&files, "data").is_some();
 		let data_is_dir = find_dir(&dirs, "data").is_some();
@@ -329,7 +329,7 @@ async fn race_13_unreadable_local_file_does_not_abort_pair() {
 	);
 	// secret.txt either failed (per-file error) or was skipped — never a coherent upload.
 	assert!(
-		find_file(&files, "secret.txt").is_none() || !r1.errors.is_empty(),
+		find_file(&files, "secret.txt").is_none() || !r1.failures.is_empty(),
 		"unreadable file must not be silently marked synced: {r1:?}"
 	);
 
@@ -338,7 +338,7 @@ async fn race_13_unreadable_local_file_does_not_abort_pair() {
 	let mut ok = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "post-restore pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "post-restore pass errors: {r:?}");
 		let (_d, files) = sc.cache_list_root().await;
 		if let Some(f) = find_file(&files, "secret.txt") {
 			assert_eq!(f.size, 1, "secret.txt size wrong");
@@ -380,7 +380,7 @@ async fn race_14_undeliverable_download_does_not_crash_pair() {
 		.expect("sync_once must not hard-error");
 	// Must not have produced a coherent file under a non-writable root.
 	assert!(
-		!sc.local.join("readonly.txt").exists() || !r1.errors.is_empty(),
+		!sc.local.join("readonly.txt").exists() || !r1.failures.is_empty(),
 		"undeliverable download must not be silently marked complete: {r1:?}"
 	);
 	// No zero-length/partial artifact masquerading as complete.
@@ -398,7 +398,7 @@ async fn race_14_undeliverable_download_does_not_crash_pair() {
 	for _ in 0..6 {
 		let r = sc.engine.sync_once(sc.pair).await.expect("sync_once");
 		if read_eq(&sc.local, "readonly.txt", b"A-payload") {
-			assert!(r.errors.is_empty(), "post-restore pass errors: {r:?}");
+			assert!(r.failures.is_empty(), "post-restore pass errors: {r:?}");
 			ok = true;
 			break;
 		}
@@ -459,7 +459,7 @@ async fn race_16_twoway_divergence_conflicts_without_loss() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -529,7 +529,7 @@ async fn race_25_same_content_rewrite_no_false_conflict() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -564,7 +564,7 @@ async fn race_21_zero_byte_is_real_data_not_absence() {
 	write_file(&sc.local, "empty.txt", b"");
 	write_file(&sc.local, "note.txt", b"A-original");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.uploaded, 2,
 		"both files (incl. the empty one) upload: {r1:?}"
@@ -581,7 +581,7 @@ async fn race_21_zero_byte_is_real_data_not_absence() {
 	tokio::time::sleep(Duration::from_millis(1100)).await;
 	write_file(&sc.local, "note.txt", b"");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"truncation to 0 is NOT a deletion: {r2:?}"
@@ -623,7 +623,7 @@ async fn race_24_first_sync_into_populated_destination_no_wipe() {
 	let mut merged = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "first-run pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "first-run pass errors: {r:?}");
 		assert_eq!(
 			r.locally_deleted, 0,
 			"must not delete local-only data: {r:?}"
@@ -664,7 +664,7 @@ async fn race_23_mass_delete_guard_holds_bulk_vanish() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, TOTAL, "all bulk files uploaded: {r1:?}");
 
 	// Delete the entire directory at once (mass vanish).
@@ -726,7 +726,7 @@ async fn race_19_symlink_and_loop_do_not_hang_scan() {
 	let r1 = tokio::time::timeout(Duration::from_secs(180), sc.sync())
 		.await
 		.expect("sync hung on the symlink loop");
-	assert!(r1.errors.is_empty(), "the loop is no error: {r1:?}");
+	assert!(r1.failures.is_empty(), "the loop is no error: {r1:?}");
 	// target.txt, doomed.txt, link.txt and real/in.txt, and nothing through `alias` or the loop.
 	assert_eq!(r1.uploaded, 4, "{r1:?}");
 	let aliases = vec![
@@ -753,7 +753,7 @@ async fn race_19_symlink_and_loop_do_not_hang_scan() {
 	assert!(r2.guard.is_none(), "the loop held the deletion: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.unsyncable, aliases,
 		"both links are reported again, and nothing else: {r2:?}"
@@ -803,7 +803,7 @@ async fn race_add_hardlink_two_paths_independent_remote_files() {
 	std::fs::hard_link(sc.local.join("orig.txt"), sc.local.join("hardlink.txt")).unwrap();
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	// Two distinct names exist; both must be uploaded as independent remote files.
 	let (_d, files) = sc.cache_list_root().await;
 	assert!(
@@ -821,7 +821,7 @@ async fn race_add_hardlink_two_paths_independent_remote_files() {
 	let mut ok = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "post-edit pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "post-edit pass errors: {r:?}");
 		let (_d, files) = sc.cache_list_root().await;
 		let want = b"B-shared-inode-edit".len() as u64;
 		let a = find_file(&files, "orig.txt").map(|f| f.size);
@@ -850,7 +850,7 @@ async fn race_22_local_backup_delete_never_wipes_remote_copy() {
 	let sc = single_client(SyncMode::LocalBackup).await;
 	write_file(&sc.local, "keep.txt", b"A-local");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Externally edit the remote copy to B (versions in place), AND delete it locally.
@@ -860,7 +860,7 @@ async fn race_22_local_backup_delete_never_wipes_remote_copy() {
 	// Several backup passes: the remote copy must NEVER be trashed nor pulled back.
 	for _ in 0..4 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "backup pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "backup pass errors: {r:?}");
 		assert_eq!(
 			r.remotely_trashed, 0,
 			"LocalBackup must never trash a remote copy: {r:?}"
@@ -1034,7 +1034,7 @@ async fn race_add_move_between_passes_converges_no_duplicate() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, "dir1/x.txt", b"A-move-me");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Move across directories between passes.
@@ -1042,7 +1042,7 @@ async fn race_add_move_between_passes_converges_no_duplicate() {
 	let mut converged = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "move pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "move pass errors: {r:?}");
 		let (dirs, _f) = sc.cache_list_root().await;
 		let mut at_new = false;
 		let mut at_old = false;
@@ -1085,7 +1085,7 @@ async fn race_15_sibling_mutation_during_pass_converges() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Mutate siblings concurrently with one more sync pass.
@@ -1097,9 +1097,9 @@ async fn race_15_sibling_mutation_during_pass_converges() {
 	let r2 = sc.sync().await;
 	mutator.await.unwrap();
 	assert!(
-		r2.errors
+		r2.failures
 			.iter()
-			.all(|e| !e.to_lowercase().contains("panic")),
+			.all(|f| !f.to_string().to_lowercase().contains("panic")),
 		"pass must not crash on a vanished entry: {r2:?}"
 	);
 
@@ -1108,7 +1108,7 @@ async fn race_15_sibling_mutation_during_pass_converges() {
 	let mut converged = false;
 	for _ in 0..8 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "convergence pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "convergence pass errors: {r:?}");
 		conflicts_seen |= !r.conflicts.is_empty();
 		let (dirs, _f) = sc.cache_list_root().await;
 		if let Some(td) = find_dir(&dirs, "tree") {

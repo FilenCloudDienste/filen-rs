@@ -381,7 +381,7 @@ pub fn assert_noop(r: &SyncReport) {
 	assert_eq!(r.moved_local, 0, "{r:?}");
 	assert_eq!(r.conflicts.len(), 0, "{r:?}");
 	assert_eq!(r.held_deletions(), 0, "{r:?}");
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 	assert!(r.halted.is_none(), "{r:?}");
 	assert!(r.deletion_decision.is_none(), "{r:?}");
 }

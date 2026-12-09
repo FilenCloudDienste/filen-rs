@@ -3,7 +3,7 @@ use uuid::Uuid;
 use super::{
 	super::{
 		ReadProblems,
-		tests::{blocked, download, failed, read, unread, unsyncable, upload},
+		tests::{blocked, download, failed, read, shared, unread, unsyncable, upload},
 	},
 	test_support::{LONG_AGO_MS, backdate},
 	*,
@@ -12,9 +12,10 @@ use crate::{
 	ErrorKind,
 	sync_engine::{
 		SyncProblemRetry, SyncSide, UnsyncableReason,
-		apply::{FailedPath, SyncReport, test_support::shared_error},
+		apply::{FailedPath, SyncReport},
 		baseline::{BaselineStore, MismatchedVersion, NodeKind},
 		ignore::{IgnoreLevel, IgnoreParseError, RuleError},
+		outcome::HaltReason,
 		problem::{ActionProblem, PairDetail, PairWide},
 	},
 };
@@ -51,7 +52,7 @@ fn pair_wide(cause: SyncProblemCause) -> Listed {
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause,
-			detail: PairDetail::Line("no".to_owned()),
+			detail: PairDetail::Error(Arc::new(Error::custom(ErrorKind::Internal, "no"))),
 		}],
 		..SyncReport::default()
 	};
@@ -245,12 +246,12 @@ fn a_rule_file_out_of_reach_is_as_wrong_as_it_was() {
 	let (known, problems) = known();
 	let failing = |kind| {
 		ReadProblems {
-			rules: vec![RuleError::NotDownloaded {
+			rules: shared(vec![RuleError::NotDownloaded {
 				level: IgnoreLevel::File {
 					dir: "d".to_owned(),
 				},
 				error: Error::custom(kind, "no"),
-			}],
+			}]),
 			..read(Vec::new())
 		}
 		.list(&SyncReport::default())
@@ -942,7 +943,7 @@ fn a_restart_keeps_what_is_wrong_with_an_item_and_nothing_of_the_pair() {
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::AccountFull,
-			detail: PairDetail::Line("full".to_owned()),
+			detail: PairDetail::Halt(HaltReason::RemoteStorageFull),
 		}],
 		failed_paths: vec![failed(&upload("upload"), SyncProblemCause::AccessDenied)],
 		unsyncable: vec![
@@ -976,10 +977,10 @@ fn a_restart_keeps_what_is_wrong_with_an_item_and_nothing_of_the_pair() {
 		dir: "d".to_owned(),
 	};
 	let read = ReadProblems {
-		rules: vec![
+		rules: shared(vec![
 			RuleError::User(rules(IgnoreLevel::User, Some(1))),
 			RuleError::Remote(rules(in_d, Some(7))),
-		],
+		]),
 		root_unavailable: true,
 		..read(vec![unread("unread", NodeKind::Dir)])
 	};
@@ -1260,7 +1261,7 @@ fn a_very_long_detail_is_kept_in_part() {
 	let (store, pair, known, problems) = stored();
 	let mut failed = failed(&upload("a"), SyncProblemCause::AccessDenied);
 	// After its 33 bytes of kind, the cap falls inside a character.
-	failed.error = shared_error(ErrorKind::Internal, &"\u{e9}".repeat(5000));
+	failed.error = Arc::new(Error::custom(ErrorKind::Internal, "\u{e9}".repeat(5000)));
 	let report = SyncReport {
 		failed_paths: vec![failed],
 		..SyncReport::default()

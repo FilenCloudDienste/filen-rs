@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use filen_macros::shared_test_runtime;
 use filen_types::fs::StableUuid;
 
+use filen_sdk_rs::ErrorKind;
 use filen_sdk_rs::fs::HasName;
 use filen_sdk_rs::fs::HasUUID;
 use filen_sdk_rs::sync::lock::ResourceLock;
@@ -24,7 +25,7 @@ async fn converge_01_single_local_create_propagates_up() {
 	write_file(&sc.local, "a.txt", b"hello");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+	assert!(r1.failures.is_empty(), "errors: {:?}", r1.failures);
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 	assert_eq!(r1.remotely_trashed, 0, "{r1:?}");
@@ -43,7 +44,7 @@ async fn converge_01_single_local_create_propagates_up() {
 	let r2 = sc.sync().await;
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	sc.cleanup();
 }
@@ -61,7 +62,7 @@ async fn converge_02_single_remote_create_propagates_down() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+	assert!(r1.failures.is_empty(), "errors: {:?}", r1.failures);
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
@@ -71,7 +72,7 @@ async fn converge_02_single_remote_create_propagates_down() {
 	let r2 = sc.sync().await;
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	sc.cleanup();
 }
@@ -86,11 +87,11 @@ async fn converge_03_one_sided_modification_propagates() {
 	write_file(&sc.local, "m.txt", b"v1");
 	let r0 = sc.sync().await;
 	assert_eq!(r0.uploaded, 1, "{r0:?}");
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 
 	write_file(&sc.local, "m.txt", b"v2-local");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.uploaded, 1,
 		"one-sided edit must update, not conflict: {r1:?}"
@@ -130,7 +131,7 @@ async fn converge_03_one_sided_modification_propagates() {
 		"cache never reflected v1"
 	);
 	let sconf = sc2.sync().await;
-	assert!(sconf.errors.is_empty(), "{sconf:?}");
+	assert!(sconf.failures.is_empty(), "{sconf:?}");
 	assert_eq!(
 		sconf.uploaded, 0,
 		"the confirming pass must be a no-op: {sconf:?}"
@@ -154,15 +155,15 @@ async fn converge_03_one_sided_modification_propagates() {
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 	while s1.downloaded == 0
 		&& s1
-			.errors
+			.failures
 			.iter()
-			.any(|e| e.contains("FileChangedDuringSync"))
+			.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 		&& std::time::Instant::now() < deadline
 	{
 		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 		s1 = sc2.sync().await;
 	}
-	assert!(s1.errors.is_empty(), "{s1:?}");
+	assert!(s1.failures.is_empty(), "{s1:?}");
 	assert_eq!(
 		s1.downloaded, 1,
 		"remote-origin edit must re-download: {s1:?}"
@@ -190,7 +191,7 @@ async fn converge_04_disjoint_changes_union() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
@@ -276,7 +277,7 @@ async fn converge_06_multi_pass_eventual_consistency() {
 
 	write_file(&sc.local, "p1.txt", b"1");
 	let ra = sc.sync().await;
-	assert!(ra.errors.is_empty(), "{ra:?}");
+	assert!(ra.failures.is_empty(), "{ra:?}");
 	assert_eq!(ra.uploaded, 1, "{ra:?}");
 
 	// Mid-flight: one new remote file and one new local file.
@@ -288,12 +289,12 @@ async fn converge_06_multi_pass_eventual_consistency() {
 	write_file(&sc.local, "p3.txt", b"3");
 
 	let rb = sc.sync().await;
-	assert!(rb.errors.is_empty(), "{rb:?}");
+	assert!(rb.failures.is_empty(), "{rb:?}");
 	assert_eq!(rb.downloaded, 1, "p2 must download: {rb:?}");
 	assert_eq!(rb.uploaded, 1, "p3 must upload: {rb:?}");
 
 	let rc = sc.sync().await;
-	assert!(rc.errors.is_empty(), "{rc:?}");
+	assert!(rc.failures.is_empty(), "{rc:?}");
 	assert_eq!(rc.uploaded, 0, "converged: {rc:?}");
 	assert_eq!(rc.downloaded, 0, "converged: {rc:?}");
 
@@ -317,13 +318,13 @@ async fn converge_07_idempotent_stability() {
 	std::fs::create_dir_all(sc.local.join("emptydir")).unwrap();
 
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 3, "{r0:?}");
 
 	let before = walk_tree(&sc.local);
 	for i in 0..5 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {i}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {i}: {r:?}");
 		assert_eq!(r.uploaded, 0, "pass {i}: {r:?}");
 		assert_eq!(r.downloaded, 0, "pass {i}: {r:?}");
 		assert_eq!(r.remotely_trashed, 0, "pass {i}: {r:?}");
@@ -360,7 +361,7 @@ async fn converge_08_no_oscillation_on_timestamp_jitter() {
 	// Touch locally: rewrite identical bytes (changes mtime, not content).
 	write_file(&sc.local, "t.txt", b"same");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.conflicts.len(),
 		0,
@@ -371,7 +372,7 @@ async fn converge_08_no_oscillation_on_timestamp_jitter() {
 	let mut last = sc.sync().await;
 	for _ in 0..3 {
 		last = sc.sync().await;
-		assert!(last.errors.is_empty(), "{last:?}");
+		assert!(last.failures.is_empty(), "{last:?}");
 	}
 	assert_eq!(last.uploaded, 0, "no perpetual re-upload: {last:?}");
 	assert_eq!(last.downloaded, 0, "no perpetual re-download: {last:?}");
@@ -393,7 +394,7 @@ async fn converge_09_local_delete_mirrors_to_remote() {
 
 	std::fs::remove_file(sc.local.join("del.txt")).unwrap();
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.remotely_trashed, 1,
 		"local delete should trash remote: {r1:?}"
@@ -436,7 +437,7 @@ async fn converge_09_remote_delete_mirrors_to_local() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.locally_deleted, 1,
 		"remote delete should remove local: {r1:?}"
@@ -465,7 +466,7 @@ async fn converge_10_local_backup_delete_not_mirrored() {
 
 	std::fs::remove_file(sc.local.join("keep.txt")).unwrap();
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.remotely_trashed, 0,
 		"backup must not mirror delete: {r1:?}"
@@ -505,7 +506,7 @@ async fn converge_10_remote_backup_delete_not_mirrored() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.locally_deleted, 0,
 		"remote-backup must not delete local: {r1:?}"
@@ -618,7 +619,7 @@ async fn converge_12_three_clients_union() {
 	for _ in 0..MAX_ROUNDS {
 		for (e, p) in [(&ea, pa), (&eb, pb), (&ec, pc)] {
 			let r = e.sync_once(p).await.expect("sync_once");
-			assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+			assert!(r.failures.is_empty(), "errors: {:?}", r.failures);
 			assert!(
 				r.conflicts.is_empty(),
 				"unexpected conflict: {:?}",
@@ -672,7 +673,7 @@ async fn converge_13_local_rename_propagates() {
 
 	move_file(&sc.local, "old.txt", "new.txt");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.moved_remote, 1, "rename should be a remote move: {r1:?}");
 	assert_eq!(r1.uploaded, 0, "rename must not re-upload: {r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
@@ -753,7 +754,7 @@ async fn converge_15_deep_nested_tree_propagates() {
 	loop {
 		passes += 1;
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {passes}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {passes}: {r:?}");
 		if r.uploaded == 0 && r.remote_dirs_created == 0 {
 			break;
 		}
@@ -816,7 +817,7 @@ async fn converge_17_baseline_persists_across_restart() {
 			.await
 			.unwrap();
 		let r0 = engine.sync_once(pair).await.unwrap();
-		assert!(r0.errors.is_empty(), "{r0:?}");
+		assert!(r0.failures.is_empty(), "{r0:?}");
 		assert_eq!(r0.uploaded, 2, "{r0:?}");
 		// engine drops here -> simulates process exit with persisted baseline.
 	}
@@ -830,7 +831,7 @@ async fn converge_17_baseline_persists_across_restart() {
 		.unwrap();
 
 	let r1 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r1.errors.is_empty(), "post-restart pass errors: {r1:?}");
+	assert!(r1.failures.is_empty(), "post-restart pass errors: {r1:?}");
 	assert_eq!(r1.uploaded, 0, "no re-upload after restart: {r1:?}");
 	assert_eq!(r1.downloaded, 0, "no re-download after restart: {r1:?}");
 	assert_eq!(
@@ -847,7 +848,7 @@ async fn converge_17_baseline_persists_across_restart() {
 	// A single new change after restart propagates (1 action).
 	write_file(&local, "r3.txt", b"three");
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 1,
 		"new change after restart must propagate: {r2:?}"
@@ -865,7 +866,7 @@ async fn converge_18_empty_dir_converges_and_persists() {
 	std::fs::create_dir_all(sc.local.join("emptydir")).unwrap();
 
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(
 		r0.remote_dirs_created, 1,
 		"empty dir should be created: {r0:?}"
@@ -886,7 +887,7 @@ async fn converge_18_empty_dir_converges_and_persists() {
 		let r = sc.sync().await;
 		assert_eq!(r.remote_dirs_created, 0, "{r:?}");
 		assert_eq!(r.remotely_trashed, 0, "{r:?}");
-		assert!(r.errors.is_empty(), "{r:?}");
+		assert!(r.failures.is_empty(), "{r:?}");
 	}
 	assert!(
 		sc.local.join("emptydir").is_dir(),
@@ -915,7 +916,7 @@ async fn converge_19_large_fanout_accurate_counts() {
 	loop {
 		passes += 1;
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {passes}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {passes}: {r:?}");
 		uploaded += r.uploaded;
 		dirs_created += r.remote_dirs_created;
 		if r.uploaded == 0 && r.remote_dirs_created == 0 {
@@ -958,7 +959,7 @@ async fn converge_20_alternating_one_sided_edits() {
 	// Local edit -> v1.
 	write_file(&sc.local, "seq.txt", b"v1");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
 	let (_d, files) = list_dir(&sc.cache.client, &sc.resources.dir).await;
@@ -981,7 +982,7 @@ async fn converge_20_alternating_one_sided_edits() {
 		"cache never reflected v1"
 	);
 	let rc = sc.sync().await;
-	assert!(rc.errors.is_empty(), "{rc:?}");
+	assert!(rc.failures.is_empty(), "{rc:?}");
 	assert_eq!(
 		rc.uploaded, 0,
 		"the confirming pass must be a no-op: {rc:?}"
@@ -1004,15 +1005,15 @@ async fn converge_20_alternating_one_sided_edits() {
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 	while r2.downloaded == 0
 		&& r2
-			.errors
+			.failures
 			.iter()
-			.any(|e| e.contains("FileChangedDuringSync"))
+			.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 		&& std::time::Instant::now() < deadline
 	{
 		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 		r2 = sc.sync().await;
 	}
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 1, "remote edit must pull: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert!(read_eq(&sc.local, "seq.txt", b"v2"));
@@ -1020,7 +1021,7 @@ async fn converge_20_alternating_one_sided_edits() {
 	// Local edit -> v3.
 	write_file(&sc.local, "seq.txt", b"v3");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 1, "{r3:?}");
 	assert_eq!(r3.conflicts.len(), 0, "{r3:?}");
 
@@ -1188,7 +1189,7 @@ async fn converge_23_first_sync_populated_dest_unions() {
 	write_file(&sc.local, "la.txt", b"l");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "first-sync should adopt+push local: {r1:?}");
 	assert_eq!(
 		r1.downloaded, 1,
@@ -1240,7 +1241,7 @@ async fn converge_24_offline_gap_backlog_converges() {
 	loop {
 		passes += 1;
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {passes}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {passes}: {r:?}");
 		if r.uploaded == 0
 			&& r.downloaded == 0
 			&& r.remote_dirs_created == 0
@@ -1346,13 +1347,13 @@ async fn converge_a1_subtree_deletion_propagates() {
 	write_file(&sc.local, "dir/sub/b.txt", b"b");
 	write_file(&sc.local, "dir/c.txt", b"c");
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 3, "{r0:?}");
 
 	// Delete the entire dir/ subtree locally.
 	std::fs::remove_dir_all(sc.local.join("dir")).unwrap();
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert!(
 		r1.remotely_trashed >= 1,
 		"subtree deletion should trash on remote: {r1:?}"
@@ -1380,7 +1381,7 @@ async fn converge_a2_directory_rename_no_duplication() {
 	write_file(&sc.local, "old/x.txt", b"1");
 	write_file(&sc.local, "old/sub/y.txt", b"2");
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 2, "{r0:?}");
 
 	// Rename the directory old/ -> new/.
@@ -1390,7 +1391,7 @@ async fn converge_a2_directory_rename_no_duplication() {
 	loop {
 		passes += 1;
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {passes}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {passes}: {r:?}");
 		assert_eq!(r.uploaded, 0, "dir rename must not re-upload bytes: {r:?}");
 		assert_eq!(r.conflicts.len(), 0, "{r:?}");
 		if r.moved_remote == 0 && r.remote_dirs_created == 0 && r.remotely_trashed == 0 {
@@ -1425,7 +1426,7 @@ async fn converge_a3_cross_dir_file_move() {
 	write_file(&sc.local, "src/m.txt", b"data");
 	std::fs::create_dir_all(sc.local.join("dst")).unwrap();
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 1, "{r0:?}");
 
 	let (root0, _f0) = list_dir(&sc.cache.client, &sc.resources.dir).await;
@@ -1435,7 +1436,7 @@ async fn converge_a3_cross_dir_file_move() {
 
 	move_file(&sc.local, "src/m.txt", "dst/m.txt");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.moved_remote, 1,
 		"cross-dir move should be a remote move: {r1:?}"
@@ -1504,7 +1505,7 @@ async fn run_a4_trial(order: Order) -> TreeMap {
 		);
 	}
 	let rconf = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-	assert!(rconf.errors.is_empty(), "{rconf:?}");
+	assert!(rconf.failures.is_empty(), "{rconf:?}");
 	assert_eq!(
 		rconf.uploaded + rconf.downloaded,
 		0,
@@ -1569,7 +1570,7 @@ async fn converge_a5_mixed_disjoint_ops_single_pass() {
 	write_file(&sc.local, "del.txt", b"d");
 	write_file(&sc.local, "mod.txt", b"m0");
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 3, "{r0:?}");
 
 	// Disjoint mix: local create new.txt, remote delete del.txt, local modify mod.txt.
@@ -1591,7 +1592,7 @@ async fn converge_a5_mixed_disjoint_ops_single_pass() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "new.txt create + mod.txt update: {r1:?}");
 	assert_eq!(r1.locally_deleted, 1, "del.txt removed locally: {r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
@@ -1631,7 +1632,7 @@ async fn converge_a6_local_backup_positive_convergence() {
 	// Seed an existing synced file.
 	write_file(&sc.local, "lbmod.txt", b"m0");
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 1, "{r0:?}");
 
 	// Local create + local update.
@@ -1642,7 +1643,7 @@ async fn converge_a6_local_backup_positive_convergence() {
 	sc.cache_sees(ro.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "create + update both pushed: {r1:?}");
 	assert_eq!(r1.downloaded, 0, "backup must not pull remote-only: {r1:?}");
 
@@ -1682,7 +1683,7 @@ async fn converge_a7_new_dir_and_child_ordering() {
 	loop {
 		passes += 1;
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {passes}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {passes}: {r:?}");
 		if r.uploaded == 0 && r.remote_dirs_created == 0 {
 			break;
 		}
@@ -1743,7 +1744,7 @@ async fn versioning_disabled_body(sc: &SingleClient) {
 
 	write_file(&sc.local, "vd.txt", b"v1");
 	let r0 = sc.sync().await;
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	assert_eq!(r0.uploaded, 1, "{r0:?}");
 
 	let (_d, files) = list_dir(&sc.cache.client, &sc.resources.dir).await;
@@ -1758,7 +1759,7 @@ async fn versioning_disabled_body(sc: &SingleClient) {
 		"precondition: the cache carries the file's lineage id"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 
@@ -1770,7 +1771,7 @@ async fn versioning_disabled_body(sc: &SingleClient) {
 	// the live file) and announces the successor separately.
 	write_file(&sc.local, "vd.txt", b"v2 is longer");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "the local edit pushes: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 
@@ -1812,7 +1813,7 @@ async fn versioning_disabled_body(sc: &SingleClient) {
 
 	// And the pass that reads it: our own version at the path, one lineage, nothing to do.
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 0, "no re-push: {r3:?}");
 	assert_eq!(r3.downloaded, 0, "no spurious re-download: {r3:?}");
 	assert_eq!(
@@ -1853,7 +1854,7 @@ async fn converge_a_dir_restored_between_passes_is_planned_against_whole() {
 		"cache never observed inside.txt"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "docs/inside.txt", b"kept"));
 
@@ -1869,7 +1870,7 @@ async fn converge_a_dir_restored_between_passes_is_planned_against_whole() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");

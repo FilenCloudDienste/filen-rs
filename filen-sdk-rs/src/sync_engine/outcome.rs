@@ -569,9 +569,9 @@ impl HaltReason {
 		}
 	}
 
-	/// The line saying a pass halted on this: what [`pass_error`](super::SyncReport::pass_error)
-	/// gives for a pass that halted, as in "the local disk is full: no further downloads were
-	/// started this pass".
+	/// The line saying a pass halted on this, as in "the local disk is full: no further downloads
+	/// were started this pass": what the error of the failure a halted pass reports as its own
+	/// says (see [`pass_failure`](super::SyncReport::pass_failure)).
 	pub fn held_line(self) -> String {
 		format!(
 			"{self}: no further {} were started this pass",

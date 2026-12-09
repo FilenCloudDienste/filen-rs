@@ -156,8 +156,11 @@ async fn a_second_open_of_the_same_account_attaches_and_takes_the_listener() {
 	};
 	core.live.deliveries.send(delivery.clone()).unwrap();
 	assert_eq!(
-		second.recv_timeout(Duration::from_secs(30)).unwrap(),
-		delivery
+		format!(
+			"{:?}",
+			second.recv_timeout(Duration::from_secs(30)).unwrap()
+		),
+		format!("{:?}", delivery)
 	);
 	assert!(
 		first.try_recv().is_err(),
@@ -628,11 +631,14 @@ fn the_recent_ring_keeps_the_latest_events_without_progress_or_reports() {
 	let recent = lock(&live.recent);
 	assert_eq!(recent.len(), RECENT_EVENTS);
 	assert_eq!(
-		recent.front().map(|event| &event.event),
-		Some(&SyncEventMessage::Conflict {
-			rel_path: "conflict-0".to_owned(),
-			reason: ConflictReason::Diverged,
-		}),
+		format!("{:?}", recent.front().map(|event| &event.event)),
+		format!(
+			"{:?}",
+			Some(&SyncEventMessage::Conflict {
+				rel_path: "conflict-0".to_owned(),
+				reason: ConflictReason::Diverged,
+			})
+		),
 		"the oldest of the ring's events is the first conflict: PassStarted fell out"
 	);
 	assert!(

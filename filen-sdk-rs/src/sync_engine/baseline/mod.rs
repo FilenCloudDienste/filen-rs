@@ -1381,7 +1381,7 @@ fn is_write_lock_contention(error: &rusqlite::Error) -> bool {
 ///
 /// So the record is lost and the act it describes stands without it. Loudly, not silently: the
 /// error goes to the caller, this logs it with the pair, the path and which record failed, and a
-/// pass carries it in [`SyncReport::errors`](super::SyncReport::errors) with `store_failed` set, so
+/// pass carries it in [`SyncReport::failures`](super::SyncReport::failures) with `store_failed` set, so
 /// a watch loop counts the pass as failed and backs off instead of running the next one into the
 /// same wedged DB. What the next pass does about the lost record, per site:
 ///

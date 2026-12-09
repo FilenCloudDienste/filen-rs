@@ -29,7 +29,7 @@ pub(super) const DELIVERY_CHUNK: usize = 512;
 // Nearly every delivery is an event, a status comes once per pass: boxing the event would allocate
 // once per event to shrink the rare status.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) enum Delivery {
 	Event(SyncPassEvent),
 	/// A watch's status changed (and once when it starts).
@@ -47,7 +47,7 @@ pub(super) type Listener = Arc<dyn Fn(Vec<Delivery>) + Send + Sync>;
 pub(super) type ListenerSlot = Arc<Mutex<Listener>>;
 
 /// One call a binding's listener makes for a chunk: the two kinds keep their order.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(super) enum ListenerCall {
 	/// A run of consecutive pass events.
 	Events(Vec<SyncPassEvent>),
@@ -228,14 +228,17 @@ mod tests {
 		]);
 
 		assert_eq!(
-			coalesced,
-			vec![
-				status(1),
-				progress("a", TransferDirection::Upload, 50),
-				progress("a", TransferDirection::Download, 5),
-				uploading("a"),
-				progress("b", TransferDirection::Upload, 90),
-			]
+			format!("{:?}", coalesced),
+			format!(
+				"{:?}",
+				vec![
+					status(1),
+					progress("a", TransferDirection::Upload, 50),
+					progress("a", TransferDirection::Download, 5),
+					uploading("a"),
+					progress("b", TransferDirection::Upload, 90),
+				]
+			)
 		);
 	}
 
@@ -269,8 +272,11 @@ mod tests {
 		]);
 
 		assert_eq!(
-			coalesced,
-			vec![scanning(6, 50), status(1), scanning(7, 30), started]
+			format!("{:?}", coalesced),
+			format!(
+				"{:?}",
+				vec![scanning(6, 50), status(1), scanning(7, 30), started]
+			)
 		);
 	}
 
@@ -294,7 +300,10 @@ mod tests {
 			progress("a", TransferDirection::Upload, 30),
 		];
 
-		assert_eq!(coalesce(deliveries.clone()), deliveries);
+		assert_eq!(
+			format!("{:?}", coalesce(deliveries.clone())),
+			format!("{:?}", deliveries)
+		);
 	}
 
 	fn planned(pass_id: u64) -> Delivery {
@@ -326,13 +335,16 @@ mod tests {
 		]);
 
 		assert_eq!(
-			calls,
-			vec![
-				ListenerCall::Events(vec![pass_event(planned(1)), pass_event(planned(2))]),
-				status_call(1),
-				status_call(2),
-				ListenerCall::Events(vec![pass_event(planned(3))]),
-			]
+			format!("{:?}", calls),
+			format!(
+				"{:?}",
+				vec![
+					ListenerCall::Events(vec![pass_event(planned(1)), pass_event(planned(2))]),
+					status_call(1),
+					status_call(2),
+					ListenerCall::Events(vec![pass_event(planned(3))]),
+				]
+			)
 		);
 	}
 
@@ -341,18 +353,21 @@ mod tests {
 		let calls = listener_calls(vec![planned(1), planned(2), planned(3)]);
 
 		assert_eq!(
-			calls,
-			vec![ListenerCall::Events(vec![
-				pass_event(planned(1)),
-				pass_event(planned(2)),
-				pass_event(planned(3)),
-			])]
+			format!("{:?}", calls),
+			format!(
+				"{:?}",
+				vec![ListenerCall::Events(vec![
+					pass_event(planned(1)),
+					pass_event(planned(2)),
+					pass_event(planned(3)),
+				])]
+			)
 		);
 	}
 
 	#[test]
 	fn an_empty_chunk_makes_no_call() {
-		assert_eq!(listener_calls(Vec::new()), Vec::new());
+		assert!(listener_calls(Vec::new()).is_empty());
 	}
 
 	#[test]
@@ -375,7 +390,10 @@ mod tests {
 			"{:?}",
 			received.iter().map(Vec::len).collect::<Vec<_>>()
 		);
-		assert_eq!(received.into_iter().flatten().collect::<Vec<_>>(), sent);
+		assert_eq!(
+			format!("{:?}", received.into_iter().flatten().collect::<Vec<_>>()),
+			format!("{:?}", sent)
+		);
 	}
 
 	#[test]
@@ -418,7 +436,10 @@ mod tests {
 		let (first, first_chunks) = recording();
 		let sender = spawn_delivery(Arc::clone(&first));
 		sender.send(status(1)).unwrap();
-		assert_eq!(first_chunks.recv().unwrap(), vec![status(1)]);
+		assert_eq!(
+			format!("{:?}", first_chunks.recv().unwrap()),
+			format!("{:?}", vec![status(1)])
+		);
 
 		let (second, second_chunks) = recording();
 		let replacement = Arc::clone(&*second.lock().unwrap());
@@ -426,7 +447,10 @@ mod tests {
 		sender.send(status(2)).unwrap();
 		drop(sender);
 
-		assert_eq!(second_chunks.recv().unwrap(), vec![status(2)]);
+		assert_eq!(
+			format!("{:?}", second_chunks.recv().unwrap()),
+			format!("{:?}", vec![status(2)])
+		);
 		assert!(
 			first_chunks.recv().is_err(),
 			"the replaced listener must receive nothing more"

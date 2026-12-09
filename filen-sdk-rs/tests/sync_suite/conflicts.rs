@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use filen_macros::shared_test_runtime;
+use filen_sdk_rs::ErrorKind;
 use filen_sdk_rs::fs::file::RemoteFile;
 use filen_sdk_rs::fs::{HasName, HasUUID};
 use filen_sdk_rs::sync_engine::{
@@ -148,8 +149,8 @@ async fn conflict_01_both_modify_surfaces_conflict_both_versions_preserved() {
 			Order::AFirst,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -208,7 +209,7 @@ async fn conflict_02_persists_across_reruns_without_copy_growth() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		saw_conflict |= ra
@@ -235,7 +236,7 @@ async fn conflict_02_persists_across_reruns_without_copy_growth() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		let still = ra
@@ -317,7 +318,7 @@ async fn conflict_03_local_modify_vs_remote_delete_preserves_local_edit() {
 		.sync_once(tc.pair_b)
 		.await
 		.expect("engine B sync_once");
-	assert!(rb0.errors.is_empty(), "{rb0:?}");
+	assert!(rb0.failures.is_empty(), "{rb0:?}");
 	let (_d, rfiles) = tc.list_root().await;
 	assert!(
 		find_file(&rfiles, "report.doc").is_none(),
@@ -338,7 +339,7 @@ async fn conflict_03_local_modify_vs_remote_delete_preserves_local_edit() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -414,7 +415,7 @@ async fn conflict_04_remote_modify_vs_local_delete_preserves_remote_edit() {
 		.sync_once(tc.pair_b)
 		.await
 		.expect("engine B sync_once");
-	assert!(rb0.errors.is_empty(), "{rb0:?}");
+	assert!(rb0.failures.is_empty(), "{rb0:?}");
 	let (_d, rfiles) = tc.list_root().await;
 	let edited = find_file(&rfiles, "budget.csv").expect("B's edit never reached the remote");
 	assert_ne!(
@@ -437,7 +438,7 @@ async fn conflict_04_remote_modify_vs_local_delete_preserves_remote_edit() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -479,7 +480,7 @@ async fn conflict_05_create_vs_create_different_content() {
 	// — the create-vs-create the test is about. Racing the two passes instead would have both
 	// engines upload the same name, which the server linearizes into versions of one file.
 	let r0 = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-	assert!(r0.errors.is_empty(), "{r0:?}");
+	assert!(r0.failures.is_empty(), "{r0:?}");
 	let (_d, rfiles) = tc.list_root().await;
 	let uploaded = find_file(&rfiles, "fresh.txt").expect("A's create never reached the remote");
 	assert!(
@@ -502,7 +503,7 @@ async fn conflict_05_create_vs_create_different_content() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -537,7 +538,7 @@ async fn conflict_05_create_vs_create_different_content() {
 	)
 	.await;
 	assert!(
-		ra.errors.is_empty() && rb.errors.is_empty(),
+		ra.failures.is_empty() && rb.failures.is_empty(),
 		"{ra:?} {rb:?}"
 	);
 	assert_eq!(
@@ -629,7 +630,7 @@ async fn conflict_07_rename_vs_rename_file() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -687,7 +688,7 @@ async fn conflict_08_file_edit_vs_remote_type_flip_to_dir() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -760,7 +761,7 @@ async fn conflict_09_double_type_flip_file_to_dir_both_sides() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -792,13 +793,13 @@ async fn conflict_13_local_backup_delete_not_mirrored() {
 
 	write_file(&sc.local, "keep.txt", b"K");
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Delete locally; remote unchanged.
 	std::fs::remove_file(sc.local.join("keep.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup must NOT mirror the delete: {r2:?}"
@@ -853,7 +854,7 @@ async fn conflict_14_remote_backup_delete_not_mirrored() {
 		"cache never saw the seeded remote file"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "archive.bin", b"A"));
 
@@ -862,7 +863,7 @@ async fn conflict_14_remote_backup_delete_not_mirrored() {
 	sc.cache_drops(rf.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, 0,
 		"backup must NOT mirror remote delete: {r2:?}"
@@ -908,7 +909,7 @@ async fn conflict_15a_local_to_remote_local_wins_no_conflict() {
 	let _ = sc.upload_root("pin.txt", b"REM").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -960,7 +961,7 @@ async fn conflict_15b_remote_to_local_remote_wins_no_conflict() {
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		r2 = sc.sync().await;
 	}
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -1012,7 +1013,7 @@ async fn conflict_15c_unmodified_local_refresh_leaves_no_quarantine_copy() {
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		r2 = sc.sync().await;
 	}
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		read_eq(&sc.local, "fresh.txt", b"V222"),
 		"the refresh did not land"
@@ -1079,7 +1080,7 @@ async fn conflict_15d_pull_over_a_size_and_mtime_preserving_edit_quarantines_it(
 			.await
 			.expect("sync_once_observed");
 	}
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		read_eq(&sc.local, "doc.txt", b"V2V2"),
 		"the remote version did not land"
@@ -1194,7 +1195,7 @@ async fn conflict_21_mass_delete_gate_with_modify_vs_delete() {
 		"cache never converged the 50 files"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, TOTAL, "{r1:?}");
 
 	// Locally modify 3 of them.
@@ -1212,7 +1213,7 @@ async fn conflict_21_mass_delete_gate_with_modify_vs_delete() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.held_deletions() > 0 || r2.guard.is_some(),
 		"mass-delete guard must engage: {r2:?}"
@@ -1271,7 +1272,7 @@ async fn conflict_22_local_rename_vs_remote_modify() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1325,7 +1326,7 @@ async fn conflict_23_dir_delete_vs_new_child() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1388,7 +1389,7 @@ async fn conflict_24_conflict_copy_bytes_exact_binary() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1449,7 +1450,7 @@ async fn conflict_add_move_vs_modify() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1510,7 +1511,7 @@ async fn conflict_add_dir_rename_vs_rename() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1567,7 +1568,7 @@ async fn conflict_add_remote_rename_vs_local_modify() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1603,7 +1604,7 @@ async fn conflict_add_local_backup_content_divergence_no_conflict() {
 	let _ = sc.upload_root("b.txt", b"REM").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -1677,7 +1678,7 @@ async fn conflict_pair_isolation() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1750,7 +1751,7 @@ async fn conflict_add_subthreshold_dir_delete_vs_edited_child() {
 		)
 		.await;
 		assert!(
-			ra.errors.is_empty() && rb.errors.is_empty(),
+			ra.failures.is_empty() && rb.failures.is_empty(),
 			"{ra:?} {rb:?}"
 		);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -1966,7 +1967,7 @@ async fn conflict_10_case_only_collision() {
 		"the cache never dropped the trashed README"
 	);
 	let resolved = sc.sync().await;
-	assert!(resolved.errors.is_empty(), "{resolved:?}");
+	assert!(resolved.failures.is_empty(), "{resolved:?}");
 	assert_eq!(resolved.unsyncable, [], "{resolved:?}");
 	assert_eq!(
 		resolved.uploaded, 0,
@@ -2006,7 +2007,7 @@ async fn conflict_11_unicode_normalization_collision() {
 	for round in 0..2 {
 		let report = sc.sync().await;
 		assert_eq!(report.refused, None, "round {round}: {report:?}");
-		assert!(report.errors.is_empty(), "round {round}: {report:?}");
+		assert!(report.failures.is_empty(), "round {round}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "round {round}: {report:?}");
 		assert_eq!(report.local_dirs_created, 0, "round {round}: {report:?}");
 		assert_eq!(report.remote_dirs_created, 0, "round {round}: {report:?}");
@@ -2049,7 +2050,7 @@ async fn conflict_12_sanitization_collision_onto_one_local_path() {
 		};
 	for round in 0..2 {
 		let report = sc.sync().await;
-		assert!(report.errors.is_empty(), "round {round}: {report:?}");
+		assert!(report.failures.is_empty(), "round {round}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "round {round}: {report:?}");
 		let created = if round == 0 { pulled.len() } else { 0 };
 		assert_eq!(
@@ -2085,7 +2086,7 @@ async fn conflict_16_resolve_keep_local() {
 
 	// The divergence is surfaced and HELD: no transfer, and it does not silently resolve itself.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.conflict_paths().any(|c| c == "conf.txt"),
 		"divergence must surface: {r2:?}"
@@ -2112,7 +2113,7 @@ async fn conflict_16_resolve_keep_local() {
 		"keep-local moves no copy into the bin"
 	);
 	let r4 = sc.sync().await;
-	assert!(r4.errors.is_empty(), "{r4:?}");
+	assert!(r4.failures.is_empty(), "{r4:?}");
 	assert!(r4.conflicts.is_empty(), "conflict not cleared: {r4:?}");
 	assert_eq!(
 		r4.uploaded, 1,
@@ -2159,7 +2160,7 @@ async fn conflict_17_resolve_keep_remote() {
 	sc.cache_sees(remote_version.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.conflict_paths().any(|c| c == "conf2.txt"),
 		"divergence must surface: {r2:?}"
@@ -2180,7 +2181,7 @@ async fn conflict_17_resolve_keep_remote() {
 		"the path the resolution named does not hold the edit it moved aside"
 	);
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert!(r3.conflicts.is_empty(), "conflict not cleared: {r3:?}");
 	assert_eq!(
 		r3.downloaded, 1,
@@ -2242,7 +2243,7 @@ async fn conflict_19_conflict_copy_naming_no_collision_or_recursion() {
 		"keep-both must preserve the local copy as a.old.txt"
 	);
 	let r = sc.sync().await;
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 	assert!(r.conflicts.is_empty(), "first conflict not cleared: {r:?}");
 	assert!(
 		read_eq(&sc.local, "a.txt", b"REMOTE-1"),
@@ -2286,7 +2287,7 @@ async fn conflict_19_conflict_copy_naming_no_collision_or_recursion() {
 	);
 
 	let r = sc.sync().await;
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 	assert!(r.conflicts.is_empty(), "second conflict not cleared: {r:?}");
 	assert!(read_eq(&sc.local, "a.txt", b"REMOTE-2"));
 
@@ -2337,7 +2338,7 @@ async fn conflict_add_resolved_copy_round_trips() {
 
 	// Pass 1 after the resolution: the copy uploads once, the remote copy is pulled.
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert!(r1.conflicts.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "the leftover copy uploads once: {r1:?}");
 	assert_eq!(r1.downloaded, 1, "the remote winner is pulled: {r1:?}");
@@ -2350,7 +2351,7 @@ async fn conflict_add_resolved_copy_round_trips() {
 	let footprint = total_files(&sc.local);
 	for pass in 0..2 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {pass}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {pass}: {r:?}");
 		assert!(
 			r.conflicts.is_empty(),
 			"conflict returned on pass {pass}: {r:?}"
@@ -2415,7 +2416,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 		"the cache never observed the engine's own upload"
 	);
 	let settle = engine1.sync_once(pair1).await.unwrap();
-	assert!(settle.errors.is_empty(), "{settle:?}");
+	assert!(settle.failures.is_empty(), "{settle:?}");
 
 	write_file(&local, "persist.txt", b"LLLLLLLLLL");
 	let builder = resources
@@ -2434,7 +2435,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 	);
 
 	let r2 = engine1.sync_once(pair1).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.conflict_paths().any(|c| c == "persist.txt"),
 		"divergence must surface: {r2:?}"
@@ -2456,7 +2457,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 	assert_eq!(pair2, pair1, "re-registering the pair must reuse its id");
 
 	let r3 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert!(
 		r3.conflict_paths().any(|c| c == "persist.txt"),
 		"the held conflict must survive the restart: {r3:?}"
@@ -2492,7 +2493,7 @@ async fn conflict_18_conflict_persists_across_restart() {
 		"keep-local moves no copy into the bin"
 	);
 	let r4 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r4.errors.is_empty(), "{r4:?}");
+	assert!(r4.failures.is_empty(), "{r4:?}");
 	assert!(r4.conflicts.is_empty(), "conflict not cleared: {r4:?}");
 	assert_eq!(
 		r4.uploaded, 1,
@@ -2558,8 +2559,8 @@ async fn conflict_26_same_round_edits_surface_on_the_superseded_client() {
 			Order::AFirst,
 		)
 		.await;
-		assert!(rc_a.errors.is_empty(), "{rc_a:?}");
-		assert!(rc_b.errors.is_empty(), "{rc_b:?}");
+		assert!(rc_a.failures.is_empty(), "{rc_a:?}");
+		assert!(rc_b.failures.is_empty(), "{rc_b:?}");
 
 		// Let the clock leave the second the shared version was stamped in. The server records a
 		// version's time to the second, and the winner's side of this race is recognised by the buried
@@ -2579,8 +2580,8 @@ async fn conflict_26_same_round_edits_surface_on_the_superseded_client() {
 			Order::Concurrent,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		assert_eq!(
 			ra.uploaded + rb.uploaded,
 			2,
@@ -2626,8 +2627,8 @@ async fn conflict_26_same_round_edits_surface_on_the_superseded_client() {
 				Order::AFirst,
 			)
 			.await;
-			assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-			assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+			assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+			assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 			from_a.extend(ra.conflict_paths().map(str::to_string));
 			from_b.extend(rb.conflict_paths().map(str::to_string));
 			conflicts.extend(from_a.iter().chain(from_b.iter()).cloned());
@@ -2771,7 +2772,7 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 		)
 		.await;
 		for warm in [&w_a, &w_b] {
-			assert!(warm.errors.is_empty(), "{warm:?}");
+			assert!(warm.failures.is_empty(), "{warm:?}");
 			assert_eq!(warm.uploaded, 0, "the empty pass uploaded: {warm:?}");
 			assert_eq!(warm.downloaded, 0, "the empty pass downloaded: {warm:?}");
 		}
@@ -2790,7 +2791,7 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 		)
 		.await;
 		assert!(
-			r0a.errors.is_empty() && r0b.errors.is_empty(),
+			r0a.failures.is_empty() && r0b.failures.is_empty(),
 			"{r0a:?} {r0b:?}"
 		);
 		assert_eq!(
@@ -2832,7 +2833,7 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 			)
 			.await;
 			assert!(
-				ra.errors.is_empty() && rb.errors.is_empty(),
+				ra.failures.is_empty() && rb.failures.is_empty(),
 				"{ra:?} {rb:?}"
 			);
 			for c in ra.conflict_paths().chain(rb.conflict_paths()) {
@@ -2862,7 +2863,7 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 		// rule above would turn every ordinary sequential edit into a conflict.
 		write_file(&tc.local_a, "solo.txt", b"S1");
 		let s0 = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-		assert!(s0.errors.is_empty(), "{s0:?}");
+		assert!(s0.failures.is_empty(), "{s0:?}");
 		assert_eq!(s0.uploaded, 1, "{s0:?}");
 
 		let (_d, files) = tc.list_root().await;
@@ -2874,7 +2875,7 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 			"A's cache never observed A's own push"
 		);
 		let s1 = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-		assert!(s1.errors.is_empty(), "{s1:?}");
+		assert!(s1.failures.is_empty(), "{s1:?}");
 		assert_eq!(
 			s1.uploaded + s1.downloaded,
 			0,
@@ -2896,15 +2897,15 @@ async fn conflict_27_concurrent_same_name_create_surfaces_a_conflict() {
 		let deadline = std::time::Instant::now() + Duration::from_secs(30);
 		while s2.downloaded == 0
 			&& s2
-				.errors
+				.failures
 				.iter()
-				.any(|e| e.contains("FileChangedDuringSync"))
+				.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 			&& std::time::Instant::now() < deadline
 		{
 			tokio::time::sleep(Duration::from_millis(500)).await;
 			s2 = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
 		}
-		assert!(s2.errors.is_empty(), "{s2:?}");
+		assert!(s2.failures.is_empty(), "{s2:?}");
 		assert_eq!(
 			s2.downloaded, 1,
 			"an edit made after a CONFIRMED push must pull: {s2:?}"
@@ -2975,8 +2976,8 @@ async fn conflict_28_keep_remote_restores_the_buried_edit() {
 			Order::AFirst,
 		)
 		.await;
-		assert!(rc_a.errors.is_empty(), "{rc_a:?}");
-		assert!(rc_b.errors.is_empty(), "{rc_b:?}");
+		assert!(rc_a.failures.is_empty(), "{rc_a:?}");
+		assert!(rc_b.failures.is_empty(), "{rc_b:?}");
 
 		// Let the clock leave the second the shared version was stamped in. The server records a
 		// version's time to the second, and the winner's side of this race is recognised by the buried
@@ -2995,8 +2996,8 @@ async fn conflict_28_keep_remote_restores_the_buried_edit() {
 			Order::Concurrent,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		assert_eq!(
 			ra.uploaded + rb.uploaded,
 			2,
@@ -3031,8 +3032,8 @@ async fn conflict_28_keep_remote_restores_the_buried_edit() {
 				Order::AFirst,
 			)
 			.await;
-			assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-			assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+			assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+			assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 			from_a.extend(ra.conflict_paths().map(str::to_string));
 			from_b.extend(rb.conflict_paths().map(str::to_string));
 			conflicts.extend(from_a.iter().chain(from_b.iter()).cloned());

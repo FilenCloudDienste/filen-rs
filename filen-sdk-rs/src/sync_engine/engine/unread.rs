@@ -56,7 +56,10 @@ impl Unread {
 	/// What the local read of `prep`, which met `errors`, did not see, for a pass to tell which
 	/// remembered problems it can speak of. It asks for no row, and knows every path also of a read that
 	/// met more gaps than it keeps, where the errors name the rest. Nothing is to be deleted by it.
-	pub(super) fn by_errors(prep: &Prepared, errors: &[ScanError]) -> Self {
+	pub(super) fn by_errors<'a>(
+		prep: &Prepared,
+		errors: impl IntoIterator<Item = &'a ScanError>,
+	) -> Self {
 		if prep.local_scan.complete {
 			return Self::Nothing;
 		}
@@ -68,7 +71,7 @@ impl Unread {
 		if gaps.len() < total {
 			// Only what changed under the read is a gap with no error of its own.
 			gaps.retain(|gap| matches!(gap.cause, ScanGapCause::ChangedDuringScan));
-			gaps.extend(errors.iter().filter_map(ScanError::gap));
+			gaps.extend(errors.into_iter().filter_map(ScanError::gap));
 		}
 		if gaps.is_empty() || gaps.len() < total {
 			return Self::Unknown;

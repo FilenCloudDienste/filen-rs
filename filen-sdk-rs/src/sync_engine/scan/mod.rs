@@ -106,6 +106,7 @@ use super::{
 	walk::{self, Walk, WalkError},
 };
 use crate::{
+	error::io_error_kind,
 	fs::name::ValidatedName,
 	io::{DOWNLOAD_TMP_EXT, FilenMetaExt},
 };
@@ -204,7 +205,7 @@ pub(crate) struct LocalNode {
 
 /// What went wrong for one entry during a scan. Non-fatal individually: the walk carries on, every
 /// error is logged at `warn` as it is recorded, and each is reported in the pass's
-/// [`SyncReport::errors`](super::SyncReport::errors). Any error marks the whole scan
+/// [`SyncReport::failures`](super::SyncReport::failures). Any error marks the whole scan
 /// [`incomplete`](LocalScan::complete), except a symlink that cannot be followed and a
 /// `.filenignore` that could not be used: what its rules cover is blocked instead (see
 /// [`LocalScan::ignore_blocked`]), so nothing was missed, only withheld.
@@ -285,7 +286,30 @@ impl fmt::Display for ScanError {
 	}
 }
 
+impl std::error::Error for ScanError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::Io { source, .. } => Some(source),
+			// It reads as the parse error itself, which has no source.
+			Self::IgnoreRules(_) | Self::Loop { .. } | Self::NonUtf8Name { .. } => None,
+		}
+	}
+}
+
 impl ScanError {
+	/// The kind of error it is: an entry that could not be read is the kind its I/O error converts
+	/// to, a symlink loop a [`Walk`](crate::ErrorKind::Walk) error, a name that is not UTF-8 an
+	/// [`InvalidName`](crate::ErrorKind::InvalidName) and a `.filenignore` that does not parse a
+	/// [`Conversion`](crate::ErrorKind::Conversion) error.
+	pub(crate) fn kind(&self) -> crate::ErrorKind {
+		match self {
+			Self::Io { source, .. } => io_error_kind(source),
+			Self::Loop { .. } => crate::ErrorKind::Walk,
+			Self::NonUtf8Name { .. } => crate::ErrorKind::InvalidName,
+			Self::IgnoreRules(_) => crate::ErrorKind::Conversion,
+		}
+	}
+
 	/// Whether it left the scan incomplete.
 	pub(super) fn missed(&self) -> bool {
 		match self {
@@ -524,13 +548,6 @@ pub(crate) struct LocalScan<N = Side<LocalNode>> {
 	/// on both sides, and withholds the deletion of a directory above one (see
 	/// `engine::Collisions`): a refused twin's absence from `nodes` is not a deletion.
 	pub(crate) collisions: BTreeSet<String>,
-}
-
-impl<N> LocalScan<N> {
-	/// One line per scan error a pass reports in [`SyncReport::errors`](super::SyncReport::errors).
-	pub(crate) fn reported_errors(&self) -> impl Iterator<Item = String> + '_ {
-		self.errors.iter().map(|e| format!("local scan: {e}"))
-	}
 }
 
 /// How long a download temp file goes unmodified before the scan takes it for one a killed

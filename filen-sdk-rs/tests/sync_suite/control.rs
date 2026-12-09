@@ -256,8 +256,8 @@ async fn control_04_add_second_pair_disjoint_both_converge() {
 	let (r1, r2) = tokio::join!(engine.sync_once(pair1), engine.sync_once(pair2));
 	let r1 = r1.unwrap();
 	let r2 = r2.unwrap();
-	assert!(r1.errors.is_empty(), "P1 errors: {r1:?}");
-	assert!(r2.errors.is_empty(), "P2 errors: {r2:?}");
+	assert!(r1.failures.is_empty(), "P1 errors: {r1:?}");
+	assert!(r2.failures.is_empty(), "P2 errors: {r2:?}");
 
 	// P1 uploaded its own file and NOT P2's; P2 downloaded its own and NOT P1's.
 	assert_eq!(
@@ -310,7 +310,7 @@ async fn control_user_ignore_applies_from_the_next_pass() {
 	engine.set_user_ignore("*.PSD").await.unwrap();
 
 	let first = engine.sync_once(pair).await.unwrap();
-	assert!(first.errors.is_empty(), "first pass errors: {first:?}");
+	assert!(first.failures.is_empty(), "first pass errors: {first:?}");
 	assert_eq!(first.uploaded, 1, "only b.txt may upload: {first:?}");
 	assert_eq!(
 		first.ignored,
@@ -331,7 +331,7 @@ async fn control_user_ignore_applies_from_the_next_pass() {
 
 	engine.set_user_ignore("").await.unwrap();
 	let second = engine.sync_once(pair).await.unwrap();
-	assert!(second.errors.is_empty(), "second pass errors: {second:?}");
+	assert!(second.failures.is_empty(), "second pass errors: {second:?}");
 	assert_eq!(
 		second.uploaded, 1,
 		"clearing the patterns must upload a.psd, and only it: {second:?}"
@@ -387,7 +387,7 @@ async fn control_07_three_disjoint_pairs_no_cross_contamination() {
 	let rep2 = engine.sync_once(pair2).await.unwrap();
 	let rep3 = engine.sync_once(pair3).await.unwrap();
 	for (label, r) in [("P1", &rep1), ("P2", &rep2), ("P3", &rep3)] {
-		assert!(r.errors.is_empty(), "{label} errors: {r:?}");
+		assert!(r.failures.is_empty(), "{label} errors: {r:?}");
 	}
 
 	assert_eq!(rep1.uploaded, 1, "P1: one upload only: {rep1:?}");
@@ -489,7 +489,7 @@ async fn control_11_baseline_persists_across_reopen() {
 			.await
 			.unwrap();
 		let r = engine.sync_once(pair).await.unwrap();
-		assert!(r.errors.is_empty(), "{r:?}");
+		assert!(r.failures.is_empty(), "{r:?}");
 		assert_eq!(r.uploaded, 7, "first pass uploads all files: {r:?}");
 	} // engine dropped — "process shutdown"
 
@@ -503,7 +503,7 @@ async fn control_11_baseline_persists_across_reopen() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"persisted baseline must avoid re-upload: {r2:?}"
@@ -569,7 +569,7 @@ async fn control_12_offline_changes_detected_after_reopen() {
 	let mut converged = false;
 	for _ in 0..6 {
 		let r = engine2.sync_once(pair2).await.unwrap();
-		assert!(r.errors.is_empty(), "post-restart pass errored: {r:?}");
+		assert!(r.failures.is_empty(), "post-restart pass errored: {r:?}");
 		// No spurious destructive action on any pass.
 		assert_eq!(
 			r.remotely_trashed, 0,
@@ -746,7 +746,7 @@ async fn control_22_bad_root_isolated_from_healthy_pair() {
 
 	// P1 still converges and uploads its file.
 	let r1 = engine.sync_once(pair1).await.unwrap();
-	assert!(r1.errors.is_empty(), "healthy P1 errored: {r1:?}");
+	assert!(r1.failures.is_empty(), "healthy P1 errored: {r1:?}");
 	assert_eq!(r1.uploaded, 1, "healthy P1 must still upload: {r1:?}");
 	let (_d, files) = list_remote(&resources).await;
 	assert!(has_file(&files, "ok.txt"), "healthy pair's file missing");
@@ -876,7 +876,7 @@ async fn control_01_pause_halts_resume_continues() {
 		(0, 0, 0, 0),
 		"a paused pass must touch nothing: {held:?}"
 	);
-	assert!(held.errors.is_empty(), "{held:?}");
+	assert!(held.failures.is_empty(), "{held:?}");
 	let (_d, files) = list_remote(&resources).await;
 	assert!(!has_file(&files, "a.txt"), "a paused pair uploaded anyway");
 
@@ -912,7 +912,7 @@ async fn control_01_pause_halts_resume_continues() {
 	);
 	let resumed = engine.sync_once(pair).await.unwrap();
 	assert!(!resumed.paused, "{resumed:?}");
-	assert!(resumed.errors.is_empty(), "{resumed:?}");
+	assert!(resumed.failures.is_empty(), "{resumed:?}");
 	assert_eq!(
 		resumed.uploaded, 1,
 		"the first pass after resume must apply the staged change: {resumed:?}"
@@ -1056,7 +1056,7 @@ async fn control_03_resume_no_redundant_retransfer() {
 	engine.resume_pair(pair).await.unwrap();
 
 	let after = engine.sync_once(pair).await.unwrap();
-	assert!(after.errors.is_empty(), "{after:?}");
+	assert!(after.failures.is_empty(), "{after:?}");
 	assert!(!after.paused, "{after:?}");
 	assert_eq!(
 		(
@@ -1140,14 +1140,16 @@ async fn control_05_remove_pair_leaves_both_sides_intact() {
 		.sync_once_observed(pair, &mut |event| events.push(event))
 		.await;
 	if let Err(error) = &refused {
-		assert_eq!(
-			events,
-			vec![SyncEvent::PassFailed {
-				error: error.to_string(),
-				kind: error.kind(),
-				cause: SyncProblemCause::Unknown,
-			}],
-			"a pass that fails outright must report it"
+		assert!(
+			matches!(
+				events.as_slice(),
+				[SyncEvent::PassFailed {
+					error: message,
+					kind,
+					cause: SyncProblemCause::Unknown,
+				}] if *message == error.to_string() && *kind == error.kind()
+			),
+			"a pass that fails outright must report it: {events:?}"
 		);
 	}
 	assert!(refused.is_err(), "a removed pair must not sync");
@@ -1214,7 +1216,7 @@ async fn control_06_remove_then_readd_first_sync_semantics() {
 		.await
 		.unwrap();
 	let r = engine.sync_once(readded).await.unwrap();
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 
 	// Nothing destroyed on either side...
 	assert_eq!(r.remotely_trashed, 0, "first sync trashed remote: {r:?}");
@@ -1287,7 +1289,7 @@ async fn control_16_reconfigure_mode_prospective() {
 
 	// The switch alone is a no-op: nothing is re-transferred and the baseline still holds.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "no re-upload from the mode change: {r2:?}");
 	assert_eq!(r2.downloaded, 0, "no re-download either: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -1296,7 +1298,7 @@ async fn control_16_reconfigure_mode_prospective() {
 	// A deletion made AFTER the switch is mirrored per the new mode (local-backup would not have).
 	std::fs::remove_file(sc.local.join("gone.txt")).unwrap();
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 1,
 		"the new mode propagates the deletion: {r3:?}"
@@ -1386,7 +1388,7 @@ async fn control_18_pause_mid_pass_coherent() {
 		.await
 		.expect("the suspended pass never escalated into a cancel")
 		.unwrap();
-	assert!(first.errors.is_empty(), "{first:?}");
+	assert!(first.failures.is_empty(), "{first:?}");
 	assert!(
 		first.uploaded > 0,
 		"the pause was supposed to land on a pass mid-transfer: {first:?}"
@@ -1419,7 +1421,7 @@ async fn control_18_pause_mid_pass_coherent() {
 	// And the next pass finishes the job without re-doing anything already recorded.
 	engine.resume_pair(pair).await.unwrap();
 	let second = engine.sync_once(pair).await.unwrap();
-	assert!(second.errors.is_empty(), "{second:?}");
+	assert!(second.failures.is_empty(), "{second:?}");
 	assert_eq!(second.interrupted, 0, "{second:?}");
 	assert!(
 		second.uploaded <= N - first.uploaded,
@@ -1536,7 +1538,7 @@ async fn control_18b_suspend_parks_and_resume_finishes_the_pass() {
 		.await
 		.expect("the resumed pass never finished")
 		.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(
 		report.interrupted, 0,
 		"a suspension that was resumed interrupts nothing: {report:?}"
@@ -1655,7 +1657,7 @@ async fn interrupt_journaled_upload(
 		.await
 		.expect("the cancelled pass never returned")
 		.unwrap();
-	assert!(first.errors.is_empty(), "{first:?}");
+	assert!(first.failures.is_empty(), "{first:?}");
 	assert_eq!(
 		(first.uploaded, first.interrupted),
 		(0, 1),
@@ -1723,7 +1725,7 @@ async fn control_an_upload_cut_by_a_pause_resumes_after_an_engine_restart() {
 		.await
 		.unwrap();
 
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, 1, "{report:?}");
 	let resumed = first_upload_progress(&log, "big.bin").expect("the upload reported no progress");
 	assert!(
@@ -1778,7 +1780,7 @@ async fn control_a_journal_whose_file_changed_is_dropped_and_the_file_uploaded_f
 	engine.resume_pair(pair).await.unwrap();
 	let report = engine.sync_once(pair).await.unwrap();
 
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, 1, "{report:?}");
 	let (uuid, content) = only_remote_file(&resources, "big.bin").await;
 	assert_ne!(
@@ -1892,7 +1894,7 @@ async fn control_19_remove_one_among_several() {
 		.await
 		.unwrap();
 	let r = engine.sync_once(readded).await.unwrap();
-	assert!(r.errors.is_empty(), "{r:?}");
+	assert!(r.failures.is_empty(), "{r:?}");
 	assert_eq!(r.uploaded, 1, "only the new file needs pushing: {r:?}");
 
 	for dir in [&local_1, &local_2, &local_3] {
@@ -2015,7 +2017,7 @@ async fn control_add_remove_pair_mid_pass() {
 	for _ in 0..4 {
 		let after = engine.sync_once(readded).await.unwrap();
 		assert_eq!(after.interrupted, 0, "{after:?}");
-		if after.errors.is_empty() {
+		if after.failures.is_empty() {
 			converged = true;
 			break;
 		}
@@ -2129,7 +2131,7 @@ async fn control_21_resume_long_pause_backlog_converges() {
 	let mut converged = false;
 	for _ in 0..8 {
 		let r = engine.sync_once(pair).await.unwrap();
-		assert!(r.errors.is_empty(), "{r:?}");
+		assert!(r.failures.is_empty(), "{r:?}");
 		assert!(r.conflicts.is_empty(), "unexpected conflict: {r:?}");
 		assert_eq!(r.held_deletions(), 0, "the guard held the backlog: {r:?}");
 		uploaded += r.uploaded;
@@ -2251,7 +2253,7 @@ async fn control_23_pause_status_survives_restart() {
 
 	engine2.resume_pair(pair).await.unwrap();
 	let resumed = engine2.sync_once(pair).await.unwrap();
-	assert!(resumed.errors.is_empty(), "{resumed:?}");
+	assert!(resumed.failures.is_empty(), "{resumed:?}");
 	assert_eq!(
 		resumed.uploaded, 1,
 		"the change staged while down did not sync after resume: {resumed:?}"
@@ -2304,7 +2306,7 @@ async fn control_24_reconfigure_while_paused_deferred() {
 
 	sc.engine.resume_pair(sc.pair).await.unwrap();
 	let resumed = sc.sync().await;
-	assert!(resumed.errors.is_empty(), "{resumed:?}");
+	assert!(resumed.failures.is_empty(), "{resumed:?}");
 	assert_eq!(
 		resumed.remotely_trashed, 1,
 		"the new mode must mirror the deletion staged while paused: {resumed:?}"
@@ -2415,7 +2417,7 @@ async fn control_add_persisted_pairs_autoload_on_fresh_start() {
 	);
 
 	let r_active = engine.sync_once(active).await.unwrap();
-	assert!(r_active.errors.is_empty(), "{r_active:?}");
+	assert!(r_active.failures.is_empty(), "{r_active:?}");
 	assert_eq!(
 		(r_active.uploaded, r_active.downloaded),
 		(1, 0),

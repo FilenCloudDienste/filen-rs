@@ -70,6 +70,37 @@ fn sdk_error_keeps_its_kind_through_nested_io_errors() {
 	assert_eq!(Error::from(outer).kind(), ErrorKind::Reqwest);
 }
 
+#[cfg(feature = "sync-engine")]
+#[test]
+fn an_io_errors_kind_is_the_one_it_converts_to() {
+	let shapes = || {
+		[
+			io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+			io::Error::other(std::fmt::Error),
+			io::Error::other(Error::custom(ErrorKind::MaxStorageReached, "quota")),
+			io::Error::other(io::Error::other(Error::custom(
+				ErrorKind::Reqwest,
+				"network",
+			))),
+		]
+	};
+	let kinds: Vec<ErrorKind> = shapes().iter().map(io_error_kind).collect();
+	assert_eq!(
+		kinds,
+		[
+			ErrorKind::IO,
+			ErrorKind::IO,
+			ErrorKind::MaxStorageReached,
+			ErrorKind::Reqwest
+		]
+	);
+	let converted: Vec<ErrorKind> = shapes()
+		.into_iter()
+		.map(|error| Error::from(error).kind())
+		.collect();
+	assert_eq!(kinds, converted);
+}
+
 #[test]
 fn plain_io_error_maps_to_io_kind() {
 	let err = Error::from(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
@@ -422,4 +453,87 @@ fn a_typed_error_reads_as_its_message_alone_and_downcasts() {
 	assert_eq!(found, Some("a/b"));
 	let (reason, _) = error.downcast::<InvalidNameError>().unwrap();
 	assert_eq!(reason.0, "a/b");
+}
+
+/// Words a caller puts around what went wrong, for the worded errors below.
+#[cfg(feature = "sync-engine")]
+#[derive(Debug, thiserror::Error)]
+enum Words {
+	/// Around an error of the SDK's own.
+	#[error("could not list it: {0}")]
+	Held(#[source] Error),
+	/// Around one the caller shares with something else that keeps it.
+	#[error("the lock was not taken")]
+	Shared(#[source] Arc<Error>),
+	/// Around a typed error the caller shares.
+	#[error("{0}")]
+	Typed(#[source] Arc<InvalidNameError>),
+}
+
+#[cfg(feature = "sync-engine")]
+fn api_error(code: &str) -> Error {
+	filen_types::error::ResponseError::ApiError {
+		message: Some("Not found".into()),
+		code: Some(code.into()),
+	}
+	.into()
+}
+
+/// A worded error reads as its words, with the kind it was given, and downcasts to them.
+#[cfg(feature = "sync-engine")]
+#[test]
+fn a_worded_error_reads_as_its_words() {
+	let worded = Error::worded(
+		ErrorKind::IO,
+		Words::Held(Error::custom(ErrorKind::IO, "disk I/O error")),
+	);
+	let words = "could not list it: Error of kind IO: context: disk I/O error";
+	assert_eq!(worded.kind(), ErrorKind::IO);
+	assert_eq!(
+		worded.to_string(),
+		format!("Error of kind IO: error: {words}")
+	);
+	assert_eq!(worded.inner_message().as_deref(), Some(words));
+	assert!(format!("{worded:?}").contains("inner: Some(Held(FilenSdkError {"));
+	assert!(matches!(
+		worded.downcast_ref::<Words>(),
+		Some(Words::Held(_))
+	));
+	let source = std::error::Error::source(&worded).map(ToString::to_string);
+	assert_eq!(source.as_deref(), Some(words));
+}
+
+/// Downcasting a worded error reaches through its words to the errors they hold: a server's answer
+/// keeps its code, whether the words hold its error or share it, and a typed error held in an `Arc`
+/// downcasts to itself.
+#[cfg(feature = "sync-engine")]
+#[test]
+fn a_worded_error_downcasts_through_its_words() {
+	let held = Error::worded(
+		ErrorKind::FileNotFound,
+		Words::Held(api_error("file_not_found")),
+	);
+	assert_eq!(held.server_code().as_deref(), Some("file_not_found"));
+	assert!(
+		held.downcast_ref::<filen_types::error::ResponseError>()
+			.is_some()
+	);
+
+	let shared = Arc::new(api_error("api_key_not_found"));
+	let worded = Error::worded(
+		ErrorKind::Unauthenticated,
+		Words::Shared(Arc::clone(&shared)),
+	);
+	assert_eq!(worded.server_code().as_deref(), Some("api_key_not_found"));
+
+	let typed = Error::worded(
+		ErrorKind::InvalidName,
+		Words::Typed(Arc::new(InvalidNameError("a/b".to_string()))),
+	);
+	let found = typed.downcast_ref::<InvalidNameError>().map(|e| &*e.0);
+	assert_eq!(found, Some("a/b"));
+	assert!(typed.downcast_ref::<io::Error>().is_none());
+	assert!(typed.server_code().is_none());
+	// Taking it apart reaches no further than it would without the words.
+	assert!(typed.downcast::<InvalidNameError>().is_err());
 }

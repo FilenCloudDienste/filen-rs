@@ -263,8 +263,8 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 			[report.uploaded, report.remoteDirsCreated, report.ignoredTotal, report.unsyncableTotal, report.unsyncableLocalAliasTotal],
 			[2n, 1n, 1n, 0n, 0n]
 		)
-		assert.deepEqual(report.errors, [])
-		assert.equal(report.passError, undefined)
+		assert.deepEqual(report.failures, [])
+		assert.equal(report.passFailure, undefined)
 
 		const done = await completed(from)
 		const passEvents = pass(done.passId)
@@ -316,7 +316,7 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 		from = events.length
 		await engine.requestPass(pair)
 		const requested = await completed(from, report => report.fullPassReason === "a caller asked for a pass")
-		assert.deepEqual([requested.event.inner.report.errors, requested.event.inner.report.uploaded], [[], 0n])
+		assert.deepEqual([requested.event.inner.report.failures, requested.event.inner.report.uploaded], [[], 0n])
 
 		assert.ok(
 			events.every(event => event.pairId === pair),

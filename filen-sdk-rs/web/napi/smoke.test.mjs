@@ -232,6 +232,8 @@ describe("exports", () => {
 			"SyncDeletionDecisionOutcome_Tags",
 			"SyncEventMessageTags",
 			"SyncEventMessage_Tags",
+			"SyncFailureStep",
+			"SyncFailureStepNapi",
 			"SyncGuardReasonTags",
 			"SyncGuardReason_Tags",
 			"SyncMode",

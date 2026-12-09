@@ -25,9 +25,9 @@ use crate::{
 	fs::file::cache::CacheableFile,
 	sync::lock::MAX_SLEEP_TIME_DEFAULT,
 	sync_engine::{
-		PauseMode, PlannedActionKind, ScanGapCause, SyncProblemCause, SyncProblemRetry,
-		SyncProblemSubject, SyncSide,
-		apply::{LockFailure, MismatchedDownload, PassStart, test_support::shared_error},
+		PauseMode, PlannedActionKind, ScanGapCause, SyncFailureStep, SyncProblemCause,
+		SyncProblemRetry, SyncProblemSubject, SyncSide,
+		apply::{MismatchedDownload, PassStart, test_support as apply_support},
 		baseline::{BaselineChange, LegacyItem, LegacySide, NodeKind},
 		bin::{
 			PruneSummary,
@@ -57,17 +57,19 @@ use crate::{
 fn failed_path(rel_path: &str, error: &str) -> FailedPath {
 	FailedPath {
 		rel_path: rel_path.to_string(),
-		error: shared_error(ErrorKind::Internal, error),
+		error: Arc::new(Error::custom(ErrorKind::Internal, error.to_owned())),
 		cause: SyncProblemCause::Unknown,
 		problem: None,
 	}
 }
 
-fn lock_failure() -> LockFailure {
-	LockFailure::new(&Arc::new(Error::custom(
+fn lock_failure() -> SyncFailure {
+	apply_support::failure(
+		"",
+		SyncFailureStep::DriveLock,
 		ErrorKind::RetryFailed,
 		"held by another device",
-	)))
+	)
 }
 
 /// A pass reconciled and screened as a list, in memory: what [`reconcile_and_screen`] screens in
@@ -292,7 +294,10 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 			mismatched: vec![MismatchedDownload {
 				rel_path: "a.txt".to_string(),
 				version: bad_version(Uuid::from_u128(2)),
-				error: shared_error(ErrorKind::Internal, "the content does not match its hash"),
+				error: Arc::new(Error::custom(
+					ErrorKind::Internal,
+					"the content does not match its hash".to_owned()
+				)),
 			}],
 			..SyncReport::default()
 		}),
@@ -427,16 +432,23 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 			"a side that filled up",
 			SyncReport {
 				halted: Some(crate::sync_engine::HaltReason::LocalStorageFull),
+				halted_by: Some(apply_support::halt_failure(
+					crate::sync_engine::HaltReason::LocalStorageFull,
+				)),
 				..SyncReport::default()
 			},
 		),
 		(
 			"a record that did not land",
 			SyncReport {
-				store_failed: Some(apply::StoreFailure::RecordNotWritten(shared_error(
-					ErrorKind::IO,
-					"disk I/O error",
-				))),
+				store_failed: Some(apply::StoreFailure::record_not_written(
+					&apply_support::failure(
+						"a.txt",
+						SyncFailureStep::Upload,
+						ErrorKind::IO,
+						"disk I/O error",
+					),
+				)),
 				..SyncReport::default()
 			},
 		),
@@ -4198,6 +4210,9 @@ async fn a_pass_cut_short_forgets_no_failures() {
 	let gate = engine.pass_gate(pair).await.unwrap();
 	let halted = SyncReport {
 		halted: Some(super::super::HaltReason::RemoteUnavailable),
+		halted_by: Some(apply_support::halt_failure(
+			crate::sync_engine::HaltReason::RemoteUnavailable,
+		)),
 		..SyncReport::default()
 	};
 	let interrupted = SyncReport {
@@ -4599,7 +4614,10 @@ fn a_streak_is_not_ended_at_a_path_whose_download_did_not_match_its_hash() {
 		mismatched: vec![MismatchedDownload {
 			rel_path: "a.txt".to_string(),
 			version: bad_version(bad),
-			error: shared_error(ErrorKind::Internal, "the content does not match its hash"),
+			error: Arc::new(Error::custom(
+				ErrorKind::Internal,
+				"the content does not match its hash".to_owned(),
+			)),
 		}],
 		..SyncReport::default()
 	};
@@ -5786,18 +5804,21 @@ async fn assert_held_by_the_next_passes(
 			panic!("a pass ends with its report: {events:?}");
 		};
 		assert_eq!(
-			events,
-			[
-				SyncEvent::PassStarted { mode },
-				SyncEvent::Conflict {
-					rel_path: held[0].rel_path.clone(),
-					reason: held[0].reason,
-				},
-				SyncEvent::Planned { actions: 0 },
-			]
+			format!("{:?}", events),
+			format!(
+				"{:?}",
+				[
+					SyncEvent::PassStarted { mode },
+					SyncEvent::Conflict {
+						rel_path: held[0].rel_path.clone(),
+						reason: held[0].reason,
+					},
+					SyncEvent::Planned { actions: 0 },
+				]
+			)
 		);
 		assert_eq!(report.conflicts, held);
-		assert_eq!(report.errors, Vec::<String>::new());
+		assert!(report.failures.is_empty(), "{:?}", report.failures);
 	}
 	assert_eq!(engine.list_conflicts(pair).await.unwrap(), held);
 	assert_eq!(
@@ -8436,7 +8457,7 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 	assert_eq!(held.held_deletions(), 2, "{:?}", held.held);
 	assert_eq!(held.deletion_decision, None);
 
-	assert_eq!(approved.locally_deleted, 1, "{:?}", approved.errors);
+	assert_eq!(approved.locally_deleted, 1, "{:?}", approved.failures);
 	assert!(!local.join("gone.txt").exists());
 	assert_eq!(paths(&approved), ["locked/in.txt"]);
 	assert_ne!(rest, token);
@@ -8457,9 +8478,12 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 			Some(not_applied)
 		);
 		assert!(
-			report.errors.iter().all(|error| error != not_applied),
+			report
+				.failures
+				.iter()
+				.all(|failure| failure.to_string() != not_applied),
 			"{:?}",
-			report.errors
+			report.failures
 		);
 	}
 }
@@ -8555,7 +8579,7 @@ async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_ba
 		assert_eq!(
 			approved.locally_deleted, 0,
 			"{refusal}: {:?}",
-			approved.errors
+			approved.failures
 		);
 		assert_eq!(
 			approved.deletion_decision,
@@ -8566,9 +8590,9 @@ async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_ba
 			Some(not_applied.clone())
 		);
 		assert!(
-			!approved.errors.contains(&not_applied),
+			!apply_support::failure_lines(&approved).contains(&not_applied),
 			"{:?}",
-			approved.errors
+			approved.failures
 		);
 		assert!(local.join("one.txt").exists() && local.join("two.txt").exists());
 		assert!(engine.restoring.lock().await.contains(&pair), "{refusal}");
@@ -8609,11 +8633,11 @@ async fn a_pass_refuses_to_restore_a_batch_held_for_its_incomplete_scan() {
 	);
 	assert!(
 		refused
-			.errors
+			.failures
 			.iter()
-			.all(|error| !error.starts_with("the held deletions were not restored")),
+			.all(|failure| failure.step != SyncFailureStep::Restore),
 		"{:?}",
-		refused.errors
+		refused.failures
 	);
 	assert_eq!(refused.held, held.held);
 	assert_eq!(refused.deletion_token, Some(token));
@@ -8659,8 +8683,8 @@ async fn an_approval_refused_for_the_cloud_view_is_applied_once_the_view_can_be_
 	let (refused, applied) = (refused.unwrap(), applied.unwrap());
 
 	assert_eq!(refused.deletion_token.as_ref(), Some(&token));
-	assert_eq!(refused.locally_deleted, 0, "{:?}", refused.errors);
-	assert_eq!(applied.locally_deleted, 2, "{:?}", applied.errors);
+	assert_eq!(refused.locally_deleted, 0, "{:?}", refused.failures);
+	assert_eq!(applied.locally_deleted, 2, "{:?}", applied.failures);
 	assert!(!local.join("one.txt").exists() && !local.join("two.txt").exists());
 	assert!(local.join("locked").exists());
 	assert_eq!(applied.guard, Some(GuardReason::ScanIncomplete));
@@ -9230,7 +9254,7 @@ fn a_restoration_lands_only_on_a_whole_clean_pass_that_deletes_nothing() {
 				mismatched: vec![MismatchedDownload {
 					rel_path: "top.txt".to_string(),
 					version: bad_version(Uuid::from_u128(1)),
-					error: shared_error(ErrorKind::Internal, "mismatch"),
+					error: Arc::new(Error::custom(ErrorKind::Internal, "mismatch".to_owned())),
 				}],
 				..clean.clone()
 			},
@@ -9253,6 +9277,9 @@ fn a_restoration_lands_only_on_a_whole_clean_pass_that_deletes_nothing() {
 			"a full side",
 			SyncReport {
 				halted: Some(crate::sync_engine::HaltReason::LocalStorageFull),
+				halted_by: Some(apply_support::halt_failure(
+					crate::sync_engine::HaltReason::LocalStorageFull,
+				)),
 				..clean.clone()
 			},
 		),
@@ -9872,12 +9899,15 @@ async fn a_pass_that_fails_outright_reports_pass_failed() {
 		.await
 		.unwrap_err();
 	assert_eq!(
-		events,
-		vec![SyncEvent::PassFailed {
-			error: error.to_string(),
-			kind: ErrorKind::InvalidState,
-			cause: SyncProblemCause::Unknown,
-		}]
+		format!("{:?}", events),
+		format!(
+			"{:?}",
+			vec![SyncEvent::PassFailed {
+				error: error.to_string(),
+				kind: ErrorKind::InvalidState,
+				cause: SyncProblemCause::Unknown,
+			}]
+		)
 	);
 
 	drop(engine);
@@ -10293,10 +10323,13 @@ async fn a_pass_that_could_not_take_the_drive_lock_leaves_every_failure_streak_a
 		"the pass owes every action it planned"
 	);
 	assert_eq!(
-		events,
-		vec![SyncEvent::Interrupted {
-			actions: attempted.len()
-		}]
+		format!("{:?}", events),
+		format!(
+			"{:?}",
+			vec![SyncEvent::Interrupted {
+				actions: attempted.len()
+			}]
+		)
 	);
 
 	drop(engine);
@@ -10353,7 +10386,7 @@ async fn a_directory_deletion_that_succeeds_ends_the_streaks_of_the_deletions_it
 	};
 	engine.note_path_outcomes(pair, ends, &mut report).await;
 
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	assert_eq!(
 		locked(&engine.pair_store(pair).await.unwrap())
 			.failures(pair)
@@ -10404,7 +10437,7 @@ async fn a_pass_that_ends_no_streak_still_records_its_failures() {
 		.note_path_outcomes(pair, Vec::new(), &mut report)
 		.await;
 
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	let after = locked(&engine.pair_store(pair).await.unwrap())
 		.failures(pair)
 		.unwrap();
@@ -10433,7 +10466,10 @@ async fn a_pass_records_why_each_path_failed() {
 		mismatched: vec![MismatchedDownload {
 			rel_path: "c".to_string(),
 			version: bad_version(Uuid::from_u128(2)),
-			error: shared_error(ErrorKind::Internal, "does not match"),
+			error: Arc::new(Error::custom(
+				ErrorKind::Internal,
+				"does not match".to_owned(),
+			)),
 		}],
 		..SyncReport::default()
 	};
@@ -10441,7 +10477,7 @@ async fn a_pass_records_why_each_path_failed() {
 		.note_path_outcomes(pair, Vec::new(), &mut report)
 		.await;
 
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	let recorded: BTreeMap<_, _> = locked(&engine.pair_store(pair).await.unwrap())
 		.failures(pair)
 		.unwrap()
@@ -10560,7 +10596,7 @@ async fn a_remote_outage_counts_against_its_path_only_once_per_spacing() {
 		engine
 			.note_path_outcomes(pair, Vec::new(), &mut report)
 			.await;
-		assert!(report.errors.is_empty(), "{:?}", report.errors);
+		assert!(report.failures.is_empty(), "{:?}", report.failures);
 	}
 
 	let after = locked(&engine.pair_store(pair).await.unwrap())
@@ -10771,11 +10807,14 @@ async fn a_cancel_during_the_read_half_ends_the_pass_with_the_paused_report() {
 		.expect("a cancelled read is not a failure: the pair is still there to be reported on");
 	drop(slot);
 	assert_eq!(
-		report,
-		SyncReport {
-			paused: true,
-			..SyncReport::default()
-		},
+		format!("{:?}", report),
+		format!(
+			"{:?}",
+			SyncReport {
+				paused: true,
+				..SyncReport::default()
+			}
+		),
 		"a pass dropped in its read must report the pause and nothing else"
 	);
 	assert!(
@@ -10821,11 +10860,14 @@ async fn a_cancel_during_the_wait_for_the_remote_ends_the_pass_with_the_paused_r
 		.expect("a cancelled wait is not a failure");
 	drop(slot);
 	assert_eq!(
-		report,
-		SyncReport {
-			paused: true,
-			..SyncReport::default()
-		}
+		format!("{:?}", report),
+		format!(
+			"{:?}",
+			SyncReport {
+				paused: true,
+				..SyncReport::default()
+			}
+		)
 	);
 
 	drop(engine);
@@ -10863,11 +10905,14 @@ async fn a_suspension_during_the_wait_for_the_remote_ends_the_pass_with_the_paus
 		.expect("a suspended wait is not a failure");
 	drop(slot);
 	assert_eq!(
-		report,
-		SyncReport {
-			paused: true,
-			..SyncReport::default()
-		}
+		format!("{:?}", report),
+		format!(
+			"{:?}",
+			SyncReport {
+				paused: true,
+				..SyncReport::default()
+			}
+		)
 	);
 
 	drop(engine);
@@ -14252,16 +14297,23 @@ fn a_first_pass_completes_only_when_nothing_cut_it_short_or_made_its_read_untrus
 			"a full side",
 			SyncReport {
 				halted: Some(crate::sync_engine::HaltReason::LocalStorageFull),
+				halted_by: Some(apply_support::halt_failure(
+					crate::sync_engine::HaltReason::LocalStorageFull,
+				)),
 				..SyncReport::default()
 			},
 		),
 		(
 			"a record not written",
 			SyncReport {
-				store_failed: Some(apply::StoreFailure::RecordNotWritten(shared_error(
-					ErrorKind::IO,
-					"disk I/O error",
-				))),
+				store_failed: Some(apply::StoreFailure::record_not_written(
+					&apply_support::failure(
+						"a.txt",
+						SyncFailureStep::Upload,
+						ErrorKind::IO,
+						"disk I/O error",
+					),
+				)),
 				..SyncReport::default()
 			},
 		),
@@ -14324,7 +14376,12 @@ fn a_first_pass_completes_only_when_nothing_cut_it_short_or_made_its_read_untrus
 			reason: ConflictReason::Diverged,
 		}],
 		failed_paths: vec![failed_path("a.bin", "boom")],
-		errors: vec!["a.bin: boom".to_string()],
+		failures: vec![apply_support::failure(
+			"a.bin",
+			SyncFailureStep::Upload,
+			ErrorKind::Internal,
+			"boom",
+		)],
 		..SyncReport::default()
 	};
 	assert!(
@@ -16373,13 +16430,16 @@ async fn a_success_in_a_halted_pass_ends_its_streak_and_a_held_action_keeps_its_
 		.to_vec();
 	let mut report = SyncReport {
 		halted: Some(super::super::HaltReason::RemoteUnavailable),
+		halted_by: Some(apply_support::halt_failure(
+			crate::sync_engine::HaltReason::RemoteUnavailable,
+		)),
 		transient_failures: vec![failed_path("caught.txt", "unreachable")],
 		landed: vec!["landed.txt".to_string()],
 		..SyncReport::default()
 	};
 	engine.note_path_outcomes(pair, ends, &mut report).await;
 
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	let after = locked(&engine.pair_store(pair).await.unwrap())
 		.failures(pair)
 		.unwrap();
@@ -16702,7 +16762,7 @@ async fn a_pass_lists_what_is_wrong_with_its_pair() {
 			// Neither before the other but by its path.
 			expected.reverse();
 		}
-		assert_eq!(seen, expected, "{mode:?}: {:?}", report.errors);
+		assert_eq!(seen, expected, "{mode:?}: {:?}", report.failures);
 		assert_eq!(report.problems_total, 2);
 		assert!(matches!(
 			report.scan_gaps.as_slice(),
@@ -16712,7 +16772,11 @@ async fn a_pass_lists_what_is_wrong_with_its_pair() {
 					ScanGapCause::Unreadable { cause: SyncProblemCause::AccessDenied, .. }
 				)
 		));
-		assert_eq!(completed, Some(report), "the event says what the call does");
+		assert_eq!(
+			format!("{:?}", completed),
+			format!("{:?}", Some(report)),
+			"the event says what the call does"
+		);
 	}
 }
 
@@ -17153,6 +17217,9 @@ async fn only_a_pass_that_ran_to_its_end_says_what_ended() {
 	};
 	let halted = SyncReport {
 		halted: Some(super::super::HaltReason::RemoteUnavailable),
+		halted_by: Some(apply_support::halt_failure(
+			crate::sync_engine::HaltReason::RemoteUnavailable,
+		)),
 		..SyncReport::default()
 	};
 	let failed_again = SyncReport {
@@ -17396,11 +17463,18 @@ async fn a_pass_whose_problems_cannot_be_kept_is_as_good() {
 
 	for _ in 0..2 {
 		let report = engine.sync_once(pair).await.unwrap();
-		let [unread] = report.errors.as_slice() else {
-			panic!("{:?}", report.errors);
+		let [unread] = report.failures.as_slice() else {
+			panic!("{:?}", report.failures);
 		};
-		assert!(unread.starts_with("local scan: locked: "), "{unread}");
-		assert_eq!(report.pass_failure(), None);
+		assert_eq!(
+			(unread.rel_path.as_str(), unread.step),
+			("locked", SyncFailureStep::LocalScan)
+		);
+		assert!(
+			unread.to_string().starts_with("local scan: locked: "),
+			"{unread}"
+		);
+		assert!(report.pass_failure().is_none());
 		assert_eq!(problem_keys(&engine, pair), expected);
 		assert_eq!(kept_problems(dir.path()), 5);
 	}
@@ -17718,7 +17792,7 @@ async fn a_directorys_rename_keeps_the_age_of_the_problems_in_it() {
 		.unwrap();
 	drop(state);
 	let report = engine.sync_once(pair).await.unwrap();
-	assert_eq!(report.moved_local, 1, "{:?}", report.errors);
+	assert_eq!(report.moved_local, 1, "{:?}", report.failures);
 	assert!(local.join("notes/a.txt").exists());
 	for _ in 0..2 {
 		assert_eq!(problem_keys(&engine, pair), ["at:notes/link"]);
@@ -17837,7 +17911,7 @@ async fn an_action_is_a_problem_from_when_it_fails_until_it_lands() {
 	// Asks for the cloud as it is now, which nothing here answers. The pass reads whole anyway.
 	let _asked = engine.pair_changes(pair).await.take();
 	let report = engine.sync_once(pair).await.unwrap();
-	assert_eq!(report.local_dirs_created, 1, "{:?}", report.errors);
+	assert_eq!(report.local_dirs_created, 1, "{:?}", report.failures);
 	assert_eq!(problem_keys(&engine, pair), ["at:link"]);
 }
 
@@ -17946,16 +18020,22 @@ fn a_write_the_store_refused_reads_as_its_line() {
 			format!("recording the ignored paths: {answer}"),
 		),
 	];
-	for (failure, line) in cases {
-		assert_eq!(failure.to_string(), line);
-		assert_eq!(failure.cause(), SyncProblemCause::DeviceFull, "{line}");
-		let source = std::error::Error::source(&failure)
+	let paths = ["docs/a.txt", "a.bin", "", "", ""];
+	for ((not_recorded, line), rel_path) in cases.into_iter().zip(paths) {
+		assert_eq!(not_recorded.to_string(), line);
+		assert_eq!(not_recorded.cause(), SyncProblemCause::DeviceFull, "{line}");
+		let source = std::error::Error::source(&not_recorded)
 			.and_then(|source| source.downcast_ref::<rusqlite::Error>());
 		assert_eq!(
 			source.and_then(rusqlite::Error::sqlite_error_code),
 			Some(rusqlite::ErrorCode::DiskFull),
 			"{line}"
 		);
+		let reported = not_recorded.into_failure(SyncFailureStep::RecordOutcome);
+		assert_eq!(reported.to_string(), line);
+		assert_eq!(reported.rel_path, rel_path);
+		assert_eq!(reported.cause, SyncProblemCause::DeviceFull);
+		assert_eq!(reported.error.kind(), ErrorKind::IO, "{line}");
 	}
 	assert_eq!(
 		NotRecorded::Untracked {

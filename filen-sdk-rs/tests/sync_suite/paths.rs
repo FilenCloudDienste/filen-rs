@@ -62,7 +62,7 @@ async fn path_10_remote_case_only_rename_updates_local() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "Report.txt", content), "initial content");
 
@@ -87,7 +87,7 @@ async fn path_10_remote_case_only_rename_updates_local() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.downloaded, 0,
 		"a case-only rename must NOT re-download bytes: {r2:?}"
@@ -135,7 +135,7 @@ async fn path_12_nfc_nfd_normalization_equivalence() {
 	);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.downloaded, 1,
 		"accented file should download once: {r1:?}"
@@ -152,7 +152,7 @@ async fn path_12_nfc_nfd_normalization_equivalence() {
 	// Round-trip back: a second pass must treat NFC==NFD as the SAME file — no re-upload, no
 	// duplicate, no spurious conflict.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"normalization-only difference must not re-upload: {r2:?}"
@@ -192,7 +192,7 @@ async fn path_15_dotfiles_synced_as_content() {
 	write_file(&sc.local, "visible.txt", b"V");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.uploaded, 3,
 		"all three files incl. dotfiles upload: {r1:?}"
@@ -220,7 +220,7 @@ async fn path_15_dotfiles_synced_as_content() {
 		"cache never observed .remote-only"
 	);
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 1, "remote dotfile must pull down: {r2:?}");
 	assert!(read_eq(&sc.local, ".remote-only", b"R"), "dotfile content");
 	assert!(
@@ -255,7 +255,7 @@ async fn path_16_quarantine_bin_not_synced() {
 		"cache never observed doomed.txt"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "doomed.txt", content), "pull failed");
 
@@ -263,7 +263,7 @@ async fn path_16_quarantine_bin_not_synced() {
 	sc.cache.client.trash_file(&mut rf).await.unwrap();
 	sc.cache_drops(rf.uuid()).await;
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, 1,
 		"remote trash must mirror as a local delete (-> quarantine): {r2:?}"
@@ -276,7 +276,7 @@ async fn path_16_quarantine_bin_not_synced() {
 	// The quarantine bin must NOT be uploaded as content: the remote stays empty.
 	for _ in 0..3 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "post-quarantine pass errors: {r:?}");
+		assert!(r.failures.is_empty(), "post-quarantine pass errors: {r:?}");
 		assert_eq!(
 			r.uploaded, 0,
 			"quarantine bin must never be uploaded as content: {r:?}"
@@ -333,7 +333,7 @@ async fn path_18_mixed_script_and_emoji_roundtrip() {
 	write_file(&sc.local, rtl, b"RTL");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "all three unicode names upload: {r1:?}");
 
 	// Names round-trip exactly on the remote (same code points).
@@ -349,7 +349,7 @@ async fn path_18_mixed_script_and_emoji_roundtrip() {
 
 	// Final two-way pass converges with zero further actions and no encoding-only conflict.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
 	assert_eq!(
@@ -378,7 +378,7 @@ async fn path_20_local_case_only_rename_pushes() {
 	let content = b"stable photo payload bytes";
 	write_file(&sc.local, "Photo.JPG", content);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Capture the remote uuid so we can prove the rename preserved identity (no re-create).
@@ -393,7 +393,7 @@ async fn path_20_local_case_only_rename_pushes() {
 	std::fs::rename(sc.local.join("Photo.JPG.tmp"), sc.local.join("photo.jpg")).unwrap();
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"case rename must NOT re-upload bytes: {r2:?}"
@@ -445,7 +445,7 @@ async fn path_22_nfc_remote_vs_nfd_local_conflict() {
 		"cache never observed the baseline file"
 	);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "baseline pass must be clean: {r1:?}");
 
 	// Diverge BOTH sides on the normalization-equivalent path. The baseline pass downloaded the
@@ -462,7 +462,7 @@ async fn path_22_nfc_remote_vs_nfd_local_conflict() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	// Must NOT silently destroy either side: nothing trashed/deleted as a silent overwrite.
 	assert_eq!(r2.remotely_trashed, 0, "silent remote overwrite: {r2:?}");
@@ -549,7 +549,7 @@ async fn path_add_local_quirky_legal_names_push_safely() {
 		r1.unsyncable
 	);
 	assert!(
-		r1.errors.is_empty(),
+		r1.failures.is_empty(),
 		"a name that can never be pushed is not an error to retry: {r1:?}"
 	);
 
@@ -600,7 +600,7 @@ async fn path_add_remote_invalid_local_names_reported_once_not_retried() {
 
 	let r1 = sc.sync().await;
 	assert!(
-		r1.errors.is_empty(),
+		r1.failures.is_empty(),
 		"an unsyncable name must not surface as a retryable error: {r1:?}"
 	);
 	assert_eq!(r1.uploaded, 1, "only the valid file is pushed: {r1:?}");
@@ -641,13 +641,13 @@ async fn path_add_remote_invalid_local_names_reported_once_not_retried() {
 	let r2 = sc.sync().await;
 	assert_eq!(r2.unsyncable, r1.unsyncable, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 
 	// Renaming to a valid name makes the whole subtree sync normally, and clears the report.
 	std::fs::rename(sc.local.join("bad."), sc.local.join("fine")).unwrap();
 	std::fs::rename(sc.local.join("CON"), sc.local.join("CON.txt")).unwrap();
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert!(r3.unsyncable.is_empty(), "{:?}", r3.unsyncable);
 	assert_eq!(r3.uploaded, 2, "CON.txt + fine/inner.txt: {r3:?}");
 	assert_eq!(r3.remote_dirs_created, 1, "{r3:?}");
@@ -675,7 +675,7 @@ async fn path_add_rename_into_an_invalid_name_never_trashes_the_remote_copy() {
 	write_file(&sc.local, "docs/a.txt", b"A");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 2, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "{r1:?}");
 
@@ -685,7 +685,7 @@ async fn path_add_rename_into_an_invalid_name_never_trashes_the_remote_copy() {
 
 	let r2 = sc.sync().await;
 	assert!(
-		r2.errors.is_empty(),
+		r2.failures.is_empty(),
 		"a rename that cannot be pushed is not a retryable error: {r2:?}"
 	);
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -709,7 +709,7 @@ async fn path_add_rename_into_an_invalid_name_never_trashes_the_remote_copy() {
 	std::fs::rename(sc.local.join("CON"), sc.local.join("report.txt")).unwrap();
 	std::fs::rename(sc.local.join("bad."), sc.local.join("docs")).unwrap();
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert!(r3.unsyncable.is_empty(), "{:?}", r3.unsyncable);
 	assert_eq!(r3.uploaded, 0, "{r3:?}");
 	assert_eq!(r3.remotely_trashed, 0, "{r3:?}");
@@ -805,7 +805,7 @@ async fn pull_named_dirs(names: &[&str], refused: &[(&str, &str)]) {
 		.collect();
 	for pass in 1..=2 {
 		let report = sc.sync().await;
-		assert!(report.errors.is_empty(), "pass {pass}: {report:?}");
+		assert!(report.failures.is_empty(), "pass {pass}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "pass {pass}: {report:?}");
 		let created = if pass == 1 { pulled.len() } else { 0 };
 		assert_eq!(
@@ -984,7 +984,7 @@ async fn path_19_dot_and_dotdot_literal_entries() {
 		.collect();
 	for pass in 1..=2 {
 		let report = sc.sync().await;
-		assert!(report.errors.is_empty(), "pass {pass}: {report:?}");
+		assert!(report.failures.is_empty(), "pass {pass}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "pass {pass}: {report:?}");
 		assert_eq!(report.local_dirs_created, 0, "pass {pass}: {report:?}");
 		assert_eq!(

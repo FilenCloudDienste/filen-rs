@@ -110,17 +110,40 @@
 //! `{"pair":1,"label":"...","event":"uploaded","path":"a.txt"}`. A transfer's `progress` comes at
 //! most once a second for each sync pair, with the bytes the pass has moved each way so far
 //! (`pass_uploaded_bytes`, `pass_downloaded_bytes`), and `pass_completed` carries the pass's counts,
-//! its conflicts, errors and unsyncable paths, and the bytes it moved. `uploaded` and `downloaded`
-//! come once a file has landed; the other actions (`creating_remote_dir`, `trashing_remote`,
-//! `deleting_local`, `moving_remote` and so on) as they start. What the flags settle is an
-//! `approved` object with a `message`, and a conflict they could not resolve a `resolve_failed`
-//! object with its `path` and a `message`. A `conflict` object carries its `reason` (`diverged`,
-//! `remote_keeps_dir`, `remote_keeps_file`, `local_keeps_dir` or `local_keeps_file`) and the
-//! `resolutions` that can resolve it (`keep_local`, `keep_remote`, `keep_both`). There is no
-//! banner and no status line. A failed action, a failed pass and a refused pass are their objects
-//! on stdout, like every other event, and nothing of them goes to stderr; failures that are not an
-//! event's still go to stderr as text. `--json` takes precedence over `--quiet`: every event is
-//! printed.
+//! its conflicts, its `failures` (each with its `path`, the `step` it failed at, its `cause`, the
+//! `kind` of its error, the SDK's name for it such as `IO` or `FileNotFound`, and its `message`),
+//! the condition it `halted` on and what became of a decision about held deletions it did not
+//! carry out whole (`deletion_decision`), each an object or `null`, its unsyncable paths, and the
+//! bytes it moved. `halted` has a `code`, one of `local_storage_full`, `remote_storage_full`,
+//! `remote_unavailable` and `unauthenticated`, and a `message`, the line saying the pass halted.
+//! `deletion_decision` has a `code`, `approval_refused` (an approval released none of the held
+//! deletions), `approval_partial` (it released some) or `restore_refused` (a restoration was not
+//! carried out), the `reason` code, and a `message`, the line it reads as. The `reason` of an
+//! approval is why the rest stay held: `scan_incomplete`, `first_sync_with_deletions`,
+//! `remote_unconverged`, `remote_emptied`, `exceeded_threshold` or `restore_unfinished`. That of a
+//! restoration is one of `scan_incomplete`, `remote_unconverged` and `remote_emptied` (the
+//! deletions are held for that, so they may not be real), `untrusted_scan_incomplete`,
+//! `untrusted_remote_unconverged` and `untrusted_remote_empty` (the pass's own reading of what is
+//! gone cannot be acted on), or `no_batch` (the pass holds no deletions). A failure's `step` is one
+//! of `upload`, `download`, `create_remote_dir`, `create_local_dir`, `move_remote`, `move_local`,
+//! `trash_remote`, `delete_local`, `adopt_baseline`, `drive_lock`, `read_plan`, `record_written`,
+//! `record_outcome`, `local_scan`, `ignore_rules`, `forget_mismatch`, `forget_failures`,
+//! `untrack_ignored`, `first_pass`, `restore`, `end_restore` and `record_conflict`, and its `cause`
+//! one of `access_denied`, `file_in_use`, `write_refused`, `read_only_disk`, `file_changing`,
+//! `link_unusable`, `outside_link`, `name_not_allowed`, `name_collision`, `name_unusable_here`,
+//! `remote_item_unreadable`, `content_mismatch`, `server_error`, `ignore_line_invalid`,
+//! `ignore_file_unusable`, `sync_folder_unavailable`, `cloud_folder_missing`, `device_full`,
+//! `account_full`, `server_unreachable`, `certificate_rejected`, `signed_out`, `drive_busy`,
+//! `cloud_loading`, `internal` and `unknown`. `uploaded` and `downloaded` come once a file has
+//! landed; the other actions (`creating_remote_dir`, `trashing_remote`, `deleting_local`,
+//! `moving_remote` and so on) as they start. What the flags settle is an `approved` object with a
+//! `message`, and a conflict they could not resolve a `resolve_failed` object with its `path` and a
+//! `message`. A `conflict` object carries its `reason` (`diverged`, `remote_keeps_dir`,
+//! `remote_keeps_file`, `local_keeps_dir` or `local_keeps_file`) and the `resolutions` that can
+//! resolve it (`keep_local`, `keep_remote`, `keep_both`). There is no banner and no status line. A
+//! failed action, a failed pass and a refused pass are their objects on stdout, like every other
+//! event, and nothing of them goes to stderr; failures that are not an event's still go to stderr
+//! as text. `--json` takes precedence over `--quiet`: every event is printed.
 //!
 //! With `--dry-run`, `sync` prints what a pass of each sync pair would do: what it would transfer,
 //! create, move or delete, the deletions the delete guard would hold back and why, the conflicts it
@@ -1587,6 +1610,7 @@ mod tests {
 		borrow::Cow,
 		collections::HashMap,
 		path::Path,
+		sync::Arc,
 		time::{Duration, Instant},
 	};
 
@@ -1595,8 +1619,8 @@ mod tests {
 		sync_engine::{
 			BaselineInUse, ConflictReason, ConflictResolution, DeletionDecisionOutcome,
 			GuardReason, HaltReason, PlannedAction, PlannedActionKind, PlannedNodeKind,
-			ResolutionRefused, SyncMode, SyncProblemCause, SyncReport, TransferDirection,
-			UnsyncablePath, UnsyncableReason,
+			ResolutionRefused, SyncFailure, SyncFailureStep, SyncMode, SyncProblemCause,
+			SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
 		},
 	};
 	use serde_json::{Value, json};
@@ -1864,7 +1888,12 @@ mod tests {
 	#[test]
 	fn a_pass_summary_counts_a_halt_but_not_a_refused_approval() {
 		let mut report = SyncReport::default();
-		report.errors = vec!["a.txt: no space left on device".to_owned()];
+		report.failures = vec![SyncFailure {
+			rel_path: "a.txt".to_owned(),
+			step: SyncFailureStep::Download,
+			cause: SyncProblemCause::DeviceFull,
+			error: Arc::new(Error::custom(ErrorKind::IO, "no space left on device")),
+		}];
 		report.halted = Some(HaltReason::LocalStorageFull);
 		report.deletion_decision = Some(DeletionDecisionOutcome::ApprovalRefused(
 			GuardReason::RemoteUnconverged { deletions: 2 },

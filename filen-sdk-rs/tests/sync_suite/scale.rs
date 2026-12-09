@@ -144,7 +144,7 @@ async fn scale_01_large_first_sync_to_empty_remote() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+	assert!(r1.failures.is_empty(), "errors: {:?}", r1.failures);
 	assert_eq!(r1.uploaded, files, "all files uploaded once: {r1:?}");
 	assert_eq!(
 		r1.remote_dirs_created, dirs,
@@ -156,7 +156,7 @@ async fn scale_01_large_first_sync_to_empty_remote() {
 
 	// Second immediate pass: baseline captured everything -> zero changes.
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -181,7 +181,7 @@ async fn scale_02_tiny_local_incremental_after_baseline() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Modify exactly one file; add exactly one new file.
@@ -189,7 +189,7 @@ async fn scale_02_tiny_local_incremental_after_baseline() {
 	write_file(&sc.local, "base/new.txt", b"brand new");
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 2, "exactly the modified + new file: {r2:?}");
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -217,7 +217,7 @@ async fn scale_02_tiny_local_incremental_after_baseline() {
 
 	// Third pass: zero changes (incremental converged).
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 0, "{r3:?}");
 
 	sc.cleanup();
@@ -243,7 +243,7 @@ async fn scale_a_tiny_remote_incremental_after_baseline() {
 		sc.cache_sees(f.uuid()).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, N, "{r1:?}");
 
 	// Remote: modify one (re-upload same name -> server versions to a new uuid) + add one new.
@@ -266,7 +266,7 @@ async fn scale_a_tiny_remote_incremental_after_baseline() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 2, "exactly the modified + new file: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.locally_deleted, 0, "{r2:?}");
@@ -300,7 +300,7 @@ async fn scale_03_many_tiny_files_one_wide_dir() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, ZEROS + ONES, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "single wide dir: {r1:?}");
 
@@ -320,7 +320,7 @@ async fn scale_03_many_tiny_files_one_wide_dir() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 
 	sc.cleanup();
@@ -352,7 +352,7 @@ async fn scale_04_wide_remote_dir_download_then_incremental() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, N, "{r1:?}");
 	assert_eq!(r1.local_dirs_created, 1, "{r1:?}");
 	assert_eq!(
@@ -385,7 +385,7 @@ async fn scale_04_wide_remote_dir_download_then_incremental() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.downloaded, 5,
 		"only the 5 new files, originals untouched: {r2:?}"
@@ -415,7 +415,7 @@ async fn scale_05_deep_nesting_round_trips() {
 	let sc = single_client(SyncMode::LocalToRemote).await;
 	write_file(&sc.local, &deep_rel, payload);
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_eq!(
 		r1.remote_dirs_created, DEPTH,
@@ -444,7 +444,7 @@ async fn scale_05_deep_nesting_round_trips() {
 		.await
 		.unwrap();
 	let r2 = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 1, "{r2:?}");
 	assert_eq!(
 		r2.local_dirs_created, DEPTH,
@@ -490,12 +490,12 @@ async fn scale_26_first_sync_of_more_dirs_than_a_chunk() {
 	assert_eq!(dirs, 124);
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+	assert!(r1.failures.is_empty(), "errors: {:?}", r1.failures);
 	assert_eq!(r1.remote_dirs_created, dirs, "{r1:?}");
 	assert_eq!(r1.uploaded, files, "{r1:?}");
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remote_dirs_created, 0, "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
@@ -519,7 +519,7 @@ async fn scale_26_first_sync_of_more_dirs_than_a_chunk() {
 		.await
 		.unwrap();
 	let pulled = engine_b.sync_once(pair_b).await.unwrap();
-	assert!(pulled.errors.is_empty(), "{pulled:?}");
+	assert!(pulled.failures.is_empty(), "{pulled:?}");
 	assert_eq!(pulled.local_dirs_created, dirs, "{pulled:?}");
 	assert_eq!(pulled.downloaded, files, "{pulled:?}");
 	assert_trees_identical(&sc.local, &local_b, "push", "pull");
@@ -543,7 +543,7 @@ async fn scale_27_first_sync_into_a_linked_directory_reaches_the_link() {
 		write_file(&sc.local, rel, &content_for(rel));
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+	assert!(r1.failures.is_empty(), "errors: {:?}", r1.failures);
 	assert_eq!(r1.remote_dirs_created, 3, "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 
@@ -605,7 +605,7 @@ async fn scale_10_local_move_batch_is_moves_not_reupload() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 	let a_uuid = find_dir(&sc.list_root().await.0, "A")
 		.expect("A dir present")
@@ -615,7 +615,7 @@ async fn scale_10_local_move_batch_is_moves_not_reupload() {
 	std::fs::rename(sc.local.join("A"), sc.local.join("B")).unwrap();
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "a rename must NOT re-upload bytes: {r2:?}");
 	// The directory itself is renamed on the remote, its files riding along: nothing is created
 	// and nothing — not even an emptied source directory — is trashed.
@@ -650,7 +650,7 @@ async fn scale_10_local_move_batch_is_moves_not_reupload() {
 
 	// Re-run: zero changes.
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 0, "{r3:?}");
 	assert_eq!(r3.moved_remote, 0, "{r3:?}");
 
@@ -682,7 +682,7 @@ async fn scale_b_remote_move_batch_is_local_moves_not_redownload() {
 		sc.cache_sees(f.uuid()).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, N, "{r1:?}");
 
 	// Rename the remote dir A -> B (re-parents all N files in one operation). update_file_metadata
@@ -714,7 +714,7 @@ async fn scale_b_remote_move_batch_is_local_moves_not_redownload() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.downloaded, 0,
 		"a remote move must NOT re-download: {r2:?}"
@@ -749,7 +749,7 @@ async fn scale_b_remote_move_batch_is_local_moves_not_redownload() {
 	}
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.downloaded, 0, "{r3:?}");
 	assert_eq!(r3.moved_local, 0, "{r3:?}");
 
@@ -773,7 +773,7 @@ async fn scale_11_mass_local_delete_is_held() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Delete ALL N locally at once.
@@ -781,7 +781,7 @@ async fn scale_11_mass_local_delete_is_held() {
 		std::fs::remove_file(sc.local.join(format!("f{i:02}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.held_deletions() > 0 || r2.guard.is_some(),
 		"mass-delete guard should engage for {N}/{N}: {r2:?}"
@@ -834,7 +834,7 @@ async fn scale_12_remote_delete_batch_quarantined_recoverable() {
 		sc.cache_sees(f.uuid()).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, KEEP + DROP, "{r1:?}");
 
 	// Trash the DROP set on the remote; wait for the cache to drop them.
@@ -846,7 +846,7 @@ async fn scale_12_remote_delete_batch_quarantined_recoverable() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, DROP,
 		"all dropped files removed from active tree: {r2:?}"
@@ -877,7 +877,7 @@ async fn scale_12_remote_delete_batch_quarantined_recoverable() {
 	}
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.downloaded, 0, "{r3:?}");
 	assert_eq!(r3.locally_deleted, 0, "{r3:?}");
 
@@ -912,7 +912,7 @@ async fn scale_22_remote_subtree_delete_removes_local_subtree() {
 		sc.cache_sees(f.uuid()).await;
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, N + 1, "{r1:?}");
 
 	// Trash the whole subtree on the remote.
@@ -922,7 +922,7 @@ async fn scale_22_remote_subtree_delete_removes_local_subtree() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 1, "the directory goes whole: {r2:?}");
 	// Files outside the subtree are untouched.
 	assert!(
@@ -969,7 +969,7 @@ async fn scale_22_remote_subtree_delete_removes_local_subtree() {
 	);
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.downloaded, 0, "{r3:?}");
 
 	sc.cleanup();
@@ -993,7 +993,7 @@ async fn scale_15_mixed_large_batch_one_pass() {
 		write_file(&sc.local, &rel, format!("orig-unique-{i}").as_bytes());
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, BASE, "{r1:?}");
 
 	// In ONE batch:
@@ -1027,7 +1027,7 @@ async fn scale_15_mixed_large_batch_one_pass() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 12,
 		"6 creates + 6 modifies re-uploaded: {r2:?}"
@@ -1054,7 +1054,7 @@ async fn scale_15_mixed_large_batch_one_pass() {
 	assert_eq!(mfiles.len(), 4, "4 files under the new moved/ subtree");
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 0, "{r3:?}");
 	assert_eq!(r3.remotely_trashed, 0, "{r3:?}");
 	assert_eq!(r3.moved_remote, 0, "{r3:?}");
@@ -1077,13 +1077,13 @@ async fn scale_13_repeated_noop_passes_stay_zero() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	let before = walk_tree(&sc.local);
 	for pass in 0..10 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "pass {pass}: {r:?}");
+		assert!(r.failures.is_empty(), "pass {pass}: {r:?}");
 		assert_eq!(r.uploaded, 0, "pass {pass} re-uploaded: {r:?}");
 		assert_eq!(r.downloaded, 0, "pass {pass}: {r:?}");
 		assert_eq!(r.moved_remote, 0, "pass {pass}: {r:?}");
@@ -1113,7 +1113,7 @@ async fn scale_24_duplicate_content_files_no_aliasing() {
 		write_file(&sc.local, &format!("dup/f{i:03}.txt"), dup);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.uploaded, N,
 		"every duplicate uploaded, none dropped: {r1:?}"
@@ -1142,7 +1142,7 @@ async fn scale_24_duplicate_content_files_no_aliasing() {
 		b"now this one is different and longer",
 	);
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 1,
 		"only the one changed file re-uploads: {r2:?}"
@@ -1232,7 +1232,7 @@ async fn scale_19_first_sync_into_populated_remote_no_wipe() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 
 	// No mass-wipe: zero remote trashes, zero local deletions.
 	assert_eq!(
@@ -1263,7 +1263,7 @@ async fn scale_19_first_sync_into_populated_remote_no_wipe() {
 	let mut converged = false;
 	for _ in 0..6 {
 		let r = sc.sync().await;
-		assert!(r.errors.is_empty(), "{r:?}");
+		assert!(r.failures.is_empty(), "{r:?}");
 		assert_eq!(r.remotely_trashed, 0, "still no wipe: {r:?}");
 		assert_eq!(r.locally_deleted, 0, "still no local delete: {r:?}");
 		let have_remote = (0..REMOTE_ONLY).all(|i| {
@@ -1306,7 +1306,7 @@ async fn scale_20_local_backup_delete_not_mirrored() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "{r1:?}");
 
 	// Delete ALL locally.
@@ -1314,7 +1314,7 @@ async fn scale_20_local_backup_delete_not_mirrored() {
 		std::fs::remove_file(sc.local.join(format!("f{i:02}.txt"))).unwrap();
 	}
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup must not mirror local deletes: {r2:?}"
@@ -1341,7 +1341,7 @@ async fn scale_20_local_backup_delete_not_mirrored() {
 	// Re-create one locally; it must sync up as a create (baseline advanced), not a conflict.
 	write_file(&sc.local, "f00.txt", b"re-created locally");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 1, "re-create pushes as an upload: {r3:?}");
 	assert_eq!(
 		r3.conflicts.len(),
@@ -1383,7 +1383,7 @@ async fn scale_21_baseline_persists_across_restart() {
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
-		assert!(r1.errors.is_empty(), "{r1:?}");
+		assert!(r1.failures.is_empty(), "{r1:?}");
 		assert_eq!(r1.uploaded, N, "{r1:?}");
 		// engine dropped here -> "process stop"
 	}
@@ -1396,7 +1396,7 @@ async fn scale_21_baseline_persists_across_restart() {
 		.await
 		.unwrap();
 	let r2 = engine2.sync_once(pair2).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.uploaded, 0,
 		"restart must NOT re-upload an unchanged baseline: {r2:?}"
@@ -1602,7 +1602,7 @@ async fn scale_d_many_simultaneous_conflicts_all_surfaced() {
 		.sync_once(tc.pair_a)
 		.await
 		.expect("engine A sync_once");
-	assert!(ra0.errors.is_empty(), "A errors: {:?}", ra0.errors);
+	assert!(ra0.failures.is_empty(), "A errors: {:?}", ra0.failures);
 	assert_eq!(
 		ra0.uploaded, CONFLICTING,
 		"A must push every diverged file first: {ra0:?}"
@@ -1624,8 +1624,8 @@ async fn scale_d_many_simultaneous_conflicts_all_surfaced() {
 			Order::BFirst,
 		)
 		.await;
-		assert!(ra.errors.is_empty(), "A errors: {:?}", ra.errors);
-		assert!(rb.errors.is_empty(), "B errors: {:?}", rb.errors);
+		assert!(ra.failures.is_empty(), "A errors: {:?}", ra.failures);
+		assert!(rb.failures.is_empty(), "B errors: {:?}", rb.failures);
 		for c in ra.conflict_paths().chain(rb.conflict_paths()) {
 			conflicts.insert(c.to_string());
 		}
@@ -1695,7 +1695,7 @@ async fn scale_e_long_and_unicode_filenames() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, N, "all long-named files uploaded: {r1:?}");
 
 	let (_, files) = sc.list_root().await;
@@ -1718,7 +1718,7 @@ async fn scale_e_long_and_unicode_filenames() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 
 	sc.cleanup();
@@ -1753,7 +1753,7 @@ async fn scale_23_progress_events_emitted_and_bounded() {
 		.await
 		.expect("sync_once_observed");
 
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, N, "{report:?}");
 	assert_eq!(report.remote_dirs_created, 1, "{report:?}");
 	let events = pass_events(&events);

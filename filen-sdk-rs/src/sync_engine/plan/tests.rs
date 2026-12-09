@@ -5448,59 +5448,83 @@ fn build_remote_view_excludes_the_account_data_directory_at_the_top_of_a_drive_r
 #[test]
 fn to_event_maps_each_action_to_its_in_progress_event() {
 	assert_eq!(
-		SyncAction::UploadFile {
-			rel_path: "a.txt".into()
-		}
-		.to_event(),
-		Some(SyncEvent::Uploading {
-			rel_path: "a.txt".into()
-		})
+		format!(
+			"{:?}",
+			SyncAction::UploadFile {
+				rel_path: "a.txt".into()
+			}
+			.to_event()
+		),
+		format!(
+			"{:?}",
+			Some(SyncEvent::Uploading {
+				rel_path: "a.txt".into()
+			})
+		)
 	);
 	assert_eq!(
-		SyncAction::DownloadFile {
-			rel_path: "b.txt".into(),
-			remote_uuid: Uuid::nil(),
-		}
-		.to_event(),
-		Some(SyncEvent::Downloading {
-			rel_path: "b.txt".into()
-		})
+		format!(
+			"{:?}",
+			SyncAction::DownloadFile {
+				rel_path: "b.txt".into(),
+				remote_uuid: Uuid::nil(),
+			}
+			.to_event()
+		),
+		format!(
+			"{:?}",
+			Some(SyncEvent::Downloading {
+				rel_path: "b.txt".into()
+			})
+		)
 	);
 	assert_eq!(
-		SyncAction::TrashRemote {
-			rel_path: "gone".into(),
-			kind: NodeKind::File,
-			remote_uuid: Uuid::nil(),
-		}
-		.to_event(),
-		Some(SyncEvent::TrashingRemote {
-			rel_path: "gone".into()
-		})
+		format!(
+			"{:?}",
+			SyncAction::TrashRemote {
+				rel_path: "gone".into(),
+				kind: NodeKind::File,
+				remote_uuid: Uuid::nil(),
+			}
+			.to_event()
+		),
+		format!(
+			"{:?}",
+			Some(SyncEvent::TrashingRemote {
+				rel_path: "gone".into()
+			})
+		)
 	);
 	assert_eq!(
-		SyncAction::MoveRemote {
-			from_path: "x".into(),
-			to_path: "y".into(),
-			kind: NodeKind::File,
-			remote_uuid: Uuid::nil(),
-		}
-		.to_event(),
-		Some(SyncEvent::MovingRemote {
-			from: "x".into(),
-			to: "y".into(),
-		})
+		format!(
+			"{:?}",
+			SyncAction::MoveRemote {
+				from_path: "x".into(),
+				to_path: "y".into(),
+				kind: NodeKind::File,
+				remote_uuid: Uuid::nil(),
+			}
+			.to_event()
+		),
+		format!(
+			"{:?}",
+			Some(SyncEvent::MovingRemote {
+				from: "x".into(),
+				to: "y".into(),
+			})
+		)
 	);
 }
 
 /// The engine's conflict loop reports a conflict with its reason; the apply has none to give.
 #[test]
 fn to_event_has_no_event_for_a_conflict() {
-	assert_eq!(
+	assert!(
 		SyncAction::Conflict {
 			rel_path: "x".into()
 		}
-		.to_event(),
-		None
+		.to_event()
+		.is_none()
 	);
 }
 

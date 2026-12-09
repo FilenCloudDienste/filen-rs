@@ -1,10 +1,9 @@
 //! `sync --json`: one JSON object per line for each event, which a program can read as it comes.
 
-use std::borrow::Cow;
-
 use filen_sdk_rs::sync_engine::{
-	ConflictReason, ConflictResolution, HaltReason, PairId, SyncEvent, SyncReport,
-	TransferDirection, WatchState, WatchStatus,
+	ConflictReason, ConflictResolution, DeletionDecisionOutcome, GuardReason, HaltReason, PairId,
+	RestoreRefusal, SyncEvent, SyncFailure, SyncFailureStep, SyncProblemCause, TransferDirection,
+	UntrustedAbsence, WatchState, WatchStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -22,26 +21,138 @@ pub(super) fn event_line(
 	line(pair, label, name, fields)
 }
 
-/// The lines a completed pass's `errors` holds: what became of the caller's decision about its held
-/// batch, which the pass met before it applied anything, then its failures, then the condition it
-/// halted on.
-fn error_lines(report: &SyncReport) -> Vec<Cow<'_, str>> {
-	report
-		.deletion_decision
-		.iter()
-		.map(|decision| Cow::Owned(decision.to_string()))
-		.chain(
-			report
-				.errors
-				.iter()
-				.map(|error| Cow::Borrowed(error.as_str())),
-		)
-		.chain(
-			report
-				.halted
-				.map(|halt| Cow::Owned(HaltReason::held_line(halt))),
-		)
-		.collect()
+/// `failure` as an object of a completed pass's `failures`: its `path` (`""` for the sync pair as a
+/// whole), the `step` it failed at, its `cause`, the `kind` of its error, and its `message`, the line
+/// it reads as.
+fn failure_object(failure: &SyncFailure) -> Value {
+	json!({
+		"path": failure.rel_path,
+		"step": failure_step_str(failure.step),
+		"cause": problem_cause_str(failure.cause),
+		"kind": format!("{:?}", failure.error.kind()),
+		"message": failure.to_string(),
+	})
+}
+
+/// How `--json` names `step`.
+fn failure_step_str(step: SyncFailureStep) -> &'static str {
+	match step {
+		SyncFailureStep::Upload => "upload",
+		SyncFailureStep::Download => "download",
+		SyncFailureStep::CreateRemoteDir => "create_remote_dir",
+		SyncFailureStep::CreateLocalDir => "create_local_dir",
+		SyncFailureStep::MoveRemote => "move_remote",
+		SyncFailureStep::MoveLocal => "move_local",
+		SyncFailureStep::TrashRemote => "trash_remote",
+		SyncFailureStep::DeleteLocal => "delete_local",
+		SyncFailureStep::AdoptBaseline => "adopt_baseline",
+		SyncFailureStep::DriveLock => "drive_lock",
+		SyncFailureStep::ReadPlan => "read_plan",
+		SyncFailureStep::RecordWritten => "record_written",
+		SyncFailureStep::RecordOutcome => "record_outcome",
+		SyncFailureStep::LocalScan => "local_scan",
+		SyncFailureStep::IgnoreRules => "ignore_rules",
+		SyncFailureStep::ForgetMismatch => "forget_mismatch",
+		SyncFailureStep::ForgetFailures => "forget_failures",
+		SyncFailureStep::UntrackIgnored => "untrack_ignored",
+		SyncFailureStep::FirstPass => "first_pass",
+		SyncFailureStep::Restore => "restore",
+		SyncFailureStep::EndRestore => "end_restore",
+		SyncFailureStep::RecordConflict => "record_conflict",
+	}
+}
+
+/// How `--json` names `cause`.
+fn problem_cause_str(cause: SyncProblemCause) -> &'static str {
+	match cause {
+		SyncProblemCause::AccessDenied => "access_denied",
+		SyncProblemCause::FileInUse => "file_in_use",
+		SyncProblemCause::WriteRefused => "write_refused",
+		SyncProblemCause::ReadOnlyDisk => "read_only_disk",
+		SyncProblemCause::FileChanging => "file_changing",
+		SyncProblemCause::LinkUnusable => "link_unusable",
+		SyncProblemCause::OutsideLink => "outside_link",
+		SyncProblemCause::NameNotAllowed => "name_not_allowed",
+		SyncProblemCause::NameCollision => "name_collision",
+		SyncProblemCause::NameUnusableHere => "name_unusable_here",
+		SyncProblemCause::RemoteItemUnreadable => "remote_item_unreadable",
+		SyncProblemCause::ContentMismatch => "content_mismatch",
+		SyncProblemCause::ServerError => "server_error",
+		SyncProblemCause::IgnoreLineInvalid => "ignore_line_invalid",
+		SyncProblemCause::IgnoreFileUnusable => "ignore_file_unusable",
+		SyncProblemCause::SyncFolderUnavailable => "sync_folder_unavailable",
+		SyncProblemCause::CloudFolderMissing => "cloud_folder_missing",
+		SyncProblemCause::DeviceFull => "device_full",
+		SyncProblemCause::AccountFull => "account_full",
+		SyncProblemCause::ServerUnreachable => "server_unreachable",
+		SyncProblemCause::CertificateRejected => "certificate_rejected",
+		SyncProblemCause::SignedOut => "signed_out",
+		SyncProblemCause::DriveBusy => "drive_busy",
+		SyncProblemCause::CloudLoading => "cloud_loading",
+		SyncProblemCause::Internal => "internal",
+		SyncProblemCause::Unknown => "unknown",
+	}
+}
+
+/// `reason` as a completed pass's `halted`: its `code` and its `message`, the line saying the pass
+/// halted on it.
+fn halt_object(reason: HaltReason) -> Value {
+	json!({ "code": halt_reason_str(reason), "message": reason.held_line() })
+}
+
+/// How `--json` names the condition a pass halted on.
+fn halt_reason_str(reason: HaltReason) -> &'static str {
+	match reason {
+		HaltReason::LocalStorageFull => "local_storage_full",
+		HaltReason::RemoteStorageFull => "remote_storage_full",
+		HaltReason::RemoteUnavailable => "remote_unavailable",
+		HaltReason::Unauthenticated => "unauthenticated",
+	}
+}
+
+/// `outcome` as a completed pass's `deletion_decision`: its `code`, what the caller decided and
+/// that the pass did not carry it out whole, the `reason` it did not, and its `message`, the line
+/// it reads as.
+fn deletion_decision_object(outcome: &DeletionDecisionOutcome) -> Value {
+	let (code, reason) = match outcome {
+		DeletionDecisionOutcome::ApprovalRefused(reason) => {
+			("approval_refused", guard_reason_str(reason))
+		}
+		DeletionDecisionOutcome::ApprovalPartial(reason) => {
+			("approval_partial", guard_reason_str(reason))
+		}
+		DeletionDecisionOutcome::RestoreRefused(refusal) => {
+			("restore_refused", restore_refusal_str(refusal))
+		}
+	};
+	json!({ "code": code, "reason": reason, "message": outcome.to_string() })
+}
+
+/// How `--json` names why the guard holds a batch of deletions.
+fn guard_reason_str(reason: &GuardReason) -> &'static str {
+	match reason {
+		GuardReason::ScanIncomplete => "scan_incomplete",
+		GuardReason::FirstSyncWithDeletions { .. } => "first_sync_with_deletions",
+		GuardReason::RemoteUnconverged { .. } => "remote_unconverged",
+		GuardReason::RemoteEmptied { .. } => "remote_emptied",
+		GuardReason::ExceededThreshold { .. } => "exceeded_threshold",
+		GuardReason::RestoreUnfinished { .. } => "restore_unfinished",
+	}
+}
+
+/// How `--json` names why a restoration of held deletions was not carried out: a reason the batch
+/// is held for that a restoration is refused for, named as the guard reason it is; why the pass's
+/// evidence of absence cannot be acted on, prefixed `untrusted_`; or `no_batch`.
+fn restore_refusal_str(refusal: &RestoreRefusal) -> &'static str {
+	match refusal {
+		RestoreRefusal::Guard(hold) => guard_reason_str(&GuardReason::from(*hold)),
+		RestoreRefusal::Untrusted(UntrustedAbsence::ScanIncomplete) => "untrusted_scan_incomplete",
+		RestoreRefusal::Untrusted(UntrustedAbsence::RemoteUnconverged) => {
+			"untrusted_remote_unconverged"
+		}
+		RestoreRefusal::Untrusted(UntrustedAbsence::RemoteEmpty) => "untrusted_remote_empty",
+		RestoreRefusal::NoBatch => "no_batch",
+	}
 }
 
 /// A line the flags settled, as one line of JSON.
@@ -219,7 +330,9 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 				"downloaded_bytes": moved(TransferDirection::Download),
 				"conflicts": report.conflict_paths().collect::<Vec<_>>(),
 				"held_deletions": report.held_deletions(),
-				"errors": error_lines(report),
+				"failures": report.failures.iter().map(failure_object).collect::<Vec<_>>(),
+				"halted": report.halted.map(halt_object),
+				"deletion_decision": report.deletion_decision.as_ref().map(deletion_decision_object),
 				"unsyncable": report
 					.unsyncable
 					.iter()
@@ -254,18 +367,34 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+
 	use filen_sdk_rs::{
-		ErrorKind,
+		Error, ErrorKind,
 		sync_engine::{
-			ConflictReason, DeletionDecisionOutcome, HaltReason, RestoreRefusal, SyncEvent,
-			SyncMode, SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason, WatchState,
-			WatchStatus,
+			ConflictReason, DeletionDecisionOutcome, GuardReason, HaltReason, RestoreRefusal,
+			SyncEvent, SyncFailure, SyncFailureStep, SyncMode, SyncProblemCause, SyncReport,
+			TransferDirection, UnsyncablePath, UnsyncableReason, UntrustedAbsence, UnverifiedHold,
+			WatchState, WatchStatus,
 		},
 	};
 	use serde_json::{Value, json};
 
-	use super::{approved_line, event_line, resolve_failed_line, watch_status_line};
+	use super::{
+		approved_line, deletion_decision_object, event_line, failure_step_str, problem_cause_str,
+		resolve_failed_line, watch_status_line,
+	};
 	use crate::commands::sync_cmd::transfers::Transfers;
+
+	/// A failure to upload `rel_path`, of an error of `kind` that says `message`.
+	fn upload_failed(rel_path: &str, kind: ErrorKind, message: &'static str) -> SyncFailure {
+		SyncFailure {
+			rel_path: rel_path.to_owned(),
+			step: SyncFailureStep::Upload,
+			cause: SyncProblemCause::AccessDenied,
+			error: Arc::new(Error::custom(kind, message)),
+		}
+	}
 
 	/// The line `event_line` gives for `event` of pair 7 labelled `L`, after `transfers`.
 	fn parsed(event: &SyncEvent, transfers: &Transfers) -> Value {
@@ -354,7 +483,7 @@ mod tests {
 		let mut report = SyncReport::default();
 		report.uploaded = 2;
 		report.downloaded = 1;
-		report.errors = vec!["a: denied".to_string()];
+		report.failures = vec![upload_failed("a", ErrorKind::IO, "denied")];
 		report.unsyncable = vec![UnsyncablePath {
 			rel_path: "nul".to_string(),
 			reason: UnsyncableReason::InvalidName {
@@ -381,7 +510,15 @@ mod tests {
 				"downloaded_bytes": 0,
 				"conflicts": [],
 				"held_deletions": 0,
-				"errors": ["a: denied"],
+				"failures": [{
+					"path": "a",
+					"step": "upload",
+					"cause": "access_denied",
+					"kind": "IO",
+					"message": "a: Error of kind IO: context: denied",
+				}],
+				"halted": null,
+				"deletion_decision": null,
 				"unsyncable": [{
 					"path": "nul",
 					"reason": "the remote would reject this name: reserved",
@@ -393,23 +530,280 @@ mod tests {
 		);
 	}
 
-	/// What became of an approval comes before the failures, and the halt after them.
+	/// What became of an approval and the condition the pass halted on are fields of their own, not
+	/// failures.
 	#[test]
-	fn a_completed_pass_lists_a_refused_approval_and_its_halt_with_its_errors() {
+	fn a_completed_pass_names_a_refused_restoration_and_its_halt_apart_from_its_failures() {
 		let mut report = SyncReport::default();
-		report.errors = vec!["a: no space left on device".to_string()];
+		report.failures = vec![upload_failed("a", ErrorKind::IO, "no space left on device")];
 		report.halted = Some(HaltReason::LocalStorageFull);
 		report.deletion_decision = Some(DeletionDecisionOutcome::RestoreRefused(
 			RestoreRefusal::NoBatch,
 		));
 
+		let completed = parsed(&SyncEvent::PassCompleted { report }, &Transfers::default());
+
 		assert_eq!(
-			parsed(&SyncEvent::PassCompleted { report }, &Transfers::default())["errors"],
-			json!([
-				"the held deletions were not restored, since the pass holds no batch; they stay held",
-				"a: no space left on device",
+			completed["failures"].as_array().map(|failures| failures
+				.iter()
+				.map(|f| f["path"].clone())
+				.collect::<Vec<_>>()),
+			Some(vec![json!("a")])
+		);
+		assert_eq!(
+			completed["halted"],
+			json!({
+				"code": "local_storage_full",
+				"message": "the local disk is full: no further downloads were started this pass",
+			})
+		);
+		assert_eq!(
+			completed["deletion_decision"],
+			json!({
+				"code": "restore_refused",
+				"reason": "no_batch",
+				"message": "the held deletions were not restored, since the pass holds no batch; \
+							they stay held",
+			})
+		);
+	}
+
+	/// The `halted` of a completed pass that halted on `reason`.
+	fn halted(reason: HaltReason) -> Value {
+		let mut report = SyncReport::default();
+		report.halted = Some(reason);
+		parsed(&SyncEvent::PassCompleted { report }, &Transfers::default())["halted"].clone()
+	}
+
+	/// Each condition a pass halts on has a code of its own beside its line.
+	#[test]
+	fn a_halt_is_named_by_its_code() {
+		for (reason, code, message) in [
+			(
+				HaltReason::LocalStorageFull,
+				"local_storage_full",
 				"the local disk is full: no further downloads were started this pass",
-			])
+			),
+			(
+				HaltReason::RemoteStorageFull,
+				"remote_storage_full",
+				"the account's storage is full: no further uploads were started this pass",
+			),
+			(
+				HaltReason::RemoteUnavailable,
+				"remote_unavailable",
+				"the remote could not be reached or is unavailable: no further remote actions were \
+				 started this pass",
+			),
+			(
+				HaltReason::Unauthenticated,
+				"unauthenticated",
+				"the server no longer accepts this session: no further remote actions were started \
+				 this pass",
+			),
+		] {
+			assert_eq!(
+				halted(reason),
+				json!({ "code": code, "message": message }),
+				"{reason:?}"
+			);
+		}
+		assert_eq!(
+			parsed(
+				&SyncEvent::PassCompleted {
+					report: SyncReport::default()
+				},
+				&Transfers::default()
+			)["halted"],
+			Value::Null
+		);
+	}
+
+	/// What became of a decision about held deletions is named by its code and the code of the
+	/// reason, each distinct, so a script can tell them apart without reading the message.
+	#[test]
+	fn a_deletion_decision_is_named_by_its_code_and_its_reasons() {
+		let threshold = GuardReason::ExceededThreshold {
+			deletions: 4,
+			limit: 2,
+		};
+		let refused = DeletionDecisionOutcome::RestoreRefused;
+		let cases = [
+			(
+				DeletionDecisionOutcome::ApprovalRefused(threshold.clone()),
+				"approval_refused",
+				"exceeded_threshold",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalPartial(threshold),
+				"approval_partial",
+				"exceeded_threshold",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalRefused(GuardReason::ScanIncomplete),
+				"approval_refused",
+				"scan_incomplete",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalRefused(GuardReason::FirstSyncWithDeletions {
+					deletions: 1,
+				}),
+				"approval_refused",
+				"first_sync_with_deletions",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalRefused(GuardReason::RemoteUnconverged {
+					deletions: 1,
+				}),
+				"approval_refused",
+				"remote_unconverged",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalRefused(GuardReason::RemoteEmptied {
+					deletions: 2,
+				}),
+				"approval_refused",
+				"remote_emptied",
+			),
+			(
+				DeletionDecisionOutcome::ApprovalPartial(GuardReason::RestoreUnfinished {
+					deletions: 1,
+				}),
+				"approval_partial",
+				"restore_unfinished",
+			),
+			(
+				refused(RestoreRefusal::Guard(UnverifiedHold::ScanIncomplete)),
+				"restore_refused",
+				"scan_incomplete",
+			),
+			(
+				refused(RestoreRefusal::Guard(UnverifiedHold::RemoteUnconverged {
+					deletions: 1,
+				})),
+				"restore_refused",
+				"remote_unconverged",
+			),
+			(
+				refused(RestoreRefusal::Guard(UnverifiedHold::RemoteEmptied {
+					deletions: 2,
+				})),
+				"restore_refused",
+				"remote_emptied",
+			),
+			(
+				refused(RestoreRefusal::Untrusted(UntrustedAbsence::ScanIncomplete)),
+				"restore_refused",
+				"untrusted_scan_incomplete",
+			),
+			(
+				refused(RestoreRefusal::Untrusted(
+					UntrustedAbsence::RemoteUnconverged,
+				)),
+				"restore_refused",
+				"untrusted_remote_unconverged",
+			),
+			(
+				refused(RestoreRefusal::Untrusted(UntrustedAbsence::RemoteEmpty)),
+				"restore_refused",
+				"untrusted_remote_empty",
+			),
+			(
+				refused(RestoreRefusal::NoBatch),
+				"restore_refused",
+				"no_batch",
+			),
+		];
+		let mut restore_reasons = std::collections::HashSet::new();
+		for (outcome, code, reason) in cases {
+			let message = outcome.to_string();
+			if code == "restore_refused" {
+				assert!(restore_reasons.insert(reason), "{reason}");
+			}
+			let mut report = SyncReport::default();
+			report.deletion_decision = Some(outcome);
+			assert_eq!(
+				parsed(&SyncEvent::PassCompleted { report }, &Transfers::default())["deletion_decision"],
+				json!({ "code": code, "reason": reason, "message": message })
+			);
+		}
+		assert_eq!(restore_reasons.len(), 7);
+		assert_eq!(
+			deletion_decision_object(&DeletionDecisionOutcome::ApprovalPartial(
+				GuardReason::ScanIncomplete
+			))["message"],
+			json!(
+				"the approved deletions were not all applied, since the local scan did not \
+				 complete, so an apparently-deleted item may just be unread; the rest stay held"
+			)
+		);
+	}
+
+	/// Each step and each cause has a name of its own.
+	#[test]
+	fn every_failure_step_and_cause_has_its_own_name() {
+		let steps = [
+			SyncFailureStep::Upload,
+			SyncFailureStep::Download,
+			SyncFailureStep::CreateRemoteDir,
+			SyncFailureStep::CreateLocalDir,
+			SyncFailureStep::MoveRemote,
+			SyncFailureStep::MoveLocal,
+			SyncFailureStep::TrashRemote,
+			SyncFailureStep::DeleteLocal,
+			SyncFailureStep::AdoptBaseline,
+			SyncFailureStep::DriveLock,
+			SyncFailureStep::ReadPlan,
+			SyncFailureStep::RecordWritten,
+			SyncFailureStep::RecordOutcome,
+			SyncFailureStep::LocalScan,
+			SyncFailureStep::IgnoreRules,
+			SyncFailureStep::ForgetMismatch,
+			SyncFailureStep::ForgetFailures,
+			SyncFailureStep::UntrackIgnored,
+			SyncFailureStep::FirstPass,
+			SyncFailureStep::Restore,
+			SyncFailureStep::EndRestore,
+			SyncFailureStep::RecordConflict,
+		];
+		let names: std::collections::HashSet<_> =
+			steps.iter().map(|s| failure_step_str(*s)).collect();
+		assert_eq!(names.len(), steps.len());
+		assert_eq!(failure_step_str(SyncFailureStep::DriveLock), "drive_lock");
+		let causes = [
+			SyncProblemCause::AccessDenied,
+			SyncProblemCause::FileInUse,
+			SyncProblemCause::WriteRefused,
+			SyncProblemCause::ReadOnlyDisk,
+			SyncProblemCause::FileChanging,
+			SyncProblemCause::LinkUnusable,
+			SyncProblemCause::OutsideLink,
+			SyncProblemCause::NameNotAllowed,
+			SyncProblemCause::NameCollision,
+			SyncProblemCause::NameUnusableHere,
+			SyncProblemCause::RemoteItemUnreadable,
+			SyncProblemCause::ContentMismatch,
+			SyncProblemCause::ServerError,
+			SyncProblemCause::IgnoreLineInvalid,
+			SyncProblemCause::IgnoreFileUnusable,
+			SyncProblemCause::SyncFolderUnavailable,
+			SyncProblemCause::CloudFolderMissing,
+			SyncProblemCause::DeviceFull,
+			SyncProblemCause::AccountFull,
+			SyncProblemCause::ServerUnreachable,
+			SyncProblemCause::CertificateRejected,
+			SyncProblemCause::SignedOut,
+			SyncProblemCause::DriveBusy,
+			SyncProblemCause::CloudLoading,
+			SyncProblemCause::Internal,
+			SyncProblemCause::Unknown,
+		];
+		let names: std::collections::HashSet<_> =
+			causes.iter().map(|c| problem_cause_str(*c)).collect();
+		assert_eq!(names.len(), causes.len());
+		assert_eq!(
+			problem_cause_str(SyncProblemCause::CertificateRejected),
+			"certificate_rejected"
 		);
 	}
 

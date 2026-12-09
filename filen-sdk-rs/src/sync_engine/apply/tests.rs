@@ -10,7 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE}
 
 use super::{
 	test_support::{
-		refuse_every_request, refused_error, session_refused, shared_error, status_error,
+		failure, failure_lines, refuse_every_request, refused_error, session_refused, status_error,
 		store_stop,
 	},
 	*,
@@ -338,8 +338,14 @@ fn progress_callback_reports_a_running_total() {
 		bytes,
 		total: 12,
 	};
-	assert_eq!(receiver.try_recv().unwrap(), progress(5));
-	assert_eq!(receiver.try_recv().unwrap(), progress(12));
+	assert_eq!(
+		format!("{:?}", receiver.try_recv().unwrap()),
+		format!("{:?}", progress(5))
+	);
+	assert_eq!(
+		format!("{:?}", receiver.try_recv().unwrap()),
+		format!("{:?}", progress(12))
+	);
 	assert!(receiver.try_recv().is_err());
 }
 
@@ -441,9 +447,9 @@ fn a_storage_full_failure_halts_the_pass_instead_of_counting_against_its_path() 
 	);
 	assert_eq!(
 		report
-			.errors
+			.failures
 			.iter()
-			.map(|line| line.split(':').next().unwrap_or_default())
+			.map(|failure| failure.rel_path.as_str())
 			.collect::<Vec<_>>(),
 		["locked.txt", "big.bin", "again.bin", "other.bin"],
 		"one line per failed action, none for the halt"
@@ -481,7 +487,7 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 		&mut report,
 		&mut |event| events.push(event),
 	);
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	assert!(events.is_empty());
 	assert_eq!(
 		report
@@ -502,7 +508,7 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 		&mut report,
 		&mut |event| events.push(event),
 	);
-	assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+	assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
 	assert_eq!(report.failed_paths.len(), 1);
 	assert_eq!(events.len(), 1);
 }
@@ -546,18 +552,21 @@ fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 		events.as_slice(),
 		[SyncEvent::ActionFailed { rel_path, error, .. }] if rel_path == "b.txt" && *error == line
 	));
-	assert_eq!(report.errors, vec![format!("b.txt: {line}")]);
+	assert_eq!(failure_lines(&report), vec![format!("b.txt: {line}")]);
+	assert_eq!(report.failures[0].step, SyncFailureStep::Download);
+	assert!(Arc::ptr_eq(&report.failures[0].error, &error));
+	let [mismatched] = report.mismatched.as_slice() else {
+		panic!("{:?}", report.mismatched);
+	};
+	assert_eq!(mismatched.rel_path, "b.txt");
 	assert_eq!(
-		report.mismatched,
-		vec![MismatchedDownload {
-			rel_path: "b.txt".to_string(),
-			version: MismatchedVersion {
-				remote_uuid: bad,
-				declared_hash: Blake3Hash::from([0x11; 32]),
-			},
-			error: SharedError::new(&error),
-		}]
+		mismatched.version,
+		MismatchedVersion {
+			remote_uuid: bad,
+			declared_hash: Blake3Hash::from([0x11; 32]),
+		}
 	);
+	assert!(Arc::ptr_eq(&mismatched.error, &error));
 	assert_eq!(
 		report.unsyncable,
 		vec![
@@ -572,7 +581,7 @@ fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
 	assert!(report.transient_failures.is_empty());
 	assert_eq!(report.halted, None);
-	assert_eq!(report.store_failed, None);
+	assert!(report.store_failed.is_none());
 }
 
 /// A full side holds back only the transfers that write to it: a full account stops uploads and
@@ -661,27 +670,30 @@ fn a_buried_version_whose_row_could_not_be_written_is_still_reported() {
 			.collect::<Vec<_>>(),
 		["a.txt"],
 		"the buried version must be surfaced even though its row was lost: {:?}",
-		report.errors
+		report.failures
 	);
 	assert_eq!(
 		store_stop(&report),
 		Some((STORE_FAILURE, ErrorKind::Internal)),
 		"and the lost row must still fail the pass: {:?}",
-		report.errors
+		report.failures
 	);
 	assert!(
-		report.errors.iter().any(|line| line.starts_with("a.txt: ")),
+		report
+			.failures
+			.iter()
+			.any(|failure| failure.rel_path == "a.txt"),
 		"naming the path whose row was lost: {:?}",
-		report.errors
+		report.failures
 	);
 
 	let mut recorded = SyncReport::default();
 	note_overwrote(&mut recorded, &upload("b.txt"), conflict("b.txt"), None);
 	assert_eq!(recorded.conflicts.len(), 1);
 	assert!(
-		recorded.store_failed.is_none() && recorded.errors.is_empty(),
+		recorded.store_failed.is_none() && recorded.failures.is_empty(),
 		"a row that landed is no failure: {:?}",
-		recorded.errors
+		recorded.failures
 	);
 }
 
@@ -700,13 +712,13 @@ fn a_lost_record_stops_the_pass_admitting_more_work() {
 	assert!(
 		admits_more(&report),
 		"an action that failed on its own leaves the pass running: {:?}",
-		report.errors
+		report.failures
 	);
 	note_failure_unshown(&mut report, "docs/b.txt", contended_write_error());
 	assert!(
 		!admits_more(&report),
 		"a record that did not land stops the pass: {:?}",
-		report.errors
+		report.failures
 	);
 	note_interrupted(&mut report, 7, &mut |_| {});
 	assert_eq!(
@@ -769,12 +781,15 @@ fn a_baseline_row_that_could_not_be_written_makes_the_pass_a_failed_one() {
 		store_stop(&report),
 		Some((STORE_FAILURE, ErrorKind::Internal)),
 		"a lost record must mark the pass failed: {:?}",
-		report.errors
+		report.failures
 	);
 	assert!(
-		report.errors.iter().any(|line| line.starts_with("docs: ")),
+		report
+			.failures
+			.iter()
+			.any(|failure| failure.rel_path == "docs"),
 		"the report must name the path whose record was lost: {:?}",
-		report.errors
+		report.failures
 	);
 	assert_eq!(
 		report.failed_paths.len(),
@@ -927,12 +942,16 @@ fn a_write_the_stage_cannot_record_fails_the_pass_but_not_its_path() {
 		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 	assert!(!admits_more(&report));
-	assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+	assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
 	assert!(
-		report.errors[0].starts_with("up.txt: ")
-			&& report.errors[0].contains("recording what this pass wrote in its stage"),
+		report.failures[0].rel_path == "up.txt"
+			&& report.failures[0].step == SyncFailureStep::RecordWritten
+			&& report.failures[0].to_string().starts_with("up.txt: ")
+			&& report.failures[0]
+				.to_string()
+				.contains("recording what this pass wrote in its stage"),
 		"{}",
-		report.errors[0]
+		report.failures[0]
 	);
 	assert!(report.failed_paths.is_empty());
 }
@@ -1646,11 +1665,14 @@ async fn a_destination_that_only_looks_like_the_source_is_still_stashed() {
 		"somebody else's file was moved aside, and the pass has to say so"
 	);
 	assert_eq!(
-		events,
-		vec![SyncEvent::Quarantined {
-			rel_path: "REPORT.TXT".to_string(),
-			bin_path: bucket(&root, day()).join("REPORT.TXT"),
-		}]
+		format!("{:?}", events),
+		format!(
+			"{:?}",
+			vec![SyncEvent::Quarantined {
+				rel_path: "REPORT.TXT".to_string(),
+				bin_path: bucket(&root, day()).join("REPORT.TXT"),
+			}]
+		)
 	);
 
 	assert_eq!(
@@ -1871,11 +1893,14 @@ async fn a_pull_over_an_invisible_edit_announces_the_copy_it_moved_aside() {
 	);
 
 	assert_eq!(
-		events,
-		vec![SyncEvent::Quarantined {
-			rel_path: "a.txt".to_string(),
-			bin_path: bin.clone(),
-		}],
+		format!("{:?}", events),
+		format!(
+			"{:?}",
+			vec![SyncEvent::Quarantined {
+				rel_path: "a.txt".to_string(),
+				bin_path: bin.clone(),
+			}]
+		),
 		"the caller has to HEAR about the copy, not only find it in the final report"
 	);
 	assert_eq!(
@@ -1904,11 +1929,14 @@ async fn a_move_onto_an_occupied_destination_announces_it_too() {
 
 	let bin = bucket(&root, day()).join("dest.txt");
 	assert_eq!(
-		events,
-		vec![SyncEvent::Quarantined {
-			rel_path: "dest.txt".to_string(),
-			bin_path: bin.clone(),
-		}],
+		format!("{:?}", events),
+		format!(
+			"{:?}",
+			vec![SyncEvent::Quarantined {
+				rel_path: "dest.txt".to_string(),
+				bin_path: bin.clone(),
+			}]
+		),
 		"the rename cleared the destination without a word"
 	);
 	assert_eq!(report.quarantined, vec!["dest.txt".to_string()]);
@@ -2427,17 +2455,18 @@ async fn a_download_that_does_not_match_its_hash_leaves_the_local_copy_in_place(
 	);
 	assert!(report.quarantined.is_empty(), "{:?}", report.quarantined);
 	assert_eq!(report.downloaded, 0);
+	let [mismatched] = report.mismatched.as_slice() else {
+		panic!("{:?}", report.mismatched);
+	};
+	assert_eq!(mismatched.rel_path, "a.txt");
 	assert_eq!(
-		report.mismatched,
-		vec![MismatchedDownload {
-			rel_path: "a.txt".to_string(),
-			version: MismatchedVersion {
-				remote_uuid: file,
-				declared_hash: declared,
-			},
-			error: SharedError::new(&mismatch),
-		}]
+		mismatched.version,
+		MismatchedVersion {
+			remote_uuid: file,
+			declared_hash: declared,
+		}
 	);
+	assert_eq!(mismatched.error.to_string(), mismatch.to_string());
 	assert_eq!(
 		report.unsyncable,
 		vec![UnsyncablePath {
@@ -2576,11 +2605,14 @@ async fn a_page_the_stage_cannot_read_fails_the_pass_once_the_transfers_in_fligh
 	);
 	assert!(
 		report
-			.errors
+			.failures
 			.iter()
-			.any(|line| line.contains("reading a page of the pass's staged plan")),
+			.any(|failure| failure.step == SyncFailureStep::ReadPlan
+				&& failure
+					.to_string()
+					.contains("reading a page of the pass's staged plan")),
 		"{:?}",
-		report.errors.last()
+		report.failures.last()
 	);
 }
 
@@ -2589,7 +2621,12 @@ async fn a_page_the_stage_cannot_read_fails_the_pass_once_the_transfers_in_fligh
 #[test]
 fn a_pass_that_could_not_take_the_drive_lock_fails_with_the_locks_answer() {
 	let mut report = SyncReport {
-		errors: vec!["failed to acquire the drive lock.txt: upload failed".to_string()],
+		failures: vec![failure(
+			"failed to acquire the drive lock.txt",
+			SyncFailureStep::Upload,
+			ErrorKind::IO,
+			"upload failed",
+		)],
 		..SyncReport::default()
 	};
 	let cause = Arc::new(crate::Error::custom(
@@ -2599,39 +2636,135 @@ fn a_pass_that_could_not_take_the_drive_lock_fails_with_the_locks_answer() {
 	note_lock_failure(&mut report, 2, &cause, &mut |_| {});
 	let line = "failed to acquire the drive lock: Error of kind RetryFailed: context: held by \
 	            another device";
+	let failed = report.pass_failure().expect("the lock failed the pass");
 	assert_eq!(
-		report.pass_failure(),
+		(failed.rel_path.as_str(), failed.step),
+		("", SyncFailureStep::DriveLock)
+	);
+	assert_eq!(failed.error.kind(), ErrorKind::RetryFailed);
+	assert!(Arc::ptr_eq(&failed.error, &cause));
+	assert_eq!(failed.to_string(), line);
+	assert_eq!(
+		report.pass_error_line(),
 		Some((line.to_string(), ErrorKind::RetryFailed))
 	);
-	assert_eq!(report.errors.last().map(String::as_str), Some(line));
-}
-
-/// A pass that found a side full fails with the line saying which transfers it held back.
-#[test]
-fn a_halted_pass_fails_with_what_it_held_back() {
-	let report = SyncReport {
-		halted: Some(HaltReason::LocalStorageFull),
-		..SyncReport::default()
-	};
 	assert_eq!(
-		report.pass_error().as_deref(),
-		Some("the local disk is full: no further downloads were started this pass")
+		failure_lines(&report).last().map(String::as_str),
+		Some(line)
 	);
 }
 
-/// A pass that lost a record of work done fails with the store's line.
+/// A pass that found a side full fails at the action that found it, with an error of the kind the
+/// condition names, which reads as what it held back and holds the action's own error.
+#[test]
+fn a_halted_pass_fails_with_what_it_held_back() {
+	let mut report = SyncReport::default();
+	note_failure_unshown(
+		&mut report,
+		"docs/a.txt",
+		io_err(io_kind(std::io::ErrorKind::StorageFull)),
+	);
+	let failed = report.pass_failure().expect("the halt failed the pass");
+	assert_eq!(
+		(failed.rel_path.as_str(), failed.step),
+		("docs/a.txt", SyncFailureStep::Upload)
+	);
+	assert_eq!(failed.cause, SyncProblemCause::DeviceFull);
+	assert_eq!(
+		failed.error.kind(),
+		HaltReason::LocalStorageFull.error_kind()
+	);
+	assert_eq!(
+		failed.to_string(),
+		"the local disk is full: no further downloads were started this pass"
+	);
+	assert_eq!(
+		failed.error.inner_message().as_deref(),
+		Some("the local disk is full: no further downloads were started this pass")
+	);
+	assert_eq!(
+		failed
+			.error
+			.downcast_ref::<std::io::Error>()
+			.map(std::io::Error::kind),
+		Some(std::io::ErrorKind::StorageFull),
+		"the action's own error is in it"
+	);
+	assert_eq!(
+		report.pass_error_line(),
+		Some((
+			"the local disk is full: no further downloads were started this pass".to_string(),
+			ErrorKind::IO
+		))
+	);
+	assert_eq!(
+		report.failures.len(),
+		1,
+		"the halt itself is no failure of its own"
+	);
+}
+
+/// A pass held back for want of room before any of its actions failed fails all the same.
+#[test]
+fn a_pass_halted_before_any_action_failed_fails_at_the_download_it_held() {
+	let mut report = SyncReport::default();
+	let reason = HaltReason::LocalStorageFull;
+	note_halted(
+		&mut report,
+		reason,
+		SyncProblemCause::DeviceFull,
+		|| {
+			halted_on(
+				reason,
+				"big.bin",
+				SyncFailureStep::Download,
+				SyncProblemCause::DeviceFull,
+				None,
+			)
+		},
+		|| PairDetail::Halt(reason),
+	);
+	assert!(report.failures.is_empty());
+	let failed = report.pass_failure().expect("the halt failed the pass");
+	assert_eq!(
+		(failed.rel_path.as_str(), failed.step),
+		("big.bin", SyncFailureStep::Download)
+	);
+	assert_eq!(failed.error.kind(), ErrorKind::IO);
+	assert_eq!(
+		failed.to_string(),
+		"the local disk is full: no further downloads were started this pass"
+	);
+}
+
+/// A pass that lost a record of work done fails with the store's failure, and a watch publishes
+/// the store's line.
 #[test]
 fn a_pass_whose_record_did_not_land_fails_with_the_store_line() {
 	let report = SyncReport {
-		store_failed: Some(StoreFailure::RecordNotWritten(shared_error(
+		store_failed: Some(StoreFailure::record_not_written(&failure(
+			"a.txt",
+			SyncFailureStep::Upload,
 			ErrorKind::IO,
 			"disk I/O error",
 		))),
 		..SyncReport::default()
 	};
+	let failed = report
+		.pass_failure()
+		.expect("the lost record failed the pass");
+	assert_eq!(failed.rel_path, "a.txt");
+	assert_eq!(failed.error.kind(), ErrorKind::IO);
 	assert_eq!(
-		report.pass_error().as_deref(),
-		Some("a record of work already done could not be written")
+		failed.to_string(),
+		"a record of work already done could not be written"
+	);
+	assert_eq!(
+		report.pass_error_line(),
+		Some((
+			"a record of work already done could not be written".to_string(),
+			ErrorKind::IO
+		))
 	);
 }
 
@@ -2642,23 +2775,47 @@ fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
 		ErrorKind::RetryFailed,
 		"held by another device",
 	));
-	let mut report = SyncReport {
-		lock_failed: Some(LockFailure::new(&cause)),
-		halted: Some(HaltReason::RemoteStorageFull),
-		store_failed: Some(StoreFailure::UnreadPlan(shared_error(
-			ErrorKind::IO,
-			"disk I/O error",
-		))),
-		..SyncReport::default()
+	let mut report = SyncReport::default();
+	note_lock_failure(&mut report, 0, &cause, &mut |_| {});
+	note_failure_unshown(&mut report, "up.bin", over_quota());
+	report.store_failed = Some(StoreFailure::unread_plan(&failure(
+		"",
+		SyncFailureStep::ReadPlan,
+		ErrorKind::IO,
+		"disk I/O error",
+	)));
+	let stopped_by = |report: &SyncReport| {
+		report
+			.pass_failure()
+			.map(|failure| (failure.step, failure.error.kind()))
 	};
 	assert_eq!(
-		report.pass_error(),
-		Some(format!("failed to acquire the drive lock: {cause}"))
+		stopped_by(&report),
+		Some((SyncFailureStep::DriveLock, ErrorKind::RetryFailed))
+	);
+	assert_eq!(
+		report.pass_error_line(),
+		Some((
+			format!("failed to acquire the drive lock: {cause}"),
+			ErrorKind::RetryFailed
+		))
 	);
 	report.lock_failed = None;
 	assert_eq!(
-		report.pass_error().as_deref(),
-		Some("the account's storage is full: no further uploads were started this pass")
+		stopped_by(&report),
+		Some((SyncFailureStep::Upload, ErrorKind::MaxStorageReached))
+	);
+	assert_eq!(
+		report.pass_error_line(),
+		Some((
+			"the account's storage is full: no further uploads were started this pass".to_string(),
+			ErrorKind::MaxStorageReached
+		))
+	);
+	(report.halted, report.halted_by) = (None, None);
+	assert_eq!(
+		stopped_by(&report),
+		Some((SyncFailureStep::ReadPlan, ErrorKind::IO))
 	);
 }
 
@@ -2666,10 +2823,16 @@ fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
 #[test]
 fn a_pass_with_only_per_path_failures_has_no_pass_error() {
 	let report = SyncReport {
-		errors: vec!["docs/a.txt: upload failed".to_string()],
+		failures: vec![failure(
+			"docs/a.txt",
+			SyncFailureStep::Upload,
+			ErrorKind::IO,
+			"upload failed",
+		)],
 		..SyncReport::default()
 	};
-	assert_eq!(report.pass_error(), None);
+	assert!(report.pass_failure().is_none());
+	assert_eq!(report.pass_error_line(), None);
 }
 
 /// A hold of the drive lock for tests that never reach a server: built in a runtime only the
@@ -3667,9 +3830,9 @@ async fn a_trash_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_p
 	assert_eq!(trashed.settled, 1);
 	assert_eq!(trashed.report.remotely_trashed, 0);
 	assert!(
-		trashed.report.errors.is_empty(),
+		trashed.report.failures.is_empty(),
 		"{:?}",
-		trashed.report.errors
+		trashed.report.failures
 	);
 	let error = versioned().to_string();
 	assert_eq!(failed_paths(&trashed.report), [("a.txt", error.clone())]);
@@ -3821,15 +3984,22 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	            started this pass";
 	assert_eq!(
 		report
-			.errors
+			.failures
 			.iter()
-			.map(|line| line.split(':').next().unwrap_or_default())
+			.map(|failure| failure.rel_path.as_str())
 			.collect::<Vec<_>>(),
 		["locked.txt", "a.bin", "b.bin"],
-		"one line per failed action, none for the halt"
+		"one failure per failed action, none for the halt"
 	);
 	assert_eq!(
-		report.pass_failure(),
+		report
+			.pass_failure()
+			.map(|failure| (failure.rel_path.as_str(), failure.error.kind())),
+		Some(("a.bin", ErrorKind::Reqwest)),
+		"the failure that halted the pass, of the kind the halt names"
+	);
+	assert_eq!(
+		report.pass_error_line(),
 		Some((line.to_string(), ErrorKind::Reqwest))
 	);
 
@@ -3839,7 +4009,13 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	assert!(report.failed_paths.is_empty());
 	assert_eq!(paths_of(&report.transient_failures), ["c.bin"]);
 	assert_eq!(
-		report.pass_failure(),
+		report
+			.pass_failure()
+			.map(|failure| (failure.rel_path.as_str(), failure.error.kind())),
+		Some(("c.bin", ErrorKind::Unauthenticated))
+	);
+	assert_eq!(
+		report.pass_error_line(),
 		Some((
 			"the server no longer accepts this session: no further remote actions were started \
 			 this pass"
@@ -3922,7 +4098,7 @@ fn a_held_directory_move_holds_its_subtree_without_failing_it() {
 		&mut |event| events.push(event)
 	));
 	assert!(events.is_empty());
-	assert!(report.errors.is_empty(), "{:?}", report.errors);
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 	assert!(report.failed_paths.is_empty());
 	assert!(report.transient_failures.is_empty());
 }
@@ -3983,7 +4159,7 @@ async fn a_remote_outage_starts_no_more_remote_actions_and_lets_local_ones_run()
 	assert_eq!(report.locally_deleted, 1);
 	assert!(!borrowed.local.path().join("old.txt").exists());
 	assert_eq!(
-		report.pass_failure().map(|(_, kind)| kind),
+		report.pass_failure().map(|failure| failure.error.kind()),
 		Some(ErrorKind::Reqwest)
 	);
 }
@@ -4081,7 +4257,7 @@ async fn a_transfer_turned_away_while_its_server_answers_fails_its_path_and_not_
 	)
 	.await;
 
-	assert_eq!(report.halted, None, "{:?}", report.errors);
+	assert_eq!(report.halted, None, "{:?}", report.failures);
 	assert_eq!(paths_of(&report.failed_paths), ["a-poison.bin"]);
 	assert!(
 		report.transient_failures.is_empty(),
@@ -4090,7 +4266,7 @@ async fn a_transfer_turned_away_while_its_server_answers_fails_its_path_and_not_
 	);
 	assert_eq!(report.downloaded, 1);
 	assert_eq!(failures(&events), 1);
-	assert_eq!(report.pass_failure(), None);
+	assert!(report.pass_failure().is_none());
 }
 
 /// A download of a file with no bytes lands without asking the server anything, so it shows
@@ -4144,7 +4320,7 @@ fn holds_silently(failed: &FailedDirMoves, action: &SyncAction) -> bool {
 	let mut report = SyncReport::default();
 	let mut events = Vec::new();
 	failed.skips(action, &mut report, &mut |event| events.push(event))
-		&& report.errors.is_empty()
+		&& report.failures.is_empty()
 		&& events.is_empty()
 }
 
@@ -4210,7 +4386,7 @@ fn a_create_request_turned_away_while_its_server_answers_counts_its_items_spaced
 	);
 
 	assert_eq!(landed.settled, 3);
-	assert_eq!(landed.report.halted, None, "{:?}", landed.report.errors);
+	assert_eq!(landed.report.halted, None, "{:?}", landed.report.failures);
 	assert_eq!(paths_of(&landed.report.transient_failures), ["a", "c"]);
 	assert!(
 		landed.report.failed_paths.is_empty(),
@@ -4243,7 +4419,7 @@ fn a_create_its_request_carried_alone_turned_away_while_its_server_answers_is_it
 		},
 	);
 
-	assert_eq!(landed.report.halted, None, "{:?}", landed.report.errors);
+	assert_eq!(landed.report.halted, None, "{:?}", landed.report.failures);
 	assert_eq!(paths_of(&landed.report.failed_paths), ["a"]);
 	assert!(landed.report.transient_failures.is_empty());
 	assert_eq!(landed.failed.held, ["a"]);
@@ -4297,7 +4473,7 @@ async fn a_trash_request_turned_away_while_its_server_answers_counts_its_items_s
 	)
 	.await;
 
-	assert_eq!(trashed.report.halted, None, "{:?}", trashed.report.errors);
+	assert_eq!(trashed.report.halted, None, "{:?}", trashed.report.failures);
 	assert_eq!(
 		paths_of(&trashed.report.transient_failures),
 		["a.txt", "b.txt", "c.txt"]
@@ -4398,10 +4574,15 @@ async fn a_remote_outage_met_asking_for_an_uncached_file_halts_the_pass() {
 	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
 	assert_eq!(failures(&events), 1);
 	assert!(
-		report.errors.iter().any(|line| line.starts_with("a.bin: ")
-			&& line.contains("download target missing from the snapshot")),
+		report
+			.failures
+			.iter()
+			.any(|failure| failure.rel_path == "a.bin"
+				&& failure
+					.to_string()
+					.contains("download target missing from the snapshot")),
 		"{:?}",
-		report.errors
+		report.failures
 	);
 }
 
@@ -4533,9 +4714,9 @@ async fn a_retry_with_too_little_room_starts_no_download_and_stays_halted() {
 	assert!(local_full);
 	assert_eq!(report.halted, Some(HaltReason::LocalStorageFull));
 	assert!(
-		report.errors.is_empty(),
+		report.failures.is_empty(),
 		"nothing was sent, so nothing failed: {:?}",
-		report.errors
+		report.failures
 	);
 	assert!(report.failed_paths.is_empty(), "{:?}", report.failed_paths);
 	assert!(report.transient_failures.is_empty());
@@ -4543,7 +4724,7 @@ async fn a_retry_with_too_little_room_starts_no_download_and_stays_halted() {
 	assert_eq!(report.downloaded, 0);
 	assert_eq!(report.interrupted, 0);
 	assert_eq!(
-		report.pass_failure().map(|(_, kind)| kind),
+		report.pass_failure().map(|failure| failure.error.kind()),
 		Some(ErrorKind::IO)
 	);
 }
@@ -4708,7 +4889,7 @@ fn a_record_that_could_not_be_written_is_a_problem_of_the_pair() {
 			));
 			note_failure_unshown(&mut report, path, error);
 		}
-		assert_eq!(report.errors.len(), 2);
+		assert_eq!(report.failures.len(), 2);
 		let of_pair: Vec<_> = report.pair_wide.iter().map(|wide| wide.cause).collect();
 		assert_eq!(of_pair, [cause]);
 		assert!(
@@ -4742,6 +4923,7 @@ fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 	assert_eq!(report.failed_paths.len(), 1);
 	assert_eq!(report.failed_paths[0].problem, None);
 	assert!(report.pair_wide.is_empty());
+	assert!(report.failures.is_empty(), "{:?}", report.failures);
 
 	note_lock_failure(
 		&mut report,
@@ -4752,13 +4934,17 @@ fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 		)),
 		&mut |_| {},
 	);
-	assert_eq!(
-		report.pair_wide,
-		[PairWide {
+	let [
+		PairWide {
 			cause: SyncProblemCause::DriveBusy,
-			detail: PairDetail::Line(report.errors[0].clone()),
-		}]
-	);
+			detail: PairDetail::Failure(detail),
+		},
+	] = report.pair_wide.as_slice()
+	else {
+		panic!("{:?}", report.pair_wide);
+	};
+	assert_eq!(detail.to_string(), report.failures[0].to_string());
+	assert!(Arc::ptr_eq(&detail.error, &report.failures[0].error));
 }
 
 /// A file that changed under its transfer keeps changing once it did three times running, which the
@@ -4856,18 +5042,17 @@ async fn applied_alone(borrowed: &Borrowed, action: SyncAction) -> SyncReport {
 	report
 }
 
-/// The one path `report` failed, with its cause and the OS error code its error names.
+/// The one path `report` failed, with its cause and the OS error code in its error's chain.
 #[cfg(windows)]
-fn failed_alone(report: &SyncReport) -> (&str, SyncProblemCause, &str) {
+fn failed_alone(report: &SyncReport) -> (&str, SyncProblemCause, Option<i32>) {
 	let [failed] = report.failed_paths.as_slice() else {
 		panic!("{:?}", report.failed_paths);
 	};
-	let code = failed
-		.error
-		.rsplit_once("(os error ")
-		.and_then(|(_, code)| code.split(')').next())
-		.unwrap_or("");
-	(failed.rel_path.as_str(), failed.cause, code)
+	(
+		failed.rel_path.as_str(),
+		failed.cause,
+		os_code(&failed.error),
+	)
 }
 
 /// The OS error code of the IO error in `error`'s chain.
@@ -4984,7 +5169,7 @@ async fn a_local_deletion_of_a_file_another_program_holds_waits_for_it() {
 
 	assert_eq!(
 		failed_alone(&report),
-		("held.txt", SyncProblemCause::FileInUse, "32")
+		("held.txt", SyncProblemCause::FileInUse, Some(32))
 	);
 	assert!(path.exists());
 }
@@ -5015,7 +5200,7 @@ async fn a_local_move_of_a_file_another_program_holds_waits_for_it() {
 	drop(held);
 
 	let (_, cause, code) = failed_alone(&report);
-	assert_eq!((cause, code), (SyncProblemCause::FileInUse, "32"));
+	assert_eq!((cause, code), (SyncProblemCause::FileInUse, Some(32)));
 	assert!(path.exists());
 }
 
@@ -5036,7 +5221,7 @@ async fn a_local_deletion_of_a_directory_with_a_file_open_inside_is_refused() {
 
 	assert_eq!(
 		failed_alone(&report),
-		("d", SyncProblemCause::WriteRefused, "5")
+		("d", SyncProblemCause::WriteRefused, Some(5))
 	);
 	assert!(dir.join("a.txt").exists());
 }
@@ -5060,7 +5245,7 @@ async fn a_local_deletion_the_permissions_forbid_is_refused() {
 
 	assert_eq!(
 		failed_alone(&report),
-		("d/a.txt", SyncProblemCause::WriteRefused, "5")
+		("d/a.txt", SyncProblemCause::WriteRefused, Some(5))
 	);
 	assert!(path.exists());
 }
@@ -5146,8 +5331,9 @@ async fn a_download_onto_a_file_another_program_holds_is_refused() {
 	assert_eq!(std::fs::read(&target).unwrap(), b"old");
 }
 
-/// A failure is recorded once, with its error: its path's record, what it stopped the pass at and
-/// the problem of the pair it is all hold the one error the action failed with.
+/// A failure is recorded once, with its error: its entry in the report, its path's record, what it
+/// stopped the pass at and the problem of the pair it is all hold the one error the action failed
+/// with.
 #[test]
 fn the_records_of_one_failure_share_its_error() {
 	let error = Arc::new(db_err(rusqlite::Error::SqliteFailure(
@@ -5163,14 +5349,27 @@ fn the_records_of_one_failure_share_its_error() {
 		&mut report,
 		&mut |_| {},
 	);
+	let [reported] = report.failures.as_slice() else {
+		panic!("{:?}", report.failures);
+	};
+	assert!(Arc::ptr_eq(&reported.error, &error));
+	assert_eq!(
+		(reported.rel_path.as_str(), reported.step, reported.cause),
+		("a", SyncFailureStep::Upload, SyncProblemCause::DeviceFull)
+	);
 	let [failed] = report.failed_paths.as_slice() else {
 		panic!("{:?}", report.failed_paths);
 	};
-	assert!(Arc::ptr_eq(&failed.error.0, &error));
+	assert!(Arc::ptr_eq(&failed.error, &error));
 	let Some(StoreFailure::RecordNotWritten(stopped)) = &report.store_failed else {
 		panic!("{:?}", report.store_failed);
 	};
-	assert!(Arc::ptr_eq(&stopped.0, &error));
+	let Some(FailureLine::RecordNotWritten { error: held, .. }) =
+		stopped.error.downcast_ref::<FailureLine>()
+	else {
+		panic!("{stopped:?}");
+	};
+	assert!(Arc::ptr_eq(held, &error));
 	let [
 		PairWide {
 			cause: SyncProblemCause::DeviceFull,
@@ -5180,20 +5379,5 @@ fn the_records_of_one_failure_share_its_error() {
 	else {
 		panic!("{:?}", report.pair_wide);
 	};
-	assert!(Arc::ptr_eq(&detail.0, &error));
-}
-
-/// Two errors compare as what they say, however each was made.
-#[test]
-fn errors_that_say_the_same_compare_equal() {
-	let error =
-		|kind, text: &str| SharedError::new(&Arc::new(crate::Error::custom(kind, text.to_owned())));
-	assert_eq!(
-		error(ErrorKind::IO, "disk I/O error"),
-		error(ErrorKind::IO, "disk I/O error")
-	);
-	assert_ne!(
-		error(ErrorKind::IO, "disk I/O error"),
-		error(ErrorKind::IO, "disk full")
-	);
+	assert!(Arc::ptr_eq(detail, &error));
 }

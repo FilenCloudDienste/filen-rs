@@ -412,7 +412,7 @@ async fn watch_08_rename_storm_converges() {
 	let (engine, pair) = watch_engine(&sc, SyncMode::LocalToRemote).await;
 	// One manual pass to establish the baseline before watching the storm.
 	let r0 = engine.sync_once(pair).await.unwrap();
-	assert!(r0.errors.is_empty(), "seed pass errors: {r0:?}");
+	assert!(r0.failures.is_empty(), "seed pass errors: {r0:?}");
 	assert_eq!(r0.uploaded, N, "seed upload count: {r0:?}");
 
 	let log = Arc::new(WatchLog::default());

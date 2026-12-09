@@ -47,7 +47,7 @@ async fn matrix_01_self_write_loop_free_l2r() {
 	write_file(&sc.local, "foo.txt", b"self-write-l2r");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	// Allow any debounce/safety-net window to elapse, then re-run: the engine's own upload of F must
@@ -84,7 +84,7 @@ async fn matrix_02_self_write_loop_free_r2l() {
 	sc.cache_sees(rf.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert!(read_eq(&sc.local, "bar.txt", b"self-write-r2l"));
 
@@ -187,7 +187,7 @@ async fn matrix_04_self_write_loop_free_backup_modes() {
 	let lb = single_client(SyncMode::LocalBackup).await;
 	write_file(&lb.local, "F.txt", b"backup-push");
 	let r1 = lb.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 	let r2 = lb.sync().await;
@@ -205,7 +205,7 @@ async fn matrix_04_self_write_loop_free_backup_modes() {
 	let g = rb.cache_upload_root("G.txt", b"backup-pull").await;
 	rb.cache_sees(g.uuid()).await;
 	let p1 = rb.sync().await;
-	assert!(p1.errors.is_empty(), "{p1:?}");
+	assert!(p1.failures.is_empty(), "{p1:?}");
 	assert_eq!(p1.downloaded, 1, "{p1:?}");
 	assert!(read_eq(&rb.local, "G.txt", b"backup-pull"));
 	tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -246,7 +246,7 @@ async fn matrix_05_first_sync_no_wipe_l2r() {
 	}
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	// An absent baseline + empty source must NOT be read as "delete everything".
 	assert_eq!(
 		r1.remotely_trashed, 0,
@@ -281,7 +281,7 @@ async fn matrix_06_first_sync_no_wipe_r2l() {
 	write_file(&sc.local, "L3.txt", b"local-3");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.downloaded, 0,
 		"empty remote source has nothing to pull: {r1:?}"
@@ -342,7 +342,7 @@ async fn matrix_07_first_sync_no_wipe_two_way() {
 
 	// First pass on A: union the disjoint files; the divergent overlap must NOT be silently deleted.
 	let r1 = tc.engine_a.sync_once(tc.pair_a).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.remotely_trashed, 0,
 		"first two-way sync must not trash a pre-existing remote file: {r1:?}"
@@ -386,7 +386,7 @@ async fn matrix_08_first_sync_no_wipe_backup_modes() {
 	lb.cache_sees(surv.uuid()).await;
 	write_file(&lb.local, "added.txt", b"source-only");
 	let r1 = lb.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "source-only file should be added: {r1:?}");
 	assert_eq!(
 		r1.remotely_trashed, 0,
@@ -409,7 +409,7 @@ async fn matrix_08_first_sync_no_wipe_backup_modes() {
 	let pulled = rb.cache_upload_root("pulled.txt", b"remote-source").await;
 	rb.cache_sees(pulled.uuid()).await;
 	let p1 = rb.sync().await;
-	assert!(p1.errors.is_empty(), "{p1:?}");
+	assert!(p1.failures.is_empty(), "{p1:?}");
 	assert_eq!(
 		p1.downloaded, 1,
 		"remote source-only file should be pulled: {p1:?}"
@@ -476,7 +476,7 @@ async fn matrix_09_baseline_persists_restart_l2r() {
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 5, "{r1:?}");
 	drop(engine1);
 
@@ -532,7 +532,7 @@ async fn matrix_10_baseline_persists_restart_r2l() {
 		.await
 		.unwrap();
 	let r1 = engine1.sync_once(pair1).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 4, "{r1:?}");
 	drop(engine1);
 
@@ -612,11 +612,11 @@ async fn matrix_11_baseline_persists_restart_two_way_and_backup() {
 			.unwrap();
 		// Converge over a few passes (two-way may need a round to settle both directions).
 		let mut last = engine1.sync_once(pair1).await.unwrap();
-		assert!(last.errors.is_empty(), "mode {mode:?}: {last:?}");
+		assert!(last.failures.is_empty(), "mode {mode:?}: {last:?}");
 		for _ in 0..6 {
 			tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 			last = engine1.sync_once(pair1).await.unwrap();
-			assert!(last.errors.is_empty(), "mode {mode:?}: {last:?}");
+			assert!(last.failures.is_empty(), "mode {mode:?}: {last:?}");
 			if last.uploaded == 0
 				&& last.downloaded == 0
 				&& last.remote_dirs_created == 0
@@ -668,7 +668,7 @@ async fn matrix_13_local_backup_source_delete_never_deletes_remote() {
 		write_file(&sc.local, name, format!("body-{name}").as_bytes());
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 4, "{r1:?}");
 
 	// Delete F1 outright; remove F2 by moving it out of the tree (the FS surfaces a deletion).
@@ -677,7 +677,7 @@ async fn matrix_13_local_backup_source_delete_never_deletes_remote() {
 	std::fs::rename(sc.local.join("F2.txt"), &out).unwrap();
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"LocalBackup must never mirror a local deletion to the remote: {r2:?}"
@@ -714,7 +714,7 @@ async fn matrix_14_remote_backup_source_delete_never_deletes_local() {
 	sc.cache_sees(g3.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.downloaded, 3, "{r1:?}");
 
 	// Trash G1 remotely; wait for the cache to drop it.
@@ -725,7 +725,7 @@ async fn matrix_14_remote_backup_source_delete_never_deletes_local() {
 	);
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, 0,
 		"RemoteBackup must never mirror a remote deletion locally: {r2:?}"
@@ -756,12 +756,12 @@ async fn matrix_15_backup_move_is_mirrored_as_a_move() {
 	let lb = single_client(SyncMode::LocalBackup).await;
 	write_file(&lb.local, "H.txt", b"H-body-stable");
 	let r1 = lb.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 
 	std::fs::rename(lb.local.join("H.txt"), lb.local.join("H2.txt")).unwrap();
 	let r2 = lb.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.moved_remote, 1,
 		"a rename must reach a remote backup as a move: {r2:?}"
@@ -783,7 +783,7 @@ async fn matrix_15_backup_move_is_mirrored_as_a_move() {
 	let mut h = rb.cache_upload_root("H.txt", b"H-body-stable").await;
 	rb.cache_sees(h.uuid()).await;
 	let p1 = rb.sync().await;
-	assert!(p1.errors.is_empty(), "{p1:?}");
+	assert!(p1.failures.is_empty(), "{p1:?}");
 	assert_eq!(p1.downloaded, 1, "{p1:?}");
 
 	use filen_sdk_rs::fs::file::meta::FileMetaChanges;
@@ -804,7 +804,7 @@ async fn matrix_15_backup_move_is_mirrored_as_a_move() {
 	);
 
 	let p2 = rb.sync().await;
-	assert!(p2.errors.is_empty(), "{p2:?}");
+	assert!(p2.failures.is_empty(), "{p2:?}");
 	assert_eq!(
 		p2.moved_local, 1,
 		"a rename must reach a local backup as a move: {p2:?}"
@@ -846,7 +846,7 @@ async fn matrix_16_backup_mass_delete_still_suppressed() {
 		);
 	}
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, TOTAL, "{r1:?}");
 
 	// Delete a majority (16 of 20, well over any mass-delete threshold) locally in one batch.
@@ -855,7 +855,7 @@ async fn matrix_16_backup_mass_delete_still_suppressed() {
 	}
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup suppression must hold regardless of deletion count: {r2:?}"
@@ -863,7 +863,7 @@ async fn matrix_16_backup_mass_delete_still_suppressed() {
 
 	// Re-run: still no destination deletion (the engine does not 'hold then later apply').
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 0,
 		"re-run must not apply suppressed backup deletes: {r3:?}"

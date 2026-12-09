@@ -17,8 +17,7 @@ use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet},
 	ffi::OsStr,
-	fmt,
-	ops::{ControlFlow, Deref},
+	ops::ControlFlow,
 	path::{Path, PathBuf},
 	sync::{
 		Arc, PoisonError,
@@ -58,7 +57,10 @@ use super::{
 	},
 	pause::PassGate,
 	plan::{RemoteNode, SyncAction, is_under},
-	problem::{self, ActionProblem, PairDetail, PairWide, SyncProblem, SyncProblemCause},
+	problem::{
+		self, ActionProblem, FailureLine, PairDetail, PairWide, SyncFailure, SyncFailureStep,
+		SyncProblem, SyncProblemCause,
+	},
 	relpath::{leaf, parent_path, split_parent},
 	rows::{Baseline, Cursor},
 	scan::{
@@ -104,7 +106,7 @@ use tokio::{
 };
 
 /// Outcome of one apply pass.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct SyncReport {
 	pub downloaded: usize,
 	pub uploaded: usize,
@@ -156,9 +158,13 @@ pub struct SyncReport {
 	/// [`deletion_token`](Self::deletion_token). `None` when the pass took up no such decision, or
 	/// carried it out.
 	pub deletion_decision: Option<DeletionDecisionOutcome>,
-	/// Per-action failures (the pass continues past them; one that ran out of room or found the
-	/// remote out of reach also holds back the actions behind it, see [`halted`](Self::halted)).
-	pub errors: Vec<String>,
+	/// What the pass failed at, once per time it did, in the order it did: the actions that failed
+	/// (the pass continues past them; one that ran out of room or found the remote out of reach also
+	/// holds back the actions behind it, see [`halted`](Self::halted)), what the local scan and the
+	/// ignore rules could not read, and the steps of the pass's own that failed, such as taking the
+	/// drive lock or recording what it did. A failure met twice is here twice, where
+	/// [`problems`](Self::problems) names it once.
+	pub failures: Vec<SyncFailure>,
 	/// What is wrong with the pair as far as this pass saw, each thing once: what it failed at, its
 	/// [`unsyncable`](Self::unsyncable) paths and its [`scan_gaps`](Self::scan_gaps). A condition that
 	/// stopped the pass is one problem of the pair, whatever it caught, and a directory's failure
@@ -205,7 +211,7 @@ pub struct SyncReport {
 	/// How many planned actions this pass did NOT carry out because the pair was paused with
 	/// [`PauseMode::Cancel`](super::PauseMode::Cancel) while it ran — the transfer dropped in
 	/// flight plus everything queued behind it — because the pass could not take the drive lock, in
-	/// which case it is every planned action and `errors` says why, or because a record of work
+	/// which case it is every planned action and `failures` says why, or because a record of work
 	/// already done could not be written or the pass's staged plan could not be read, either of
 	/// which stops the pass admitting anything more (see `admits_more`). Those actions recorded
 	/// nothing — a row is written only after its action succeeded, and a transfer that succeeded is
@@ -215,11 +221,12 @@ pub struct SyncReport {
 	/// Set when the pass could not take the drive lock, so it applied nothing. The report is still
 	/// returned (conflicts and held deletions were recorded before the lock was asked for), but a
 	/// watch loop must count the pass as failed rather than healthy.
-	pub(super) lock_failed: Option<LockFailure>,
+	pub(super) lock_failed: Option<SyncFailure>,
 	/// Set when a write that RECORDS work already done could not be persisted: a baseline row, a
 	/// journal row, a journal retirement, or the pass's own record in its stage of a directory it
 	/// created or of a write a later deletion must not take down. The act itself stands — the
-	/// transfer, the rename, the trash — and the store's own answer is in `errors`, naming the path.
+	/// transfer, the rename, the trash — and the store's own answer is in `failures`, naming the
+	/// path.
 	/// Such a pass is a FAILED pass: a watch loop backs off rather than running the next one into
 	/// the same wedged DB, and the pass after it re-derives or redoes what the lost record described
 	/// (see the baseline store's `record_write`). So is a pass that could not read its staged plan,
@@ -235,11 +242,11 @@ pub struct SyncReport {
 	/// Set when a side ran out of room during the pass — the local disk or the account — or the
 	/// remote could not be reached or refused the session, whichever was found first. The action
 	/// that ran into it — and any action already running that did too — is in
-	/// [`errors`](Self::errors) but counts against no path's failure streak, since the path itself
-	/// is not what is broken (a remote outage counts only spaced out, see
+	/// [`failures`](Self::failures) but counts against no path's failure streak, since the path
+	/// itself is not what is broken (a remote outage counts only spaced out, see
 	/// [`HaltReason::RemoteUnavailable`] and the engine's `TRANSIENT_FAILURE_SPACING`). A pass that
 	/// halted on room it read before starting a download, with no action failed, has nothing in
-	/// `errors`: this field alone says it halted.
+	/// `failures`: this field and [`pass_failure`](Self::pass_failure) alone say it halted.
 	///
 	/// A server answering 5xx, 408 or 429, or not at all, halts the pass only while it was not
 	/// shown answering other requests as the failing action ran; once it was, the failure is the
@@ -263,6 +270,9 @@ pub struct SyncReport {
 	/// rather than starting it into the disk again; it halts on a full local disk just the same.
 	/// A first attempt reads nothing: the filesystem's refusal is what finds the disk full.
 	pub halted: Option<HaltReason>,
+	/// What the pass reports it halted on as its failure (see [`pass_failure`](Self::pass_failure)),
+	/// set together with [`halted`](Self::halted), by the same condition.
+	pub(super) halted_by: Option<SyncFailure>,
 	/// Why this pass read both sides WHOLE rather than only what changed since the last one, or
 	/// `None` when its changelists described every change (see [`FullPassReason`]).
 	///
@@ -280,10 +290,10 @@ pub struct SyncReport {
 	/// for the drive-write lock and any stretch a suspension parked it in, none of which say
 	/// anything about how expensive the tree is to read.
 	pub(super) read_cost: Duration,
-	/// Every action that failed, for the engine's per-path failure bookkeeping. `errors` is the
-	/// human-facing rendering of the same failures plus the pass-level ones (a refusal, a lock that
-	/// could not be taken) that belong to no path, less the actions on a file another device has
-	/// since replaced, which only the next pass can re-plan (see `note_action_failed`).
+	/// Every action that failed, for the engine's per-path failure bookkeeping. `failures` holds the
+	/// same failures plus the pass-level ones (a lock that could not be taken, a record not written)
+	/// that belong to no path, less the actions on a file another device has since replaced, which
+	/// only the next pass can re-plan (see `note_action_failed`).
 	pub(super) failed_paths: Vec<FailedPath>,
 	/// Every action that failed because the remote was out of reach or refused the session
 	/// ([`HaltReason::is_remote_outage`]): the failures that halted the pass, and those that came in
@@ -337,57 +347,13 @@ struct FailureCause {
 	shown: SyncProblemCause,
 }
 
-/// The error of one failure, shared by every record of it the pass keeps: what its path's streak
-/// and its problem are made of, and what stopped the pass. Shared because [`crate::Error`] is not
-/// `Clone`, and one failure goes into several of those, and from a directory's failure into each
-/// action under it.
-///
-/// Compares by what it says, its kind and the text it reads as, so that two reports that say the
-/// same compare equal however their errors were made.
-#[derive(Debug, Clone)]
-pub(super) struct SharedError(Arc<crate::Error>);
-
-impl SharedError {
-	pub(super) fn new(error: &Arc<crate::Error>) -> Self {
-		Self(Arc::clone(error))
-	}
-}
-
-impl From<crate::Error> for SharedError {
-	fn from(error: crate::Error) -> Self {
-		Self(Arc::new(error))
-	}
-}
-
-impl Deref for SharedError {
-	type Target = crate::Error;
-
-	fn deref(&self) -> &crate::Error {
-		&self.0
-	}
-}
-
-impl fmt::Display for SharedError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.0.fmt(f)
-	}
-}
-
-impl PartialEq for SharedError {
-	fn eq(&self, other: &Self) -> bool {
-		Arc::ptr_eq(&self.0, &other.0)
-			|| (self.0.kind() == other.0.kind() && self.0.to_string() == other.0.to_string())
-	}
-}
-
-impl Eq for SharedError {}
-
 /// An action that failed (see [`SyncReport::failed_paths`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct FailedPath {
 	pub(super) rel_path: String,
-	/// The action's own error.
-	pub(super) error: SharedError,
+	/// The action's own error, shared with its entry in [`SyncReport::failures`]: one failure goes
+	/// into several of the pass's records, and from a directory's failure into each action under it.
+	pub(super) error: Arc<crate::Error>,
 	/// Why, as the path's streak records it.
 	pub(super) cause: SyncProblemCause,
 	/// What it is as a problem of its path; `None` where it is none, or the whole pair's.
@@ -403,44 +369,21 @@ impl FailedPath {
 	) -> Self {
 		Self {
 			rel_path: rel_path.to_string(),
-			error: SharedError::new(error),
+			error: Arc::clone(error),
 			cause,
 			problem,
 		}
 	}
 }
 
-/// A drive lock the pass could not take (see [`SyncReport::lock_failed`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LockFailure {
-	/// The lock's own error.
-	error: SharedError,
-	/// What that error says is wrong.
-	cause: SyncProblemCause,
-}
-
-impl LockFailure {
-	pub(super) fn new(error: &Arc<crate::Error>) -> Self {
-		Self {
-			error: SharedError::new(error),
-			cause: problem::of_lock(error),
-		}
-	}
-
-	/// Its line in [`SyncReport::errors`].
-	fn line(&self) -> String {
-		format!("{LOCK_FAILURE}: {}", self.error)
-	}
-}
-
 /// A download whose content did not match its hash (see [`SyncReport::mismatched`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct MismatchedDownload {
 	pub(super) rel_path: String,
 	/// The remote version the download read, with the hash it was checked against.
 	pub(super) version: MismatchedVersion,
-	/// The download's own error.
-	pub(super) error: SharedError,
+	/// The download's own error, shared with its entry in [`SyncReport::failures`].
+	pub(super) error: Arc<crate::Error>,
 }
 
 impl SyncReport {
@@ -458,39 +401,39 @@ impl SyncReport {
 		self.conflicts.iter().map(|c| c.rel_path.as_str())
 	}
 
-	/// Why this pass FAILED as a whole, or `None` when it did not: the line a watch loop publishes
-	/// as the pair's error and backs off on.
+	/// Why this pass FAILED as a whole, or `None` when it did not: what a watch loop backs off on.
 	///
 	/// A pass that could not take the drive lock outranks the rest, since it applied nothing: its
-	/// line is the entry in [`errors`](Self::errors) naming the lock's own answer. Then a side that
-	/// ran out of room or a remote out of reach or refusing the session ([`halted`](Self::halted)),
-	/// then a record of work done that could not be written or a staged plan that could not be
-	/// read. Per-path failures alone do not fail a pass; they stay in `errors`.
-	pub fn pass_error(&self) -> Option<String> {
-		self.pass_failure().map(|(line, _)| line)
+	/// failure is the lock's, in [`failures`](Self::failures). Then a side that ran out of room or a
+	/// remote out of reach or refusing the session ([`halted`](Self::halted)): a failure at the
+	/// action that ran into it, or at the download held for want of room, which reads as the
+	/// condition's line ([`HaltReason::held_line`]), its error too, and whose error is of the kind
+	/// [`HaltReason`] names (so a host tells a full side, a remote out of reach and a session refused
+	/// apart by it) and holds the action's own error, server code and all. Then a record of work done
+	/// that could not be written or a staged plan that could not be read: a failure at the store's
+	/// failure in `failures`, with its path, step and cause, which reads as what stopped the pass
+	/// and whose error is of the store's error's kind and holds it. Per-path failures alone do not
+	/// fail a pass; they stay in `failures`.
+	pub fn pass_failure(&self) -> Option<&SyncFailure> {
+		self.lock_failed
+			.as_ref()
+			.or(self.halted_by.as_ref())
+			.or_else(|| self.store_failed.as_ref().map(StoreFailure::failure))
 	}
 
-	/// [`pass_error`](Self::pass_error) and the [`ErrorKind`] of what failed the pass: the lock's
-	/// own error, the halt's kind ([`HaltReason::error_kind`]), or the store's own error.
-	pub(super) fn pass_failure(&self) -> Option<(String, ErrorKind)> {
-		if let Some(failure) = &self.lock_failed {
-			return Some((failure.line(), failure.error.kind()));
-		}
-		self.halted
-			.map(|halt| (halt.held_line(), halt.error_kind()))
-			.or_else(|| {
-				self.store_failed
-					.as_ref()
-					.map(|failure| (failure.line().into(), failure.kind()))
-			})
+	/// The line and the [`ErrorKind`] a watch publishes as the pair's error for this pass, which
+	/// failed as [`pass_failure`](Self::pass_failure) says: that failure's.
+	pub(super) fn pass_error_line(&self) -> Option<(String, ErrorKind)> {
+		self.pass_failure()
+			.map(|failure| (failure.to_string(), failure.error.kind()))
 	}
 
-	/// Add a failure that is no one path's: `line` in [`errors`](Self::errors), and `cause` as a
+	/// Add a failure that is no action's: in [`failures`](Self::failures), and its cause as a
 	/// problem of the whole pair.
-	pub(super) fn fail_pair(&mut self, line: String, cause: SyncProblemCause) {
-		// Owned by `errors` and by the problem.
-		self.note_pair_wide(cause, || PairDetail::Line(line.clone()));
-		self.errors.push(line);
+	pub(super) fn fail_pair(&mut self, failure: SyncFailure) {
+		// The problem's copy, a path and a handle on the error, is told of only if it is listed.
+		self.note_pair_wide(failure.cause, || PairDetail::Failure(failure.clone()));
+		self.failures.push(failure);
 	}
 
 	/// Add `cause` as a problem of the whole pair, which `detail` tells of, unless it is one already.
@@ -1496,9 +1439,21 @@ async fn fits(
 	);
 	room.short = true;
 	let reason = HaltReason::LocalStorageFull;
-	note_halted(report, reason, SyncProblemCause::DeviceFull, || {
-		PairDetail::Line(reason.held_line())
-	});
+	note_halted(
+		report,
+		reason,
+		SyncProblemCause::DeviceFull,
+		|| {
+			halted_on(
+				reason,
+				entry.action.rel_path(),
+				SyncFailureStep::Download,
+				SyncProblemCause::DeviceFull,
+				None,
+			)
+		},
+		|| PairDetail::Halt(reason),
+	);
 	false
 }
 
@@ -1564,7 +1519,7 @@ struct Findings<'p, 'c> {
 
 /// An action's failure, with what it counts as (see [`Verdict`]).
 struct Failed {
-	/// Shared with every record of the failure the pass keeps (see [`SharedError`]).
+	/// Shared with every record of the failure the pass keeps (see [`FailedPath::error`]).
 	error: Arc<crate::Error>,
 	verdict: Verdict,
 }
@@ -1617,13 +1572,13 @@ impl Verdict {
 /// it found full, which holds back the transfers after it.
 ///
 /// A file the server holds a newer version of than the one this pass read (see [`superseded`])
-/// is not a failure the caller sees: it has no event and no line in
-/// [`errors`](SyncReport::errors). It is still owed, so it stays in
+/// is not a failure the caller sees: it has no event and no entry in
+/// [`failures`](SyncReport::failures). It is still owed, so it stays in
 /// [`failed_paths`](SyncReport::failed_paths): that makes the next pass read both sides whole and
 /// re-plan the path from the newer version, and a view that keeps naming the old one still runs
 /// into the path's failure streak.
 ///
-/// A download whose content did not match its hash has its event and its line, and is recorded
+/// A download whose content did not match its hash has its event and its failure, and is recorded
 /// apart (see [`note_mismatched`]).
 fn note_action_failed(
 	action: &SyncAction,
@@ -1664,7 +1619,7 @@ fn note_action_failed(
 			remote_uuid: *remote_uuid,
 			declared_hash: mismatch.expected,
 		};
-		note_mismatched(report, rel_path, version, error);
+		note_mismatched(report, rel_path, version, error, cause.shown);
 		return;
 	}
 	if let Some(reason) = note_failure(report, action, error, verdict, cause) {
@@ -1673,7 +1628,7 @@ fn note_action_failed(
 }
 
 /// Record a download of `version` to `rel_path` whose content did not hash to the BLAKE3 its
-/// metadata declares: its line, the entry the engine records it by
+/// metadata declares: its failure, which says `cause` is wrong, the entry the engine records it by
 /// ([`SyncReport::mismatched`]), and the path reported as
 /// [`UnsyncableReason::RemoteContentHashMismatch`] from this pass on, as every pass after it that
 /// skips the path reports it.
@@ -1685,12 +1640,19 @@ fn note_mismatched(
 	rel_path: &str,
 	version: MismatchedVersion,
 	error: &Arc<crate::Error>,
+	cause: SyncProblemCause,
 ) {
-	let line = error.to_string();
-	report.errors.push(format!("{rel_path}: {line}"));
+	report.failures.push(SyncFailure::new(
+		rel_path,
+		SyncFailureStep::Download,
+		cause,
+		Arc::clone(error),
+	));
 	let skipped = UnsyncablePath {
 		rel_path: rel_path.to_string(),
-		reason: UnsyncableReason::RemoteContentHashMismatch { last_error: line },
+		reason: UnsyncableReason::RemoteContentHashMismatch {
+			last_error: error.to_string(),
+		},
 	};
 	// The pass reports its unsyncable paths in path order; this keeps it.
 	let at = report
@@ -1700,7 +1662,7 @@ fn note_mismatched(
 	report.mismatched.push(MismatchedDownload {
 		rel_path: rel_path.to_string(),
 		version,
-		error: SharedError::new(error),
+		error: Arc::clone(error),
 	});
 }
 
@@ -2016,48 +1978,60 @@ pub(super) fn note_lock_failure(
 	error: &Arc<crate::Error>,
 	observer: &mut (dyn FnMut(SyncEvent) + Send),
 ) {
-	let failure = LockFailure::new(error);
-	report.fail_pair(failure.line(), failure.cause);
+	let failure = SyncFailure::new(
+		"",
+		SyncFailureStep::DriveLock,
+		problem::of_lock(error),
+		Arc::clone(error),
+	);
+	report.fail_pair(failure.clone());
 	report.lock_failed = Some(failure);
 	note_interrupted(report, remaining, observer);
 }
 
-/// How the error of a pass that could not take the drive lock begins in [`SyncReport::errors`].
+/// How the failure of a pass that could not take the drive lock begins (see [`SyncFailure`]'s
+/// `Display`).
 pub(super) const LOCK_FAILURE: &str = "failed to acquire the drive lock";
 
-/// How a pass whose baseline or journal write did not land reports that to a watch loop. The line
-/// naming the path, and the store's own answer, is already in [`SyncReport::errors`].
+/// How a pass whose baseline or journal write did not land reports that to a watch loop. The failure
+/// naming the path, and the store's own answer, is already in [`SyncReport::failures`].
 pub(super) const STORE_FAILURE: &str = "a record of work already done could not be written";
 
 /// How a pass whose staged plan could not be read reports that to a watch loop. The store's own
-/// answer is already in [`SyncReport::errors`].
+/// answer is already in [`SyncReport::failures`].
 pub(super) const UNREAD_PLAN: &str = "the plan this pass staged could not be read";
 
-/// What stopped a pass admitting more work ([`SyncReport::store_failed`]), with the store's own
-/// error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What stopped a pass admitting more work ([`SyncReport::store_failed`]), with the failure the pass
+/// reports it by (see [`SyncReport::pass_failure`]): the store's own failure, as it is in
+/// [`SyncReport::failures`], in the words of what it stopped.
+#[derive(Debug, Clone)]
 pub(super) enum StoreFailure {
 	/// A write recording work already done did not land (see [`record_not_written`]). It outranks
 	/// an [`UnreadPlan`](Self::UnreadPlan) in the same pass: it leaves an act no record describes,
 	/// where an unread plan only stops the pass short.
-	RecordNotWritten(SharedError),
+	RecordNotWritten(SyncFailure),
 	/// A read of the pass's staged plan failed (see [`note_unread_plan`]).
-	UnreadPlan(SharedError),
+	UnreadPlan(SyncFailure),
 }
 
 impl StoreFailure {
-	/// How a pass it stopped reports that to a watch loop.
-	pub(super) fn line(&self) -> &'static str {
-		match self {
-			Self::RecordNotWritten(_) => STORE_FAILURE,
-			Self::UnreadPlan(_) => UNREAD_PLAN,
-		}
+	/// A pass stopped by `failure`, the store's, a write recording work already done that did not
+	/// land.
+	pub(super) fn record_not_written(failure: &SyncFailure) -> Self {
+		Self::RecordNotWritten(
+			failure.reworded(|cause, error| FailureLine::RecordNotWritten { cause, error }),
+		)
 	}
 
-	/// The kind of the store's error that stopped the pass.
-	pub(super) fn kind(&self) -> ErrorKind {
+	/// A pass stopped by `failure`, the store's, a read of its staged plan that failed.
+	pub(super) fn unread_plan(failure: &SyncFailure) -> Self {
+		Self::UnreadPlan(failure.reworded(|cause, error| FailureLine::UnreadPlan { cause, error }))
+	}
+
+	/// The failure the pass reports it stopped at.
+	pub(super) fn failure(&self) -> &SyncFailure {
 		match self {
-			Self::RecordNotWritten(error) | Self::UnreadPlan(error) => error.kind(),
+			Self::RecordNotWritten(failure) | Self::UnreadPlan(failure) => failure,
 		}
 	}
 }
@@ -2296,10 +2270,16 @@ fn unless_unread<T>(read: Result<Option<T>, crate::Error>, report: &mut SyncRepo
 /// pass, which plans afresh ([`SyncReport::interrupted`]).
 fn note_unread_plan(report: &mut SyncReport, error: crate::Error) {
 	tracing::error!("apply: {error}; the pass starts nothing more");
-	report.fail_pair(error.to_string(), problem::of_pass(&error));
-	report
-		.store_failed
-		.get_or_insert_with(|| StoreFailure::UnreadPlan(error.into()));
+	let failure = SyncFailure::new(
+		"",
+		SyncFailureStep::ReadPlan,
+		problem::of_pass(&error),
+		Arc::new(error),
+	);
+	if report.store_failed.is_none() {
+		report.store_failed = Some(StoreFailure::unread_plan(&failure));
+	}
+	report.fail_pair(failure);
 }
 
 /// What a transfer reads that its entry does not carry, looked up as the apply takes it: the remote
@@ -3377,15 +3357,18 @@ fn note_written(
 			"apply: {} landed, but {error}; the pass starts nothing more",
 			action.describe()
 		);
-		report.fail_pair(
-			format!("{}: {error}", action.rel_path()),
+		let failure = SyncFailure::new(
+			action.rel_path(),
+			SyncFailureStep::RecordWritten,
 			problem::of_pass(&error),
+			Arc::new(error),
 		);
-		report.store_failed = Some(StoreFailure::RecordNotWritten(error.into()));
+		report.store_failed = Some(StoreFailure::record_not_written(&failure));
+		report.fail_pair(failure);
 	}
 }
 
-/// Record one action failure: the human-readable line AND the [`FailedPath`] the engine's per-path
+/// Record one action failure: its [`SyncFailure`] AND the [`FailedPath`] the engine's per-path
 /// failure counter consumes, so a path that fails every pass is eventually reported as
 /// unsyncable instead of retried forever.
 ///
@@ -3412,13 +3395,15 @@ fn note_failure(
 		shown: cause,
 	} = cause;
 	let rel_path = action.rel_path();
-	report.errors.push(format!("{rel_path}: {error}"));
+	let step = SyncFailureStep::of(action);
+	let failure = SyncFailure::new(rel_path, step, cause, Arc::clone(error));
 	let unrecorded = record_not_written(error);
 	if unrecorded {
-		report.store_failed = Some(StoreFailure::RecordNotWritten(SharedError::new(error)));
+		report.store_failed = Some(StoreFailure::record_not_written(&failure));
 	}
+	report.failures.push(failure);
 	let problem = if unrecorded || cause.is_pair_wide() {
-		report.note_pair_wide(cause, || PairDetail::Error(SharedError::new(error)));
+		report.note_pair_wide(cause, || PairDetail::Error(Arc::clone(error)));
 		None
 	} else {
 		let streak = report
@@ -3452,22 +3437,53 @@ fn note_failure(
 			.transient_failures
 			.push(FailedPath::new(rel_path, error, recorded, None));
 	}
-	note_halted(report, reason, cause, || {
-		PairDetail::Error(SharedError::new(error))
-	});
+	note_halted(
+		report,
+		reason,
+		cause,
+		|| halted_on(reason, rel_path, step, cause, Some(error)),
+		|| PairDetail::Error(Arc::clone(error)),
+	);
 	Some(reason)
 }
 
-/// Halt the pass on `reason` (see [`SyncReport::halted`]), if nothing did yet. `cause` is what it is
-/// as a problem of the pair, which `detail` tells of.
+/// Halt the pass on `reason` (see [`SyncReport::halted`]), if nothing did yet, with `failure` as
+/// what it reports it halted on. `cause` is what it is as a problem of the pair, which `detail`
+/// tells of.
 fn note_halted(
 	report: &mut SyncReport,
 	reason: HaltReason,
 	cause: SyncProblemCause,
+	failure: impl FnOnce() -> SyncFailure,
 	detail: impl FnOnce() -> PairDetail,
 ) {
 	report.note_pair_wide(cause, detail);
-	report.halted.get_or_insert(reason);
+	if report.halted.is_none() {
+		report.halted = Some(reason);
+		report.halted_by = Some(failure());
+	}
+}
+
+/// The failure a pass halted on `reason` reports as its own (see [`SyncReport::pass_failure`]): at
+/// `rel_path`, of `step`, which says `cause` is wrong, reading as [`HaltReason::held_line`], with an
+/// error of the kind [`HaltReason::error_kind`] gives that holds `error`, the error of the action
+/// that ran into it, if one did.
+fn halted_on(
+	reason: HaltReason,
+	rel_path: &str,
+	step: SyncFailureStep,
+	cause: SyncProblemCause,
+	error: Option<&Arc<crate::Error>>,
+) -> SyncFailure {
+	SyncFailure::worded(
+		rel_path.to_owned(),
+		step,
+		FailureLine::Halted {
+			reason,
+			cause,
+			error: error.cloned(),
+		},
+	)
 }
 
 /// Record an upload that buried a concurrent edit: it counts as an upload, and the conflict it made

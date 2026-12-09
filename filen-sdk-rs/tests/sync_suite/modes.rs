@@ -9,6 +9,7 @@ use std::time::Duration;
 use filen_macros::shared_test_runtime;
 use filen_sdk_rs::sync_engine::{Backlog, GuardReason, PlannedActionKind};
 use filen_sdk_rs::{
+	ErrorKind,
 	fs::{HasName, HasUUID},
 	sync_engine::SyncMode,
 };
@@ -52,7 +53,9 @@ async fn sync_expect_download(sc: &SingleClient) -> SyncReportLike {
 	let mut r = sc.sync().await;
 	let deadline = std::time::Instant::now() + Duration::from_secs(30);
 	while r.downloaded == 0
-		&& r.errors.iter().any(|e| e.contains("FileChangedDuringSync"))
+		&& r.failures
+			.iter()
+			.any(|f| f.error.kind() == ErrorKind::FileChangedDuringSync)
 		&& std::time::Instant::now() < deadline
 	{
 		tokio::time::sleep(Duration::from_millis(500)).await;
@@ -75,7 +78,7 @@ async fn mode_01_l2r_local_create_pushes_up_byte_exact() {
 	write_file(&sc.local, "foo.txt", b"AAA");
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "errors: {report:?}");
+	assert!(report.failures.is_empty(), "errors: {report:?}");
 	assert_eq!(report.uploaded, 1, "{report:?}");
 	assert_eq!(report.remotely_trashed, 0, "{report:?}");
 	assert_eq!(report.locally_deleted, 0, "{report:?}");
@@ -103,7 +106,7 @@ async fn mode_02_l2r_mirrors_local_deletion() {
 
 	std::fs::remove_file(sc.local.join("foo.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.remotely_trashed, 1, "local delete must mirror: {r2:?}");
 	assert_eq!(r2.held_deletions(), 0, "{r2:?}");
 
@@ -132,7 +135,7 @@ async fn mode_03_l2r_refuses_to_pull_remote_only_edit() {
 	modify_remote(&sc, "bar.txt", b"Y").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// One-directional push: never pull, never conflict; local source is authoritative.
 	assert_eq!(r2.downloaded, 0, "must not pull remote edit down: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "push mode must not conflict: {r2:?}");
@@ -164,7 +167,7 @@ async fn mode_04_l2r_remote_only_deletion_recreated_from_local() {
 	sc.cache_drops(orig).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Source authoritative: re-upload, never mirror the remote delete back to local.
 	assert_eq!(r2.uploaded, 1, "remote delete must be restored: {r2:?}");
 	assert_eq!(r2.locally_deleted, 0, "{r2:?}");
@@ -187,7 +190,7 @@ async fn mode_05_r2l_remote_create_pulls_down_byte_exact() {
 	sc.cache_sees(rf.uuid()).await;
 
 	let report = sc.sync().await;
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 	assert_eq!(report.uploaded, 0, "{report:?}");
 	assert_eq!(report.locally_deleted, 0, "{report:?}");
@@ -215,7 +218,7 @@ async fn mode_06_r2l_mirrors_remote_deletion_locally() {
 	sc.cache_drops(rf.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.locally_deleted, 1, "remote delete must mirror: {r2:?}");
 	assert!(
 		!sc.local.join("doc.txt").exists(),
@@ -241,7 +244,7 @@ async fn mode_07_r2l_refuses_to_push_local_only_edit() {
 	// Modify the LOCAL side only.
 	write_file(&sc.local, "note.txt", b"Q");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Pull mode: never push, never conflict; remote source is authoritative.
 	assert_eq!(r2.uploaded, 0, "must not push local edit up: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "pull mode must not conflict: {r2:?}");
@@ -269,7 +272,7 @@ async fn mode_add_r2l_remote_edit_pulls_down() {
 	// Edit the remote (re-version), then pull.
 	modify_remote(&sc, "re.txt", b"P2").await;
 	let r2 = sync_expect_download(&sc).await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 1, "remote edit must pull: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
@@ -293,7 +296,7 @@ async fn mode_08_twoway_local_up_and_remote_down_one_pass() {
 	write_file(&sc.local, "only.local.txt", b"L");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 1, "{r1:?}");
 	assert_eq!(r1.downloaded, 1, "{r1:?}");
 	assert_eq!(
@@ -344,7 +347,7 @@ async fn mode_09_twoway_divergent_edit_conflicts_nondestructively() {
 	modify_remote(&sc, "c.txt", b"REMOTE-EDIT").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.conflict_paths().any(|c| c.contains("c.txt")),
 		"expected c.txt conflict: {r2:?}"
@@ -382,7 +385,7 @@ async fn mode_10_twoway_one_sided_edit_not_a_conflict() {
 	// Edit ONLY the local side.
 	write_file(&sc.local, "d.txt", b"NEW");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -417,7 +420,7 @@ async fn mode_11_twoway_one_sided_delete_propagates() {
 	// Delete ONLY locally; remote untouched.
 	std::fs::remove_file(sc.local.join("e.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -451,7 +454,7 @@ async fn mode_12_twoway_delete_vs_edit_conflicts_nondestructively() {
 	modify_remote(&sc, "f.txt", b"REMOTE-EDIT").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert!(
 		r2.conflict_paths().any(|c| c.contains("f.txt")),
 		"delete-vs-edit must conflict: {r2:?}"
@@ -481,7 +484,7 @@ async fn mode_add_twoway_convergent_identical_edit_not_a_conflict() {
 	modify_remote(&sc, "cv.txt", b"SAME-NEW").await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -512,7 +515,7 @@ async fn mode_add_twoway_create_create_different_content_conflicts() {
 	write_file(&sc.local, "new.txt", b"LOCAL-NEW");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert!(
 		r1.conflict_paths().any(|c| c.contains("new.txt")),
 		"create/create divergence must conflict: {r1:?}"
@@ -548,7 +551,7 @@ async fn mode_add_twoway_convergent_delete_clean() {
 	sc.cache_drops(rf.uuid()).await;
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.conflicts.len(),
 		0,
@@ -587,7 +590,7 @@ async fn mode_13_local_backup_never_mirrors_local_deletion() {
 	// Delete locally — backup must NOT remove the remote copy.
 	std::fs::remove_file(sc.local.join("k.txt")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"backup must not trash remote: {r2:?}"
@@ -601,7 +604,7 @@ async fn mode_13_local_backup_never_mirrors_local_deletion() {
 	// A subsequent create still propagates (additive backup is not read-only).
 	write_file(&sc.local, "new.txt", b"N");
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.uploaded, 1, "create must still push: {r3:?}");
 	assert_eq!(r3.remotely_trashed, 0, "{r3:?}");
 	let (_dirs, files2) = sc.list_root().await;
@@ -626,7 +629,7 @@ async fn mode_14_local_backup_pushes_edit() {
 
 	write_file(&sc.local, "m.txt", b"UPDATED");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 1, "edit must push: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
 	assert!(read_eq(&sc.local, "m.txt", b"UPDATED"), "local changed");
@@ -653,7 +656,7 @@ async fn mode_15_remote_backup_never_mirrors_remote_deletion() {
 	sc.resources.client.trash_file(&mut rf).await.unwrap();
 	sc.cache_drops(rf.uuid()).await;
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.locally_deleted, 0,
 		"backup must not delete local: {r2:?}"
@@ -664,7 +667,7 @@ async fn mode_15_remote_backup_never_mirrors_remote_deletion() {
 	let rnew = sc.upload_root("rnew.txt", b"RN").await;
 	sc.cache_sees(rnew.uuid()).await;
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(r3.downloaded, 1, "create must still pull: {r3:?}");
 	assert_eq!(r3.locally_deleted, 0, "{r3:?}");
 	assert!(read_eq(&sc.local, "r.txt", b"R"), "r.txt vanished locally");
@@ -684,7 +687,7 @@ async fn mode_16_remote_backup_refuses_to_push_local_only() {
 	// Modify the LOCAL side only — remote-backup must never write to the remote.
 	write_file(&sc.local, "s.txt", b"S2");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.uploaded, 0, "remote-backup must never push: {r2:?}");
 	assert_eq!(r2.remotely_trashed, 0, "{r2:?}");
 
@@ -708,7 +711,7 @@ async fn mode_add_local_backup_refuses_remote_edit_to_local() {
 	// Modify the REMOTE side only; local must not be mutated and no pull happens.
 	modify_remote(&sc, "lb.txt", b"B").await;
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.downloaded, 0,
 		"backup-out must never pull remote edit: {r2:?}"
@@ -738,7 +741,7 @@ async fn mode_add_remote_backup_pulls_remote_edit() {
 
 	modify_remote(&sc, "rb.txt", b"UPDATED").await;
 	let r2 = sync_expect_download(&sc).await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 1, "remote edit must pull: {r2:?}");
 	assert_eq!(r2.locally_deleted, 0, "{r2:?}");
 	assert!(
@@ -765,7 +768,7 @@ async fn mode_17_first_sync_full_directional_copy() {
 	write_file(&sc.local, "top.txt", b"3");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 3, "{r1:?}");
 	assert_eq!(r1.remote_dirs_created, 1, "dir/ should be created: {r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
@@ -804,7 +807,7 @@ async fn mode_18_first_sync_does_not_wipe_populated_destination() {
 	write_file(&sc.local, "keep-src.txt", b"S");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	// No baseline: the pre-existing destination file must not be treated as a propagated delete.
 	assert_eq!(
 		r1.remotely_trashed, 0,
@@ -837,7 +840,7 @@ async fn mode_19_identical_no_baseline_recognized_as_synced() {
 	write_file(&sc.local, "same.txt", b"EQ");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.uploaded, 0, "{r1:?}");
 	assert_eq!(r1.downloaded, 0, "{r1:?}");
 	assert_eq!(r1.remotely_trashed, 0, "{r1:?}");
@@ -892,7 +895,7 @@ async fn mode_20_switch_twoway_to_l2r_changes_deletion_directionality() {
 	std::fs::remove_file(sc.local.join("t.txt")).unwrap();
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 1,
 		"the local delete is mirrored: {r2:?}"
@@ -936,7 +939,7 @@ async fn mode_21_switch_l2r_to_local_backup_stops_mirroring_deletes() {
 	std::fs::remove_file(sc.local.join("w.txt")).unwrap();
 
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(
 		r2.remotely_trashed, 0,
 		"a backup mode never deletes: {r2:?}"
@@ -991,7 +994,7 @@ async fn mode_22_switch_local_backup_to_l2r_applies_the_standing_divergence() {
 	);
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 1,
 		"the standing deletion is propagated under the new mode: {r3:?}"
@@ -1054,7 +1057,7 @@ async fn mode_22b_switch_local_backup_to_l2r_can_adopt_the_destination_instead()
 	);
 
 	let r3 = sc.sync().await;
-	assert!(r3.errors.is_empty(), "{r3:?}");
+	assert!(r3.failures.is_empty(), "{r3:?}");
 	assert_eq!(
 		r3.remotely_trashed, 0,
 		"the adopted copy must not be trashed: {r3:?}"
@@ -1082,7 +1085,7 @@ async fn mode_22b_switch_local_backup_to_l2r_can_adopt_the_destination_instead()
 	// A deletion made after the switch is mirrored the ordinary way.
 	std::fs::remove_file(sc.local.join("y.txt")).unwrap();
 	let r4 = sc.sync().await;
-	assert!(r4.errors.is_empty(), "{r4:?}");
+	assert!(r4.failures.is_empty(), "{r4:?}");
 	assert_eq!(r4.remotely_trashed, 1, "{r4:?}");
 	let (_d, files) = sc.list_root().await;
 	assert!(
@@ -1117,7 +1120,7 @@ async fn mode_22c_adopt_destination_adopts_nothing_at_an_ignored_path() {
 	let theirs = sc.upload_root("theirs.psd", b"Z-FROM-ANOTHER-CLIENT").await;
 	sc.cache_sees(theirs.uuid()).await;
 	let hidden = sc.sync().await;
-	assert!(hidden.errors.is_empty(), "{hidden:?}");
+	assert!(hidden.failures.is_empty(), "{hidden:?}");
 	assert_eq!(hidden.ignored.len(), 1, "{hidden:?}");
 
 	sc.engine
@@ -1127,7 +1130,7 @@ async fn mode_22c_adopt_destination_adopts_nothing_at_an_ignored_path() {
 
 	sc.engine.set_user_ignore("").await.unwrap();
 	let unignored = sc.sync().await;
-	assert!(unignored.errors.is_empty(), "{unignored:?}");
+	assert!(unignored.failures.is_empty(), "{unignored:?}");
 	assert!(
 		matches!(
 			unignored.guard,
@@ -1143,7 +1146,7 @@ async fn mode_22c_adopt_destination_adopts_nothing_at_an_ignored_path() {
 		.expect("the deletion is held, not applied");
 	sc.engine.approve_deletions(sc.pair, &token).await;
 	let approved = sc.sync().await;
-	assert!(approved.errors.is_empty(), "{approved:?}");
+	assert!(approved.failures.is_empty(), "{approved:?}");
 	assert_eq!(approved.remotely_trashed, 1, "{approved:?}");
 	let (_d, files) = sc.list_root().await;
 	assert!(find_file(&files, "theirs.psd").is_none(), "{files:?}");
@@ -1206,7 +1209,7 @@ async fn mode_23_local_rename_propagates_as_move_not_delete_create() {
 	// Move/rename locally (same content).
 	move_file(&sc.local, "old/name.txt", "new/name.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.moved_remote, 1, "rename should be a remote move: {r2:?}");
 	assert_eq!(r2.uploaded, 0, "rename must NOT re-upload bytes: {r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
@@ -1232,7 +1235,7 @@ async fn mode_24_r2l_empty_source_leaves_populated_destination_intact() {
 	write_file(&sc.local, "local-only.txt", b"L");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	// Empty source must NOT be read as "delete everything on the destination".
 	assert_eq!(r1.locally_deleted, 0, "empty source wiped local: {r1:?}");
 	// The single local-only file is HELD by the first-sync guard rather than deleted — holding is
@@ -1264,7 +1267,7 @@ async fn mode_25_twoway_idempotency_stable_across_repeated_passes() {
 	write_file(&sc.local, "r.txt", b"R1-edited");
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
 	// p and q on both sides, r updated on remote.
 	assert!(read_eq(&sc.local, "q.txt", b"Q"), "q not pulled");
@@ -1286,7 +1289,7 @@ async fn mode_25_twoway_idempotency_stable_across_repeated_passes() {
 	// Second and third passes must report ZERO actions and zero conflicts.
 	for label in ["second", "third"] {
 		let rn = sc.sync().await;
-		assert!(rn.errors.is_empty(), "{label}: {rn:?}");
+		assert!(rn.failures.is_empty(), "{label}: {rn:?}");
 		assert_eq!(rn.uploaded, 0, "{label} pass uploaded: {rn:?}");
 		assert_eq!(rn.downloaded, 0, "{label} pass downloaded: {rn:?}");
 		assert_eq!(rn.local_dirs_created, 0, "{label}: {rn:?}");
@@ -1313,7 +1316,7 @@ async fn mode_add_local_backup_rename_does_not_delete_old_remote_copy() {
 	// which backup must suppress — so the new path must appear and NO hard delete may occur.
 	move_file(&sc.local, "old/n.txt", "new/n.txt");
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	// Backup never trashes the destination, regardless of whether the move is applied as a true
 	// rename (moved_remote) or as an additive create of the new path.
 	assert_eq!(
@@ -1351,7 +1354,7 @@ async fn mode_add_twoway_directory_create_and_delete_propagate() {
 	sc.cache_sees(rdir.uuid()).await;
 
 	let r1 = sc.sync().await;
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(r1.conflicts.len(), 0, "{r1:?}");
 	// ldir/ propagated up; rdir/ propagated down.
 	let (dirs, _files) = sc.list_root().await;
@@ -1363,12 +1366,12 @@ async fn mode_add_twoway_directory_create_and_delete_propagate() {
 
 	// Settle one pass so both sides record the converged dirs in the baseline.
 	let r_settle = sc.sync().await;
-	assert!(r_settle.errors.is_empty(), "{r_settle:?}");
+	assert!(r_settle.failures.is_empty(), "{r_settle:?}");
 
 	// Delete ldir/ locally -> deletion must mirror to the remote in two-way.
 	std::fs::remove_dir_all(sc.local.join("ldir")).unwrap();
 	let r2 = sc.sync().await;
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.conflicts.len(), 0, "{r2:?}");
 	assert!(
 		r2.remotely_trashed >= 1,

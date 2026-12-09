@@ -1018,8 +1018,11 @@ async fn run_pass(
 		.await
 	{
 		Ok(report) => {
-			if !report.errors.is_empty() {
-				tracing::warn!("sync pair {pair}: {} action error(s)", report.errors.len());
+			if !report.failures.is_empty() {
+				tracing::warn!(
+					"sync pair {pair}: {} action error(s)",
+					report.failures.len()
+				);
 			}
 			pass_outcome(&report)
 		}
@@ -1101,7 +1104,7 @@ pub fn net_interval(floor: Duration, cost: Duration) -> Duration {
 /// of its own ([`StoreFailure::line`](super::apply::StoreFailure::line)).
 fn pass_outcome(report: &SyncReport) -> PassEnd {
 	PassEnd {
-		error: report.pass_failure(),
+		error: report.pass_error_line(),
 		owed: report.lock_failed.is_none() && owes_a_pass(report),
 		// A pass that could not take the drive lock still READ both sides: the lock is only asked
 		// for once there is a plan to apply.

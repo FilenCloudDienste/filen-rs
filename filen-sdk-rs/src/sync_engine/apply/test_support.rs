@@ -9,13 +9,15 @@ use uuid::Uuid;
 use super::{
 	super::{
 		baseline::BaselineEntry,
+		outcome::HaltReason,
 		plan::{RemoteNode, SyncAction},
+		problem::{SyncFailure, SyncFailureStep, SyncProblemCause},
 		rows::Baseline,
 		scan::LocalNode,
 		side::Side,
 		stage::{Screen, Stage, StagedPlan},
 	},
-	PassStart, PlannedEntry, SharedError, StartInputs, SyncReport,
+	PassStart, PlannedEntry, STORE_FAILURE, StartInputs, StoreFailure, SyncReport, UNREAD_PLAN,
 };
 use crate::{
 	ErrorKind,
@@ -157,16 +159,46 @@ pub(in crate::sync_engine) fn refuse_every_request(
 	(proxy, requests)
 }
 
-/// An error of `kind` that says `text`, as the records of one failure share it.
-pub(in crate::sync_engine) fn shared_error(kind: ErrorKind, text: &str) -> SharedError {
-	crate::Error::custom(kind, text.to_owned()).into()
+/// A failure at `rel_path` of `step`, of an error of `kind` that says `text`.
+pub(in crate::sync_engine) fn failure(
+	rel_path: &str,
+	step: SyncFailureStep,
+	kind: ErrorKind,
+	text: &str,
+) -> SyncFailure {
+	SyncFailure::new(
+		rel_path,
+		step,
+		SyncProblemCause::Unknown,
+		Arc::new(crate::Error::custom(kind, text.to_owned())),
+	)
+}
+
+/// What a pass that halted on `reason` before any of its actions failed reports it halted on (see
+/// [`SyncReport::halted_by`]): a download held back at `held.bin`.
+pub(in crate::sync_engine) fn halt_failure(reason: HaltReason) -> SyncFailure {
+	let cause = match reason {
+		HaltReason::LocalStorageFull => SyncProblemCause::DeviceFull,
+		HaltReason::RemoteStorageFull => SyncProblemCause::AccountFull,
+		HaltReason::RemoteUnavailable => SyncProblemCause::ServerUnreachable,
+		HaltReason::Unauthenticated => SyncProblemCause::SignedOut,
+	};
+	super::halted_on(reason, "held.bin", SyncFailureStep::Download, cause, None)
 }
 
 /// What stopped `report` admitting more work (see [`SyncReport::store_failed`]), as a watch loop
 /// reads it: its line, and the kind of the store's own error.
 pub(in crate::sync_engine) fn store_stop(report: &SyncReport) -> Option<(&'static str, ErrorKind)> {
-	report
-		.store_failed
-		.as_ref()
-		.map(|failure| (failure.line(), failure.kind()))
+	report.store_failed.as_ref().map(|stopped| {
+		let line = match stopped {
+			StoreFailure::RecordNotWritten(_) => STORE_FAILURE,
+			StoreFailure::UnreadPlan(_) => UNREAD_PLAN,
+		};
+		(line, stopped.failure().error.kind())
+	})
+}
+
+/// The lines `report`'s failures read as, in order.
+pub(in crate::sync_engine) fn failure_lines(report: &SyncReport) -> Vec<String> {
+	report.failures.iter().map(ToString::to_string).collect()
 }

@@ -29,10 +29,10 @@ use crate::{
 	Error, ErrorKind,
 	cache::SyncRootCallback,
 	sync_engine::{
-		HaltReason,
+		HaltReason, SyncFailureStep,
 		apply::{
 			LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure,
-			test_support::shared_error,
+			test_support::{failure, halt_failure},
 		},
 		changes::{ROOT_CHANGED_INFO, WatchId, watched},
 	},
@@ -1342,6 +1342,7 @@ fn only_a_server_out_of_reach_waits_for_the_network() {
 
 	let unavailable = SyncReport {
 		halted: Some(HaltReason::RemoteUnavailable),
+		halted_by: Some(halt_failure(HaltReason::RemoteUnavailable)),
 		..SyncReport::default()
 	};
 	assert!(reached_no_server(pass_outcome(&unavailable).error.as_ref()));
@@ -1360,12 +1361,12 @@ fn only_a_server_out_of_reach_waits_for_the_network() {
 	] {
 		let report = SyncReport {
 			halted: Some(halted),
+			halted_by: Some(halt_failure(halted)),
 			..SyncReport::default()
 		};
-		assert!(
-			!reached_no_server(pass_outcome(&report).error.as_ref()),
-			"{halted:?}"
-		);
+		let end = pass_outcome(&report);
+		assert!(end.error.is_some(), "{halted:?} failed the pass");
+		assert!(!reached_no_server(end.error.as_ref()), "{halted:?}");
 	}
 	let invalid = Some(("unknown sync pair".to_owned(), ErrorKind::InvalidState));
 	assert!(!reached_no_server(invalid.as_ref()));
@@ -1797,7 +1798,9 @@ fn a_pass_failing_unauthenticated_reports_the_kind() {
 fn a_pass_whose_record_did_not_land_counts_as_a_failure() {
 	let report = SyncReport {
 		uploaded: 1,
-		store_failed: Some(StoreFailure::RecordNotWritten(shared_error(
+		store_failed: Some(StoreFailure::record_not_written(&failure(
+			"a.txt",
+			SyncFailureStep::Upload,
 			ErrorKind::IO,
 			"disk I/O error",
 		))),
@@ -1821,7 +1824,9 @@ fn a_pass_whose_record_did_not_land_counts_as_a_failure() {
 fn a_pass_whose_plan_could_not_be_read_counts_as_a_failure_of_its_own() {
 	let report = SyncReport {
 		uploaded: 1,
-		store_failed: Some(StoreFailure::UnreadPlan(shared_error(
+		store_failed: Some(StoreFailure::unread_plan(&failure(
+			"",
+			SyncFailureStep::ReadPlan,
 			ErrorKind::IO,
 			"disk I/O error",
 		))),

@@ -29,8 +29,8 @@ use filen_sdk_rs::{
 	sync_engine::{
 		Backlog, ConflictReason, ConflictResolution, FullPassReason, IgnoreLevel, JsSyncEngine,
 		PauseMode, PlannedConflict, PlannedNodeKind, SyncEngineListener, SyncEventMessage,
-		SyncMode, SyncPairParams, SyncPassEvent, SyncRefusal, SyncRemoteRootCheck, WatchState,
-		WatchStatus,
+		SyncMode, SyncPairParams, SyncPassEvent, SyncPassReport, SyncRefusal, SyncRemoteRootCheck,
+		WatchState, WatchStatus,
 	},
 };
 use uuid::Uuid;
@@ -62,6 +62,24 @@ fn js_client(base: &Client) -> JsClient {
 		.unwrap()
 		.from_stringified(base.to_stringified())
 		.unwrap()
+}
+
+/// The report `event` completed its pass with, if it is a completion.
+fn completed_report(event: Option<&SyncEventMessage>) -> Option<&SyncPassReport> {
+	match event? {
+		SyncEventMessage::PassCompleted { report } => Some(report),
+		_ => None,
+	}
+}
+
+/// Asserts `actual` is `expected`. A report is compared by its `Debug` text, as it has no `PartialEq`:
+/// the error a failure holds has none.
+#[track_caller]
+fn assert_same_report(actual: Option<&SyncPassReport>, expected: &SyncPassReport) {
+	assert_eq!(
+		actual.map(|report| format!("{report:?}")),
+		Some(format!("{expected:?}"))
+	);
 }
 
 /// A managed future nothing pauses or aborts.
@@ -364,7 +382,7 @@ async fn a_one_shot_pass_is_announced_in_order_and_reported() {
 		"{report:?}"
 	);
 	assert!(
-		report.errors.is_empty() && report.pass_error.is_none(),
+		report.failures.is_empty() && report.pass_failure.is_none(),
 		"{report:?}"
 	);
 	let done = scene.listener.completed(from, |_| true).await;
@@ -373,21 +391,22 @@ async fn a_one_shot_pass_is_announced_in_order_and_reported() {
 		events.iter().all(|event| event.pair_id == scene.pair),
 		"{events:?}"
 	);
-	assert_eq!(
-		events.first().map(|event| &event.event),
-		Some(&SyncEventMessage::PassStarted {
-			mode: SyncMode::TwoWay
-		})
+	assert!(
+		matches!(
+			events.first().map(|event| &event.event),
+			Some(SyncEventMessage::PassStarted {
+				mode: SyncMode::TwoWay
+			})
+		),
+		"{events:?}"
 	);
-	assert_eq!(
-		events.last().map(|event| &event.event),
-		Some(&SyncEventMessage::PassCompleted {
-			report: report.clone()
-		})
+	assert_same_report(
+		completed_report(events.last().map(|event| &event.event)),
+		&report,
 	);
 	let planned = events
 		.iter()
-		.position(|event| event.event == SyncEventMessage::Planned { actions: 3 })
+		.position(|event| matches!(event.event, SyncEventMessage::Planned { actions: 3 }))
 		.expect("the pass never said what it planned");
 	let first_upload = events
 		.iter()
@@ -410,9 +429,9 @@ async fn a_one_shot_pass_is_announced_in_order_and_reported() {
 	);
 
 	// What a screen mounted after the pass reads back.
-	assert_eq!(
-		scene.engine.last_report(scene.pair).await.unwrap(),
-		Some(report)
+	assert_same_report(
+		scene.engine.last_report(scene.pair).await.unwrap().as_ref(),
+		&report,
 	);
 	let recent = scene.engine.recent_events().await.unwrap();
 	assert!(
@@ -473,21 +492,17 @@ async fn a_paused_pair_s_pass_does_nothing_and_announces_nothing_until_resumed()
 	// Deliveries keep their order, so the resumed pass's events coming first proves the paused
 	// one announced nothing.
 	let done = scene.listener.completed(from, |_| true).await;
-	assert_eq!(
-		done.event,
-		SyncEventMessage::PassCompleted { report },
-		"the paused pass announced its completion"
-	);
+	assert_same_report(completed_report(Some(&done.event)), &report);
 	let first = scene.listener.events()[from].clone();
-	assert_eq!(
-		(first.pass_id, first.event),
-		(
-			done.pass_id,
-			SyncEventMessage::PassStarted {
-				mode: SyncMode::TwoWay
-			}
-		),
-		"the paused pass announced something"
+	assert!(
+		first.pass_id == done.pass_id
+			&& matches!(
+				first.event,
+				SyncEventMessage::PassStarted {
+					mode: SyncMode::TwoWay
+				}
+			),
+		"the paused pass announced something: {first:?}"
 	);
 	scene.engine.close().await.unwrap();
 }
@@ -543,11 +558,13 @@ async fn a_file_both_sides_edit_is_held_as_a_conflict() {
 			.listener
 			.pass(done.pass_id)
 			.iter()
-			.any(|event| event.event
-				== SyncEventMessage::Conflict {
-					rel_path: "held.txt".to_owned(),
+			.any(|event| matches!(
+				&event.event,
+				SyncEventMessage::Conflict {
+					rel_path,
 					reason: ConflictReason::Diverged,
-				}),
+				} if rel_path == "held.txt"
+			)),
 		"the conflict was never announced"
 	);
 	let conflicts = scene
@@ -626,7 +643,7 @@ async fn a_watch_syncs_a_local_change_and_a_requested_pass_then_reports_stopped(
 		unreachable!("completed() returns a PassCompleted");
 	};
 	assert!(
-		report.errors.is_empty() && report.uploaded == 0,
+		report.failures.is_empty() && report.uploaded == 0,
 		"{report:?}"
 	);
 

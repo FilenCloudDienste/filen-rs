@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::sync_engine::{
+	SyncFailure, SyncFailureStep,
 	baseline::BaselineState,
 	events::LocalScanProgress,
 	ignore::{IgnoreLevel, parse_user_ignore},
@@ -18,6 +19,14 @@ fn temp_root() -> std::path::PathBuf {
 	let dir = std::env::temp_dir().join(format!("filen_scan_test_{}", Uuid::new_v4()));
 	fs::create_dir_all(&dir).unwrap();
 	dir
+}
+
+/// The lines of the failures a pass reports for `scan`'s errors, which it takes.
+fn reported<N>(scan: &mut LocalScan<N>) -> Vec<String> {
+	mem::take(&mut scan.errors)
+		.into_iter()
+		.map(|error| SyncFailure::of_scan(&Arc::new(error)).to_string())
+		.collect()
 }
 
 /// A scan with no user level, reading the `.filenignore` files on disk.
@@ -641,11 +650,11 @@ fn an_unreadable_directory_is_reported_with_its_path() {
 	fs::write(root.join("locked").join("inner.txt"), b"y").unwrap();
 	fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
-	let scan = scan_plain(&root, &HashMap::new());
+	let mut scan = scan_plain(&root, &HashMap::new());
 	fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
 
 	assert!(!scan.complete, "an unreadable subtree is missing evidence");
-	let reported: Vec<String> = scan.reported_errors().collect();
+	let reported = reported(&mut scan);
 	assert_eq!(reported.len(), 1, "{reported:?}");
 	assert!(
 		reported[0].starts_with("local scan: locked: "),
@@ -1389,7 +1398,7 @@ fn a_root_that_vanishes_during_the_walk_leaves_the_scan_incomplete() {
 /// per path, as unsyncable.
 #[test]
 fn a_name_collision_is_not_reported_as_an_error_line() {
-	let scan: LocalScan = LocalScan {
+	let mut scan: LocalScan = LocalScan {
 		nodes: Side::default(),
 		complete: false,
 		gaps: ScanGaps::default(),
@@ -1415,7 +1424,7 @@ fn a_name_collision_is_not_reported_as_an_error_line() {
 		stale_downloads: Vec::new(),
 		collisions: BTreeSet::from(["A.txt".to_string(), "a.txt".to_string()]),
 	};
-	let reported: Vec<String> = scan.reported_errors().collect();
+	let reported = reported(&mut scan);
 	assert_eq!(
 		reported,
 		vec![
@@ -1466,7 +1475,7 @@ fn a_dangling_symlink_is_reported_and_a_loop_inside_the_root_is_an_alias_both_co
 		.collect();
 	errored.sort_unstable();
 	assert_eq!(errored, vec!["dangling", "itself"]);
-	assert_eq!(scan.reported_errors().count(), 2);
+	assert_eq!(scan.errors.len(), 2);
 	// The loop leads back onto a directory inside the root, so the alias rule skips it before
 	// it is entered, and the loop check that would report it is never made.
 	assert_eq!(
@@ -1729,7 +1738,7 @@ fn a_dangling_file_symlink_the_baseline_tracks_keeps_the_scan_complete() {
 		"a dead link to a synced file must not hold every deletion: {:?}",
 		scan.errors
 	);
-	assert_eq!(scan.reported_errors().count(), 1, "{:?}", scan.errors);
+	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
 	assert!(
 		scan.nodes.whole().is_empty(),
 		"{:?}",
@@ -1790,7 +1799,7 @@ fn a_symlink_to_an_unreadable_target_keeps_the_scan_incomplete() {
 		"a link whose target was not read must not read as deleted: {:?}",
 		scan.errors
 	);
-	assert_eq!(scan.reported_errors().count(), 1, "{:?}", scan.errors);
+	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
 
 	fs::remove_dir_all(&root).ok();
 	fs::remove_dir_all(&outside).ok();
@@ -1811,7 +1820,7 @@ fn a_dangling_symlink_the_baseline_tracks_marks_the_scan_incomplete() {
 		!scan.complete,
 		"what was synced behind the link must not read as deleted"
 	);
-	assert_eq!(scan.reported_errors().count(), 1, "{:?}", scan.errors);
+	assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
 
 	fs::remove_dir_all(&root).ok();
 }
@@ -2775,7 +2784,7 @@ fn an_unusable_filenignore_blocks_its_directory_and_keeps_the_scan_complete() {
 	fs::write(root.join("bad").join(FILENIGNORE), "[z-a]\n*.o\n").unwrap();
 	fs::write(root.join("bad").join("x.o"), b"o").unwrap();
 
-	let scan = scan_plain(&root, &HashMap::new());
+	let mut scan = scan_plain(&root, &HashMap::new());
 	fs::set_permissions(locked.join(FILENIGNORE), fs::Permissions::from_mode(0o644)).unwrap();
 
 	assert!(
@@ -2790,7 +2799,7 @@ fn an_unusable_filenignore_blocks_its_directory_and_keeps_the_scan_complete() {
 		scan.nodes.whole().paths().collect::<Vec<_>>()
 	);
 	assert_eq!(scan.ignored.keys().collect::<Vec<_>>(), vec!["bad/x.o"]);
-	let reported: Vec<String> = scan.reported_errors().collect();
+	let reported = reported(&mut scan);
 	assert_eq!(reported.len(), 2, "{reported:?}");
 	assert!(
 		reported
@@ -2820,13 +2829,13 @@ fn a_rule_file_the_remote_would_refuse_blocks_its_directory_on_disk_too() {
 	let too_large = usize::try_from(MAX_RULE_FILE_BYTES).unwrap() + 1;
 	fs::write(root.join("huge").join(FILENIGNORE), vec![b'#'; too_large]).unwrap();
 
-	let scan = scan_plain(&root, &HashMap::new());
+	let mut scan = scan_plain(&root, &HashMap::new());
 	assert!(scan.complete, "{:?}", scan.errors);
 	assert_eq!(
 		scan.ignore_blocked,
 		BTreeSet::from(["huge".to_string(), "latin".to_string()])
 	);
-	let mut reported: Vec<String> = scan.reported_errors().collect();
+	let mut reported = reported(&mut scan);
 	reported.sort_unstable();
 	assert_eq!(
 		reported,
@@ -4309,5 +4318,87 @@ fn nanos_past_is_zero_for_an_mtime_past_chronos_range() {
 	}
 	if let Some(far_future) = far_future {
 		assert_eq!(nanos_past(far_future, 0), 0);
+	}
+}
+
+/// A scan error is a failure of the scan at its path, with an error of a kind of its own, and reads as
+/// the line the pass has always reported it by.
+#[test]
+fn a_scan_error_is_a_failure_of_its_kind_that_reads_as_its_line() {
+	let parse_error = IgnoreParseError {
+		level: IgnoreLevel::File {
+			dir: "src".to_string(),
+		},
+		line: Some(2),
+		reason: "unclosed character class".to_string(),
+	};
+	let cases = [
+		(
+			ScanError::Io {
+				rel_path: "docs/a.txt".to_string(),
+				source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+				failed: ReadFailure::Item {
+					kind: Some(NodeKind::File),
+				},
+			},
+			crate::ErrorKind::IO,
+			"docs/a.txt: denied",
+		),
+		(
+			ScanError::Io {
+				rel_path: String::new(),
+				source: std::io::Error::other(crate::Error::custom(
+					crate::ErrorKind::MaxStorageReached,
+					"full",
+				)),
+				failed: ReadFailure::Item { kind: None },
+			},
+			crate::ErrorKind::MaxStorageReached,
+			"local root: Error of kind MaxStorageReached: context: full",
+		),
+		(
+			ScanError::Loop {
+				rel_path: "link".to_string(),
+				ancestor: PathBuf::from("/pair"),
+				missed: true,
+			},
+			crate::ErrorKind::Walk,
+			"link: symlink loops back onto /pair",
+		),
+		(
+			ScanError::NonUtf8Name {
+				lossy_path: "bad\u{FFFD}.txt".to_string(),
+				rel_path: "bad\u{FFFD}.txt".to_string(),
+			},
+			crate::ErrorKind::InvalidName,
+			"bad\u{FFFD}.txt: the name is not valid UTF-8",
+		),
+		(
+			ScanError::IgnoreRules(parse_error),
+			crate::ErrorKind::Conversion,
+			"src/.filenignore:2: unclosed character class",
+		),
+	];
+	let paths = [
+		"docs/a.txt",
+		"",
+		"link",
+		"bad\u{FFFD}.txt",
+		"src/.filenignore",
+	];
+	for ((scan_error, kind, line), rel_path) in cases.into_iter().zip(paths) {
+		assert_eq!(scan_error.to_string(), line);
+		assert_eq!(scan_error.kind(), kind, "{line}");
+		let failure = SyncFailure::of_scan(&Arc::new(scan_error));
+		let reported = format!("local scan: {line}");
+		assert_eq!(failure.to_string(), reported);
+		assert_eq!(failure.rel_path, rel_path);
+		assert_eq!(failure.step, SyncFailureStep::LocalScan);
+		assert_eq!(failure.error.kind(), kind, "{line}");
+		assert_eq!(failure.error.inner_message(), Some(reported));
+		assert!(
+			failure.error.downcast_ref::<ScanError>().is_some(),
+			"{line}"
+		);
 	}
 }

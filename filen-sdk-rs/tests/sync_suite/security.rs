@@ -182,12 +182,12 @@ async fn sec01_baseline_has_no_credentials_or_key_material() {
 
 	let mut last = engine.sync_once(pair).await.unwrap();
 	for _ in 0..6 {
-		if last.errors.is_empty() && read_eq(&local, "c.txt", b"gamma payload") {
+		if last.failures.is_empty() && read_eq(&local, "c.txt", b"gamma payload") {
 			break;
 		}
 		last = engine.sync_once(pair).await.unwrap();
 	}
-	assert!(last.errors.is_empty(), "errors: {last:?}");
+	assert!(last.failures.is_empty(), "errors: {last:?}");
 
 	// No baseline artifact may contain any credential/key needle (verbatim, hex, or base64).
 	let needles = secret_needles(&cache.client);
@@ -234,7 +234,7 @@ async fn sec02_baseline_has_no_decrypted_content() {
 	);
 
 	let report = engine.sync_once(pair).await.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 
 	// The decrypted marker must NOT appear in any baseline artifact (only a hash/size fingerprint).
@@ -392,7 +392,7 @@ async fn sec04_decrypted_content_confined_to_destination() {
 	}
 
 	let report = engine.sync_once(pair).await.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.downloaded, 3, "{report:?}");
 
 	// Each marker must appear EXACTLY at its destination path and EXACTLY once across the sync root
@@ -470,7 +470,7 @@ async fn sec09_created_files_use_restrictive_permissions() {
 	cache.cache_sees(rf.uuid()).await;
 
 	let report = engine.sync_once(pair).await.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.downloaded, 1, "{report:?}");
 
 	let file_path = local.join("secrets/key.pem");
@@ -550,7 +550,7 @@ async fn sec10_event_stream_and_report_omit_secrets() {
 		.sync_once_observed(pair, &mut observer)
 		.await
 		.unwrap();
-	assert!(report.errors.is_empty(), "{report:?}");
+	assert!(report.failures.is_empty(), "{report:?}");
 	assert_eq!(report.uploaded, 2, "{report:?}");
 
 	let collected = events.lock().unwrap().clone();
@@ -783,7 +783,7 @@ async fn sec11_decryption_failure_surfaced_not_silent_empty() {
 		reason: UnsyncableReason::RemoteUndecodable,
 	}];
 	let r1 = engine.sync_once(pair).await.unwrap();
-	assert!(r1.errors.is_empty(), "{r1:?}");
+	assert!(r1.failures.is_empty(), "{r1:?}");
 	assert_eq!(
 		r1.downloaded, 1,
 		"only the decryptable file is pulled: {r1:?}"
@@ -798,7 +798,7 @@ async fn sec11_decryption_failure_surfaced_not_silent_empty() {
 	assert_eq!(plan_settled(&engine, pair).await.unsyncable, reported);
 
 	let r2 = engine.sync_once(pair).await.unwrap();
-	assert!(r2.errors.is_empty(), "{r2:?}");
+	assert!(r2.failures.is_empty(), "{r2:?}");
 	assert_eq!(r2.downloaded, 0, "{r2:?}");
 	assert_eq!(r2.unsyncable, reported, "reported on every pass: {r2:?}");
 
@@ -835,7 +835,7 @@ async fn sec12_undecryptable_item_never_reuploaded_as_plaintext() {
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
-		assert!(r1.errors.is_empty(), "{r1:?}");
+		assert!(r1.failures.is_empty(), "{r1:?}");
 		assert_eq!(r1.uploaded, 2, "{r1:?}");
 		// Settle into the steady state of a synced file: the cache lists both uploads, and a pass
 		// over that listing confirms them as the content both sides hold.
@@ -847,7 +847,7 @@ async fn sec12_undecryptable_item_never_reuploaded_as_plaintext() {
 			);
 		}
 		let settled = engine.sync_once(pair).await.unwrap();
-		assert!(settled.errors.is_empty(), "{settled:?}");
+		assert!(settled.failures.is_empty(), "{settled:?}");
 		assert_eq!(settled.uploaded + settled.downloaded, 0, "{settled:?}");
 	}
 
@@ -878,7 +878,7 @@ async fn sec12_undecryptable_item_never_reuploaded_as_plaintext() {
 	}];
 	for pass in 1..=2 {
 		let report = engine.sync_once(pair).await.unwrap();
-		assert!(report.errors.is_empty(), "pass {pass}: {report:?}");
+		assert!(report.failures.is_empty(), "pass {pass}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "pass {pass}: {report:?}");
 		assert!(
 			report.held.is_empty(),
@@ -959,7 +959,7 @@ async fn undecryptable_child_survives_a_remote_dir_move(tag: &str, new_parent: O
 			.await
 			.unwrap();
 		let r1 = engine.sync_once(pair).await.unwrap();
-		assert!(r1.errors.is_empty(), "{r1:?}");
+		assert!(r1.failures.is_empty(), "{r1:?}");
 		assert_eq!(r1.uploaded, 2, "{r1:?}");
 		let docs = remote_dir_named(&resources, "docs").await;
 		cache.cache_sees(docs.uuid()).await;
@@ -971,7 +971,7 @@ async fn undecryptable_child_survives_a_remote_dir_move(tag: &str, new_parent: O
 			);
 		}
 		let settled = engine.sync_once(pair).await.unwrap();
-		assert!(settled.errors.is_empty(), "{settled:?}");
+		assert!(settled.failures.is_empty(), "{settled:?}");
 		assert_eq!(settled.uploaded + settled.downloaded, 0, "{settled:?}");
 	}
 
@@ -1040,7 +1040,7 @@ async fn undecryptable_child_survives_a_remote_dir_move(tag: &str, new_parent: O
 		);
 		assert_eq!(report.locally_deleted, 0, "pass {pass}: {report:?}");
 		assert_eq!(report.remotely_trashed, 0, "pass {pass}: {report:?}");
-		assert!(report.errors.is_empty(), "pass {pass}: {report:?}");
+		assert!(report.failures.is_empty(), "pass {pass}: {report:?}");
 		assert_eq!(report.unsyncable, reported, "pass {pass}: {report:?}");
 		assert!(report.held.is_empty(), "pass {pass}: {report:?}");
 		assert!(report.conflicts.is_empty(), "pass {pass}: {report:?}");

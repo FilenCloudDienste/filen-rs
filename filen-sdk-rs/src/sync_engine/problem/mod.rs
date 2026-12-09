@@ -5,29 +5,35 @@ use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet, hash_map::Entry},
 	fmt,
+	sync::Arc,
 };
 
 use filen_macros::js_type;
 
-pub use self::known::{SyncKnownProblem, SyncProblemGroup, SyncProblemPage};
 pub(super) use self::{
-	cause::{of_action, of_database, of_lock, of_pass, of_read},
+	cause::{of_action, of_lock, of_pass, of_read},
+	failure::{FailureLine, NotRecorded},
 	known::{
 		KnownProblems, Landed, LoadedProblem, MAX_STORED, PairEvidence, PassEnd, PassProblems,
 		ProblemChange, Ran, Remembered, StoredProblem, Streak,
 	},
 };
+pub use self::{
+	failure::{SyncFailure, SyncFailureStep},
+	known::{SyncKnownProblem, SyncProblemGroup, SyncProblemPage},
+};
 use super::{
 	SyncMode,
-	apply::{FailedPath, SharedError, SyncReport},
+	apply::{FailedPath, SyncReport},
 	baseline::NodeKind,
 	ignore::{FILENIGNORE, IgnoreLevel, IgnoreParseError, RuleError},
-	outcome::{UnsyncablePath, UnsyncableReason},
+	outcome::{HaltReason, UnsyncablePath, UnsyncableReason},
 	plan::{SyncAction, ancestors, moved_path},
 	scan::{ReadFailure, ScanError, ScanGap, ScanGapCause},
 };
 
 mod cause;
+mod failure;
 pub(super) mod known;
 
 /// How many problems a pass lists at most (see [`SyncReport::problems`](super::SyncReport::problems)),
@@ -517,7 +523,7 @@ impl Effect {
 }
 
 /// A problem of the pair as a whole that a pass met (see [`SyncReport::pair_wide`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct PairWide {
 	pub(super) cause: SyncProblemCause,
 	pub(super) detail: PairDetail,
@@ -525,20 +531,24 @@ pub(super) struct PairWide {
 
 /// What tells of a problem of the whole pair, rendered as its [`SyncProblem::detail`] only when the
 /// pass lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum PairDetail {
 	/// The error of an action that met it, shared with the action's failure.
-	Error(SharedError),
-	/// A line that is no action's: a failure of the pass's own in [`SyncReport::errors`], or what a
-	/// side found full holds back.
-	Line(String),
+	Error(Arc<crate::Error>),
+	/// A failure that is no action's, one of the pass's own in [`SyncReport::failures`]: told of as
+	/// it reads there.
+	Failure(SyncFailure),
+	/// A side found full before a download that would not fit was started, which no action failed
+	/// at: told of as [`HaltReason::held_line`] has it.
+	Halt(HaltReason),
 }
 
 impl fmt::Display for PairDetail {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Error(error) => error.fmt(f),
-			Self::Line(line) => f.write_str(line),
+			Self::Failure(failure) => failure.fmt(f),
+			Self::Halt(reason) => f.write_str(&reason.held_line()),
 		}
 	}
 }
@@ -560,8 +570,10 @@ pub(super) struct ItemOn {
 
 /// What went wrong as a pass read the two sides, kept for the list it ends with.
 pub(super) struct ReadProblems {
-	pub(super) scan: Vec<ScanError>,
-	pub(super) rules: Vec<RuleError>,
+	/// Shared with the pass's [`failures`](SyncReport::failures), each of which is one of these.
+	pub(super) scan: Vec<Arc<ScanError>>,
+	/// Shared as `scan` is.
+	pub(super) rules: Vec<Arc<RuleError>>,
 	/// The pair's local root failed when it was read again, after a scan error that may be the root's.
 	pub(super) root_unavailable: bool,
 	/// What is at each path the pass does not try any more, where a side holds anything: the local
@@ -642,7 +654,7 @@ impl ReadProblems {
 				cause,
 				self.scan
 					.iter()
-					.find_map(at_root)
+					.find_map(|error| at_root(error))
 					.map(ToString::to_string)
 					.or_else(|| {
 						report
@@ -888,6 +900,56 @@ fn path_of(error: &ScanError) -> Option<&str> {
 	}
 }
 
+/// What `error` says is wrong, as its problem has it (see [`list_scan_error`]). A read that failed at
+/// the pair's local root is listed as [`SyncFolderUnavailable`](SyncProblemCause::SyncFolderUnavailable)
+/// where the root then failed to read again too, which only the pass's end tells.
+fn scan_cause(error: &ScanError) -> SyncProblemCause {
+	match error {
+		ScanError::Io { source, failed, .. } => match failed {
+			ReadFailure::Item { .. } | ReadFailure::LinkTarget => of_read(source),
+			ReadFailure::DanglingLink { .. } => SyncProblemCause::LinkUnusable,
+			ReadFailure::RuleFile => SyncProblemCause::IgnoreFileUnusable,
+		},
+		ScanError::Loop { .. } => SyncProblemCause::LinkUnusable,
+		ScanError::NonUtf8Name { .. } => SyncProblemCause::NameNotAllowed,
+		ScanError::IgnoreRules(parse) => of_parse(parse).0,
+	}
+}
+
+/// What the rules `error` could not use say is wrong, as its problem has it (see
+/// [`list_rule_error`]).
+fn rule_cause(error: &RuleError) -> SyncProblemCause {
+	match error {
+		RuleError::User(parse) | RuleError::Remote(parse) => of_parse(parse).0,
+		RuleError::NotDownloaded {
+			error: download, ..
+		} => match of_pass(download) {
+			SyncProblemCause::Unknown => SyncProblemCause::IgnoreFileUnusable,
+			cause => cause,
+		},
+		RuleError::ListedTwice { .. } => SyncProblemCause::CloudLoading,
+	}
+}
+
+/// What rules that did not parse are wrong for, and what that is about.
+fn of_parse(error: &IgnoreParseError) -> (SyncProblemCause, SyncProblemSubject) {
+	match (&error.level, error.line) {
+		(IgnoreLevel::File { .. }, Some(_)) => (
+			SyncProblemCause::IgnoreLineInvalid,
+			SyncProblemSubject::IgnoreFile,
+		),
+		(IgnoreLevel::File { .. }, None) => (
+			SyncProblemCause::IgnoreFileUnusable,
+			SyncProblemSubject::IgnoreFile,
+		),
+		// One bad line refuses them all.
+		(IgnoreLevel::User | IgnoreLevel::Default, _) => (
+			SyncProblemCause::IgnoreFileUnusable,
+			SyncProblemSubject::UserIgnore,
+		),
+	}
+}
+
 fn list_scan_error<'a>(error: &'a ScanError, holds_deletions: bool, list: &mut Listing<'a>) {
 	let ends_as = if error.missed() {
 		Kind::Unread
@@ -901,41 +963,26 @@ fn list_scan_error<'a>(error: &'a ScanError, holds_deletions: bool, list: &mut L
 		}
 		.on(SyncSide::Local)
 	};
+	let cause = scan_cause(error);
 	match error {
 		ScanError::Io {
-			rel_path,
-			source,
-			failed,
+			rel_path, failed, ..
 		} => list.add(Key::At(Cow::Borrowed(rel_path)), ends_as, || match failed {
 			// A path that may be anywhere, as the root itself was found to be readable.
 			ReadFailure::Item { .. } if rel_path.is_empty() => SyncProblem {
 				side: None,
-				..item(of_read(source), SyncProblemSubject::Item, rel_path)
+				..item(cause, SyncProblemSubject::Item, rel_path)
 			},
-			ReadFailure::Item { kind } => item(of_read(source), subject_of(*kind), rel_path),
+			ReadFailure::Item { kind } => item(cause, subject_of(*kind), rel_path),
 			// The walk meets a link it cannot follow before it asks the ignore rules about it.
-			ReadFailure::LinkTarget => {
-				item(of_read(source), SyncProblemSubject::Item, rel_path).not_ignorable()
+			ReadFailure::LinkTarget | ReadFailure::DanglingLink { .. } => {
+				item(cause, SyncProblemSubject::Item, rel_path).not_ignorable()
 			}
-			ReadFailure::DanglingLink { .. } => item(
-				SyncProblemCause::LinkUnusable,
-				SyncProblemSubject::Item,
-				rel_path,
-			)
-			.not_ignorable(),
-			ReadFailure::RuleFile => item(
-				SyncProblemCause::IgnoreFileUnusable,
-				SyncProblemSubject::IgnoreFile,
-				rel_path,
-			),
+			ReadFailure::RuleFile => item(cause, SyncProblemSubject::IgnoreFile, rel_path),
 		}),
 		ScanError::Loop { rel_path, .. } => {
 			list.add(Key::At(Cow::Borrowed(rel_path)), ends_as, || {
-				item(
-					SyncProblemCause::LinkUnusable,
-					SyncProblemSubject::Directory,
-					rel_path,
-				)
+				item(cause, SyncProblemSubject::Directory, rel_path)
 			})
 		}
 		ScanError::NonUtf8Name { rel_path, .. } => {
@@ -1053,23 +1100,16 @@ fn list_rule_error(error: &RuleError, list: &mut Listing<'_>) {
 				error.to_string()
 			});
 		}
-		RuleError::NotDownloaded {
-			level,
-			error: download,
-		} => {
+		RuleError::NotDownloaded { level, .. } => {
 			// Listed as the pair's, which says nothing of what was wrong with the file before.
 			if pair_wide_rule_error(error).is_some() {
 				list.unanswered.push((rule_key(level), Kind::Cloud));
 				return;
 			}
-			let cause = match of_pass(download) {
-				SyncProblemCause::Unknown => SyncProblemCause::IgnoreFileUnusable,
-				cause => cause,
-			};
-			list.add_remote_rule_file(level, cause, || error.to_string());
+			list.add_remote_rule_file(level, rule_cause(error), || error.to_string());
 		}
 		RuleError::ListedTwice { level } => {
-			list.add_remote_rule_file(level, SyncProblemCause::CloudLoading, || error.to_string());
+			list.add_remote_rule_file(level, rule_cause(error), || error.to_string());
 		}
 	}
 }
@@ -1290,21 +1330,7 @@ impl<'a> Listing<'a> {
 		side: Option<SyncSide>,
 		detail: impl FnOnce() -> String,
 	) {
-		let (cause, subject) = match (&error.level, error.line) {
-			(IgnoreLevel::File { .. }, Some(_)) => (
-				SyncProblemCause::IgnoreLineInvalid,
-				SyncProblemSubject::IgnoreFile,
-			),
-			(IgnoreLevel::File { .. }, None) => (
-				SyncProblemCause::IgnoreFileUnusable,
-				SyncProblemSubject::IgnoreFile,
-			),
-			// One bad line refuses them all.
-			(IgnoreLevel::User | IgnoreLevel::Default, _) => (
-				SyncProblemCause::IgnoreFileUnusable,
-				SyncProblemSubject::UserIgnore,
-			),
-		};
+		let (cause, subject) = of_parse(error);
 		let line = error.line.and_then(|line| u32::try_from(line).ok());
 		self.add_rule_problem(&error.level, kind, || SyncProblem {
 			side,
