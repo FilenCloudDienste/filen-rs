@@ -15,9 +15,12 @@ use super::{
 		side::Side,
 		stage::{Screen, Stage, StagedPlan},
 	},
-	PassStart, PlannedEntry, StartInputs,
+	PassStart, PlannedEntry, SharedError, StartInputs, SyncReport,
 };
-use crate::auth::http::{ServerAnswers, test_support::read_head};
+use crate::{
+	ErrorKind,
+	auth::http::{ServerAnswers, test_support::read_head},
+};
 
 /// A pass that held nothing at any path.
 struct Unread;
@@ -152,4 +155,18 @@ pub(in crate::sync_engine) fn refuse_every_request(
 		}
 	});
 	(proxy, requests)
+}
+
+/// An error of `kind` that says `text`, as the records of one failure share it.
+pub(in crate::sync_engine) fn shared_error(kind: ErrorKind, text: &str) -> SharedError {
+	crate::Error::custom(kind, text.to_owned()).into()
+}
+
+/// What stopped `report` admitting more work (see [`SyncReport::store_failed`]), as a watch loop
+/// reads it: its line, and the kind of the store's own error.
+pub(in crate::sync_engine) fn store_stop(report: &SyncReport) -> Option<(&'static str, ErrorKind)> {
+	report
+		.store_failed
+		.as_ref()
+		.map(|failure| (failure.line(), failure.kind()))
 }

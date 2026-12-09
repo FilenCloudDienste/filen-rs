@@ -17,7 +17,7 @@ use crate::{
 	sync_engine::{
 		apply::{
 			Refusal,
-			test_support::{refused_error, session_refused, status_error},
+			test_support::{refused_error, session_refused, shared_error, status_error},
 		},
 		engine::CaughtPanic,
 		outcome::HaltReason,
@@ -75,7 +75,7 @@ const DENIED: ScanGapCause = ScanGapCause::Unreadable {
 pub(super) fn failed(action: &SyncAction, cause: SyncProblemCause) -> FailedPath {
 	FailedPath {
 		rel_path: action.rel_path().to_owned(),
-		error: "no".to_owned(),
+		error: shared_error(ErrorKind::Internal, "no"),
 		cause,
 		problem: Some(ActionProblem::new(action, cause)),
 	}
@@ -748,7 +748,7 @@ fn ignore_rules_that_block_the_whole_pair_are_listed_before_what_holds_its_delet
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::DriveBusy,
-			detail: "busy".to_owned(),
+			detail: PairDetail::Line("busy".to_owned()),
 		}],
 		..SyncReport::default()
 	};
@@ -910,7 +910,7 @@ fn twelve_thousand_failures_are_counted_and_the_ones_that_matter_most_are_kept()
 			.collect(),
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::DeviceFull,
-			detail: "full".to_owned(),
+			detail: PairDetail::Line("full".to_owned()),
 		}],
 		// The last of the failures is one the read met too.
 		scan_gaps: vec![gap("11999", DENIED), gap("zzz", ScanGapCause::NonUtf8Name)],

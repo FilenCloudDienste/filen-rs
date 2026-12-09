@@ -27,7 +27,7 @@ use crate::{
 	sync_engine::{
 		PauseMode, PlannedActionKind, ScanGapCause, SyncProblemCause, SyncProblemRetry,
 		SyncProblemSubject, SyncSide,
-		apply::{LockFailure, MismatchedDownload, PassStart},
+		apply::{LockFailure, MismatchedDownload, PassStart, test_support::shared_error},
 		baseline::{BaselineChange, LegacyItem, LegacySide, NodeKind},
 		bin::{
 			PruneSummary,
@@ -57,17 +57,17 @@ use crate::{
 fn failed_path(rel_path: &str, error: &str) -> FailedPath {
 	FailedPath {
 		rel_path: rel_path.to_string(),
-		error: error.to_string(),
+		error: shared_error(ErrorKind::Internal, error),
 		cause: SyncProblemCause::Unknown,
 		problem: None,
 	}
 }
 
 fn lock_failure() -> LockFailure {
-	LockFailure::new(&Error::custom(
+	LockFailure::new(&Arc::new(Error::custom(
 		ErrorKind::RetryFailed,
 		"held by another device",
-	))
+	)))
 }
 
 /// A pass reconciled and screened as a list, in memory: what [`reconcile_and_screen`] screens in
@@ -292,7 +292,7 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 			mismatched: vec![MismatchedDownload {
 				rel_path: "a.txt".to_string(),
 				version: bad_version(Uuid::from_u128(2)),
-				error: "the content does not match its hash".to_string(),
+				error: shared_error(ErrorKind::Internal, "the content does not match its hash"),
 			}],
 			..SyncReport::default()
 		}),
@@ -433,7 +433,10 @@ fn a_passs_outcome_decides_whether_the_next_one_reads_everything() {
 		(
 			"a record that did not land",
 			SyncReport {
-				store_failed: Some(apply::StoreFailure::RecordNotWritten(ErrorKind::IO)),
+				store_failed: Some(apply::StoreFailure::RecordNotWritten(shared_error(
+					ErrorKind::IO,
+					"disk I/O error",
+				))),
 				..SyncReport::default()
 			},
 		),
@@ -4596,7 +4599,7 @@ fn a_streak_is_not_ended_at_a_path_whose_download_did_not_match_its_hash() {
 		mismatched: vec![MismatchedDownload {
 			rel_path: "a.txt".to_string(),
 			version: bad_version(bad),
-			error: "the content does not match its hash".to_string(),
+			error: shared_error(ErrorKind::Internal, "the content does not match its hash"),
 		}],
 		..SyncReport::default()
 	};
@@ -9169,7 +9172,7 @@ fn a_restoration_lands_only_on_a_whole_clean_pass_that_deletes_nothing() {
 				mismatched: vec![MismatchedDownload {
 					rel_path: "top.txt".to_string(),
 					version: bad_version(Uuid::from_u128(1)),
-					error: "mismatch".to_string(),
+					error: shared_error(ErrorKind::Internal, "mismatch"),
 				}],
 				..clean.clone()
 			},
@@ -10208,7 +10211,10 @@ async fn a_pass_that_could_not_take_the_drive_lock_leaves_every_failure_streak_a
 	apply::note_lock_failure(
 		&mut report,
 		attempted.len(),
-		&Error::custom(ErrorKind::RetryFailed, "the drive lock is held elsewhere"),
+		&Arc::new(Error::custom(
+			ErrorKind::RetryFailed,
+			"the drive lock is held elsewhere",
+		)),
 		&mut |event| events.push(event),
 	);
 	let (_dir, stage) = Stage::in_temp_dir();
@@ -10369,7 +10375,7 @@ async fn a_pass_records_why_each_path_failed() {
 		mismatched: vec![MismatchedDownload {
 			rel_path: "c".to_string(),
 			version: bad_version(Uuid::from_u128(2)),
-			error: "does not match".to_string(),
+			error: shared_error(ErrorKind::Internal, "does not match"),
 		}],
 		..SyncReport::default()
 	};
@@ -14194,7 +14200,10 @@ fn a_first_pass_completes_only_when_nothing_cut_it_short_or_made_its_read_untrus
 		(
 			"a record not written",
 			SyncReport {
-				store_failed: Some(apply::StoreFailure::RecordNotWritten(ErrorKind::IO)),
+				store_failed: Some(apply::StoreFailure::RecordNotWritten(shared_error(
+					ErrorKind::IO,
+					"disk I/O error",
+				))),
 				..SyncReport::default()
 			},
 		),

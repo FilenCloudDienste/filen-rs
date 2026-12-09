@@ -17,7 +17,8 @@ use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet},
 	ffi::OsStr,
-	ops::ControlFlow,
+	fmt,
+	ops::{ControlFlow, Deref},
 	path::{Path, PathBuf},
 	sync::{
 		Arc, PoisonError,
@@ -57,7 +58,7 @@ use super::{
 	},
 	pause::PassGate,
 	plan::{RemoteNode, SyncAction, is_under},
-	problem::{self, ActionProblem, PairWide, SyncProblem, SyncProblemCause},
+	problem::{self, ActionProblem, PairDetail, PairWide, SyncProblem, SyncProblemCause},
 	relpath::{leaf, parent_path, split_parent},
 	rows::{Baseline, Cursor},
 	scan::{
@@ -330,12 +331,57 @@ struct FailureCause {
 	shown: SyncProblemCause,
 }
 
+/// The error of one failure, shared by every record of it the pass keeps: what its path's streak
+/// and its problem are made of, and what stopped the pass. Shared because [`crate::Error`] is not
+/// `Clone`, and one failure goes into several of those, and from a directory's failure into each
+/// action under it.
+///
+/// Compares by what it says, its kind and the text it reads as, so that two reports that say the
+/// same compare equal however their errors were made.
+#[derive(Debug, Clone)]
+pub(super) struct SharedError(Arc<crate::Error>);
+
+impl SharedError {
+	pub(super) fn new(error: &Arc<crate::Error>) -> Self {
+		Self(Arc::clone(error))
+	}
+}
+
+impl From<crate::Error> for SharedError {
+	fn from(error: crate::Error) -> Self {
+		Self(Arc::new(error))
+	}
+}
+
+impl Deref for SharedError {
+	type Target = crate::Error;
+
+	fn deref(&self) -> &crate::Error {
+		&self.0
+	}
+}
+
+impl fmt::Display for SharedError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+impl PartialEq for SharedError {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+			|| (self.0.kind() == other.0.kind() && self.0.to_string() == other.0.to_string())
+	}
+}
+
+impl Eq for SharedError {}
+
 /// An action that failed (see [`SyncReport::failed_paths`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FailedPath {
 	pub(super) rel_path: String,
 	/// The action's own error.
-	pub(super) error: String,
+	pub(super) error: SharedError,
 	/// Why, as the path's streak records it.
 	pub(super) cause: SyncProblemCause,
 	/// What it is as a problem of its path; `None` where it is none, or the whole pair's.
@@ -345,13 +391,13 @@ pub(super) struct FailedPath {
 impl FailedPath {
 	fn new(
 		rel_path: &str,
-		error: &crate::Error,
+		error: &Arc<crate::Error>,
 		cause: SyncProblemCause,
 		problem: Option<ActionProblem>,
 	) -> Self {
 		Self {
 			rel_path: rel_path.to_string(),
-			error: error.to_string(),
+			error: SharedError::new(error),
 			cause,
 			problem,
 		}
@@ -361,21 +407,23 @@ impl FailedPath {
 /// A drive lock the pass could not take (see [`SyncReport::lock_failed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LockFailure {
-	/// The lock's line in [`SyncReport::errors`].
-	line: String,
-	/// The kind of the lock's own error.
-	kind: ErrorKind,
+	/// The lock's own error.
+	error: SharedError,
 	/// What that error says is wrong.
 	cause: SyncProblemCause,
 }
 
 impl LockFailure {
-	pub(super) fn new(error: &crate::Error) -> Self {
+	pub(super) fn new(error: &Arc<crate::Error>) -> Self {
 		Self {
-			line: format!("{LOCK_FAILURE}: {error}"),
-			kind: error.kind(),
+			error: SharedError::new(error),
 			cause: problem::of_lock(error),
 		}
+	}
+
+	/// Its line in [`SyncReport::errors`].
+	fn line(&self) -> String {
+		format!("{LOCK_FAILURE}: {}", self.error)
 	}
 }
 
@@ -386,7 +434,7 @@ pub(super) struct MismatchedDownload {
 	/// The remote version the download read, with the hash it was checked against.
 	pub(super) version: MismatchedVersion,
 	/// The download's own error.
-	pub(super) error: String,
+	pub(super) error: SharedError,
 }
 
 impl SyncReport {
@@ -419,14 +467,14 @@ impl SyncReport {
 	/// [`pass_error`](Self::pass_error) and the [`ErrorKind`] of what failed the pass: the lock's
 	/// own error, the halt's kind ([`HaltReason::error_kind`]), or the store's own error.
 	pub(super) fn pass_failure(&self) -> Option<(String, ErrorKind)> {
-		if let Some(LockFailure { line, kind, .. }) = &self.lock_failed {
-			// Owned by the caller, like the other lines.
-			return Some((line.clone(), *kind));
+		if let Some(failure) = &self.lock_failed {
+			return Some((failure.line(), failure.error.kind()));
 		}
 		self.halted
 			.map(|halt| (halt.held_line(), halt.error_kind()))
 			.or_else(|| {
 				self.store_failed
+					.as_ref()
 					.map(|failure| (failure.line().into(), failure.kind()))
 			})
 	}
@@ -434,16 +482,17 @@ impl SyncReport {
 	/// Add a failure that is no one path's: `line` in [`errors`](Self::errors), and `cause` as a
 	/// problem of the whole pair.
 	pub(super) fn fail_pair(&mut self, line: String, cause: SyncProblemCause) {
-		self.note_pair_wide(cause, &line);
+		// Owned by `errors` and by the problem.
+		self.note_pair_wide(cause, || PairDetail::Line(line.clone()));
 		self.errors.push(line);
 	}
 
 	/// Add `cause` as a problem of the whole pair, which `detail` tells of, unless it is one already.
-	fn note_pair_wide(&mut self, cause: SyncProblemCause, detail: &dyn std::fmt::Display) {
+	fn note_pair_wide(&mut self, cause: SyncProblemCause, detail: impl FnOnce() -> PairDetail) {
 		if self.pair_wide.iter().all(|noted| noted.cause != cause) {
 			self.pair_wide.push(PairWide {
 				cause,
-				detail: detail.to_string(),
+				detail: detail(),
 			});
 		}
 	}
@@ -1115,7 +1164,7 @@ async fn apply_plan(
 			}
 		});
 		if let Err(error) = swept {
-			note_unread_plan(report, &error);
+			note_unread_plan(report, error);
 		}
 	}
 
@@ -1168,7 +1217,14 @@ async fn apply_plan(
 						applied += 1;
 						// A read of the stage: nothing was sent.
 						let verdict = Verdict::local(&error);
-						note_action_failed(&entry.action, &error, verdict, full, report, observer);
+						note_action_failed(
+							&entry.action,
+							&Arc::new(error),
+							verdict,
+							full,
+							report,
+							observer,
+						);
 						continue;
 					}
 				};
@@ -1207,7 +1263,14 @@ async fn apply_plan(
 						applied += 1;
 						// A read of the stage: nothing was sent.
 						let verdict = Verdict::local(&error);
-						note_action_failed(&entry.action, &error, verdict, full, report, observer);
+						note_action_failed(
+							&entry.action,
+							&Arc::new(error),
+							verdict,
+							full,
+							report,
+							observer,
+						);
 						continue;
 					}
 				};
@@ -1366,7 +1429,7 @@ async fn apply_serial_run(
 		let chunk = match take_chunk(ctx, plan, run, entry, is_trash).await {
 			Ok(chunk) => chunk,
 			Err(error) => {
-				note_unread_plan(report, &error);
+				note_unread_plan(report, error);
 				return ControlFlow::Continue(());
 			}
 		};
@@ -1377,7 +1440,7 @@ async fn apply_serial_run(
 		let chunk = match take_chunk(ctx, plan, run, entry, is_remote_dir_create).await {
 			Ok(chunk) => chunk,
 			Err(error) => {
-				note_unread_plan(report, &error);
+				note_unread_plan(report, error);
 				return ControlFlow::Continue(());
 			}
 		};
@@ -1427,12 +1490,9 @@ async fn fits(
 	);
 	room.short = true;
 	let reason = HaltReason::LocalStorageFull;
-	note_halted(
-		report,
-		reason,
-		SyncProblemCause::DeviceFull,
-		&reason.held_line(),
-	);
+	note_halted(report, reason, SyncProblemCause::DeviceFull, || {
+		PairDetail::Line(reason.held_line())
+	});
 	false
 }
 
@@ -1480,10 +1540,10 @@ async fn run_transfer(
 	let mut quarantined = None;
 	let result = match apply_transfer(ctx, &planned, target, progress, &mut quarantined).await {
 		Ok(transfer) => Ok(transfer),
-		Err(error) => Err(Failed {
-			verdict: Verdict::of(reach.halt(&error, since).await),
-			error,
-		}),
+		Err(error) => {
+			let verdict = Verdict::of(reach.halt(&error, since).await);
+			Err(Failed::new(error, verdict))
+		}
 	};
 	(planned.action, quarantined, result)
 }
@@ -1498,19 +1558,26 @@ struct Findings<'p, 'c> {
 
 /// An action's failure, with what it counts as (see [`Verdict`]).
 struct Failed {
-	error: crate::Error,
+	/// Shared with every record of the failure the pass keeps (see [`SharedError`]).
+	error: Arc<crate::Error>,
 	verdict: Verdict,
 }
 
 impl Failed {
+	/// The failure of a request the server may have been sent, which counts as `verdict`.
+	fn new(error: crate::Error, verdict: Verdict) -> Self {
+		Self {
+			error: Arc::new(error),
+			verdict,
+		}
+	}
+
 	/// A failure no request was sent for: a read or a record of the pass's own, or a refusal made
 	/// before anything was asked of the server. Its condition is [`pass_halt`]'s, which only a full
 	/// local disk can make one.
 	fn local(error: crate::Error) -> Self {
-		Self {
-			verdict: Verdict::local(&error),
-			error,
-		}
+		let verdict = Verdict::local(&error);
+		Self::new(error, verdict)
 	}
 }
 
@@ -1554,7 +1621,7 @@ impl Verdict {
 /// apart (see [`note_mismatched`]).
 fn note_action_failed(
 	action: &SyncAction,
-	error: &crate::Error,
+	error: &Arc<crate::Error>,
 	verdict: Verdict,
 	full: &FullSides,
 	report: &mut SyncReport,
@@ -1611,16 +1678,13 @@ fn note_mismatched(
 	report: &mut SyncReport,
 	rel_path: &str,
 	version: MismatchedVersion,
-	error: &crate::Error,
+	error: &Arc<crate::Error>,
 ) {
-	let error = error.to_string();
-	report.errors.push(format!("{rel_path}: {error}"));
+	let line = error.to_string();
+	report.errors.push(format!("{rel_path}: {line}"));
 	let skipped = UnsyncablePath {
 		rel_path: rel_path.to_string(),
-		reason: UnsyncableReason::RemoteContentHashMismatch {
-			// Owned by this report entry and by the download's record below.
-			last_error: error.clone(),
-		},
+		reason: UnsyncableReason::RemoteContentHashMismatch { last_error: line },
 	};
 	// The pass reports its unsyncable paths in path order; this keeps it.
 	let at = report
@@ -1630,7 +1694,7 @@ fn note_mismatched(
 	report.mismatched.push(MismatchedDownload {
 		rel_path: rel_path.to_string(),
 		version,
-		error,
+		error: SharedError::new(error),
 	});
 }
 
@@ -1779,7 +1843,7 @@ impl Lease {
 		match self.prepare(ctx, action, releasable).await {
 			Some(Ok(())) => ControlFlow::Continue(()),
 			Some(Err(error)) => {
-				note_lock_failure(report, remaining, &error, observer);
+				note_lock_failure(report, remaining, &Arc::new(error), observer);
 				ControlFlow::Break(())
 			}
 			None => {
@@ -1873,7 +1937,7 @@ impl FailedDirMoves {
 		let Some(dir) = Self::above(&self.dirs, action) else {
 			return false;
 		};
-		let error = crate::Error::from(Refusal::UnderFailedDir(dir.to_string()));
+		let error = Arc::new(crate::Error::from(Refusal::UnderFailedDir(dir.to_string())));
 		let cause = report.cause_of(action, &error, Verdict::Own);
 		observer(SyncEvent::ActionFailed {
 			rel_path: action.rel_path().to_string(),
@@ -1943,12 +2007,11 @@ async fn commit_dir_move(
 pub(super) fn note_lock_failure(
 	report: &mut SyncReport,
 	remaining: usize,
-	error: &crate::Error,
+	error: &Arc<crate::Error>,
 	observer: &mut (dyn FnMut(SyncEvent) + Send),
 ) {
 	let failure = LockFailure::new(error);
-	// Owned by `errors` and by the failure, which is what the pass's own error is read from.
-	report.fail_pair(failure.line.clone(), failure.cause);
+	report.fail_pair(failure.line(), failure.cause);
 	report.lock_failed = Some(failure);
 	note_interrupted(report, remaining, observer);
 }
@@ -1964,21 +2027,21 @@ pub(super) const STORE_FAILURE: &str = "a record of work already done could not 
 /// answer is already in [`SyncReport::errors`].
 pub(super) const UNREAD_PLAN: &str = "the plan this pass staged could not be read";
 
-/// What stopped a pass admitting more work ([`SyncReport::store_failed`]), with the kind of the
-/// store's own error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What stopped a pass admitting more work ([`SyncReport::store_failed`]), with the store's own
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StoreFailure {
 	/// A write recording work already done did not land (see [`record_not_written`]). It outranks
 	/// an [`UnreadPlan`](Self::UnreadPlan) in the same pass: it leaves an act no record describes,
 	/// where an unread plan only stops the pass short.
-	RecordNotWritten(ErrorKind),
+	RecordNotWritten(SharedError),
 	/// A read of the pass's staged plan failed (see [`note_unread_plan`]).
-	UnreadPlan(ErrorKind),
+	UnreadPlan(SharedError),
 }
 
 impl StoreFailure {
 	/// How a pass it stopped reports that to a watch loop.
-	pub(super) fn line(self) -> &'static str {
+	pub(super) fn line(&self) -> &'static str {
 		match self {
 			Self::RecordNotWritten(_) => STORE_FAILURE,
 			Self::UnreadPlan(_) => UNREAD_PLAN,
@@ -1986,9 +2049,9 @@ impl StoreFailure {
 	}
 
 	/// The kind of the store's error that stopped the pass.
-	pub(super) fn kind(self) -> ErrorKind {
+	pub(super) fn kind(&self) -> ErrorKind {
 		match self {
-			Self::RecordNotWritten(kind) | Self::UnreadPlan(kind) => kind,
+			Self::RecordNotWritten(error) | Self::UnreadPlan(error) => error.kind(),
 		}
 	}
 }
@@ -2215,7 +2278,7 @@ fn page_err(error: rusqlite::Error) -> crate::Error {
 /// with the failure recorded (see [`note_unread_plan`]).
 fn unless_unread<T>(read: Result<Option<T>, crate::Error>, report: &mut SyncReport) -> Option<T> {
 	read.unwrap_or_else(|error| {
-		note_unread_plan(report, &error);
+		note_unread_plan(report, error);
 		None
 	})
 }
@@ -2225,12 +2288,12 @@ fn unless_unread<T>(read: Result<Option<T>, crate::Error>, report: &mut SyncRepo
 /// ([`StoreFailure::UnreadPlan`]): it starts nothing more ([`admits_more`]), the transfers already
 /// in flight finish and record what they did, and what it has not carried out is owed to the next
 /// pass, which plans afresh ([`SyncReport::interrupted`]).
-fn note_unread_plan(report: &mut SyncReport, error: &crate::Error) {
+fn note_unread_plan(report: &mut SyncReport, error: crate::Error) {
 	tracing::error!("apply: {error}; the pass starts nothing more");
-	report.fail_pair(error.to_string(), problem::of_pass(error));
+	report.fail_pair(error.to_string(), problem::of_pass(&error));
 	report
 		.store_failed
-		.get_or_insert(StoreFailure::UnreadPlan(error.kind()));
+		.get_or_insert_with(|| StoreFailure::UnreadPlan(error.into()));
 }
 
 /// What a transfer reads that its entry does not carry, looked up as the apply takes it: the remote
@@ -2471,7 +2534,7 @@ async fn apply_serial(
 		}
 	}
 	let verdict = Verdict::of(reach.halt(&error, since).await);
-	note_action_failed(action, &error, verdict, full, report, observer);
+	note_action_failed(action, &Arc::new(error), verdict, full, report, observer);
 }
 
 /// Whether `action` is one [`apply_creates`] carries out.
@@ -2641,11 +2704,11 @@ async fn classified<T>(
 	answers
 		.into_iter()
 		.map(|answer| {
-			answer.map_err(|error| Failed {
-				verdict: verdicts
+			answer.map_err(|error| {
+				let verdict = verdicts
 					.next()
-					.expect("a verdict per failed answer (should be impossible)"),
-				error,
+					.expect("a verdict per failed answer (should be impossible)");
+				Failed::new(error, verdict)
 			})
 		})
 		.collect()
@@ -2736,7 +2799,14 @@ async fn compose_creates<'c>(
 				settled += 1;
 				// A read of the stage, or a parent the pass has none for: nothing was sent.
 				let verdict = Verdict::local(&error);
-				note_action_failed(action, &error, verdict, chunk_ctx.full, report, observer);
+				note_action_failed(
+					action,
+					&Arc::new(error),
+					verdict,
+					chunk_ctx.full,
+					report,
+					observer,
+				);
 			}
 		}
 	}
@@ -2758,10 +2828,10 @@ async fn compose_creates<'c>(
 	let lookups = join_all(missing.into_iter().map(|dir| async move {
 		let lookup = match client.held_connected_targets(hold, dir).await {
 			Ok(_) => Ok(()),
-			Err(error) => Err(Arc::new(Failed {
-				verdict: Verdict::of(reach.halt(&error, since).await),
-				error,
-			})),
+			Err(error) => {
+				let verdict = Verdict::of(reach.halt(&error, since).await);
+				Err(Arc::new(Failed::new(error, verdict)))
+			}
 		};
 		(dir, lookup)
 	}))
@@ -3188,7 +3258,7 @@ fn compose_trashes<'c>(
 				settled += 1;
 				// A refusal of the pass's own: nothing was sent.
 				let verdict = Verdict::local(&error);
-				note_action_failed(action, &error, verdict, full, report, observer);
+				note_action_failed(action, &Arc::new(error), verdict, full, report, observer);
 			}
 		}
 	}
@@ -3266,7 +3336,7 @@ async fn land_trashes(
 		if let Err(error) = commit_trash(ctx, remote_uuid, action.rel_path(), carried).await {
 			// A record of the store: nothing more was sent.
 			let verdict = Verdict::local(&error);
-			note_action_failed(action, &error, verdict, full, report, observer);
+			note_action_failed(action, &Arc::new(error), verdict, full, report, observer);
 			break;
 		}
 		report.remotely_trashed += 1;
@@ -3305,7 +3375,7 @@ fn note_written(
 			format!("{}: {error}", action.rel_path()),
 			problem::of_pass(&error),
 		);
-		report.store_failed = Some(StoreFailure::RecordNotWritten(error.kind()));
+		report.store_failed = Some(StoreFailure::RecordNotWritten(error.into()));
 	}
 }
 
@@ -3327,7 +3397,7 @@ fn note_written(
 fn note_failure(
 	report: &mut SyncReport,
 	action: &SyncAction,
-	error: &crate::Error,
+	error: &Arc<crate::Error>,
 	verdict: Verdict,
 	cause: FailureCause,
 ) -> Option<HaltReason> {
@@ -3339,10 +3409,10 @@ fn note_failure(
 	report.errors.push(format!("{rel_path}: {error}"));
 	let unrecorded = record_not_written(error);
 	if unrecorded {
-		report.store_failed = Some(StoreFailure::RecordNotWritten(error.kind()));
+		report.store_failed = Some(StoreFailure::RecordNotWritten(SharedError::new(error)));
 	}
 	let problem = if unrecorded || cause.is_pair_wide() {
-		report.note_pair_wide(cause, error);
+		report.note_pair_wide(cause, || PairDetail::Error(SharedError::new(error)));
 		None
 	} else {
 		let streak = report
@@ -3376,7 +3446,9 @@ fn note_failure(
 			.transient_failures
 			.push(FailedPath::new(rel_path, error, recorded, None));
 	}
-	note_halted(report, reason, cause, error);
+	note_halted(report, reason, cause, || {
+		PairDetail::Error(SharedError::new(error))
+	});
 	Some(reason)
 }
 
@@ -3386,7 +3458,7 @@ fn note_halted(
 	report: &mut SyncReport,
 	reason: HaltReason,
 	cause: SyncProblemCause,
-	detail: &dyn std::fmt::Display,
+	detail: impl FnOnce() -> PairDetail,
 ) {
 	report.note_pair_wide(cause, detail);
 	let line = reason.held_line();
@@ -3414,7 +3486,7 @@ fn note_overwrote(
 ) {
 	report.uploaded += 1;
 	report.conflicts.push(conflict);
-	if let Some(error) = unrecorded {
+	if let Some(error) = unrecorded.map(Arc::new) {
 		tracing::error!(
 			"apply: the conflict over {:?} is REPORTED but not held — the row holding the \
 			 buried version could not be written ({error}), so unless the caller resolves it from \

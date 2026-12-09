@@ -7083,7 +7083,9 @@ impl SyncEngine {
 				..
 			} in recorded
 			{
-				if let Err(error) = store.record_failure(pair, &rel_path, &error, cause, now) {
+				if let Err(error) =
+					store.record_failure(pair, &rel_path, &error.to_string(), cause, now)
+				{
 					unrecorded.push(NotRecorded::FailureCount { rel_path, error });
 				}
 			}
@@ -7094,9 +7096,14 @@ impl SyncEngine {
 				..
 			} in transient
 			{
-				if let Err(error) =
-					store.record_spaced_failure(pair, &rel_path, &error, cause, now, spacing)
-				{
+				if let Err(error) = store.record_spaced_failure(
+					pair,
+					&rel_path,
+					&error.to_string(),
+					cause,
+					now,
+					spacing,
+				) {
 					unrecorded.push(NotRecorded::FailureCount { rel_path, error });
 				}
 			}
@@ -7105,7 +7112,7 @@ impl SyncEngine {
 					pair,
 					&download.rel_path,
 					download.version,
-					&download.error,
+					&download.error.to_string(),
 					now,
 				) {
 					unrecorded.push(NotRecorded::Mismatch {
@@ -8442,7 +8449,7 @@ impl SyncEngine {
 				// record did not land is a failed pass, not a healthy one that mentions a problem.
 				report.fail_pair(format!("{rel_path}: {error}"), problem::of_pass(&error));
 				if apply::record_not_written(&error) {
-					report.store_failed = Some(apply::StoreFailure::RecordNotWritten(error.kind()));
+					report.store_failed = Some(apply::StoreFailure::RecordNotWritten(error.into()));
 				}
 			}
 			observer(SyncEvent::Conflict {

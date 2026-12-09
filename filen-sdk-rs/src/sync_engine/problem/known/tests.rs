@@ -12,10 +12,10 @@ use crate::{
 	ErrorKind,
 	sync_engine::{
 		SyncProblemRetry, SyncSide, UnsyncableReason,
-		apply::{FailedPath, SyncReport},
+		apply::{FailedPath, SyncReport, test_support::shared_error},
 		baseline::{BaselineStore, MismatchedVersion, NodeKind},
 		ignore::{IgnoreLevel, IgnoreParseError, RuleError},
-		problem::{ActionProblem, PairWide},
+		problem::{ActionProblem, PairDetail, PairWide},
 	},
 };
 
@@ -51,7 +51,7 @@ fn pair_wide(cause: SyncProblemCause) -> Listed {
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause,
-			detail: "no".to_owned(),
+			detail: PairDetail::Line("no".to_owned()),
 		}],
 		..SyncReport::default()
 	};
@@ -942,7 +942,7 @@ fn a_restart_keeps_what_is_wrong_with_an_item_and_nothing_of_the_pair() {
 	let report = SyncReport {
 		pair_wide: vec![PairWide {
 			cause: SyncProblemCause::AccountFull,
-			detail: "full".to_owned(),
+			detail: PairDetail::Line("full".to_owned()),
 		}],
 		failed_paths: vec![failed(&upload("upload"), SyncProblemCause::AccessDenied)],
 		unsyncable: vec![
@@ -1259,7 +1259,8 @@ fn what_this_build_does_not_know_is_read_as_far_as_it_can_be_and_kept() {
 fn a_very_long_detail_is_kept_in_part() {
 	let (store, pair, known, problems) = stored();
 	let mut failed = failed(&upload("a"), SyncProblemCause::AccessDenied);
-	failed.error = format!("a{}", "\u{e9}".repeat(5000));
+	// After its 33 bytes of kind, the cap falls inside a character.
+	failed.error = shared_error(ErrorKind::Internal, &"\u{e9}".repeat(5000));
 	let report = SyncReport {
 		failed_paths: vec![failed],
 		..SyncReport::default()
@@ -1268,11 +1269,11 @@ fn a_very_long_detail_is_kept_in_part() {
 		.begin_pass(pair)
 		.finish(&read(Vec::new()).list(&report), scoped());
 	save(&problems, pair, &store);
-	assert_eq!(at(&problems, "a").problem.detail.len(), 10_001);
+	assert_eq!(at(&problems, "a").problem.detail.len(), 10_033);
 	let (_, after) = restarted(pair, &store);
 	assert_eq!(
 		at(&after, "a").problem.detail,
-		format!("a{}", "\u{e9}".repeat(2047))
+		format!("Error of kind Internal: context: {}", "\u{e9}".repeat(2031))
 	);
 }
 

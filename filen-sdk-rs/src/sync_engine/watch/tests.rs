@@ -30,7 +30,10 @@ use crate::{
 	cache::SyncRootCallback,
 	sync_engine::{
 		HaltReason,
-		apply::{LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure},
+		apply::{
+			LOCK_FAILURE, STORE_FAILURE, StoreFailure, UNREAD_PLAN, note_lock_failure,
+			test_support::shared_error,
+		},
 		changes::{ROOT_CHANGED_INFO, WatchId, watched},
 	},
 };
@@ -1344,7 +1347,7 @@ fn only_a_server_out_of_reach_waits_for_the_network() {
 	assert!(reached_no_server(pass_outcome(&unavailable).error.as_ref()));
 
 	let mut unanswered_lock = SyncReport::default();
-	let cause = Error::custom(ErrorKind::Reqwest, "error sending request");
+	let cause = Arc::new(Error::custom(ErrorKind::Reqwest, "error sending request"));
 	note_lock_failure(&mut unanswered_lock, 1, &cause, &mut |_| {});
 	assert!(reached_no_server(
 		pass_outcome(&unanswered_lock).error.as_ref()
@@ -1727,7 +1730,10 @@ fn a_pass_that_could_not_take_the_drive_lock_counts_as_a_failure() {
 		full_pass: Some(FullPassReason::SafetyNet),
 		..SyncReport::default()
 	};
-	let cause = Error::custom(ErrorKind::RetryFailed, "held by another device");
+	let cause = Arc::new(Error::custom(
+		ErrorKind::RetryFailed,
+		"held by another device",
+	));
 	note_lock_failure(&mut report, 3, &cause, &mut |_| {});
 	let end = pass_outcome(&report);
 	assert_eq!(
@@ -1752,10 +1758,10 @@ fn a_pass_that_could_not_take_the_drive_lock_counts_as_a_failure() {
 #[test]
 fn a_pass_failing_unauthenticated_reports_the_kind() {
 	let mut report = SyncReport::default();
-	let cause = Error::from(filen_types::error::ResponseError::ApiError {
+	let cause = Arc::new(Error::from(filen_types::error::ResponseError::ApiError {
 		message: Some("API key not found.".to_owned()),
 		code: Some("api_key_not_found".to_owned()),
-	});
+	}));
 	note_lock_failure(&mut report, 1, &cause, &mut |_| {});
 	let end = pass_outcome(&report);
 	assert_eq!(
@@ -1791,7 +1797,10 @@ fn a_pass_failing_unauthenticated_reports_the_kind() {
 fn a_pass_whose_record_did_not_land_counts_as_a_failure() {
 	let report = SyncReport {
 		uploaded: 1,
-		store_failed: Some(StoreFailure::RecordNotWritten(ErrorKind::IO)),
+		store_failed: Some(StoreFailure::RecordNotWritten(shared_error(
+			ErrorKind::IO,
+			"disk I/O error",
+		))),
 		..SyncReport::default()
 	};
 	let end = pass_outcome(&report);
@@ -1812,7 +1821,10 @@ fn a_pass_whose_record_did_not_land_counts_as_a_failure() {
 fn a_pass_whose_plan_could_not_be_read_counts_as_a_failure_of_its_own() {
 	let report = SyncReport {
 		uploaded: 1,
-		store_failed: Some(StoreFailure::UnreadPlan(ErrorKind::IO)),
+		store_failed: Some(StoreFailure::UnreadPlan(shared_error(
+			ErrorKind::IO,
+			"disk I/O error",
+		))),
 		..SyncReport::default()
 	};
 	let end = pass_outcome(&report);

@@ -9,7 +9,10 @@ use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use super::{
-	test_support::{refuse_every_request, refused_error, session_refused, status_error},
+	test_support::{
+		refuse_every_request, refused_error, session_refused, shared_error, status_error,
+		store_stop,
+	},
 	*,
 };
 #[cfg(windows)]
@@ -297,14 +300,15 @@ async fn a_pass_rests_from_when_its_real_release_settles() {
 fn note_failure_unshown(
 	report: &mut SyncReport,
 	rel_path: &str,
-	error: &crate::Error,
+	error: crate::Error,
 ) -> Option<HaltReason> {
 	let action = SyncAction::UploadFile {
 		rel_path: rel_path.to_string(),
 	};
-	let verdict = Verdict::local(error);
-	let cause = report.cause_of(&action, error, verdict);
-	note_failure(report, &action, error, verdict, cause)
+	let error = Arc::new(error);
+	let verdict = Verdict::local(&error);
+	let cause = report.cause_of(&action, &error, verdict);
+	note_failure(report, &action, &error, verdict, cause)
 }
 
 fn over_quota() -> crate::Error {
@@ -411,19 +415,19 @@ fn a_storage_full_failure_halts_the_pass_instead_of_counting_against_its_path() 
 	note_failure_unshown(
 		&mut report,
 		"locked.txt",
-		&crate::Error::from(io_kind(std::io::ErrorKind::PermissionDenied)),
+		crate::Error::from(io_kind(std::io::ErrorKind::PermissionDenied)),
 	);
 	note_failure_unshown(
 		&mut report,
 		"big.bin",
-		&io_err(io_kind(std::io::ErrorKind::StorageFull)),
+		io_err(io_kind(std::io::ErrorKind::StorageFull)),
 	);
 	note_failure_unshown(
 		&mut report,
 		"again.bin",
-		&io_err(io_kind(std::io::ErrorKind::StorageFull)),
+		io_err(io_kind(std::io::ErrorKind::StorageFull)),
 	);
-	note_failure_unshown(&mut report, "other.bin", &over_quota());
+	note_failure_unshown(&mut report, "other.bin", over_quota());
 
 	assert_eq!(report.halted, Some(HaltReason::LocalStorageFull));
 	assert_eq!(
@@ -475,7 +479,7 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 	let mut report = SyncReport::default();
 	note_action_failed(
 		&action,
-		&refused("file_is_versioned"),
+		&Arc::new(refused("file_is_versioned")),
 		Verdict::Own,
 		&full,
 		&mut report,
@@ -496,7 +500,7 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 	let mut report = SyncReport::default();
 	note_action_failed(
 		&action,
-		&refused("file_not_found"),
+		&Arc::new(refused("file_not_found")),
 		Verdict::Own,
 		&full,
 		&mut report,
@@ -514,12 +518,11 @@ fn a_move_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_pass() {
 #[test]
 fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 	let bad = Uuid::from_u128(2);
-	let error: crate::Error = crate::error::ContentHashMismatchError {
+	let error = Arc::new(crate::Error::from(crate::error::ContentHashMismatchError {
 		uuid: bad,
 		expected: Blake3Hash::from([0x11; 32]),
 		actual: blake3::hash(b"").into(),
-	}
-	.into();
+	}));
 	let line = error.to_string();
 	let reported = |rel_path: &str| UnsyncablePath {
 		rel_path: rel_path.to_string(),
@@ -556,7 +559,7 @@ fn a_download_that_does_not_match_its_hash_is_recorded_apart() {
 				remote_uuid: bad,
 				declared_hash: Blake3Hash::from([0x11; 32]),
 			},
-			error: line.clone(),
+			error: SharedError::new(&error),
 		}]
 	);
 	assert_eq!(
@@ -665,8 +668,8 @@ fn a_buried_version_whose_row_could_not_be_written_is_still_reported() {
 		report.errors
 	);
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal)),
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal)),
 		"and the lost row must still fail the pass: {:?}",
 		report.errors
 	);
@@ -696,14 +699,14 @@ fn a_lost_record_stops_the_pass_admitting_more_work() {
 	note_failure_unshown(
 		&mut report,
 		"docs/a.txt",
-		&internal("the server refused this one"),
+		internal("the server refused this one"),
 	);
 	assert!(
 		admits_more(&report),
 		"an action that failed on its own leaves the pass running: {:?}",
 		report.errors
 	);
-	note_failure_unshown(&mut report, "docs/b.txt", &contended_write_error());
+	note_failure_unshown(&mut report, "docs/b.txt", contended_write_error());
 	assert!(
 		!admits_more(&report),
 		"a record that did not land stops the pass: {:?}",
@@ -720,23 +723,23 @@ fn a_lost_record_stops_the_pass_admitting_more_work() {
 /// a lost record in the same pass, before or after, is what it reports.
 #[test]
 fn an_unread_plan_stops_the_pass_for_a_reason_a_lost_record_outranks() {
-	let unread = internal("reading a page of the pass's staged plan");
+	let unread = || internal("reading a page of the pass's staged plan");
 	let mut report = SyncReport::default();
-	note_unread_plan(&mut report, &unread);
+	note_unread_plan(&mut report, unread());
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::UnreadPlan(ErrorKind::Internal))
+		store_stop(&report),
+		Some((UNREAD_PLAN, ErrorKind::Internal))
 	);
 	assert!(!admits_more(&report));
-	note_failure_unshown(&mut report, "docs/a.txt", &contended_write_error());
+	note_failure_unshown(&mut report, "docs/a.txt", contended_write_error());
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
-	note_unread_plan(&mut report, &unread);
+	note_unread_plan(&mut report, unread());
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 }
 
@@ -764,11 +767,11 @@ fn a_baseline_row_that_could_not_be_written_makes_the_pass_a_failed_one() {
 			.map_err(db_err)
 			.expect_err("the contended row write must fail rather than wait");
 		assert!(record_not_written(&error), "{error}");
-		note_failure_unshown(&mut report, "docs", &error);
+		note_failure_unshown(&mut report, "docs", error);
 	}
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal)),
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal)),
 		"a lost record must mark the pass failed: {:?}",
 		report.errors
 	);
@@ -924,8 +927,8 @@ fn a_write_the_stage_cannot_record_fails_the_pass_but_not_its_path() {
 		&mut report,
 	);
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 	assert!(!admits_more(&report));
 	assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
@@ -2412,12 +2415,12 @@ async fn a_download_that_does_not_match_its_hash_leaves_the_local_copy_in_place(
 	)
 	.await;
 
-	let line = crate::Error::from(crate::error::ContentHashMismatchError {
+	let mismatch = Arc::new(crate::Error::from(crate::error::ContentHashMismatchError {
 		uuid: file,
 		expected: declared,
 		actual: blake3::hash(b"").into(),
-	})
-	.to_string();
+	}));
+	let line = mismatch.to_string();
 	assert_eq!(
 		std::fs::read(borrowed.local.path().join("a.txt")).unwrap(),
 		b"never synced"
@@ -2436,7 +2439,7 @@ async fn a_download_that_does_not_match_its_hash_leaves_the_local_copy_in_place(
 				remote_uuid: file,
 				declared_hash: declared,
 			},
-			error: line.clone(),
+			error: SharedError::new(&mismatch),
 		}]
 	);
 	assert_eq!(
@@ -2482,6 +2485,7 @@ fn a_landing_the_stage_cannot_read_fails_the_upload_and_the_pass() {
 	let Err(error) = plan.transfer_target(&entry) else {
 		panic!("an upload with nowhere to land found somewhere to");
 	};
+	let error = Arc::new(error);
 	let mut report = SyncReport::default();
 	let mut events = Vec::new();
 	note_action_failed(
@@ -2500,8 +2504,8 @@ fn a_landing_the_stage_cannot_read_fails_the_upload_and_the_pass() {
 	assert_eq!(report.failed_paths[0].rel_path, "made/x.txt");
 	assert_eq!(report.halted, None);
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 	assert!(!admits_more(&report));
 }
@@ -2571,8 +2575,8 @@ async fn a_page_the_stage_cannot_read_fails_the_pass_once_the_transfers_in_fligh
 		Some(SyncEvent::Interrupted { actions: 1 })
 	));
 	assert_eq!(
-		report.store_failed,
-		Some(StoreFailure::UnreadPlan(ErrorKind::Internal))
+		store_stop(&report),
+		Some((UNREAD_PLAN, ErrorKind::Internal))
 	);
 	assert!(
 		report
@@ -2592,7 +2596,10 @@ fn a_pass_that_could_not_take_the_drive_lock_fails_with_the_locks_answer() {
 		errors: vec!["failed to acquire the drive lock.txt: upload failed".to_string()],
 		..SyncReport::default()
 	};
-	let cause = crate::Error::custom(ErrorKind::RetryFailed, "held by another device");
+	let cause = Arc::new(crate::Error::custom(
+		ErrorKind::RetryFailed,
+		"held by another device",
+	));
 	note_lock_failure(&mut report, 2, &cause, &mut |_| {});
 	let line = "failed to acquire the drive lock: Error of kind RetryFailed: context: held by \
 	            another device";
@@ -2620,7 +2627,10 @@ fn a_halted_pass_fails_with_what_it_held_back() {
 #[test]
 fn a_pass_whose_record_did_not_land_fails_with_the_store_line() {
 	let report = SyncReport {
-		store_failed: Some(StoreFailure::RecordNotWritten(ErrorKind::IO)),
+		store_failed: Some(StoreFailure::RecordNotWritten(shared_error(
+			ErrorKind::IO,
+			"disk I/O error",
+		))),
 		..SyncReport::default()
 	};
 	assert_eq!(
@@ -2632,11 +2642,17 @@ fn a_pass_whose_record_did_not_land_fails_with_the_store_line() {
 /// A lock failure outranks a full side, and a full side outranks a lost record.
 #[test]
 fn a_lock_failure_outranks_a_halt_and_a_halt_outranks_a_store_failure() {
-	let cause = crate::Error::custom(ErrorKind::RetryFailed, "held by another device");
+	let cause = Arc::new(crate::Error::custom(
+		ErrorKind::RetryFailed,
+		"held by another device",
+	));
 	let mut report = SyncReport {
 		lock_failed: Some(LockFailure::new(&cause)),
 		halted: Some(HaltReason::RemoteStorageFull),
-		store_failed: Some(StoreFailure::UnreadPlan(ErrorKind::IO)),
+		store_failed: Some(StoreFailure::UnreadPlan(shared_error(
+			ErrorKind::IO,
+			"disk I/O error",
+		))),
 		..SyncReport::default()
 	};
 	assert_eq!(
@@ -2927,7 +2943,7 @@ fn a_create_with_no_parent_fails_alone_and_takes_its_children() {
 	assert_eq!(landed.settled, 2);
 	let failed = failed_paths(&landed.report);
 	let error = internal("remote parent dir not yet created").to_string();
-	assert_eq!(failed, [("x/y", error.as_str()), ("x/y/z", error.as_str())]);
+	assert_eq!(failed, [("x/y", error.clone()), ("x/y/z", error.clone())]);
 	assert_eq!(failures(&landed.events), 2);
 }
 
@@ -2954,9 +2970,9 @@ fn a_failed_lookup_fails_every_create_under_its_directory_before_anything_is_sen
 	assert_eq!(
 		failed,
 		[
-			("p/a", error.as_str()),
-			("p/a/b", error.as_str()),
-			("p/c", error.as_str())
+			("p/a", error.clone()),
+			("p/a/b", error.clone()),
+			("p/c", error.clone())
 		]
 	);
 	assert_eq!(failures(&landed.events), 3);
@@ -3210,9 +3226,9 @@ fn a_whole_request_failure_fails_each_item_once() {
 	assert_eq!(
 		failed,
 		[
-			("a", error.as_str()),
-			("a/b", error.as_str()),
-			("c", error.as_str())
+			("a", error.clone()),
+			("a/b", error.clone()),
+			("c", error.clone())
 		]
 	);
 	assert_eq!(failures(&landed.events), 3);
@@ -3326,8 +3342,8 @@ fn a_record_that_cannot_be_written_stops_the_chunk_but_not_its_propagation() {
 	);
 	assert_eq!(landed.settled, 1);
 	assert_eq!(
-		landed.report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&landed.report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 	assert_eq!(landed.report.remote_dirs_created, 0);
 	assert!(
@@ -3449,11 +3465,11 @@ async fn run_trashes_answered(
 }
 
 /// The paths the report failed, with their errors.
-fn failed_paths(report: &SyncReport) -> Vec<(&str, &str)> {
+fn failed_paths(report: &SyncReport) -> Vec<(&str, String)> {
 	report
 		.failed_paths
 		.iter()
-		.map(|failed| (failed.rel_path.as_str(), failed.error.as_str()))
+		.map(|failed| (failed.rel_path.as_str(), failed.error.to_string()))
 		.collect()
 }
 
@@ -3498,7 +3514,7 @@ async fn a_shielded_trash_fails_alone_and_the_rest_still_goes() {
 		"refusing to trash \"Docs\": this pass already wrote that item, or under that name",
 	)
 	.to_string();
-	assert_eq!(failed_paths(&trashed.report), [("Docs", refusal.as_str())]);
+	assert_eq!(failed_paths(&trashed.report), [("Docs", refusal.clone())]);
 	assert_eq!(failures(&trashed.events), 1);
 }
 
@@ -3513,7 +3529,7 @@ async fn a_directory_trash_without_its_listed_directory_fails_alone() {
 	assert_eq!(trashed.sent, [("file", Uuid::from_u128(2))]);
 	assert_eq!(trashed.settled, 1);
 	let error = internal("trash target dir missing from the snapshot").to_string();
-	assert_eq!(failed_paths(&trashed.report), [("d", error.as_str())]);
+	assert_eq!(failed_paths(&trashed.report), [("d", error.clone())]);
 }
 
 #[test]
@@ -3602,8 +3618,8 @@ async fn a_record_that_cannot_be_written_stops_the_chunk_of_trashes() {
 	let trashed = run_trashes(&Borrowed::new(), &chunk, &plan, Some(vec![Ok(()), Ok(())])).await;
 	assert_eq!(trashed.settled, 1);
 	assert_eq!(
-		trashed.report.store_failed,
-		Some(StoreFailure::RecordNotWritten(ErrorKind::Internal))
+		store_stop(&trashed.report),
+		Some((STORE_FAILURE, ErrorKind::Internal))
 	);
 	assert_eq!(trashed.report.remotely_trashed, 0);
 	assert_eq!(failures(&trashed.events), 1);
@@ -3629,7 +3645,7 @@ async fn a_failed_trash_keeps_its_row() {
 	assert_eq!(trashed.settled, 1);
 	assert_eq!(trashed.report.remotely_trashed, 0);
 	let error = internal("refused").to_string();
-	assert_eq!(failed_paths(&trashed.report), [("a.txt", error.as_str())]);
+	assert_eq!(failed_paths(&trashed.report), [("a.txt", error.clone())]);
 	assert_eq!(failures(&trashed.events), 1);
 	assert_eq!(
 		rows_and_journal(&borrowed),
@@ -3660,7 +3676,7 @@ async fn a_trash_of_a_file_replaced_since_the_pass_read_it_is_left_to_the_next_p
 		trashed.report.errors
 	);
 	let error = versioned().to_string();
-	assert_eq!(failed_paths(&trashed.report), [("a.txt", error.as_str())]);
+	assert_eq!(failed_paths(&trashed.report), [("a.txt", error.clone())]);
 	assert_eq!(failures(&trashed.events), 0);
 	assert_eq!(
 		rows_and_journal(&borrowed),
@@ -3688,7 +3704,7 @@ async fn a_whole_trash_request_failure_fails_each_item_once() {
 	let error = internal("lock refused").to_string();
 	assert_eq!(
 		failed_paths(&trashed.report),
-		[("a.txt", error.as_str()), ("b.txt", error.as_str())]
+		[("a.txt", error.clone()), ("b.txt", error.clone())]
 	);
 	assert_eq!(failures(&trashed.events), 2);
 	assert_eq!(
@@ -3789,17 +3805,17 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	note_failure_unshown(
 		&mut report,
 		"locked.txt",
-		&crate::Error::from(io_kind(std::io::ErrorKind::PermissionDenied)),
+		crate::Error::from(io_kind(std::io::ErrorKind::PermissionDenied)),
 	);
 	note_failure_unshown(
 		&mut report,
 		"a.bin",
-		&crate::Error::from(status_error(503).await),
+		crate::Error::from(status_error(503).await),
 	);
 	note_failure_unshown(
 		&mut report,
 		"b.bin",
-		&crate::Error::from(refused_error().await),
+		crate::Error::from(refused_error().await),
 	);
 
 	assert_eq!(report.halted, Some(HaltReason::RemoteUnavailable));
@@ -3820,7 +3836,7 @@ async fn a_remote_outage_halts_the_pass_instead_of_counting_against_its_path() {
 	);
 
 	let mut report = SyncReport::default();
-	note_failure_unshown(&mut report, "c.bin", &session_refused());
+	note_failure_unshown(&mut report, "c.bin", session_refused());
 	assert_eq!(report.halted, Some(HaltReason::Unauthenticated));
 	assert!(report.failed_paths.is_empty());
 	assert_eq!(paths_of(&report.transient_failures), ["c.bin"]);
@@ -4615,7 +4631,7 @@ async fn an_outage_is_one_problem_whatever_it_caught_and_an_answered_failure_is_
 		for path in ["a", "b", "c"] {
 			note_action_failed(
 				&upload(path),
-				&refused_error().await.into(),
+				&Arc::new(refused_error().await.into()),
 				verdict,
 				&FullSides::default(),
 				&mut report,
@@ -4663,7 +4679,7 @@ fn a_spaced_failure_is_no_more_attempts_than_its_path_has_on_record() {
 				streaks: [("a".to_string(), (&streak).into())].into(),
 				..SyncReport::default()
 			};
-			let error = crate::Error::custom(crate::ErrorKind::Internal, "no");
+			let error = Arc::new(crate::Error::custom(crate::ErrorKind::Internal, "no"));
 			let action = upload("a");
 			let cause = report.cause_of(&action, &error, verdict);
 			note_failure(&mut report, &action, &error, verdict, cause);
@@ -4692,7 +4708,7 @@ fn a_record_that_could_not_be_written_is_a_problem_of_the_pair() {
 				rusqlite::ffi::Error::new(code),
 				None,
 			));
-			note_failure_unshown(&mut report, path, &error);
+			note_failure_unshown(&mut report, path, error);
 		}
 		assert_eq!(report.errors.len(), 2);
 		let of_pair: Vec<_> = report.pair_wide.iter().map(|wide| wide.cause).collect();
@@ -4711,11 +4727,12 @@ fn a_record_that_could_not_be_written_is_a_problem_of_the_pair() {
 #[test]
 fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 	let mut report = SyncReport::default();
-	let superseded: crate::Error = filen_types::error::ResponseError::ApiError {
-		message: None,
-		code: Some("file_is_versioned".to_string()),
-	}
-	.into();
+	let superseded = Arc::new(crate::Error::from(
+		filen_types::error::ResponseError::ApiError {
+			message: None,
+			code: Some("file_is_versioned".to_string()),
+		},
+	));
 	note_action_failed(
 		&upload("a"),
 		&superseded,
@@ -4731,14 +4748,17 @@ fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 	note_lock_failure(
 		&mut report,
 		1,
-		&crate::Error::custom(ErrorKind::RetryFailed, "held elsewhere"),
+		&Arc::new(crate::Error::custom(
+			ErrorKind::RetryFailed,
+			"held elsewhere",
+		)),
 		&mut |_| {},
 	);
 	assert_eq!(
 		report.pair_wide,
 		[PairWide {
 			cause: SyncProblemCause::DriveBusy,
-			detail: report.errors[0].clone(),
+			detail: PairDetail::Line(report.errors[0].clone()),
 		}]
 	);
 }
@@ -4747,8 +4767,13 @@ fn a_superseded_action_is_no_problem_and_a_lock_not_taken_is_the_pairs() {
 /// streak remembers: any other failure on the way is none of them.
 #[test]
 fn a_file_that_changed_three_times_running_keeps_changing() {
-	let changed = || crate::Error::custom(ErrorKind::FileChangedDuringSync, "changed");
-	let other = || crate::Error::custom(ErrorKind::Internal, "other");
+	let changed = || {
+		Arc::new(crate::Error::custom(
+			ErrorKind::FileChangedDuringSync,
+			"changed",
+		))
+	};
+	let other = || Arc::new(crate::Error::custom(ErrorKind::Internal, "other"));
 	for (errors, shown) in [
 		(
 			vec![changed(), changed(), changed(), changed()],
@@ -4801,7 +4826,7 @@ fn a_file_that_changed_three_times_running_keeps_changing() {
 			);
 			streak = Some(PathFailure {
 				attempts: streak.map_or(0, |streak| streak.attempts) + 1,
-				last_error: failed.error.clone(),
+				last_error: failed.error.to_string(),
 				last_failure_at: 0,
 				cause: failed.cause,
 				mismatched: None,
@@ -5121,4 +5146,56 @@ async fn a_download_onto_a_file_another_program_holds_is_refused() {
 		SyncProblemCause::WriteRefused
 	);
 	assert_eq!(std::fs::read(&target).unwrap(), b"old");
+}
+
+/// A failure is recorded once, with its error: its path's record, what it stopped the pass at and
+/// the problem of the pair it is all hold the one error the action failed with.
+#[test]
+fn the_records_of_one_failure_share_its_error() {
+	let error = Arc::new(db_err(rusqlite::Error::SqliteFailure(
+		rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+		None,
+	)));
+	let mut report = SyncReport::default();
+	note_action_failed(
+		&upload("a"),
+		&error,
+		Verdict::Own,
+		&FullSides::default(),
+		&mut report,
+		&mut |_| {},
+	);
+	let [failed] = report.failed_paths.as_slice() else {
+		panic!("{:?}", report.failed_paths);
+	};
+	assert!(Arc::ptr_eq(&failed.error.0, &error));
+	let Some(StoreFailure::RecordNotWritten(stopped)) = &report.store_failed else {
+		panic!("{:?}", report.store_failed);
+	};
+	assert!(Arc::ptr_eq(&stopped.0, &error));
+	let [
+		PairWide {
+			cause: SyncProblemCause::DeviceFull,
+			detail: PairDetail::Error(detail),
+		},
+	] = report.pair_wide.as_slice()
+	else {
+		panic!("{:?}", report.pair_wide);
+	};
+	assert!(Arc::ptr_eq(&detail.0, &error));
+}
+
+/// Two errors compare as what they say, however each was made.
+#[test]
+fn errors_that_say_the_same_compare_equal() {
+	let error =
+		|kind, text: &str| SharedError::new(&Arc::new(crate::Error::custom(kind, text.to_owned())));
+	assert_eq!(
+		error(ErrorKind::IO, "disk I/O error"),
+		error(ErrorKind::IO, "disk I/O error")
+	);
+	assert_ne!(
+		error(ErrorKind::IO, "disk I/O error"),
+		error(ErrorKind::IO, "disk full")
+	);
 }

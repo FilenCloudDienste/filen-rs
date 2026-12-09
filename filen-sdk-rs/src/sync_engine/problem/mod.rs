@@ -4,6 +4,7 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet, hash_map::Entry},
+	fmt,
 };
 
 use filen_macros::js_type;
@@ -18,7 +19,7 @@ pub(super) use self::{
 };
 use super::{
 	SyncMode,
-	apply::{FailedPath, SyncReport},
+	apply::{FailedPath, SharedError, SyncReport},
 	baseline::NodeKind,
 	ignore::{FILENIGNORE, IgnoreLevel, IgnoreParseError, RuleError},
 	outcome::{UnsyncablePath, UnsyncableReason},
@@ -519,7 +520,27 @@ impl Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PairWide {
 	pub(super) cause: SyncProblemCause,
-	pub(super) detail: String,
+	pub(super) detail: PairDetail,
+}
+
+/// What tells of a problem of the whole pair, rendered as its [`SyncProblem::detail`] only when the
+/// pass lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PairDetail {
+	/// The error of an action that met it, shared with the action's failure.
+	Error(SharedError),
+	/// A line of [`SyncReport::errors`] that is no action's: a failure of the pass's own, or what a
+	/// side found full holds back.
+	Line(String),
+}
+
+impl fmt::Display for PairDetail {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Error(error) => error.fmt(f),
+			Self::Line(line) => f.write_str(line),
+		}
+	}
 }
 
 fn subject_of(kind: Option<NodeKind>) -> SyncProblemSubject {
@@ -578,7 +599,7 @@ impl ReadProblems {
 		// What is listed first is what the cap keeps, and what an item is listed as.
 		for PairWide { cause, detail } in &report.pair_wide {
 			list.add(Key::Pair(*cause), Kind::Pair, || {
-				SyncProblem::pair_wide(*cause, detail.clone())
+				SyncProblem::pair_wide(*cause, detail.to_string())
 			});
 		}
 		for error in &self.rules {
@@ -714,7 +735,7 @@ impl ReadProblems {
 					problem.cause,
 					problem.subject,
 					failed.rel_path.clone(),
-					failed.error.clone(),
+					failed.error.to_string(),
 				)
 				.on(problem.side)
 			});
