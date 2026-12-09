@@ -276,8 +276,10 @@ impl Watching<'_, '_> {
 			return;
 		}
 		let is_item = update.is_item();
-		if let Some((pair, update)) = self.questions.defer((pair, update), is_item) {
-			self.process(ui, pair, update).await;
+		if let Some((pair, update)) = self.questions.defer((pair, update), is_item)
+			&& let Some(token) = self.process(ui, pair, update).await
+		{
+			self.log.note_approval(pair, &token);
 		}
 	}
 
@@ -298,6 +300,7 @@ impl Watching<'_, '_> {
 			deferred,
 			not_printed,
 		} = answered;
+		let mut approved = None;
 		match decision {
 			// the engine wakes the watch, whose next pass applies them
 			Decision::Approve(batch) => {
@@ -306,6 +309,7 @@ impl Watching<'_, '_> {
 					.await;
 				self.log
 					.print_approved(ui, batch.pair, &approved_deletions_line(batch.count));
+				approved = Some(batch);
 			}
 			Decision::Resolve {
 				pair,
@@ -320,8 +324,21 @@ impl Watching<'_, '_> {
 				self.log.print_unanswered(ui, &unanswered);
 			}
 		}
+		// what the flags approved of what was held back, given to the engine as its event is
+		// processed, after every pass that started while the question was open
+		let mut flag_approved = Vec::new();
 		for (pair, update) in deferred {
-			self.process(ui, pair, update).await;
+			if let Some(token) = self.process(ui, pair, update).await {
+				flag_approved.push((pair, token));
+			}
+		}
+		// after what was held back: a pass that started while the question was open screened its
+		// deletions before the approval
+		for (pair, token) in flag_approved {
+			self.log.note_approval(pair, &token);
+		}
+		if let Some(batch) = approved {
+			self.log.note_approval(batch.pair, &batch.token);
 		}
 		if not_printed > 0 {
 			self.log.print_note(
@@ -333,25 +350,36 @@ impl Watching<'_, '_> {
 		}
 	}
 
-	/// Shows `update` of `pair`, and carries out what the flags settle of an event.
-	async fn process(&mut self, ui: &mut UI, pair: PairId, update: Update) {
+	/// Shows `update` of `pair`, and carries out what the flags settle of an event. Returns the
+	/// token of the held batch the flags approved, which the caller notes in the log
+	/// ([`EventLog::note_approval`]) once it has printed the start of every pass of `pair` that
+	/// began before.
+	async fn process(&mut self, ui: &mut UI, pair: PairId, update: Update) -> Option<String> {
 		match update {
 			Update::Event(event) => self.process_event(ui, pair, &event).await,
 			Update::Status(current) => {
 				let last = self.statuses.entry(pair).or_default();
 				self.log.print_watch_status(ui, pair, last, &current);
 				*last = current;
+				None
 			}
 		}
 	}
 
-	/// Prints `event` of `pair`, and carries out what the flags settle of it.
-	async fn process_event(&mut self, ui: &mut UI, pair: PairId, event: &SyncEvent) {
+	/// Prints `event` of `pair`, and carries out what the flags settle of it. Returns the token of
+	/// the held batch the flags approved, as [`Watching::process`] does.
+	async fn process_event(
+		&mut self,
+		ui: &mut UI,
+		pair: PairId,
+		event: &SyncEvent,
+	) -> Option<String> {
 		self.last_passes.note(pair, event);
 		let settlement = self.log.print(ui, pair, event);
 		if self.stopping {
-			return;
+			return None;
 		}
+		let mut approved = None;
 		match settlement {
 			None => {}
 			Some(Settlement::ApproveDeletions { count, pass_token }) => {
@@ -359,6 +387,8 @@ impl Watching<'_, '_> {
 				self.questions.settled_batch(pair, pass_token);
 				self.log
 					.print_approved(ui, pair, &approved_deletions_line(count));
+				// owned, as the event goes once it is processed
+				approved = Some(pass_token.to_owned());
 			}
 			Some(Settlement::ResolveConflict {
 				rel_path,
@@ -372,8 +402,9 @@ impl Watching<'_, '_> {
 		}
 		// what the pass left is asked about once it has ended
 		if let SyncEvent::PassCompleted { report } = event {
-			self.questions.raise(pair, report);
+			self.log.raise_questions(&mut self.questions, pair, report);
 		}
+		approved
 	}
 
 	/// Resolves the conflict at `rel_path` of `pair` with `resolution`, found by the pass that

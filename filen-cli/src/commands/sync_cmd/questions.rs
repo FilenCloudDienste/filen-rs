@@ -7,7 +7,8 @@
 //! A question is asked once a pass has ended, with what its report says, and at most once about
 //! the same thing: a held batch is not asked about again while the guard holds it under the same
 //! token, which changes when the batch does, and a conflict is not asked about again while it
-//! lasts. What the flags settle in the first pass is not asked about.
+//! lasts. What the flags settle in the first pass is not asked about, nor are deletions printed
+//! as what an approval left held ([`super::ApprovalLeft`]), which approving again would not apply.
 //!
 //! An approval only lives in the engine of this process, so it can only be given here, while the
 //! sync runs: there is no command to give it later.
@@ -462,8 +463,9 @@ impl<T> Questions<T> {
 	}
 
 	/// Queues what `report`, of a pass of `pair` that has ended, leaves to ask about, in place of
-	/// what an earlier pass of `pair` left that has not been asked yet.
-	pub(super) fn raise(&mut self, pair: PairId, report: &SyncReport) {
+	/// what an earlier pass of `pair` left that has not been asked yet. `approval_left` is the token
+	/// of the held batch that pass printed as what an approval left, which is not asked about.
+	pub(super) fn raise(&mut self, pair: PairId, report: &SyncReport, approval_left: Option<&str>) {
 		if !self.can_ask || self.stopping {
 			return;
 		}
@@ -473,6 +475,7 @@ impl<T> Questions<T> {
 		let current = report.conflict_paths().collect::<HashSet<_>>();
 		asked_conflicts.retain(|rel_path| current.contains(rel_path.as_str()));
 		if let (Some(token), Some(reason)) = (&report.deletion_token, &report.guard)
+			&& approval_left != Some(token.as_str())
 			&& !self
 				.asked_batches
 				.get(&pair)
@@ -659,7 +662,7 @@ mod tests {
 	#[test]
 	fn a_pass_raises_its_held_batch_and_each_conflict() {
 		let mut questions = Questions::<()>::new(true);
-		questions.raise(1, &report(Some("t1"), &["c", "d"]));
+		questions.raise(1, &report(Some("t1"), &["c", "d"]), None);
 
 		assert_eq!(
 			all_asked(&mut questions),
@@ -674,7 +677,7 @@ mod tests {
 	#[test]
 	fn without_a_terminal_nothing_is_asked() {
 		let mut questions = Questions::<()>::new(false);
-		questions.raise(1, &report(Some("t1"), &["c"]));
+		questions.raise(1, &report(Some("t1"), &["c"]), None);
 
 		assert_eq!(all_asked(&mut questions), []);
 	}
@@ -682,13 +685,28 @@ mod tests {
 	#[test]
 	fn a_batch_asked_about_is_not_asked_again_and_a_changed_one_is() {
 		let mut questions = Questions::<()>::new(true);
-		questions.raise(1, &report(Some("t1"), &[]));
+		questions.raise(1, &report(Some("t1"), &[]), None);
 		assert_eq!(all_asked(&mut questions).len(), 1);
 
-		questions.raise(1, &report(Some("t1"), &[]));
+		questions.raise(1, &report(Some("t1"), &[]), None);
 		assert_eq!(all_asked(&mut questions), []);
 
-		questions.raise(1, &report(Some("t2"), &[]));
+		questions.raise(1, &report(Some("t2"), &[]), None);
+		assert_eq!(
+			all_asked(&mut questions),
+			[Question::Deletions(batch("t2"))]
+		);
+	}
+
+	/// What an approval left is not asked about, as approving it again would not apply it, while the
+	/// conflicts of its pass are, and so is a batch held under another token.
+	#[test]
+	fn a_batch_printed_as_what_an_approval_left_is_not_asked_about() {
+		let mut questions = Questions::<()>::new(true);
+		questions.raise(1, &report(Some("t1"), &["c"]), Some("t1"));
+		assert_eq!(all_asked(&mut questions), [conflict_question("c")]);
+
+		questions.raise(1, &report(Some("t2"), &["c"]), Some("t1"));
 		assert_eq!(
 			all_asked(&mut questions),
 			[Question::Deletions(batch("t2"))]
@@ -698,14 +716,14 @@ mod tests {
 	#[test]
 	fn a_conflict_asked_about_is_asked_again_only_once_it_went_away_and_came_back() {
 		let mut questions = Questions::<()>::new(true);
-		questions.raise(1, &report(None, &["c"]));
+		questions.raise(1, &report(None, &["c"]), None);
 		assert_eq!(all_asked(&mut questions).len(), 1);
 
-		questions.raise(1, &report(None, &["c"]));
+		questions.raise(1, &report(None, &["c"]), None);
 		assert_eq!(all_asked(&mut questions), []);
 
-		questions.raise(1, &report(None, &[]));
-		questions.raise(1, &report(None, &["c"]));
+		questions.raise(1, &report(None, &[]), None);
+		questions.raise(1, &report(None, &["c"]), None);
 		assert_eq!(all_asked(&mut questions), [conflict_question("c")]);
 	}
 
@@ -714,7 +732,7 @@ mod tests {
 		let mut questions = Questions::<()>::new(true);
 		questions.settled_batch(1, "t1");
 		questions.flagged_conflict(1, "c", true);
-		questions.raise(1, &report(Some("t1"), &["c", "d"]));
+		questions.raise(1, &report(Some("t1"), &["c", "d"]), None);
 
 		assert_eq!(all_asked(&mut questions), [conflict_question("d")]);
 	}
@@ -730,7 +748,7 @@ mod tests {
 			remote: Some(PlannedNodeKind::Dir),
 			reason: ConflictReason::RemoteKeepsDir,
 		}];
-		questions.raise(1, &report);
+		questions.raise(1, &report, None);
 
 		assert_eq!(
 			all_asked(&mut questions),
@@ -741,9 +759,9 @@ mod tests {
 	#[test]
 	fn a_later_pass_replaces_what_an_earlier_one_left_unasked() {
 		let mut questions = Questions::<()>::new(true);
-		questions.raise(1, &report(Some("t1"), &["c"]));
-		questions.raise(2, &report(None, &["e"]));
-		questions.raise(1, &report(None, &["d"]));
+		questions.raise(1, &report(Some("t1"), &["c"]), None);
+		questions.raise(2, &report(None, &["e"]), None);
+		questions.raise(1, &report(None, &["d"]), None);
 
 		assert_eq!(
 			all_asked(&mut questions),
@@ -761,9 +779,9 @@ mod tests {
 	#[test]
 	fn a_stopping_sync_asks_nothing_more() {
 		let mut questions = Questions::<()>::new(true);
-		questions.raise(1, &report(None, &["c"]));
+		questions.raise(1, &report(None, &["c"]), None);
 		questions.stop();
-		questions.raise(1, &report(None, &["d"]));
+		questions.raise(1, &report(None, &["d"]), None);
 
 		assert_eq!(all_asked(&mut questions), []);
 	}
@@ -969,7 +987,7 @@ mod tests {
 			remote: Some(PlannedNodeKind::File),
 			reason: ConflictReason::RemoteKeepsFile,
 		}];
-		questions.raise(1, &report);
+		questions.raise(1, &report, None);
 
 		assert_eq!(
 			all_asked(&mut questions),

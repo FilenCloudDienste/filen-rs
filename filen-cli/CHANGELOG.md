@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search --no-recursive` searches only the items directly in the working directory, with a query or interactively
 - `sync`: approving deletions that are held back because the local directory could not be read in full no longer applies those of the items in, or the directories above, what could not be read
 - `sync`: approving deletions that are held back because the local directory could not be read in full applies none of them while the cloud lists nothing at all for a sync pair of more than one item, or has never been listed in full, since the deletions may then not be real; a running `sync` applies them once it can trust the cloud's listing
+- `sync`: the deletions such an approval leaves held are printed as held until the sync can read those files, or trust the cloud's listing, and are not asked about at the terminal, instead of with the hint to answer the question or to re-run with `--approve-mass-deletions`, neither of which would apply them
 
 ## 0.3.1 - 2026-11-24
 

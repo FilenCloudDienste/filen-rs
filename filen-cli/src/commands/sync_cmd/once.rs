@@ -32,6 +32,8 @@ enum Message {
 	Event(Box<SyncEvent>),
 	/// A line saying what the flags settled.
 	Approved(String),
+	/// The flags approved the `count` deletions held back under `token`.
+	DeletionsApproved { count: usize, token: String },
 	/// The pair is paused, so the pass did not run.
 	Paused,
 	/// The conflict at `rel_path` could not be resolved.
@@ -83,7 +85,7 @@ pub(super) async fn sync_once(
 			if let Some(Some(report)) = reports.get(&pair.id)
 				&& !report.paused
 			{
-				questions.raise(pair.id, report);
+				log.raise_questions(&mut questions, pair.id, report);
 			}
 		}
 		let settled = ask(ui, engine, &mut log, &mut ctrl_c, &stopping, &mut questions).await;
@@ -216,6 +218,7 @@ async fn ask(
 			Decision::Approve(batch) => {
 				engine.approve_deletions(batch.pair, &batch.token).await;
 				log.print_approved(ui, batch.pair, &approved_deletions_line(batch.count));
+				log.note_approval(batch.pair, &batch.token);
 				settled.insert(batch.pair);
 			}
 			Decision::Resolve {
@@ -263,6 +266,10 @@ fn print(ui: &mut UI, log: &mut EventLog<'_>, pair: PairId, message: Message) {
 			let _ = log.print(ui, pair, &event);
 		}
 		Message::Approved(line) => log.print_approved(ui, pair, &line),
+		Message::DeletionsApproved { count, token } => {
+			log.print_approved(ui, pair, &approved_deletions_line(count));
+			log.note_approval(pair, &token);
+		}
 		Message::Paused => {
 			let message = paused_message(pair, log.label(pair));
 			log.print_failure(ui, &message);
@@ -319,9 +326,11 @@ async fn settle_report(
 		&& let Some(pass_token) = &report.deletion_token
 	{
 		engine.approve_deletions(pair, pass_token).await;
-		send(Message::Approved(approved_deletions_line(
-			report.held_deletions(),
-		)));
+		// owned, as the message outlives the report
+		send(Message::DeletionsApproved {
+			count: report.held_deletions(),
+			token: pass_token.clone(),
+		});
 		settled = true;
 	}
 	for rel_path in report.conflict_paths() {

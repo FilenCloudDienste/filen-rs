@@ -181,19 +181,22 @@
 //! flag that cannot resolve the conflict it covers is a failure for that path, which stays a
 //! conflict; with `--once`, one more pass then applies what was settled before the command exits.
 //! What a later pass holds back or finds in conflict is printed as needing attention, or asked
-//! about.
+//! about. Deletions an approval leaves held, since the local scan could not read what they are
+//! in, or the cloud's listing could not be trusted, are printed as such, and not asked about:
+//! approving them again does not apply them while that lasts.
 //!
 //! What the flags leave is asked about at the terminal once the pass that found it has ended, when
 //! stdout and stderr are terminals, there is a terminal to answer at (stdin, or the controlling
 //! terminal), without `--json` and without `--no-input`: whether to
 //! apply a held batch of deletions, listing up to 20 of them, and which version of a conflicting
 //! file to keep, or neither for now. A batch or a conflict is asked about once while it lasts, and
-//! what the flags settle is not asked about. The approval of deletions only lives in this
-//! `filen sync`, so there is no command to give it later; a conflict can also be resolved later with
-//! `resolve-sync-conflict`. `--yes` does not answer these questions. While a question is open,
-//! `sync` keeps syncing and prints what happened once it is answered; Ctrl-C at the question
-//! answers "not now", and a further Ctrl-C stops the sync. With `--once`, the questions come after
-//! the passes, and one more pass applies what the answers settled.
+//! neither what the flags settle nor what an approval left held is asked about. The approval of
+//! deletions only lives in this `filen sync`, so there is no command to give it later; a conflict
+//! can also be resolved later with `resolve-sync-conflict`. `--yes` does not answer these
+//! questions. While a question is open, `sync` keeps syncing and prints what happened once it is
+//! answered; Ctrl-C at the question answers "not now", and a further Ctrl-C stops the sync. With
+//! `--once`, the questions come after the passes, and one more pass applies what the answers
+//! settled.
 //!
 //! A local file or directory that a sync deletes, or replaces with the remote's version, is not
 //! destroyed but moved into `.filen-sync-trash` at the sync pair's local root, under the day it was
@@ -241,9 +244,9 @@ use console::style;
 use filen_sdk_rs::{
 	auth::Client,
 	sync_engine::{
-		BaselineInUse, ConflictReason, ConflictResolution, ConflictResolved, PairId, PairRecord,
-		ResolutionRefused, SyncEngine, SyncEvent, SyncMode, UnsyncablePath, UnsyncableReason,
-		WatchConfig, WatchStatus,
+		BaselineInUse, ConflictReason, ConflictResolution, ConflictResolved, GuardReason, PairId,
+		PairRecord, PlannedActionKind, ResolutionRefused, SyncEngine, SyncEvent, SyncMode,
+		SyncReport, UnsyncablePath, UnsyncableReason, WatchConfig, WatchStatus,
 	},
 };
 use log::info;
@@ -623,7 +626,138 @@ struct EventLog<'a> {
 	/// Whether what a pass leaves for a person to settle is asked about at the terminal once the
 	/// pass has ended ([`questions`]), rather than left to the flags of a later run.
 	asks: bool,
+	/// The last held batch this sync approved for each pair, while its passes may still hold some
+	/// of it ([`EventLog::note_approval`]).
+	approved: HashMap<PairId, Approved>,
+	/// For each pair, the deletions its last ended pass held back for an incomplete local scan: what
+	/// a batch the sync approves after that pass holds.
+	scan_holds: HashMap<PairId, ScanHold>,
+	/// For each pair, the deletions its running or last pass held back that are, or may be, what an
+	/// approval left, which are not asked about ([`EventLog::raise_questions`]).
+	left_held: HashMap<PairId, LeftHeld>,
 	output: Output,
+}
+
+/// Deletions a pass held back for an incomplete local scan.
+struct ScanHold {
+	/// What the engine's approval names them by.
+	token: String,
+	deletions: HashSet<HeldDeletion>,
+}
+
+impl ScanHold {
+	/// The deletions `report`'s pass held back, where it held them for an incomplete local scan.
+	fn of(report: &SyncReport) -> Option<Self> {
+		if report.guard != Some(GuardReason::ScanIncomplete) {
+			return None;
+		}
+		// owned, as it outlives the report
+		let token = report.deletion_token.clone()?;
+		let deletions = report
+			.held
+			.iter()
+			.filter_map(|action| {
+				let side = match action.kind {
+					PlannedActionKind::TrashRemote => DeletedFrom::Remote,
+					PlannedActionKind::DeleteLocal => DeletedFrom::Local,
+					// the create half of a held type flip
+					PlannedActionKind::UploadFile
+					| PlannedActionKind::DownloadFile
+					| PlannedActionKind::CreateRemoteDir
+					| PlannedActionKind::CreateLocalDir
+					| PlannedActionKind::MoveRemote { .. }
+					| PlannedActionKind::MoveLocal { .. }
+					| PlannedActionKind::AdoptBaseline => return None,
+				};
+				Some(HeldDeletion {
+					side,
+					// owned, as it outlives the report
+					rel_path: action.rel_path.clone(),
+				})
+			})
+			.collect();
+		Some(Self { token, deletions })
+	}
+}
+
+/// A deletion the guard held back.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct HeldDeletion {
+	side: DeletedFrom,
+	rel_path: String,
+}
+
+/// The side of a pair a deletion deletes its item from.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum DeletedFrom {
+	Local,
+	Remote,
+}
+
+/// Deletions a pass held back that are, or may be, what an approval left.
+struct LeftHeld {
+	/// What the engine's approval names them by.
+	token: String,
+	line: LeftLine,
+}
+
+/// Whether the line of deletions that may be what an approval left was printed.
+enum LeftLine {
+	/// Printed as what the approval left ([`ApprovalLeft`]).
+	Printed,
+	/// Not yet: the `count` deletions were held under another token than the approved one, and
+	/// are fewer than it held, which makes them what the approval left only if each of them is one
+	/// of its deletions. Only the report of the pass lists them, so their line waits for its end.
+	Unconfirmed { count: usize },
+}
+
+/// A held batch of deletions the sync approved.
+struct Approved {
+	/// The token of the batch, which the engine holds again where it applied none of it.
+	token: String,
+	/// The deletions of the batch, once the report of a pass that held it back for an incomplete
+	/// local scan was read; none are known of a batch held for another reason, of which an approval
+	/// leaves nothing held.
+	deletions: Option<HashSet<HeldDeletion>>,
+	/// The token of the rest of the batch, once a pass that started after the approval held it
+	/// back: what the approval applied part of is held under a token of its own.
+	left: Option<String>,
+	/// Whether a pass of the pair has started since: one that started before may have screened
+	/// its deletions before the approval was given.
+	pass_started: bool,
+}
+
+/// Why deletions a pass holds back are what an approval left of a batch held for an incomplete
+/// local scan: the engine leaves held those in, under or above what the scan could not read, and
+/// all of them while the cloud's listing cannot be trusted. Approving them again does not apply
+/// them while that lasts, so they are printed as held until it ends, not as deletions to approve
+/// with `--approve-mass-deletions` or at the question, and the question is not asked about them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalLeft {
+	/// Held under another token, which is what an approval that applied part of the batch leaves:
+	/// the rest, all of it under what the scan could not read, under a token of its own, which the
+	/// passes after hold it under too. Only a batch of fewer deletions, each of them one of the
+	/// approved ones, is taken for the rest, and only the first such batch held back after the
+	/// approval: a batch that changed since the approval is held whole under a token of its own, and
+	/// one that holds a deletion nobody approved is offered for approval as ever. A batch that
+	/// changed only by losing some of the approved deletions is not told apart from the rest: the
+	/// engine's approval names the batch as it was, so none of it is applied, and it too stays held
+	/// until the scan reads what it could not.
+	Unread,
+	/// The batch is held again under the approved token: none of it was applied, as the scan could
+	/// not read what it is under, or the cloud's listing could not be trusted.
+	Unapplied,
+}
+
+/// What deletions a pass holds back are, as far as their event tells ([`EventLog::held_as`]).
+enum HeldAs {
+	/// What an approval left.
+	Left(ApprovalLeft),
+	/// Perhaps the rest of an approved batch ([`ApprovalLeft::Unread`]), which only the pass's
+	/// report tells.
+	MaybeLeft,
+	/// A batch of their own, offered for approval.
+	Batch,
 }
 
 /// How often `--json` prints a transfer's progress at most, for each pair.
@@ -720,6 +854,9 @@ impl<'a> EventLog<'a> {
 			transfers: Transfers::default(),
 			failures: Failures::default(),
 			asks: false,
+			approved: HashMap::new(),
+			scan_holds: HashMap::new(),
+			left_held: HashMap::new(),
 			output,
 		}
 	}
@@ -808,15 +945,31 @@ impl<'a> EventLog<'a> {
 		match event {
 			SyncEvent::PassStarted { .. } => {
 				self.planned.remove(&pair);
+				// a pass ends before the next starts, so this only guards against an engine that
+				// sent neither its end nor its failure
+				self.print_unconfirmed(ui, pair, None);
+				self.left_held.remove(&pair);
+				if let Some(approved) = self.approved.get_mut(&pair) {
+					approved.pass_started = true;
+				}
 			}
 			SyncEvent::Planned { .. }
 			| SyncEvent::Conflict { .. }
 			| SyncEvent::DeletionsHeld { .. } => {
 				self.planned.insert(pair);
 			}
-			SyncEvent::PassCompleted { .. } => {
+			SyncEvent::PassCompleted { report } => {
 				self.planned.remove(&pair);
 				self.passed.insert(pair);
+				let hold = ScanHold::of(report);
+				self.print_unconfirmed(ui, pair, hold.as_ref());
+				// a pass that held nothing for an incomplete scan left nothing of the approval,
+				// whenever it started: one that started before the approval and acted on it held
+				// none of it back either
+				if report.guard != Some(GuardReason::ScanIncomplete) {
+					self.approved.remove(&pair);
+				}
+				self.note_scan_hold(pair, hold);
 			}
 			// one that failed before it planned found nothing for the flags, so they are kept for
 			// the next one
@@ -824,13 +977,16 @@ impl<'a> EventLog<'a> {
 				if self.planned.remove(&pair) {
 					self.passed.insert(pair);
 				}
+				self.print_unconfirmed(ui, pair, None);
 			}
 			_ => {}
 		}
 		let is_first_pass = !self.passed.contains(&pair);
 		match event {
 			SyncEvent::DeletionsHeld {
-				count, pass_token, ..
+				count,
+				reason,
+				pass_token,
 			} => {
 				if is_first_pass && self.settle.approve_mass_deletions {
 					return Some(Settlement::ApproveDeletions {
@@ -838,16 +994,24 @@ impl<'a> EventLog<'a> {
 						pass_token,
 					});
 				}
-				let message = if self.asks {
-					format!(
-						"Held back {count} deletions. You are asked whether to apply them once the pass has ended"
-					)
-				} else {
-					format!(
-						"Held back {count} deletions. If you wish to execute them, re-run the command with --approve-mass-deletions"
-					)
+				let line = match self.held_as(pair, reason, pass_token, *count) {
+					HeldAs::Left(left) => {
+						self.print_held(ui, pair, *count, Some(left));
+						LeftLine::Printed
+					}
+					HeldAs::MaybeLeft => LeftLine::Unconfirmed { count: *count },
+					HeldAs::Batch => {
+						self.left_held.remove(&pair);
+						self.print_held(ui, pair, *count, None);
+						return None;
+					}
 				};
-				self.print_needs_attention(ui, pair, &message);
+				let held = LeftHeld {
+					// owned, as it is read once the pass has ended
+					token: pass_token.clone(),
+					line,
+				};
+				self.left_held.insert(pair, held);
 			}
 			// paths the engine leaves alone, which no other event names
 			SyncEvent::PassCompleted { report } => {
@@ -921,6 +1085,141 @@ impl<'a> EventLog<'a> {
 		if let Some(status) = status {
 			status.draw(&self.transfers);
 		}
+	}
+
+	/// Notes that the sync approved the held batch `token` of `pair`, so that what its passes hold
+	/// back of it is printed as what the approval left ([`ApprovalLeft`]), and not asked about
+	/// ([`EventLog::raise_questions`]). The caller notes it after printing the start of every pass of
+	/// `pair` that began before the engine had the approval, so that only a pass that began after
+	/// it counts as acting on it, and either as the pass that held the batch holds it, or once that
+	/// pass has ended: its report lists the deletions, which tell the rest of the batch.
+	fn note_approval(&mut self, pair: PairId, token: &str) {
+		// the last ended pass of `pair` held the batch, unless a pass that started before the
+		// approval held another since, whose deletions the approval does not name
+		let deletions = self
+			.scan_holds
+			.remove(&pair)
+			.filter(|hold| hold.token == token)
+			.map(|hold| hold.deletions);
+		self.approved.insert(
+			pair,
+			Approved {
+				token: token.to_owned(),
+				deletions,
+				left: None,
+				pass_started: false,
+			},
+		);
+	}
+
+	/// Keeps `hold`, what the ended pass of `pair` held back for an incomplete scan, for the
+	/// approval of its batch: the approval noted as the pass held it, or one noted later.
+	fn note_scan_hold(&mut self, pair: PairId, hold: Option<ScanHold>) {
+		let Some(hold) = hold else {
+			self.scan_holds.remove(&pair);
+			return;
+		};
+		if let Some(approved) = self.approved.get_mut(&pair)
+			&& approved.deletions.is_none()
+			&& approved.token == hold.token
+		{
+			approved.deletions = Some(hold.deletions);
+			self.scan_holds.remove(&pair);
+		} else {
+			self.scan_holds.insert(pair, hold);
+		}
+	}
+
+	/// What the `count` deletions `pair`'s pass holds back for `reason` under `token` are, as far as
+	/// their event tells. Only a pass started after the approval has acted on it, and the engine
+	/// leaves deletions of an approved batch held only for an incomplete scan, the reason they stay
+	/// held under. The approved batch held again under its token is what the approval left, and so is
+	/// the rest of it: the first batch held back under another token that holds fewer deletions,
+	/// each of them one of the approved ones, which only the pass's report lists, and that batch
+	/// when a later pass holds it back again.
+	fn held_as(&self, pair: PairId, reason: &str, token: &str, count: usize) -> HeldAs {
+		let Some(approved) = self.approved.get(&pair) else {
+			return HeldAs::Batch;
+		};
+		if !approved.pass_started || reason != GuardReason::ScanIncomplete.to_string() {
+			return HeldAs::Batch;
+		}
+		if approved.token == token {
+			return HeldAs::Left(ApprovalLeft::Unapplied);
+		}
+		match (&approved.left, &approved.deletions) {
+			(Some(left), _) if left == token => HeldAs::Left(ApprovalLeft::Unread),
+			(None, Some(deletions)) if count < deletions.len() => HeldAs::MaybeLeft,
+			_ => HeldAs::Batch,
+		}
+	}
+
+	/// Prints the deletions `pair`'s pass held back under another token than the approved one, whose
+	/// line waited for the end of the pass ([`LeftLine::Unconfirmed`]): as what the approval left
+	/// where `hold`, what the pass's report lists, shows them to be the rest of the approved batch,
+	/// and as a batch of their own otherwise, also where the pass failed and left no report.
+	fn print_unconfirmed(&mut self, ui: &mut UI, pair: PairId, hold: Option<&ScanHold>) {
+		let Some(held) = self.left_held.get_mut(&pair) else {
+			return;
+		};
+		let LeftLine::Unconfirmed { count } = held.line else {
+			return;
+		};
+		let approved = self.approved.get_mut(&pair);
+		let is_rest = match (approved, hold) {
+			(Some(approved), Some(hold)) if hold.token == held.token => {
+				let is_rest = approved.deletions.as_ref().is_some_and(|deletions| {
+					hold.deletions.len() < deletions.len() && hold.deletions.is_subset(deletions)
+				});
+				if is_rest {
+					// owned, as both the approval and the line keep it
+					approved.left = Some(held.token.clone());
+					held.line = LeftLine::Printed;
+				}
+				is_rest
+			}
+			_ => false,
+		};
+		if is_rest {
+			self.print_held(ui, pair, count, Some(ApprovalLeft::Unread));
+		} else {
+			self.left_held.remove(&pair);
+			self.print_held(ui, pair, count, None);
+		}
+	}
+
+	/// Says that a pass of `pair` held back `count` deletions, and what is to be done about them:
+	/// nothing for now where they are what an approval `left`.
+	fn print_held(&mut self, ui: &mut UI, pair: PairId, count: usize, left: Option<ApprovalLeft>) {
+		let message = match left {
+			Some(ApprovalLeft::Unread) => format!(
+				"Held back {count} deletions the approval did not apply, since some local \
+				 files could not be read. They stay held until the sync can read those files"
+			),
+			Some(ApprovalLeft::Unapplied) => format!(
+				"Held back {count} deletions the approval did not apply, since some local \
+				 files could not be read or the cloud's listing could not be trusted. They stay \
+				 held until the sync can read those files or trust that listing"
+			),
+			None if self.asks => format!(
+				"Held back {count} deletions. You are asked whether to apply them once the pass has ended"
+			),
+			None => format!(
+				"Held back {count} deletions. If you wish to execute them, re-run the command with --approve-mass-deletions"
+			),
+		};
+		self.print_needs_attention(ui, pair, &message);
+	}
+
+	/// Queues in `questions` what the ended pass of `pair` that `report` is of leaves to ask about,
+	/// once this log has printed its events: all of it but the deletions it printed as what an
+	/// approval left ([`ApprovalLeft`]), which approving again would not apply.
+	fn raise_questions<T>(&self, questions: &mut Questions<T>, pair: PairId, report: &SyncReport) {
+		let left = self.left_held.get(&pair).and_then(|held| match held.line {
+			LeftLine::Printed => Some(held.token.as_str()),
+			LeftLine::Unconfirmed { .. } => None,
+		});
+		questions.raise(pair, report, left);
 	}
 
 	fn print_needs_attention(&mut self, ui: &mut UI, pair: PairId, msg: &str) {
@@ -1291,16 +1590,17 @@ mod tests {
 	use filen_sdk_rs::{
 		Error, ErrorKind,
 		sync_engine::{
-			BaselineInUse, ConflictReason, ConflictResolution, ResolutionRefused, SyncMode,
-			SyncReport, TransferDirection, UnsyncablePath, UnsyncableReason,
+			BaselineInUse, ConflictReason, ConflictResolution, GuardReason, PlannedAction,
+			PlannedActionKind, PlannedNodeKind, ResolutionRefused, SyncMode, SyncReport,
+			TransferDirection, UnsyncablePath, UnsyncableReason,
 		},
 	};
 	use serde_json::{Value, json};
 
 	use super::{
-		ConflictResolutions, EventLog, Output, Passes, Settle, Settlement, SyncCommands, SyncEvent,
-		WatchConfig, format_sync_event, given_pairs, open_failure, passes_of, paused_message,
-		unsyncable_notices,
+		ConflictResolutions, EventLog, Output, PairId, Passes, Question, Questions, Settle,
+		Settlement, SyncCommands, SyncEvent, WatchConfig, format_sync_event, given_pairs,
+		open_failure, passes_of, paused_message, unsyncable_notices,
 	};
 	use crate::{commands::Commands, parse_repl_line, ui::test_support::Printed};
 
@@ -1946,6 +2246,619 @@ mod tests {
 		let planned = SyncEvent::Planned { actions: 2 };
 
 		assert!(!approves_held_after(&[planned, pass_failed()]));
+	}
+
+	/// What a sync prints of its pair's passes, and what it approves of them.
+	enum Step {
+		/// Boxed, as an event is far larger than an approval.
+		Event(Box<SyncEvent>),
+		/// The sync approved the batch held back under this token.
+		Approve(&'static str),
+	}
+
+	/// The settings of a sync run with `--approve-mass-deletions`.
+	fn approving_settle() -> Settle {
+		Settle {
+			approve_mass_deletions: true,
+			conflict_resolutions: ConflictResolutions::new(vec![], vec![], vec![]).unwrap(),
+		}
+	}
+
+	/// The log of a sync of the pair labelled in `labels`, run with `settle`, that asks at the
+	/// terminal or not (`asks`) and prints only what must be read.
+	fn quiet_log<'a>(
+		labels: &'a HashMap<PairId, String>,
+		settle: &'a Settle,
+		asks: bool,
+	) -> EventLog<'a> {
+		let mut log = EventLog::new(
+			labels,
+			settle,
+			Output::Text {
+				quiet: true,
+				status: None,
+			},
+		);
+		log.asks = asks;
+		log
+	}
+
+	/// The messages of the lines that need attention in `out`.
+	fn needs_attention(out: &Printed) -> Vec<String> {
+		console::strip_ansi_codes(&out.lines_or_empty())
+			.lines()
+			.filter_map(|line| line.split_once("[NEEDS ATTENTION] "))
+			.map(|(_, message)| message.to_owned())
+			.collect()
+	}
+
+	/// The lines that need attention once `steps` are printed for one pair, by a sync that asks at
+	/// the terminal or not (`asks`) and runs with `--approve-mass-deletions`.
+	fn attention_after(asks: bool, steps: Vec<Step>) -> Vec<String> {
+		let out = Printed::default();
+		let mut ui = Printed::split_ui(&out, &Printed::default());
+		let labels = HashMap::from([(1, "L".to_string())]);
+		let settle = approving_settle();
+		let mut log = quiet_log(&labels, &settle, asks);
+		for step in steps {
+			match step {
+				Step::Event(event) => {
+					let _ = log.print(&mut ui, 1, &event);
+				}
+				Step::Approve(token) => log.note_approval(1, token),
+			}
+		}
+		needs_attention(&out)
+	}
+
+	/// When a sync raises the questions about what its passes leave.
+	#[derive(Clone, Copy)]
+	enum Mode {
+		/// As each pass ends, the flags' approval noted as the deletions are held, as `continuous`
+		/// does.
+		Continuous,
+		/// Once the last pass has ended, as `once` does, which carries out the flags' approval once
+		/// the pass it settles has ended: a step of its own.
+		Once,
+	}
+
+	/// The tokens of the held batches `questions` asks about from now on, each answered "not now"
+	/// unless a later [`Step::Approve`] approves it.
+	fn deletions_asked<T>(questions: &mut Questions<T>) -> Vec<String> {
+		std::iter::from_fn(|| questions.take_next())
+			.filter_map(|question| match question {
+				Question::Deletions(batch) => Some(batch.token),
+				Question::Conflict { .. } => None,
+			})
+			.collect()
+	}
+
+	/// The lines that need attention once `steps` are printed for one pair, by a sync that asks at
+	/// the terminal and runs with `--approve-mass-deletions`, and the tokens of the held batches it
+	/// asks about, raised as `mode` says.
+	fn asked_after(mode: Mode, steps: Vec<Step>) -> (Vec<String>, Vec<String>) {
+		let out = Printed::default();
+		let mut ui = Printed::split_ui(&out, &Printed::default());
+		let labels = HashMap::from([(1, "L".to_string())]);
+		let settle = approving_settle();
+		let mut log = quiet_log(&labels, &settle, true);
+		let mut questions = Questions::<()>::new(true);
+		let mut asked = Vec::new();
+		// the event that ended the last pass, which `once` raises the questions of
+		let mut last_ended = None;
+		for step in steps {
+			match step {
+				Step::Event(event) => {
+					if let (
+						Mode::Continuous,
+						Some(Settlement::ApproveDeletions { pass_token, .. }),
+					) = (mode, log.print(&mut ui, 1, &event))
+					{
+						questions.settled_batch(1, pass_token);
+						log.note_approval(1, pass_token);
+					}
+					if let SyncEvent::PassCompleted { report } = event.as_ref() {
+						match mode {
+							Mode::Continuous => log.raise_questions(&mut questions, 1, report),
+							Mode::Once => last_ended = Some(event),
+						}
+					}
+				}
+				Step::Approve(token) => log.note_approval(1, token),
+			}
+			asked.extend(deletions_asked(&mut questions));
+		}
+		if let Some(SyncEvent::PassCompleted { report }) = last_ended.as_deref() {
+			log.raise_questions(&mut questions, 1, report);
+			asked.extend(deletions_asked(&mut questions));
+		}
+		(needs_attention(&out), asked)
+	}
+
+	fn started() -> Step {
+		Step::Event(Box::new(SyncEvent::PassStarted {
+			mode: SyncMode::TwoWay,
+		}))
+	}
+
+	fn held(count: usize, reason: &GuardReason, token: &str) -> Step {
+		Step::Event(Box::new(SyncEvent::DeletionsHeld {
+			count,
+			reason: reason.to_string(),
+			pass_token: token.to_string(),
+		}))
+	}
+
+	fn completed(guard: Option<GuardReason>) -> Step {
+		// some of its fields are the engine's own, so it is filled in rather than built
+		let mut report = SyncReport::default();
+		report.guard = guard;
+		Step::Event(Box::new(SyncEvent::PassCompleted { report }))
+	}
+
+	/// The end of a pass that held back for `reason` under `token` the deletions from the cloud of
+	/// the files at `paths`.
+	fn completed_holding(reason: GuardReason, token: &str, paths: &[&str]) -> Step {
+		// some of its fields are the engine's own, so it is filled in rather than built
+		let mut report = SyncReport::default();
+		report.guard = Some(reason);
+		report.deletion_token = Some(token.to_owned());
+		report.held = paths
+			.iter()
+			.map(|path| PlannedAction {
+				kind: PlannedActionKind::TrashRemote,
+				rel_path: (*path).to_owned(),
+				node: PlannedNodeKind::File,
+				size: None,
+				transfer: None,
+			})
+			.collect();
+		Step::Event(Box::new(SyncEvent::PassCompleted { report }))
+	}
+
+	/// A pass that holds back for `reason` under `token` the deletions from the cloud of the files
+	/// at `paths`.
+	fn pass_holding(reason: &GuardReason, token: &str, paths: &[&str]) -> [Step; 3] {
+		[
+			started(),
+			held(paths.len(), reason, token),
+			completed_holding(reason.clone(), token, paths),
+		]
+	}
+
+	/// The 5 deletions of a batch the sync approves.
+	const APPROVED: [&str; 5] = ["a", "b", "c", "d", "e"];
+	/// 2 of [`APPROVED`], which an approval that applied the other 3 leaves.
+	const REST: [&str; 2] = ["a", "b"];
+	/// 2 deletions, one of [`APPROVED`] and one nobody approved.
+	const CHANGED: [&str; 2] = ["a", "x"];
+
+	/// A first pass that held [`APPROVED`] for an incomplete scan under `t1`, which the flag
+	/// approved, then the start of the pass that acts on the approval.
+	fn approved_scan_incomplete_batch() -> Vec<Step> {
+		vec![
+			started(),
+			held(5, &GuardReason::ScanIncomplete, "t1"),
+			completed_holding(GuardReason::ScanIncomplete, "t1", &APPROVED),
+			Step::Approve("t1"),
+			started(),
+		]
+	}
+
+	/// The end of the pass that acts on the approval of [`approved_scan_incomplete_batch`], having
+	/// held [`REST`] back under `token`, as the rest of the approved batch is.
+	fn rest_held(token: &str) -> [Step; 2] {
+		[
+			held(2, &GuardReason::ScanIncomplete, token),
+			completed_holding(GuardReason::ScanIncomplete, token, &REST),
+		]
+	}
+
+	const ASKED: &str =
+		"Held back 2 deletions. You are asked whether to apply them once the pass has ended";
+	const ASKED_FIVE: &str =
+		"Held back 5 deletions. You are asked whether to apply them once the pass has ended";
+	const RE_RUN: &str = "Held back 2 deletions. If you wish to execute them, re-run the command \
+						  with --approve-mass-deletions";
+	const RE_RUN_FIVE: &str = "Held back 5 deletions. If you wish to execute them, re-run the \
+							   command with --approve-mass-deletions";
+	const LEFT_UNREAD: &str = "Held back 2 deletions the approval did not apply, since some local \
+							   files could not be read. They stay held until the sync can read \
+							   those files";
+	const LEFT_UNAPPLIED: &str = "Held back 2 deletions the approval did not apply, since some \
+								  local files could not be read or the cloud's listing could not \
+								  be trusted. They stay held until the sync can read those files \
+								  or trust that listing";
+
+	/// What `steps` leave needing attention is `expected`, whether the sync asks at the terminal or
+	/// not.
+	fn assert_attention_either_way(steps: impl Fn() -> Vec<Step>, expected: &[&str]) {
+		for asks in [false, true] {
+			assert_eq!(attention_after(asks, steps()), expected, "asks: {asks}");
+		}
+	}
+
+	/// What `steps` leave needing attention is the hold of 2 deletions, offered for approval as
+	/// ever: at the question when the sync asks, or with `--approve-mass-deletions` when not.
+	fn assert_offered_for_approval(steps: impl Fn() -> Vec<Step>) {
+		assert_eq!(attention_after(false, steps()), [RE_RUN]);
+		assert_eq!(attention_after(true, steps()), [ASKED]);
+	}
+
+	/// What an approval applied part of is held under a token of its own, under what the scan could
+	/// not read: approving it again would apply none of it, so the line says it waits for those
+	/// files instead of pointing to the question or the flag.
+	#[test]
+	fn what_an_approval_left_held_under_unread_files_waits_for_them_to_be_read() {
+		assert_attention_either_way(
+			|| {
+				let mut steps = approved_scan_incomplete_batch();
+				steps.extend(rest_held("t2"));
+				steps
+			},
+			&[LEFT_UNREAD],
+		);
+	}
+
+	/// A batch held back under another token than the approved one with a deletion the approval did
+	/// not cover changed since the approval, which the engine then holds whole: it is offered for
+	/// approval, once the end of the pass lists what it holds.
+	#[test]
+	fn a_batch_that_changed_since_the_approval_is_offered_for_approval() {
+		assert_offered_for_approval(|| {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.extend([
+				held(2, &GuardReason::ScanIncomplete, "t2"),
+				completed_holding(GuardReason::ScanIncomplete, "t2", &CHANGED),
+			]);
+			steps
+		});
+	}
+
+	/// A batch held back under another token than the approved one that holds as many deletions as
+	/// it is no rest of it, which holds fewer: it is offered for approval as it is held.
+	#[test]
+	fn a_batch_as_large_as_the_approved_one_is_offered_for_approval() {
+		let steps = || {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.push(held(5, &GuardReason::ScanIncomplete, "t2"));
+			steps
+		};
+		assert_eq!(attention_after(false, steps()), [RE_RUN_FIVE]);
+		assert_eq!(attention_after(true, steps()), [ASKED_FIVE]);
+	}
+
+	/// What may be the rest of an approved batch, held by a pass that then failed and left no list
+	/// of it, is offered for approval.
+	#[test]
+	fn what_a_failed_pass_held_after_an_approval_is_offered_for_approval() {
+		assert_offered_for_approval(|| {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.extend([
+				held(2, &GuardReason::ScanIncomplete, "t2"),
+				Step::Event(Box::new(pass_failed())),
+			]);
+			steps
+		});
+	}
+
+	/// A batch that changed since the approval is not taken for its rest, so the rest held back once
+	/// the change is undone is what the approval left: the engine's approval still names the batch.
+	#[test]
+	fn the_rest_held_after_a_changed_batch_is_what_the_approval_left() {
+		let steps = || {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.extend([
+				held(2, &GuardReason::ScanIncomplete, "t2"),
+				completed_holding(GuardReason::ScanIncomplete, "t2", &CHANGED),
+				started(),
+			]);
+			steps.extend(rest_held("t3"));
+			steps
+		};
+		assert_eq!(attention_after(false, steps()), [RE_RUN, LEFT_UNREAD]);
+		assert_eq!(attention_after(true, steps()), [ASKED, LEFT_UNREAD]);
+	}
+
+	/// A later pass that holds back the rest of the approved batch again, under the same token,
+	/// holds what the approval left.
+	#[test]
+	fn what_an_approval_left_is_named_so_on_every_pass_that_holds_it() {
+		assert_attention_either_way(
+			|| {
+				let mut steps = approved_scan_incomplete_batch();
+				steps.extend(rest_held("t2"));
+				steps.extend([started(), held(2, &GuardReason::ScanIncomplete, "t2")]);
+				steps
+			},
+			&[LEFT_UNREAD, LEFT_UNREAD],
+		);
+	}
+
+	/// An approval that applied none of the batch, as the cloud's listing could not be trusted or
+	/// the scan could not read what all of it is under, leaves it held under the approved token.
+	#[test]
+	fn an_approved_batch_held_again_whole_waits_for_the_files_and_the_listing() {
+		assert_attention_either_way(
+			|| {
+				let mut steps = approved_scan_incomplete_batch();
+				steps.push(held(2, &GuardReason::ScanIncomplete, "t1"));
+				steps
+			},
+			&[LEFT_UNAPPLIED],
+		);
+	}
+
+	/// Deletions held back for another reason than an incomplete scan are none an approval left.
+	#[test]
+	fn deletions_held_for_another_reason_are_offered_for_approval() {
+		let threshold = GuardReason::ExceededThreshold {
+			deletions: 2,
+			limit: 1,
+		};
+		assert_offered_for_approval(|| {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.push(held(2, &threshold, "t2"));
+			steps
+		});
+	}
+
+	/// A pass that held nothing back for an incomplete scan ends what the approval left: what a
+	/// later pass holds back is a batch of its own.
+	#[test]
+	fn deletions_held_after_a_pass_that_held_none_are_offered_for_approval() {
+		assert_offered_for_approval(|| {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.extend([
+				completed(None),
+				started(),
+				held(2, &GuardReason::ScanIncomplete, "t2"),
+			]);
+			steps
+		});
+	}
+
+	/// A pass that started before the approval may have screened its deletions before it: what it
+	/// holds back, under the approved token too, is not known to be what the approval left.
+	#[test]
+	fn deletions_held_by_a_pass_started_before_the_approval_are_offered_for_approval() {
+		assert_offered_for_approval(|| {
+			vec![
+				started(),
+				held(5, &GuardReason::ScanIncomplete, "t1"),
+				completed(Some(GuardReason::ScanIncomplete)),
+				started(),
+				Step::Approve("t1"),
+				held(2, &GuardReason::ScanIncomplete, "t1"),
+			]
+		});
+	}
+
+	/// A pass that started before the approval and then applied all of it ends it too: what a
+	/// later pass holds back for an incomplete scan is a batch of its own.
+	#[test]
+	fn deletions_held_after_a_pass_started_before_the_approval_applied_it_are_offered() {
+		assert_offered_for_approval(|| {
+			vec![
+				started(),
+				held(5, &GuardReason::ScanIncomplete, "t1"),
+				completed(Some(GuardReason::ScanIncomplete)),
+				started(),
+				Step::Approve("t1"),
+				completed(None),
+				started(),
+				held(2, &GuardReason::ScanIncomplete, "t2"),
+			]
+		});
+	}
+
+	/// Once a pass held back what the approval left, a batch held back under yet another token,
+	/// such as one with a deletion made since, is one the approval never saw.
+	#[test]
+	fn a_new_batch_held_after_what_an_approval_left_is_offered_for_approval() {
+		let steps = || {
+			let mut steps = approved_scan_incomplete_batch();
+			steps.extend(rest_held("t2"));
+			steps.extend([started(), held(2, &GuardReason::ScanIncomplete, "t3")]);
+			steps
+		};
+		assert_eq!(attention_after(false, steps()), [LEFT_UNREAD, RE_RUN]);
+		assert_eq!(attention_after(true, steps()), [LEFT_UNREAD, ASKED]);
+	}
+
+	/// A first pass whose deletions held for an incomplete scan under `t1`, [`APPROVED`], the flag
+	/// approved, whole.
+	fn flag_approved_pass() -> [Step; 3] {
+		pass_holding(&GuardReason::ScanIncomplete, "t1", &APPROVED)
+	}
+
+	/// What the flag's approval left is not asked about in a continuous sync, as approving it again
+	/// would not apply it: neither the rest held under a token of its own nor the batch held again
+	/// under the approved one, which was settled by the flag and so never asked about anyway.
+	#[test]
+	fn a_continuous_sync_does_not_ask_about_what_the_flags_approval_left() {
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(vec![LEFT_UNREAD.to_owned()], vec![])
+		);
+
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t1", &REST));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(vec![LEFT_UNAPPLIED.to_owned()], vec![])
+		);
+	}
+
+	/// What an approval given at the question left is not asked about either, once a pass that
+	/// started after the answer holds it.
+	#[test]
+	fn a_continuous_sync_does_not_ask_about_what_an_answers_approval_left() {
+		let mut steps = vec![started(), completed(None)];
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t1", &APPROVED));
+		steps.push(Step::Approve("t1"));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(
+				vec![ASKED_FIVE.to_owned(), LEFT_UNREAD.to_owned()],
+				vec!["t1".to_owned()]
+			)
+		);
+	}
+
+	/// A batch held back under yet another token after what the approval left is one the approval
+	/// never saw, and is asked about.
+	#[test]
+	fn a_continuous_sync_asks_about_a_new_batch_held_after_what_an_approval_left() {
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t3", &REST));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(
+				vec![LEFT_UNREAD.to_owned(), ASKED.to_owned()],
+				vec!["t3".to_owned()]
+			)
+		);
+	}
+
+	/// A pass that started while the question was open, whose events are printed once it is
+	/// answered and before the approval is noted, holds back what it holds as ever, and is asked
+	/// about.
+	#[test]
+	fn a_continuous_sync_asks_about_what_a_pass_started_before_the_answer_held() {
+		let mut steps = vec![started(), completed(None)];
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t1", &APPROVED));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		steps.push(Step::Approve("t1"));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(
+				vec![ASKED_FIVE.to_owned(), ASKED.to_owned()],
+				vec!["t1".to_owned(), "t2".to_owned()]
+			)
+		);
+	}
+
+	/// With `--once`, what the flag's approval left is not asked about once the pass that applies
+	/// the approval has ended: neither the batch held again under the approved token, which the
+	/// flag settled in an earlier pass only, nor the rest held under a token of its own.
+	#[test]
+	fn a_sync_once_does_not_ask_about_what_the_flags_approval_left() {
+		let approved = || {
+			let mut steps = Vec::from(flag_approved_pass());
+			steps.push(Step::Approve("t1"));
+			steps
+		};
+		let mut steps = approved();
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t1", &REST));
+		assert_eq!(
+			asked_after(Mode::Once, steps),
+			(vec![LEFT_UNAPPLIED.to_owned()], vec![])
+		);
+
+		let mut steps = approved();
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Once, steps),
+			(vec![LEFT_UNREAD.to_owned()], vec![])
+		);
+	}
+
+	/// With `--once`, deletions the pass that applies the flag's approval holds back for another
+	/// reason are none the approval left, and are asked about.
+	#[test]
+	fn a_sync_once_asks_about_deletions_held_after_the_flags_approval_for_another_reason() {
+		let threshold = GuardReason::ExceededThreshold {
+			deletions: 2,
+			limit: 1,
+		};
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.push(Step::Approve("t1"));
+		steps.extend(pass_holding(&threshold, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Once, steps),
+			(vec![ASKED.to_owned()], vec!["t2".to_owned()])
+		);
+	}
+
+	/// With `--once`, the flag's approval of a batch held for another reason than an incomplete scan
+	/// leaves nothing held: what the next pass holds back for an incomplete scan, under a token of
+	/// its own, is a batch of its own, and is asked about.
+	#[test]
+	fn a_sync_once_asks_about_deletions_held_for_an_incomplete_scan_after_approving_others() {
+		let threshold = GuardReason::ExceededThreshold {
+			deletions: 5,
+			limit: 1,
+		};
+		let mut steps = Vec::from(pass_holding(&threshold, "t1", &APPROVED));
+		steps.push(Step::Approve("t1"));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Once, steps),
+			(vec![ASKED.to_owned()], vec!["t2".to_owned()])
+		);
+	}
+
+	/// The approval given at the question of a batch held for another reason than an incomplete
+	/// scan leaves nothing held either.
+	#[test]
+	fn a_continuous_sync_asks_about_deletions_held_for_an_incomplete_scan_after_approving_others() {
+		let threshold = GuardReason::ExceededThreshold {
+			deletions: 5,
+			limit: 1,
+		};
+		let mut steps = vec![started(), completed(None)];
+		steps.extend(pass_holding(&threshold, "t1", &APPROVED));
+		steps.push(Step::Approve("t1"));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &REST));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(
+				vec![ASKED_FIVE.to_owned(), ASKED.to_owned()],
+				vec!["t1".to_owned(), "t2".to_owned()]
+			)
+		);
+	}
+
+	/// A batch held back for an incomplete scan that changed since the approval, by a deletion
+	/// nobody approved, is asked about in a continuous sync.
+	#[test]
+	fn a_continuous_sync_asks_about_a_batch_that_changed_since_the_approval() {
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &CHANGED));
+		assert_eq!(
+			asked_after(Mode::Continuous, steps),
+			(vec![ASKED.to_owned()], vec!["t2".to_owned()])
+		);
+	}
+
+	/// With `--once` too.
+	#[test]
+	fn a_sync_once_asks_about_a_batch_that_changed_since_the_approval() {
+		let mut steps = Vec::from(flag_approved_pass());
+		steps.push(Step::Approve("t1"));
+		steps.extend(pass_holding(&GuardReason::ScanIncomplete, "t2", &CHANGED));
+		assert_eq!(
+			asked_after(Mode::Once, steps),
+			(vec![ASKED.to_owned()], vec!["t2".to_owned()])
+		);
+	}
+
+	/// Deletions held back by a sync that approved none are offered for approval.
+	#[test]
+	fn deletions_held_without_an_approval_are_offered_for_approval() {
+		assert_offered_for_approval(|| {
+			vec![
+				started(),
+				completed(None),
+				started(),
+				held(2, &GuardReason::ScanIncomplete, "t1"),
+			]
+		});
 	}
 
 	#[test]
