@@ -6714,7 +6714,8 @@ impl SyncEngine {
 	/// [`SyncEvent::DeletionsHeld`]).
 	///
 	/// The approval is ONE-SHOT and batch-specific: the next pass whose held deletions hash to the
-	/// same token applies them; any other batch — different paths, or the same paths held for a
+	/// same token applies them (but for the incomplete scan's case below, where it waits for a
+	/// cloud view it can trust); any other batch — different paths, or the same paths held for a
 	/// different kind of reason — is held again under a fresh token, so an approval can never leak
 	/// onto deletions the caller never saw, nor onto a hold it was never told about. The counts a
 	/// reason carries are not part of the token: a volume limit that moved because the tracked set
@@ -6741,6 +6742,15 @@ impl SyncEngine {
 	/// is the whole batch. An item that was itself renamed while it could not be read, or moved into a
 	/// directory that cannot be, is not told from a deleted one, and an approval does apply its
 	/// deletion from the cloud.
+	///
+	/// Nor does an approval of such a batch apply any of it on a pass whose remote view the guard
+	/// holds deletions for: one that has never converged ([`GuardReason::RemoteUnconverged`]), or
+	/// one that lists nothing at all while the pair tracks more than one item, any of which a
+	/// complete scan may find there to delete ([`GuardReason::RemoteEmptied`]). The hold names only
+	/// the scan, so the caller approving it was never told that the cloud's side of it may not be
+	/// real. The whole batch stays held for the scan, under the same token, and the pass's errors
+	/// say why. That pass does not use the approval up: the next pass that holds the same batch
+	/// acts on it, and applies it, as above, once its remote view is one it can trust.
 	///
 	/// An approval also ends an unfinished restoration of the pair
 	/// ([`GuardReason::RestoreUnfinished`]), once none of the batch is left held: what that
@@ -7867,33 +7877,53 @@ impl SyncEngine {
 		{
 			match decision {
 				HeldBatch::Apply => {
-					let released;
-					(prep, screened, released) =
+					let approval;
+					(prep, screened, approval) =
 						off_runtime("releasing the approved batch", move || {
-							let released = screened.approve(Unread::of(&prep));
-							(prep, screened, released)
+							let approval = screened.approve_on(&prep, &state);
+							(prep, screened, approval)
 						})
 						.await?;
-					// Unwrapped before the log: tracing evaluates an event's arguments only when it
-					// is enabled.
-					let released = released?;
-					tracing::debug!(
-						"sync_once[pair {pair}]: approval {token} matched — applying {released} \
-						 held deletion(s)"
-					);
-					// What a restoration left is in the batch the caller just approved, some of which
-					// an incomplete scan may have kept held.
-					if let Some(reason) = &screened.reason {
-						tracing::warn!(
-							"sync_once[pair {pair}]: approval {token} did not release all it named — {reason}"
-						);
-						report.errors.push(format!(
-							"the approved deletions were not all applied, since {reason}; the rest stay \
-							 held"
-						));
-					} else if let Err(error) = self.note_restoring(pair, false).await {
-						tracing::warn!("sync pair {pair}: {error}");
-						report.errors.push(error.to_string());
+					match approval? {
+						Approval::Refused(refusal) => {
+							tracing::warn!(
+								"sync_once[pair {pair}]: approval {token} not carried out — {refusal}"
+							);
+							report.errors.push(format!(
+								"the approved deletions were not applied, since {refusal}; they stay \
+								 held"
+							));
+							// Kept for a pass that can trust its cloud view, unless the caller decided
+							// anew meanwhile. The token names this batch held for this reason alone,
+							// so it reaches nothing else, and a pass that holds it again re-checks the
+							// view.
+							self.approvals
+								.lock()
+								.await
+								.entry(pair)
+								.or_insert((token, HeldBatch::Apply));
+						}
+						Approval::Released(released) => {
+							tracing::debug!(
+								"sync_once[pair {pair}]: approval {token} matched — applying \
+								 {released} held deletion(s)"
+							);
+							// What a restoration left is in the batch the caller just approved, some
+							// of which an incomplete scan may have kept held.
+							if let Some(reason) = &screened.reason {
+								tracing::warn!(
+									"sync_once[pair {pair}]: approval {token} did not release all it \
+									 named — {reason}"
+								);
+								report.errors.push(format!(
+									"the approved deletions were not all applied, since {reason}; the \
+									 rest stay held"
+								));
+							} else if let Err(error) = self.note_restoring(pair, false).await {
+								tracing::warn!("sync pair {pair}: {error}");
+								report.errors.push(error.to_string());
+							}
+						}
 					}
 				}
 				HeldBatch::Restore => {
@@ -8310,6 +8340,15 @@ enum HeldBatch {
 	Restore,
 }
 
+/// What [`Screened::approve_on`] did with a held batch.
+#[derive(Debug, PartialEq, Eq)]
+enum Approval {
+	/// It released this many held actions past the guard.
+	Released(usize),
+	/// It released none, since the pass's remote view would hold the batch for this reason.
+	Refused(GuardReason),
+}
+
 /// What [`Screened::restore`] did with a held batch.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Restored {
@@ -8347,6 +8386,43 @@ impl Screened {
 			.as_ref()
 			.map_or(Ok(0), |plan| plan.count(rows))
 			.map_err(|e| db_error(e, "reading the pass's screened plan"))
+	}
+
+	/// Carry out an approval of the held batch on the pass that read `prep` in `state`: release it
+	/// ([`approve`](Self::approve)), or none of it where the batch is held for an incomplete local
+	/// scan and the pass's remote view is one the guard would hold it for too
+	/// ([`ScreenState::remote_hold`](guard::ScreenState::remote_hold)). That view may list as gone
+	/// what is still there, and the approval was not given for it: the reason a batch is held under
+	/// names the scan alone. A refused batch stays held for the same reason, under the same token.
+	fn approve_on(
+		&mut self,
+		prep: &Prepared,
+		state: &guard::ScreenState,
+	) -> Result<Approval, Error> {
+		// Every other reason was screened on a complete scan, where the guard names an untrustworthy
+		// remote view itself unless a first sync holds the batch.
+		if self.reason == Some(GuardReason::ScanIncomplete)
+			&& let Some(refusal) =
+				state.remote_hold(self.deletions_a_complete_scan_may_plan(state)?)
+		{
+			return Ok(Approval::Refused(refusal));
+		}
+		self.approve(Unread::of(prep)).map(Approval::Released)
+	}
+
+	/// How many deletions the guard is to judge the remote view of an incomplete scan's pass by
+	/// (see [`approve_on`](Self::approve_on)). The scan plans none for a tracked item it could not
+	/// read, so against a cloud that lists nothing, a complete scan may delete every item the pair
+	/// tracks: the last deletion is let go only where the pair tracks no other item.
+	fn deletions_a_complete_scan_may_plan(
+		&self,
+		state: &guard::ScreenState,
+	) -> Result<usize, Error> {
+		let deletions = self.count(Rows::Deletes)?;
+		Ok(match state.remote {
+			guard::RemoteEvidence::Emptied => deletions.max(state.tracked),
+			guard::RemoteEvidence::Unconverged | guard::RemoteEvidence::Listed => deletions,
+		})
 	}
 
 	/// Release the held batch, which an approval names: the pass runs it all, but for what the local

@@ -107,9 +107,10 @@ impl DeleteGuard {
 pub enum GuardReason {
 	/// The local scan did not complete, so apparent deletions may be phantom (an unmounted root,
 	/// an unreadable subtree). All deletions are held unconditionally, and an approval leaves those
-	/// held that may be of what was not read (see
-	/// [`approve_deletions`](super::SyncEngine::approve_deletions)). The pass's report names the
-	/// paths behind it in [`SyncReport::scan_gaps`](super::SyncReport::scan_gaps).
+	/// held that may be of what was not read, or all of them while the remote view is one the guard
+	/// would hold them for too (see [`approve_deletions`](super::SyncEngine::approve_deletions)). The
+	/// pass's report names the paths behind it in
+	/// [`SyncReport::scan_gaps`](super::SyncReport::scan_gaps).
 	ScanIncomplete,
 	/// First sync of the pair (no pass of it has completed cleanly, see
 	/// [`PairRecord::first_pass_completed`](super::PairRecord::first_pass_completed), or it tracks
@@ -224,6 +225,20 @@ impl ScreenState {
 	pub(crate) fn absence_trusted(&self) -> bool {
 		self.scan_complete && self.remote == RemoteEvidence::Listed
 	}
+
+	/// Why the remote view alone holds the `deletions` (at least one) of a pass, if it does: it has
+	/// never converged, or it lists nothing at all and more than one tracked item would go (see
+	/// [`GuardReason::RemoteEmptied`] for why the last one is not held). What [`reason_for`] names
+	/// for the view where nothing it checks first holds the batch.
+	pub(crate) fn remote_hold(&self, deletions: usize) -> Option<GuardReason> {
+		match self.remote {
+			RemoteEvidence::Unconverged => Some(GuardReason::RemoteUnconverged { deletions }),
+			RemoteEvidence::Emptied if deletions > 1 => {
+				Some(GuardReason::RemoteEmptied { deletions })
+			}
+			RemoteEvidence::Emptied | RemoteEvidence::Listed => None,
+		}
+	}
 }
 
 /// Why the guard holds the deletions of a pass that deletes `deletions` items, if it does: when
@@ -253,10 +268,8 @@ pub(crate) fn reason_for(
 		Some(GuardReason::RestoreUnfinished { deletions })
 	} else if state.first_sync {
 		Some(GuardReason::FirstSyncWithDeletions { deletions })
-	} else if state.remote == RemoteEvidence::Unconverged {
-		Some(GuardReason::RemoteUnconverged { deletions })
-	} else if state.remote == RemoteEvidence::Emptied && deletions > 1 {
-		Some(GuardReason::RemoteEmptied { deletions })
+	} else if let Some(reason) = state.remote_hold(deletions) {
+		Some(reason)
 	} else {
 		let limit = guard.limit(state.tracked);
 		if deletions > limit {

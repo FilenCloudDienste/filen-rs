@@ -7482,7 +7482,10 @@ fn approved_incomplete(prep: &Prepared) -> (Vec<SyncAction>, Vec<SyncAction>, Sc
 		screened.count(Rows::Safe).unwrap(),
 		screened.count(Rows::Held).unwrap(),
 	);
-	let released = screened.approve(Unread::of(prep)).unwrap();
+	let Approval::Released(released) = screened.approve_on(prep, &screen_state(prep)).unwrap()
+	else {
+		panic!("the approval is refused");
+	};
 	assert_eq!(screened.count(Rows::Safe).unwrap(), safe + released);
 	assert_eq!(screened.count(Rows::Held).unwrap(), held - released);
 	let sorted = |rows| {
@@ -7845,6 +7848,7 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 		.upsert_files([&cacheable_file(in_locked, locked_dir, "in.txt")].into_iter())
 		.unwrap();
 	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
 	drop(state);
 	let local = dir.path().join("local");
 	std::fs::create_dir(local.join("locked")).unwrap();
@@ -7907,6 +7911,164 @@ async fn a_pass_that_cannot_apply_all_of_an_approved_batch_says_so() {
 	}
 }
 
+/// A pair under `dir` on a cache whose socket is down (see [`a_pair_whose_cache_socket_is_down`]),
+/// tracking `one.txt`, `two.txt` and `locked/in.txt`, whose cloud lists nothing and has converged
+/// or not (`converged`); `locked` is there locally, with nothing in it, and the files beside it are.
+/// What the pair is held by.
+#[cfg(unix)]
+async fn a_pair_whose_cloud_lists_nothing(
+	dir: &Path,
+	converged: bool,
+) -> (SyncEngine, PairId, PathBuf, Arc<()>) {
+	let (engine, pair, cache, _reach, _catch_ups, registered) =
+		a_pair_whose_cache_socket_is_down(dir).await;
+	let account = Uuid::from_u128(1);
+	let state = CacheState::new_on_path(&cache, account);
+	state.add_converged_roots(&[account]).unwrap();
+	if converged {
+		state.set_watermark(1).unwrap();
+	}
+	drop(state);
+	let [locked_dir, in_locked, one, two] = [2, 3, 4, 5].map(Uuid::from_u128);
+	let local = dir.join("local");
+	std::fs::create_dir(local.join("locked")).unwrap();
+	for name in ["one.txt", "two.txt"] {
+		std::fs::write(local.join(name), b"7 bytes").unwrap();
+	}
+	{
+		let store = engine.pair_store(pair).await.unwrap();
+		let store = locked(&store);
+		let hash = Blake3Hash::from(*blake3::hash(b"7 bytes").as_bytes());
+		for row in [
+			dir_row("locked", locked_dir),
+			synced_file("locked/in.txt", in_locked, hash, 7),
+			synced_file("one.txt", one, hash, 7),
+			synced_file("two.txt", two, hash, 7),
+		] {
+			store.upsert_entry(pair, &row).unwrap();
+		}
+	}
+	(engine, pair, cache, registered)
+}
+
+/// Make `local/locked` under `dir` unreadable, or readable again.
+#[cfg(unix)]
+fn set_locked_readable(dir: &Path, readable: bool) {
+	let mode = if readable { 0o755 } else { 0o000 };
+	std::fs::set_permissions(
+		dir.join("local").join("locked"),
+		std::fs::Permissions::from_mode(mode),
+	)
+	.unwrap();
+}
+
+/// A pass whose cloud view would hold the batch too — one that lists nothing, or one that has never
+/// converged — applies none of an approved batch held for its incomplete scan, says why, keeps it
+/// held under the same token, leaves an unfinished restoration of the pair unfinished, and keeps
+/// the approval for a later pass. An empty cloud is judged by every item the pair tracks, though the
+/// scan plans no deletion of the one it could not read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_whose_cloud_view_is_untrustworthy_applies_none_of_an_approved_batch() {
+	for (converged, refusal) in [
+		(true, GuardReason::RemoteEmptied { deletions: 4 }),
+		(false, GuardReason::RemoteUnconverged { deletions: 3 }),
+	] {
+		let dir = tempfile::tempdir().unwrap();
+		let (engine, pair, _cache, _registered) =
+			a_pair_whose_cloud_lists_nothing(dir.path(), converged).await;
+		let local = dir.path().join("local");
+		set_locked_readable(dir.path(), false);
+		let held = engine.sync_once(pair).await;
+		let token = held.as_ref().unwrap().deletion_token.clone().unwrap();
+		engine.note_restoring(pair, true).await.unwrap();
+		engine.approve_deletions(pair, &token).await;
+		let approved = engine.sync_once(pair).await;
+		set_locked_readable(dir.path(), true);
+		let (held, approved) = (held.unwrap(), approved.unwrap());
+
+		let not_applied =
+			format!("the approved deletions were not applied, since {refusal}; they stay held");
+		assert_eq!(held.guard, Some(GuardReason::ScanIncomplete), "{refusal}");
+		assert_eq!(held.held_deletions(), 3, "{refusal}: {:?}", held.held);
+		assert!(!held.errors.contains(&not_applied), "{refusal}");
+		assert_eq!(
+			approved.guard,
+			Some(GuardReason::ScanIncomplete),
+			"{refusal}"
+		);
+		assert_eq!(approved.held, held.held, "{refusal}");
+		assert_eq!(approved.deletion_token.as_ref(), Some(&token), "{refusal}");
+		assert_eq!(
+			approved.locally_deleted, 0,
+			"{refusal}: {:?}",
+			approved.errors
+		);
+		assert!(
+			approved.errors.contains(&not_applied),
+			"{:?}",
+			approved.errors
+		);
+		assert!(local.join("one.txt").exists() && local.join("two.txt").exists());
+		assert!(engine.restoring.lock().await.contains(&pair), "{refusal}");
+		assert_eq!(
+			engine.approvals.lock().await.get(&pair),
+			Some(&(token, HeldBatch::Apply)),
+			"{refusal}"
+		);
+	}
+}
+
+/// An approval a pass refused for its cloud view is applied by the next pass that holds the same
+/// batch on a view it can trust, as far as the scan read it: here the cloud has converged since,
+/// and lists a file the pair did not track, which the pair has too.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approval_refused_for_the_cloud_view_is_applied_once_the_view_can_be_trusted() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache, _registered) =
+		a_pair_whose_cloud_lists_nothing(dir.path(), false).await;
+	let local = dir.path().join("local");
+	set_locked_readable(dir.path(), false);
+	let held = engine.sync_once(pair).await;
+	let token = held.unwrap().deletion_token.unwrap();
+	engine.approve_deletions(pair, &token).await;
+	let refused = engine.sync_once(pair).await;
+	// The same file on both sides: its size and modification time, which is what a pass matches a
+	// file the remote holds no hash for by.
+	let account = Uuid::from_u128(1);
+	let mut state = CacheState::new_on_path(&cache, account);
+	state
+		.upsert_files([&cacheable_file(Uuid::from_u128(6), account, "cloud.txt")].into_iter())
+		.unwrap();
+	state.add_converged_roots(&[account]).unwrap();
+	state.set_watermark(1).unwrap();
+	drop(state);
+	std::fs::write(local.join("cloud.txt"), b"7 bytes").unwrap();
+	std::fs::File::options()
+		.write(true)
+		.open(local.join("cloud.txt"))
+		.unwrap()
+		.set_times(
+			std::fs::FileTimes::new()
+				.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(1_234)),
+		)
+		.unwrap();
+	let applied = engine.sync_once(pair).await;
+	set_locked_readable(dir.path(), true);
+	let (refused, applied) = (refused.unwrap(), applied.unwrap());
+
+	assert_eq!(refused.deletion_token.as_ref(), Some(&token));
+	assert_eq!(refused.locally_deleted, 0, "{:?}", refused.errors);
+	assert_eq!(applied.locally_deleted, 2, "{:?}", applied.errors);
+	assert!(!local.join("one.txt").exists() && !local.join("two.txt").exists());
+	assert!(local.join("locked").exists());
+	assert_eq!(applied.guard, Some(GuardReason::ScanIncomplete));
+	assert_eq!(applied.held_deletions(), 1, "{:?}", applied.held);
+	assert_ne!(applied.deletion_token, Some(token));
+	assert_eq!(engine.approvals.lock().await.get(&pair), None);
+}
+
 /// A batch held for any other reason was read whole, and an approval releases all of it.
 #[test]
 fn approving_a_batch_held_for_another_reason_applies_all_of_it() {
@@ -7924,7 +8086,11 @@ fn approving_a_batch_held_for_another_reason_applies_all_of_it() {
 	] {
 		let (_dir, mut screened) = screened_holding_all(&mut prep);
 		assert_eq!(screened.reason.as_ref().map(token_kind), Some(kind));
-		assert_eq!(screened.approve(Unread::of(&prep)).unwrap(), 4, "{kind}");
+		assert_eq!(
+			screened.approve_on(&prep, &screen_state(&prep)).unwrap(),
+			Approval::Released(4),
+			"{kind}"
+		);
 		assert_eq!(screened.count(Rows::Held).unwrap(), 0, "{kind}");
 		assert_eq!(
 			(screened.reason, screened.pass_token),
@@ -7932,6 +8098,122 @@ fn approving_a_batch_held_for_another_reason_applies_all_of_it() {
 			"{kind}"
 		);
 	}
+}
+
+/// [`synced_tree`] with `d/sub` unreadable and a cloud that lists nothing: every other item looks
+/// deleted in the cloud.
+fn unreadable_sub_and_an_empty_cloud() -> Prepared {
+	let (rows, _) = synced_tree(hash(1), 4);
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			rows,
+			vec![
+				local_dir("d"),
+				local_file("d/a.txt", hash(1)),
+				local_file("top.txt", hash(1)),
+				local_file("keep.txt", hash(1)),
+			],
+			view(Vec::new(), Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["d/sub"],
+	);
+	prep.remote_emptied = true;
+	prep
+}
+
+/// A batch held for an incomplete scan, on a pass whose cloud view would hold it too, is one the
+/// caller approved for the scan alone: the approval releases none of it, and it stays held for the
+/// scan under the same token. An empty cloud is judged by every item the pair tracks.
+#[test]
+fn approving_an_incomplete_scan_applies_nothing_while_the_cloud_view_would_hold_it_too() {
+	let mut unconverged = unreadable_sub_and_an_empty_cloud();
+	(unconverged.remote_converged, unconverged.remote_emptied) = (false, false);
+	for (prep, refusal) in [
+		(
+			unreadable_sub_and_an_empty_cloud(),
+			GuardReason::RemoteEmptied { deletions: 6 },
+		),
+		(unconverged, GuardReason::RemoteUnconverged { deletions: 4 }),
+	] {
+		let (_dir, stage) = Stage::in_temp_dir();
+		let mut screened = reconcile_and_screen(&prep, screen_state(&prep), || Ok(stage)).unwrap();
+		assert_eq!(screened.reason, Some(GuardReason::ScanIncomplete));
+		let token = screened.pass_token.clone();
+		let (held, safe) = (read(&screened, Rows::Held), read(&screened, Rows::Safe));
+		let mut paths: Vec<_> = held.iter().map(SyncAction::rel_path).collect();
+		paths.sort_unstable();
+		assert_eq!(paths, ["d", "d/a.txt", "keep.txt", "top.txt"], "{refusal}");
+
+		assert_eq!(
+			screened.approve_on(&prep, &screen_state(&prep)).unwrap(),
+			Approval::Refused(refusal.clone())
+		);
+		assert_eq!(read(&screened, Rows::Held), held, "{refusal}");
+		assert_eq!(read(&screened, Rows::Safe), safe, "{refusal}");
+		assert_eq!(
+			screened.reason,
+			Some(GuardReason::ScanIncomplete),
+			"{refusal}"
+		);
+		assert_eq!(screened.pass_token, token, "{refusal}");
+	}
+}
+
+/// A cloud that lists nothing while one tracked item would go is not held for that, and neither is
+/// the approval of a batch held for an incomplete scan refused for it: the deletion away from what
+/// the scan did not read goes.
+#[test]
+fn approving_an_incomplete_scan_applies_the_last_deletion_from_an_empty_cloud() {
+	let row = synced_file("top.txt", Uuid::from_u128(5), hash(1), 4);
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			HashMap::from([(row.rel_path.clone(), row)]),
+			vec![local_file("top.txt", hash(1))],
+			view(Vec::new(), Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["unread"],
+	);
+	prep.remote_emptied = true;
+	let (safe, held, _) = approved_incomplete(&prep);
+	assert_eq!(safe, [delete_local("top.txt", NodeKind::File)]);
+	assert_eq!(held, []);
+}
+
+/// An incomplete scan plans no deletion of a tracked item it could not read, so against a cloud that
+/// lists nothing, its one deletion may not be the pair's last: the approval releases none of it while
+/// the pair tracks another item.
+#[test]
+fn approving_an_incomplete_scan_applies_nothing_from_an_empty_cloud_while_more_is_tracked() {
+	let rows = [("top.txt", 5), ("unread.txt", 6)]
+		.map(|(path, uuid)| synced_file(path, Uuid::from_u128(uuid), hash(1), 4))
+		.map(|row| (row.rel_path.clone(), row));
+	let mut prep = incomplete(
+		prepared(
+			SyncMode::TwoWay,
+			HashMap::from(rows),
+			vec![local_file("top.txt", hash(1))],
+			view(Vec::new(), Vec::new(), &[]),
+			HashMap::new(),
+		),
+		&["unread.txt"],
+	);
+	prep.remote_emptied = true;
+	let (_dir, stage) = Stage::in_temp_dir();
+	let mut screened = reconcile_and_screen(&prep, screen_state(&prep), || Ok(stage)).unwrap();
+	assert_eq!(screened.reason, Some(GuardReason::ScanIncomplete));
+	let held = [delete_local("top.txt", NodeKind::File)];
+	assert_eq!(read(&screened, Rows::Held), held);
+
+	assert_eq!(
+		screened.approve_on(&prep, &screen_state(&prep)).unwrap(),
+		Approval::Refused(GuardReason::RemoteEmptied { deletions: 2 })
+	);
+	assert_eq!(read(&screened, Rows::Held), held);
+	assert_eq!(screened.reason, Some(GuardReason::ScanIncomplete));
 }
 
 /// Restoring a held batch of LOCAL deletions downloads each deleted file again and creates each

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search` shows on stderr, in a terminal, what it waits for: the server, the download of the directory's listing, its decryption or indexing
 - `search --no-recursive` searches only the items directly in the working directory, with a query or interactively
 - `sync`: approving deletions that are held back because the local directory could not be read in full no longer applies those of the items in, or the directories above, what could not be read
+- `sync`: approving deletions that are held back because the local directory could not be read in full applies none of them while the cloud lists nothing at all for a sync pair of more than one item, or has never been listed in full, since the deletions may then not be real; a running `sync` applies them once it can trust the cloud's listing
 
 ## 0.3.1 - 2026-11-24
 

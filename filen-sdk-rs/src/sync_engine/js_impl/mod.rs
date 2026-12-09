@@ -1413,8 +1413,11 @@ impl JsSyncEngine {
 
 	/// Let the next pass apply the deletions the guard held under `pass_token`, and only those. Of
 	/// deletions held as `ScanIncomplete`, it leaves out those that may be of what is at a path in
-	/// `scanGaps`, or above or under one, and applies none at all where those paths are not all known.
-	/// What it leaves out stays held, under the same token if that is all of it, and `errors` says so.
+	/// `scanGaps`, or above or under one, and applies none at all where those paths are not all known,
+	/// or where the pass's cloud view is one the guard holds deletions for (`RemoteUnconverged`, or
+	/// `RemoteEmptied` while the pair tracks more than one item). What it leaves out stays held,
+	/// under the same token if that is all of it, and `errors` says so. Refused for the cloud view,
+	/// it stays pending: the next pass that holds the same batch on a view it can trust applies it.
 	/// In memory only: lost when the process ends.
 	#[napi_export]
 	pub async fn approve_deletions(&self, pair_id: u64, pass_token: String) -> Result<(), Error> {
