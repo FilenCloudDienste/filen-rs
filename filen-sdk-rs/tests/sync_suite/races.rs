@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use filen_macros::shared_test_runtime;
-use filen_sdk_rs::fs::{HasName, HasUUID};
+#[cfg(unix)]
+use filen_sdk_rs::fs::HasName;
+use filen_sdk_rs::fs::HasUUID;
 use filen_sdk_rs::sync_engine::{SyncEngine, SyncEvent, SyncMode, SyncObserver};
 #[cfg(unix)]
 use filen_sdk_rs::sync_engine::{UnsyncablePath, UnsyncableReason};
