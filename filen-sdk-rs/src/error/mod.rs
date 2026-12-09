@@ -429,8 +429,8 @@ impl FilenSdkError {
 	}
 
 	/// The error `shared` holds: the original once nothing else holds it, or else an error of
-	/// the same kind wrapping the shared one, which reads as it (its message, inner message and
-	/// server code) and keeps its downcasting.
+	/// the same kind wrapping the shared one, which reads as it (its message, debug text, inner
+	/// message and server code) and keeps its downcasting.
 	pub(crate) fn unshared(shared: Arc<Self>) -> Self {
 		Arc::try_unwrap(shared)
 			.unwrap_or_else(|shared| Self::custom_with_source(shared.kind(), shared, None::<&str>))
@@ -539,9 +539,13 @@ impl FilenSdkError {
 }
 
 // Not derived: the react-native bindings build a thrown error's message from it (see
-// `FilenSdkError`), so it leaves out what no other message shows either.
+// `FilenSdkError`), so it leaves out what no other message shows either, and a stand-in for a
+// shared error prints the shared error's, as its `Display` does.
 impl std::fmt::Debug for FilenSdkError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		if let Some(shared) = self.stand_in_for() {
+			return std::fmt::Debug::fmt(shared, f);
+		}
 		f.debug_struct("FilenSdkError")
 			.field("kind", &self.kind)
 			.field("inner", &self.shown_inner())

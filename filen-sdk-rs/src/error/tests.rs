@@ -273,6 +273,18 @@ fn an_unshared_error_still_held_elsewhere_reads_as_the_shared_one() {
 	);
 }
 
+/// The text react-native reads as a thrown error's message is the shared error's too.
+#[test]
+fn an_unshared_error_still_held_elsewhere_prints_the_shared_ones_debug_text() {
+	let shared = Arc::new(Error::custom(ErrorKind::IO, "gone"));
+	let unshared = Error::unshared(Arc::clone(&shared));
+	assert_eq!(
+		format!("{unshared:?}"),
+		r#"FilenSdkError { kind: IO, inner: None, context: Some("gone") }"#
+	);
+	assert_eq!(format!("{unshared:?}"), format!("{shared:?}"));
+}
+
 #[test]
 fn an_error_wrapping_a_shared_one_with_its_own_context_reads_as_itself() {
 	let shared = Arc::new(Error::custom(ErrorKind::IO, "leaf"));
