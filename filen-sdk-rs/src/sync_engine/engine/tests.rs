@@ -9844,8 +9844,8 @@ async fn an_unfinished_restoration_survives_a_restart() {
 }
 
 /// A requested pass is due, whole, and announced on the request signal the pair's watch waits
-/// on; an unknown pair, a paused one and one being removed are refused, and the paused one is
-/// left exactly as it was.
+/// on, and the request answers with the id of the pass that takes it; an unknown pair, a paused
+/// one and one being removed are refused, and the paused one is left exactly as it was.
 #[tokio::test]
 async fn a_requested_pass_is_due_whole_and_wakes_the_watch() {
 	let path = std::env::temp_dir().join(format!("filen_sync_request_{}.db", Uuid::new_v4()));
@@ -9878,16 +9878,22 @@ async fn a_requested_pass_is_due_whole_and_wakes_the_watch() {
 		requested.notified().now_or_never().is_none(),
 		"a refused request rings nothing"
 	);
+	assert_eq!(
+		engine.pass_ids.next(),
+		2,
+		"`watched` took id 1, and a refused request mints nothing"
+	);
 
 	engine.set_control(pair, PassControl::Run).await.unwrap();
-	engine.request_pass(pair).await.unwrap();
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 2);
 	assert!(
 		requested.notified().now_or_never().is_some(),
 		"the request must wake the pair's watch"
 	);
+	let served = changes.take();
 	assert_eq!(
-		changes.take().full_pass_reason(10),
-		Some(FullPassReason::Requested)
+		(served.pass_id(), served.full_pass_reason(10)),
+		(2, Some(FullPassReason::Requested))
 	);
 
 	// A pair whose removal is under way reads as paused, but is refused as what it is.
@@ -11622,6 +11628,293 @@ async fn a_pass_failing_before_its_take_fails_under_a_fresh_id() {
 
 	drop(engine);
 	std::fs::remove_file(&path).ok();
+}
+
+/// One pass of `pair`, run to its end with its events sent to `sent`, that has to be one reading
+/// the remote as currently as a caller's request wants: over [`stand_in_subscription`]'s cache,
+/// whose socket is down, it asks the cache to catch up with [`CatchUp::Now`] before it reads, and
+/// nothing else in these tests asks for that.
+async fn a_requested_pass(
+	engine: &Arc<SyncEngine>,
+	pair: PairId,
+	catch_ups: &mut UnboundedReceiver<crate::cache::CatchUpRequest>,
+	sent: tokio::sync::mpsc::UnboundedSender<(u64, SyncEvent)>,
+) -> SyncReport {
+	let pass = tokio::spawn({
+		let engine = Arc::clone(engine);
+		async move {
+			engine
+				.sync_once_with_ids(pair, &mut |pass_id, event| {
+					sent.send((pass_id, event)).unwrap();
+				})
+				.await
+		}
+	});
+	let request = catch_ups
+		.recv()
+		.await
+		.expect("the pass never asked the cache to catch up");
+	assert_eq!(request.wants, CatchUp::Now);
+	request.ack.send(Ok(())).unwrap();
+	pass.await.unwrap().unwrap()
+}
+
+/// A request landing while a pass reads came after that pass took its changelists, so that pass
+/// cannot serve it: it ends under an id below the request's bound, and the next pass, which takes
+/// the request with the lists, ends under the bound and reads for it.
+#[tokio::test(start_paused = true)]
+async fn a_request_while_a_pass_reads_is_served_by_the_next_pass() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
+	let (_reach, mut catch_ups, _registered) =
+		stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let (pass, slot) = a_pass_reporting_to_parked_in_its_read(&engine, pair, {
+		let sent = sent.clone();
+		move |pass_id, event| sent.send((pass_id, event)).unwrap()
+	})
+	.await;
+
+	assert_eq!(
+		engine.request_pass(pair).await.unwrap(),
+		2,
+		"the pass reading took its lists under id 1"
+	);
+	drop(slot);
+	let report = pass.await.unwrap().unwrap();
+	assert_eq!(
+		format!("{:?}", reported(&mut seen).last()),
+		format!("{:?}", Some(&(1, SyncEvent::PassCompleted { report }))),
+		"the pass that was reading ends under its own id, below the request's"
+	);
+	assert!(
+		catch_ups.try_recv().is_err(),
+		"the pass that was reading never saw the request"
+	);
+
+	let report = a_requested_pass(&engine, pair, &mut catch_ups, sent).await;
+	let events = reported(&mut seen);
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(2, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+}
+
+/// A pass waiting for the cache to finish listing the remote has not taken its changelists yet,
+/// so a request landing in the wait is taken by that pass: its `AwaitingRemote` went out under an
+/// id below the bound, and the pass itself runs under the bound, as current as the request asks.
+#[tokio::test(start_paused = true)]
+async fn a_request_while_a_pass_awaits_the_remote_view_is_served_by_that_pass() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache) = engine_with_a_cached_pair(dir.path(), false).await;
+	let (_reach, mut catch_ups, _registered) =
+		stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let pass = tokio::spawn({
+		let engine = Arc::clone(&engine);
+		async move {
+			engine
+				.sync_once_with_ids(pair, &mut |pass_id, event| {
+					sent.send((pass_id, event)).unwrap();
+				})
+				.await
+		}
+	});
+	let first = seen.recv().await;
+	assert!(
+		matches!(first, Some((1, SyncEvent::AwaitingRemote))),
+		"{first:?}"
+	);
+
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 2);
+	CacheState::new_on_path(&cache, Uuid::from_u128(1))
+		.add_converged_roots(&[Uuid::from_u128(2)])
+		.unwrap();
+	// The cache's socket is down, so the requested pass has the cache catch up with the server
+	// first, as currently as a request wants.
+	let request = catch_ups
+		.recv()
+		.await
+		.expect("the requested pass asks the cache to catch up");
+	assert_eq!(request.wants, CatchUp::Now);
+	request.ack.send(Ok(())).unwrap();
+	let report = pass.await.unwrap().unwrap();
+	assert_eq!(
+		report.full_pass,
+		Some(FullPassReason::RemoteEventsDegraded),
+		"a pass that had the cache catch up says so"
+	);
+	let events = reported(&mut seen);
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(2, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+	assert!(
+		events.iter().all(|(pass_id, _)| *pass_id == 2),
+		"{events:?}"
+	);
+}
+
+/// A pass that fails before it takes its changelists fails under an id minted at the failure, so
+/// it ends a wait for a request made before it: a host waiting for the bound hears the failure at
+/// once rather than after the backoff. The request itself is still recorded, and the next pass to
+/// take the lists reads whole for it.
+#[tokio::test(start_paused = true)]
+async fn a_pass_failing_before_its_take_after_a_request_ends_at_or_above_it() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_cached_pair(dir.path(), false).await;
+	let _subscribed = stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let changes = engine.pair_changes(pair).await;
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 1);
+
+	let mut events = Vec::new();
+	// The cache never finishes listing the root, so the wait for it runs out.
+	let failed = engine
+		.sync_once_with_ids(pair, &mut |pass_id, event| events.push((pass_id, event)))
+		.await
+		.unwrap_err();
+	assert_eq!(failed.kind(), ErrorKind::StaleState, "{failed}");
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(
+		matches!(events[0], (1, SyncEvent::AwaitingRemote)),
+		"{events:?}"
+	);
+	assert!(
+		matches!(
+			&events[1],
+			(
+				2,
+				SyncEvent::PassFailed { error, .. }
+			) if error.kind() == ErrorKind::StaleState
+		),
+		"{events:?}"
+	);
+
+	assert_eq!(
+		changes.take().wants_current_remote(),
+		Some(CatchUp::Now),
+		"the request waits for the next pass to take the lists"
+	);
+}
+
+/// A pair that has no changelists yet has had no pass in this process: the request records
+/// nothing, its bound is the next id the engine mints, and the pair's first pass, which reads
+/// everything anyway, ends under it.
+#[tokio::test(start_paused = true)]
+async fn a_request_on_a_pair_without_changelists_is_served_by_its_first_pass() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
+	assert!(engine.existing_pair_changes(pair).await.is_none());
+
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 1);
+	assert!(
+		engine.existing_pair_changes(pair).await.is_none(),
+		"a request creates no changelists"
+	);
+	let mut events = Vec::new();
+	let report = engine
+		.sync_once_with_ids(pair, &mut |pass_id, event| events.push((pass_id, event)))
+		.await
+		.unwrap();
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(1, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+}
+
+/// A request made while a pass reads, after which that pass is cancelled: the cancelled pass sends
+/// nothing, and the pass after the resume serves the request under the bound.
+#[tokio::test(start_paused = true)]
+async fn a_request_cancelled_while_reading_is_served_after_the_resume() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
+	let (_reach, mut catch_ups, _registered) =
+		stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let (mut pass, slot) = a_pass_reporting_to_parked_in_its_read(&engine, pair, {
+		let sent = sent.clone();
+		move |pass_id, event| sent.send((pass_id, event)).unwrap()
+	})
+	.await;
+
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 2);
+	engine
+		.pause_pair_with(
+			pair,
+			PauseOptions {
+				mode: PauseMode::Cancel,
+				cancel_after: None,
+			},
+		)
+		.await
+		.unwrap();
+	let report = ended(&mut pass)
+		.await
+		.expect("the cancel never reached the pass reading the two sides")
+		.unwrap();
+	drop(slot);
+	assert!(report.paused, "{report:?}");
+	let events = reported(&mut seen);
+	assert!(events.is_empty(), "{events:?}");
+
+	engine.resume_pair(pair).await.unwrap();
+	let report = a_requested_pass(&engine, pair, &mut catch_ups, sent).await;
+	let events = reported(&mut seen);
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(2, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+}
+
+/// A pass waiting for the remote view that is cut loose fails before its take, under an id at or
+/// above a request made during the wait, so a host waiting for that request hears the cut end it.
+/// This is the engine's half of a stop: `cut_loose_pass`, which a stopped watch's loop and an
+/// engine close call. The pass here is a one-shot one; no watch runs.
+#[tokio::test(start_paused = true)]
+async fn a_pass_cut_loose_in_its_remote_wait_fails_at_or_above_the_request() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_cached_pair(dir.path(), false).await;
+	let _subscribed = stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let mut pass = tokio::spawn({
+		let engine = Arc::clone(&engine);
+		async move {
+			engine
+				.sync_once_with_ids(pair, &mut |pass_id, event| {
+					sent.send((pass_id, event)).unwrap();
+				})
+				.await
+		}
+	});
+	let first = seen.recv().await;
+	assert!(
+		matches!(first, Some((1, SyncEvent::AwaitingRemote))),
+		"{first:?}"
+	);
+	assert_eq!(engine.request_pass(pair).await.unwrap(), 2);
+
+	engine.cut_loose_pass(pair).await;
+	let failed = ended(&mut pass)
+		.await
+		.expect("cutting the pass loose never reached its wait for the remote")
+		.expect_err("a wait given up on plans nothing");
+	assert_eq!(failed.kind(), ErrorKind::StaleState, "{failed}");
+	let events = reported(&mut seen);
+	assert!(
+		matches!(
+			events.as_slice(),
+			[(2, SyncEvent::PassFailed { error, .. })] if error.kind() == ErrorKind::StaleState
+		),
+		"{events:?}"
+	);
 }
 
 /// A resolution landing while a pass reads the pair waits for that pass: the pass records its

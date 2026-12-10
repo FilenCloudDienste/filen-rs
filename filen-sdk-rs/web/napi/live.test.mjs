@@ -314,10 +314,32 @@ describe("the addon against the server", { skip: email && password ? false : "TE
 		write("second.txt", "second")
 		await completed(from, uploadsOne)
 
-		// A requested pass reads both sides whole.
+		// A requested pass reads both sides whole, and ends the first pass at or after the id the
+		// request returns. Events from before the call returns count: the pass can be that quick.
 		from = events.length
-		await engine.requestPass(pair)
-		const requested = await completed(from, report => report.fullPassReason === "a caller asked for a pass")
+		const after = await engine.requestPass(pair)
+		assert.equal(typeof after, "bigint")
+		const requested = await until("a pass at or after the request ended", () =>
+			events
+				.slice(from)
+				.find(
+					event =>
+						event.passId >= after &&
+						(event.event.tag === SyncEventMessage_Tags.PassCompleted || event.event.tag === SyncEventMessage_Tags.PassFailed)
+				)
+		)
+		assert.equal(
+			requested.event.tag,
+			SyncEventMessage_Tags.PassCompleted,
+			JSON.stringify(requested, (_, value) =>
+				typeof value === "bigint"
+					? `${value}`
+					: typeof value === "object" && value !== null && FilenSdkError.instanceOf(value)
+						? value.message()
+						: value
+			)
+		)
+		assert.equal(requested.event.inner.report.fullPassReason, "a caller asked for a pass")
 		assert.deepEqual([requested.event.inner.report.failures, requested.event.inner.report.uploaded], [[], 0n])
 
 		assert.ok(

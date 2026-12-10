@@ -100,6 +100,50 @@ fn pairs_sharing_their_ids_interleave() {
 	);
 }
 
+/// A request answers with the first id that can serve it: above every pass that took the lists
+/// before it, which did not see it, and at most the id of the first take after it, which is due
+/// whole for it. A second request before that take is served by the same pass.
+#[test]
+fn a_request_returns_a_bound_above_every_earlier_take_and_at_most_every_later_one() {
+	let changes = sized_pair();
+	let before = changes.take();
+	assert_eq!(before.pass_id(), 2, "`watched` took id 1");
+
+	assert_eq!(changes.request(), 3);
+	assert_eq!(changes.request(), 3, "no pass took the lists in between");
+	let served = changes.take();
+	assert_eq!(served.pass_id(), 3);
+	assert_eq!(served.full_pass_reason(10), Some(R::Requested));
+	assert_eq!(served.wants_current_remote(), Some(CatchUp::Now));
+	assert_eq!(
+		changes.take().full_pass_reason(10),
+		None,
+		"the one pass took the request"
+	);
+}
+
+/// Another pair's take between a request and this pair's take moves the counter on, but leaves the
+/// bound intact: this pair's serving pass gets an id above it, and the other pair's pass, which
+/// was not asked for, reads only what was announced to it.
+#[test]
+fn a_take_of_another_pair_between_request_and_take_keeps_the_bound() {
+	let ids = Arc::new(PassIds::default());
+	let asked = PairChanges::with_ids(Arc::clone(&ids));
+	let other = PairChanges::with_ids(Arc::clone(&ids));
+	watched(&asked);
+	watched(&other);
+
+	let after = asked.request();
+	assert_eq!(after, 3);
+	let between = other.take();
+	assert_eq!((between.pass_id(), between.full_pass_reason(10)), (3, None));
+	let served = asked.take();
+	assert_eq!(
+		(served.pass_id(), served.full_pass_reason(10)),
+		(4, Some(R::Requested))
+	);
+}
+
 /// The carry-over set is not a changelist entry, and the cap must not touch it: [`dirty_cap`]
 /// scales with the tree as the pair last RECORDED it, which is nothing before a first sync, so
 /// a plan of any size would otherwise collapse the next pass to a whole-tree read and report

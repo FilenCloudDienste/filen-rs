@@ -771,7 +771,8 @@ pub struct SyncPassEvent {
 	/// terminal event, and its id goes to no other pass. Ids only go up, with gaps, and start again
 	/// at 1 when the engine is opened again. An event from before the take, an `AwaitingRemote` or
 	/// the `PassFailed` of a pass that never got that far, carries an id minted for it alone. A
-	/// pass's events end with its `PassCompleted` or `PassFailed`.
+	/// pass's events end with its `PassCompleted` or `PassFailed`. `requestPass` returns the first
+	/// id that can serve its request.
 	pub pass_id: u64,
 	/// When (Unix epoch milliseconds) the binding saw the event.
 	pub emitted_at_ms: u64,

@@ -685,6 +685,13 @@ impl PassIds {
 	pub(super) fn mint(&self) -> u64 {
 		self.0.fetch_add(1, Ordering::Relaxed)
 	}
+
+	/// The id the next [`mint`](Self::mint) gives, minting nothing: every id minted before this
+	/// read is below it. A pair's own takes are ordered with the read by its lock, which is what
+	/// makes this a bound for its passes (see [`PairChanges::request`]).
+	pub(super) fn next(&self) -> u64 {
+		self.0.load(Ordering::Relaxed)
+	}
 }
 
 /// One pair's two changelists, plus the reasons its next pass must read everything.
@@ -827,6 +834,19 @@ enum RemoteCoverage {
 }
 
 impl ChangeState {
+	/// See [`PairChanges::force`].
+	fn force(&mut self, reason: FullPassReason) {
+		if self.forced.is_none() {
+			self.forced = Some(reason);
+		}
+		let wants = match reason {
+			FullPassReason::SafetyNet => CatchUp::Recent,
+			FullPassReason::Requested => CatchUp::Now,
+			_ => return,
+		};
+		self.current_remote = self.current_remote.max(Some(wants));
+	}
+
 	/// See [`PairChanges::full_pending`].
 	fn full_pending(&self) -> bool {
 		self.remote_coverage == RemoteCoverage::Refused
@@ -1207,16 +1227,7 @@ impl PairChanges {
 
 	/// Record that the NEXT pass must read both sides whole. Keeps the first reason recorded.
 	pub(super) fn force(&self, reason: FullPassReason) {
-		let mut state = self.state();
-		if state.forced.is_none() {
-			state.forced = Some(reason);
-		}
-		let wants = match reason {
-			FullPassReason::SafetyNet => CatchUp::Recent,
-			FullPassReason::Requested => CatchUp::Now,
-			_ => return,
-		};
-		state.current_remote = state.current_remote.max(Some(wants));
+		self.state().force(reason);
 	}
 
 	/// Hand a [`wants_current_remote`](PassScope::wants_current_remote) back to the next pass, for
@@ -1251,10 +1262,24 @@ impl PairChanges {
 		Arc::clone(&self.requested)
 	}
 
-	/// Wake the pair's watch for a pass a caller asked for: at its debounce, or at once when it is
-	/// backing off after a failed pass.
-	pub(super) fn request(&self) {
+	/// Record a caller's request for a whole pass ([`FullPassReason::Requested`]) and wake the
+	/// pair's watch for it: at its debounce, or at once when it is backing off after a failed pass.
+	///
+	/// Returns the first pass id that can serve the request. Every pass of this pair that took its
+	/// lists before the request has a lower id and did not see it; the first to take them after it
+	/// has this id or a higher one, and is due whole for it. The reason and the bound are recorded
+	/// and read in one critical section, the same one [`take`](Self::take) mints in. Read before
+	/// the reason is recorded, the bound could name a pass that took the lists in between and never
+	/// saw the request; read after the lock is let go, the pass that did take it could carry an id
+	/// below the bound, and the caller would wait for the pass after it.
+	pub(super) fn request(&self) -> u64 {
+		let after = {
+			let mut state = self.state();
+			state.force(FullPassReason::Requested);
+			self.ids.next()
+		};
 		self.requested.notify_one();
+		after
 	}
 
 	/// End every wait in progress of a pass of this pair for the cache to finish listing its remote
@@ -1276,8 +1301,9 @@ impl PairChanges {
 	///
 	/// The pass gets its id here ([`PassScope::pass_id`]), minted under the same lock as the take,
 	/// so the id order of two passes of a pair is the order they took its lists in. Minting it
-	/// anywhere else would let an id name a pass that covers less than an earlier-numbered one: the
-	/// mint and the take must stay in this one critical section.
+	/// anywhere else would let an id name a pass that covers less than an earlier-numbered one, and
+	/// break the bound [`request`](Self::request) reads under the same lock: the mint and the take
+	/// must stay in this one critical section.
 	pub(super) fn take(&self) -> PassScope {
 		let mut state = self.state();
 		let pass_id = self.ids.mint();

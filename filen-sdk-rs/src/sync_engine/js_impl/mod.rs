@@ -819,7 +819,7 @@ impl SyncEngineCore {
 		report.map(Into::into)
 	}
 
-	async fn request_pass(&self, pair_id: u64) -> Result<(), Error> {
+	async fn request_pass(&self, pair_id: u64) -> Result<u64, Error> {
 		let pair = pair_id_in(pair_id)?;
 		let open = self.engine()?;
 		if !matches!(lock(&self.slots).get(&pair), Some(PairSlot::Watching(_))) {
@@ -1328,9 +1328,13 @@ impl JsSyncEngine {
 		.await
 	}
 
-	/// Ask a watched pair's watch for a whole pass now (see [`SyncEngine::request_pass`]).
+	/// Ask a watched pair's watch for a whole pass now (see [`SyncEngine::request_pass`]), and
+	/// return the first pass id that can serve this request: wait for the pair's first
+	/// `PassCompleted` or `PassFailed` whose `passId` is at least it. Events delivered before this
+	/// call returns can already be that pass's. A watch that stops first runs no such pass, so its
+	/// `Stopped` or `PairRemoved` status ends the wait too.
 	#[napi_export]
-	pub async fn request_pass(&self, pair_id: u64) -> Result<(), Error> {
+	pub async fn request_pass(&self, pair_id: u64) -> Result<u64, Error> {
 		detached(Arc::clone(&self.core), move |core| async move {
 			core.request_pass(pair_id).await
 		})

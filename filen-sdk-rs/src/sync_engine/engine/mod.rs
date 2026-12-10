@@ -7375,7 +7375,19 @@ impl SyncEngine {
 	/// [`sync_once`](Self::sync_once) is that whole pass. Errors if the pair is unknown, being
 	/// removed, or paused — a paused watch runs nothing, so the request would wait silently for a
 	/// resume, which already forces a whole pass of its own.
-	pub async fn request_pass(&self, pair: PairId) -> Result<(), Error> {
+	///
+	/// Returns the first pass id that can serve the request, in the ids the engine tags each pass's
+	/// events with (the bindings' `passId`): the pair's first
+	/// [`PassCompleted`](SyncEvent::PassCompleted) or [`PassFailed`](SyncEvent::PassFailed) under
+	/// an id at least this one ends the pass the request asked for. Every pass of the pair that
+	/// took its changelists before the request has a lower id, and the first to take them after it
+	/// has this id or a higher one. A pass that fails before it takes them fails under an id minted
+	/// then, so one that fails after the request ends the wait too, having read nothing: the
+	/// request stays recorded for the pass after it. A pass cancelled while it reads reports
+	/// nothing, and the pass after the resume serves the request. A watch stopped with no pass in
+	/// flight runs none, so its [`WatchState::Stopped`](super::WatchState::Stopped) or
+	/// [`PairRemoved`](super::WatchState::PairRemoved) has to end a wait as well.
+	pub async fn request_pass(&self, pair: PairId) -> Result<u64, Error> {
 		self.registered_pair(pair)?;
 		// Read without creating the channel, as `set_control` does. A pair on its way out is not
 		// `Run` either, but telling the caller to resume it would send them to a verb that refuses.
@@ -7395,13 +7407,15 @@ impl SyncEngine {
 			}
 			_ => {}
 		}
-		// A pair with no changelist has not passed in this process yet, and its first pass reads
-		// everything anyway.
-		if let Some(changes) = self.existing_pair_changes(pair).await {
-			changes.force(FullPassReason::Requested);
-			changes.request();
-		}
-		Ok(())
+		// Read BEFORE the changelists are looked up: a pair with none has not passed in this
+		// process yet, its first pass reads everything anyway, and it creates them after this
+		// lookup, so it mints its id after this read. A pair that has them reads its bound under
+		// their lock instead (see `PairChanges::request`).
+		let first_unseen = self.pass_ids.next();
+		Ok(match self.existing_pair_changes(pair).await {
+			Some(changes) => changes.request(),
+			None => first_unseen,
+		})
 	}
 
 	/// The conflicts the engine is holding for `pair`, ordered by path: every conflict a pass

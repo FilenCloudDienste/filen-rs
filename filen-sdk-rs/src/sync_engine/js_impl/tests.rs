@@ -274,10 +274,57 @@ async fn a_watched_pair_refuses_a_second_watch_and_a_one_shot_pass() {
 	assert!(second.contains("already being watched"), "{second}");
 	let once = refusal_message(core.sync_once(pair).await);
 	assert!(once.contains("request_pass"), "{once}");
-	core.request_pass(pair).await.unwrap();
 
 	Arc::clone(&core).close().await.unwrap();
 	assert!(lock(&core.slots).is_empty(), "close stops every watch");
+}
+
+/// The id of the first `PassCompleted` or `PassFailed` of `pair` at or above `floor` that the core
+/// delivers, waiting for it as [`wait_until`] does.
+async fn terminal_at_or_above(deliveries: &mpsc::Receiver<Delivery>, pair: u64, floor: u64) -> u64 {
+	let mut ended = None;
+	wait_until(|| {
+		while ended.is_none() {
+			match deliveries.try_recv() {
+				Ok(Delivery::Event(event))
+					if event.pair_id == pair
+						&& event.pass_id >= floor
+						&& matches!(
+							event.event,
+							SyncEventMessage::PassCompleted { .. }
+								| SyncEventMessage::PassFailed { .. }
+						) =>
+				{
+					ended = Some(event.pass_id);
+				}
+				Ok(_) => {}
+				Err(mpsc::TryRecvError::Empty) => return false,
+				Err(mpsc::TryRecvError::Disconnected) => panic!("the core stopped delivering"),
+			}
+		}
+		true
+	})
+	.await;
+	ended.expect("wait_until returns once a pass at or above the floor ended")
+}
+
+/// A request on a watched pair returns a bound above every pass the host has already heard end,
+/// and a pass at or above it ends: the one that serves the request. A later request is bounded
+/// above that one in turn.
+#[tokio::test]
+async fn a_request_on_a_watched_pair_is_bounded_by_the_passes_heard_and_served() {
+	let scene = Scene::new();
+	let (core, pair, deliveries) = scene.with_pair_heard().await;
+	let _watch = Arc::clone(&core).watch_pair(pair, None).await.unwrap();
+
+	let heard = terminal_at_or_above(&deliveries, pair, 1).await;
+	let bound = core.request_pass(pair).await.unwrap();
+	assert!(heard < bound, "{heard}, {bound}");
+	let served = terminal_at_or_above(&deliveries, pair, bound).await;
+	let later = core.request_pass(pair).await.unwrap();
+	assert!(served < later, "{served}, {later}");
+
+	Arc::clone(&core).close().await.unwrap();
 }
 
 #[tokio::test]
