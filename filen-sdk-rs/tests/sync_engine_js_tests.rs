@@ -28,9 +28,9 @@ use filen_sdk_rs::{
 	js::ManagedFuture,
 	sync_engine::{
 		Backlog, ConflictReason, ConflictResolution, FullPassReason, IgnoreLevel, JsSyncEngine,
-		PauseMode, PlannedConflict, PlannedNodeKind, SyncEngineListener, SyncEventMessage,
-		SyncMode, SyncPairParams, SyncPassEvent, SyncPassReport, SyncRefusal, SyncRemoteRootCheck,
-		WatchState, WatchStatus,
+		JsSyncWatch, PauseMode, PlannedConflict, PlannedNodeKind, SyncEngineListener,
+		SyncEventMessage, SyncMode, SyncPairParams, SyncPassEvent, SyncPassReport, SyncRefusal,
+		SyncRemoteRootCheck, WatchState, WatchStatus,
 	},
 };
 use uuid::Uuid;
@@ -90,15 +90,15 @@ fn unmanaged() -> ManagedFuture {
 	}
 }
 
-/// Prepare a two-way pair of `local` and `remote` through `engine` and confirm it, checking that
+/// Prepare a pair of `local` and `remote` in `mode` through `engine` and confirm it, checking that
 /// the prepare found the remote folder.
-async fn register(engine: &JsSyncEngine, local: &Path, remote: Uuid) -> u64 {
+async fn register(engine: &JsSyncEngine, local: &Path, remote: Uuid, mode: SyncMode) -> u64 {
 	let prepared = engine
 		.prepare_pair(
 			SyncPairParams {
 				local_root: path_string(local),
 				remote_root: remote,
-				mode: SyncMode::TwoWay,
+				mode,
 			},
 			None,
 			unmanaged(),
@@ -208,6 +208,91 @@ impl Recorder {
 		);
 		found.unwrap()
 	}
+
+	/// The first `PassCompleted` or `PassFailed` whose pass id is at least `after`, which is what
+	/// answers a request `request_pass` returned `after` for, waiting for it as long as a pass can
+	/// wait for the drive lock.
+	async fn ended_from(&self, after: u64) -> SyncPassEvent {
+		let mut found = None;
+		let arrived = poll_until(CACHE_CONVERGE_TIMEOUT, || {
+			found = self
+				.events
+				.lock()
+				.unwrap()
+				.iter()
+				.find(|event| event.pass_id >= after && ends_a_pass(&event.event))
+				.cloned();
+			found.is_some()
+		})
+		.await;
+		assert!(
+			arrived,
+			"no pass with an id of at least {after} ended; delivered: {:?}",
+			self.events()
+		);
+		found.unwrap()
+	}
+
+	/// The id of the first pass that reported how far its walk of the local tree has got: one that
+	/// has taken its changelists and is still reading, waiting for it as long as a pass can wait for
+	/// the cache to finish listing the remote.
+	async fn reading_pass(&self) -> u64 {
+		let mut found = None;
+		let arrived = poll_until(CACHE_CONVERGE_TIMEOUT, || {
+			found = self.events.lock().unwrap().iter().find_map(|event| {
+				matches!(event.event, SyncEventMessage::Scanning { .. }).then_some(event.pass_id)
+			});
+			found.is_some()
+		})
+		.await;
+		assert!(
+			arrived,
+			"no pass reported its walk; delivered: {:?}",
+			self.events()
+		);
+		found.unwrap()
+	}
+
+	/// Whether pass `pass_id` has reported its `PassStarted`, which it sends once its read is done.
+	fn started(&self, pass_id: u64) -> bool {
+		self.events.lock().unwrap().iter().any(|event| {
+			event.pass_id == pass_id && matches!(event.event, SyncEventMessage::PassStarted { .. })
+		})
+	}
+
+	/// Where pass `pass_id`'s `PassCompleted` or `PassFailed` sits among the deliveries, if it has
+	/// arrived.
+	fn end_of(&self, pass_id: u64) -> Option<usize> {
+		self.events
+			.lock()
+			.unwrap()
+			.iter()
+			.position(|event| event.pass_id == pass_id && ends_a_pass(&event.event))
+	}
+}
+
+/// Whether `event` is the last one of its pass.
+fn ends_a_pass(event: &SyncEventMessage) -> bool {
+	matches!(
+		event,
+		SyncEventMessage::PassCompleted { .. } | SyncEventMessage::PassFailed { .. }
+	)
+}
+
+/// The report of `event`, which must be the `PassCompleted` of a pass that read both sides whole
+/// because a caller asked for it.
+fn requested_report(event: &SyncPassEvent) -> &SyncPassReport {
+	match &event.event {
+		SyncEventMessage::PassCompleted { report }
+			if report.full_pass_reason == Some(FullPassReason::Requested.to_string()) =>
+		{
+			report
+		}
+		other => panic!(
+			"pass {} ended other than as a requested pass: {other:?}",
+			event.pass_id
+		),
+	}
 }
 
 /// The rel paths of `events` of one kind.
@@ -219,8 +304,8 @@ fn paths(events: &[SyncPassEvent], pick: impl Fn(&SyncEventMessage) -> Option<&s
 }
 
 /// A fresh remote directory (deleted when this drops), a local root and the engine's files in a
-/// temp directory, an engine open through the binding with one two-way pair between them, and the
-/// pair's cache converged on the remote directory.
+/// temp directory, an engine open through the binding with one pair between them, two-way unless
+/// made with [`in_mode`](Self::in_mode), and the pair's cache converged on the remote directory.
 struct Scene {
 	resources: test_utils::TestResources,
 	dir: tempfile::TempDir,
@@ -231,6 +316,10 @@ struct Scene {
 
 impl Scene {
 	async fn new() -> Self {
+		Self::in_mode(SyncMode::TwoWay).await
+	}
+
+	async fn in_mode(mode: SyncMode) -> Self {
 		let resources = test_utils::RESOURCES.get_resources().await;
 		let remote = resources.dir.uuid();
 		// The cache refuses a root the server does not show yet, and the engine then only warns.
@@ -254,7 +343,7 @@ impl Scene {
 			)
 			.await
 			.unwrap();
-		let pair = register(&engine, &dir.path().join("local"), remote).await;
+		let pair = register(&engine, &dir.path().join("local"), remote, mode).await;
 		assert!(
 			poll_until(CACHE_CONVERGE_TIMEOUT, || cache.converged_on(remote)).await,
 			"the cache never converged on the test directory"
@@ -276,6 +365,15 @@ impl Scene {
 		let path = self.local().join(rel_path);
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(path, bytes).unwrap();
+	}
+
+	/// A file of `len` zero bytes at `rel_path` in the local root, which takes no disk space where
+	/// the filesystem keeps holes (ext4, APFS) but is read in full by a pass that hashes it.
+	fn write_sparse(&self, rel_path: &str, len: u64) {
+		std::fs::File::create(self.local().join(rel_path))
+			.unwrap()
+			.set_len(len)
+			.unwrap();
 	}
 
 	/// The names directly in the remote directory.
@@ -629,19 +727,11 @@ async fn a_watch_syncs_a_local_change_and_a_requested_pass_then_reports_stopped(
 		strings(["first.txt", "second.txt"])
 	);
 
-	// A requested pass reads both sides whole.
-	let from = scene.listener.delivered();
-	scene.engine.request_pass(scene.pair).await.unwrap();
-	let requested = scene
-		.listener
-		.completed(from, |event| {
-			matches!(event, SyncEventMessage::PassCompleted { report }
-				if report.full_pass_reason == Some(FullPassReason::Requested.to_string()))
-		})
-		.await;
-	let SyncEventMessage::PassCompleted { report } = &requested.event else {
-		unreachable!("completed() returns a PassCompleted");
-	};
+	// A requested pass reads both sides whole, and is the first to end under an id at least the one
+	// the request returned.
+	let after = scene.engine.request_pass(scene.pair).await.unwrap();
+	let requested = scene.listener.ended_from(after).await;
+	let report = requested_report(&requested);
 	assert!(
 		report.failures.is_empty() && report.uploaded == 0,
 		"{report:?}"
@@ -691,6 +781,149 @@ async fn a_watch_syncs_a_local_change_and_a_requested_pass_then_reports_stopped(
 			.is_none(),
 		"a stopped watch still shows on its pair"
 	);
+	scene.engine.close().await.unwrap();
+}
+
+/// The size of the local file that keeps a pair's first pass reading for seconds: that pass hashes
+/// every local file, and this one is sparse (see [`Scene::write_sparse`]).
+const SLOW_READ_BYTES: u64 = 16 << 30;
+
+/// Watch a backup pair whose local root holds a file large enough that its first pass, which hashes
+/// every local file, reads for seconds, and once that pass has reported its walk, ask for a pass as
+/// a host retrying the pair does: `retry_all`, then `request_pass`. Returns the watch, the id of the
+/// pass that was reading, and the id `request_pass` returned.
+///
+/// The pair only pulls, so every whole pass reads the file and none uploads it.
+async fn request_while_a_whole_pass_reads(scene: &Scene) -> (JsSyncWatch, u64, u64) {
+	scene.write_sparse("large.bin", SLOW_READ_BYTES);
+	let watch = scene.engine.watch_pair(scene.pair, None).await.unwrap();
+	let reading = scene.listener.reading_pass().await;
+	scene.engine.retry_all(scene.pair).await.unwrap();
+	let after = scene.engine.request_pass(scene.pair).await.unwrap();
+	assert!(
+		!scene.listener.started(reading),
+		"pass {reading} was done reading before the request returned"
+	);
+	assert!(
+		after > reading,
+		"pass {reading} took its changelists before the request, yet the request returned {after}"
+	);
+	(watch, reading, after)
+}
+
+/// The `PassCompleted` that pass `pass_id` of `scene`'s pair ended with, which must not be one of a
+/// pass a caller asked for: the pass took its changelists before any request.
+fn unrequested_end(scene: &Scene, pass_id: u64) -> SyncPassEvent {
+	let at = scene
+		.listener
+		.end_of(pass_id)
+		.unwrap_or_else(|| panic!("pass {pass_id} never ended"));
+	let ended = scene.listener.events()[at].clone();
+	assert!(
+		matches!(&ended.event, SyncEventMessage::PassCompleted { report }
+			if report.full_pass_reason != Some(FullPassReason::Requested.to_string())),
+		"{ended:?}"
+	);
+	ended
+}
+
+/// A host retrying a watched pair while its first pass reads both sides whole: that pass took its
+/// changelists before the request, so it ends under an id below the one the request returned, and
+/// the first pass to end at or above that id is the one after it, which reads whole because it was
+/// asked to.
+#[shared_test_runtime]
+async fn a_pass_requested_while_a_whole_pass_reads_is_served_by_the_next_one() {
+	let scene = Scene::in_mode(SyncMode::RemoteBackup).await;
+	let (watch, reading, after) = request_while_a_whole_pass_reads(&scene).await;
+
+	let served = scene.listener.ended_from(after).await;
+	requested_report(&served);
+	unrequested_end(&scene, reading);
+	assert!(
+		scene.listener.end_of(reading) < scene.listener.end_of(served.pass_id),
+		"{:?}",
+		scene.listener.events()
+	);
+	watch.stop().await.unwrap();
+	scene.engine.close().await.unwrap();
+}
+
+/// As [`a_pass_requested_while_a_whole_pass_reads_is_served_by_the_next_one`], with the pair
+/// suspended while that pass still reads: a suspension lets a read run on, so the pass ends under
+/// its own id, below the request's, and once the pair is resumed the pass after it serves the
+/// request.
+#[shared_test_runtime]
+async fn a_pass_requested_while_a_whole_pass_reads_is_served_after_a_suspension() {
+	let scene = Scene::in_mode(SyncMode::RemoteBackup).await;
+	let (watch, reading, after) = request_while_a_whole_pass_reads(&scene).await;
+
+	// `None` suspends.
+	scene.engine.pause_pair(scene.pair, None).await.unwrap();
+	assert!(
+		!scene.listener.started(reading),
+		"pass {reading} was done reading before the pause returned"
+	);
+	assert!(
+		poll_until(CACHE_CONVERGE_TIMEOUT, || scene.listener.started(reading)).await,
+		"the suspended read of pass {reading} never finished: {:?}",
+		scene.listener.events()
+	);
+	scene.engine.resume_pair(scene.pair).await.unwrap();
+
+	let served = scene.listener.ended_from(after).await;
+	requested_report(&served);
+	let SyncEventMessage::PassCompleted { report } = unrequested_end(&scene, reading).event else {
+		unreachable!("unrequested_end() returns a PassCompleted");
+	};
+	assert!(!report.paused, "{report:?}");
+	watch.stop().await.unwrap();
+	scene.engine.close().await.unwrap();
+}
+
+/// As [`a_pass_requested_while_a_whole_pass_reads_is_served_by_the_next_one`], with the pass that
+/// was reading cancelled before it is done (a suspension, then `cancel_paused_actions`): it reports
+/// nothing more, no terminal event under its id included, and once the pair is resumed the pass
+/// after it serves the request.
+#[shared_test_runtime]
+async fn a_pass_requested_while_a_whole_pass_reads_is_served_after_a_cancel() {
+	let scene = Scene::in_mode(SyncMode::RemoteBackup).await;
+	let (watch, reading, after) = request_while_a_whole_pass_reads(&scene).await;
+
+	scene.engine.pause_pair(scene.pair, None).await.unwrap();
+	scene
+		.engine
+		.cancel_paused_actions(scene.pair)
+		.await
+		.unwrap();
+	// The watch shows the pause once the pass it was running has ended.
+	assert!(
+		poll_until(CACHE_CONVERGE_TIMEOUT, || watch.status().state
+			== WatchState::Paused)
+		.await,
+		"the cancelled pass never ended: {:?}",
+		watch.status()
+	);
+	scene.engine.resume_pair(scene.pair).await.unwrap();
+
+	let served = scene.listener.ended_from(after).await;
+	requested_report(&served);
+	// The serving pass ran after the cancelled one, so everything the cancelled one reported has
+	// been delivered by now: a `PassStarted` means its read ended before the cancel reached it.
+	assert!(
+		!scene.listener.started(reading),
+		"pass {reading} was done reading before the cancel reached it, so this test cancelled no read"
+	);
+	let unscanned: Vec<SyncPassEvent> = scene
+		.listener
+		.pass(reading)
+		.into_iter()
+		.filter(|event| !matches!(event.event, SyncEventMessage::Scanning { .. }))
+		.collect();
+	assert!(
+		unscanned.is_empty(),
+		"pass {reading}, cancelled while reading, reported more than its walk: {unscanned:?}"
+	);
+	watch.stop().await.unwrap();
 	scene.engine.close().await.unwrap();
 }
 
