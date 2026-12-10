@@ -85,7 +85,10 @@ use std::{
 	fmt, mem,
 	ops::ControlFlow,
 	path::Path,
-	sync::{Arc, Mutex, MutexGuard, PoisonError},
+	sync::{
+		Arc, Mutex, MutexGuard, PoisonError,
+		atomic::{AtomicU64, Ordering},
+	},
 };
 #[cfg(any(windows, test))]
 use std::{
@@ -659,6 +662,31 @@ impl RemoteChange {
 	}
 }
 
+/// The ids of one engine's passes, shared by the changelists of all its pairs.
+///
+/// A pass is given its id when it takes its pair's changelists ([`PairChanges::take`]), the one
+/// moment that decides which changes it covers, and an event of a pass that never takes them (a
+/// wait for the remote view that ends the pass first, a failure before the take) gets one minted
+/// for it alone. So an id names one pass and no other: unique within the engine, only ever going up,
+/// and with gaps wherever an id went to a pass whose events nobody saw.
+#[derive(Debug)]
+pub(super) struct PassIds(AtomicU64);
+
+impl Default for PassIds {
+	fn default() -> Self {
+		Self(AtomicU64::new(1))
+	}
+}
+
+impl PassIds {
+	/// A fresh id. `Relaxed` is enough: an id only has to differ from every other one, and a take
+	/// mints its own under its pair's lock, which orders it with everything else recorded there.
+	/// Overflow would take 2^64 passes.
+	pub(super) fn mint(&self) -> u64 {
+		self.0.fetch_add(1, Ordering::Relaxed)
+	}
+}
+
 /// One pair's two changelists, plus the reasons its next pass must read everything.
 ///
 /// Shared: the filesystem watcher's thread and the cache's worker thread both write to it, and a
@@ -668,6 +696,8 @@ impl RemoteChange {
 #[derive(Debug, Default)]
 pub(super) struct PairChanges {
 	state: Mutex<ChangeState>,
+	/// The engine's pass ids, which [`take`](Self::take) mints the taking pass's from.
+	ids: Arc<PassIds>,
 	/// The pair's doorbell: rung by whatever gives its next pass something to do — the filesystem
 	/// watcher, the cache, an approval of held deletions — and waited on by the pair's watch loop.
 	/// Owned here, with the changelists, so the engine can ring it without knowing whether a watch
@@ -808,8 +838,19 @@ impl ChangeState {
 }
 
 impl PairChanges {
+	/// Changelists with pass ids of their own, for a pair outside any engine: the unit tests'.
+	#[cfg(test)]
 	pub(super) fn new() -> Self {
 		Self::default()
+	}
+
+	/// Changelists whose passes take their ids from `ids`: the engine's, so no two passes of any of
+	/// its pairs share one.
+	pub(super) fn with_ids(ids: Arc<PassIds>) -> Self {
+		Self {
+			ids,
+			..Self::default()
+		}
 	}
 
 	/// Record what one filesystem event means. `is_staging` names the engine's own download temp
@@ -1232,8 +1273,14 @@ impl PairChanges {
 
 	/// Take both changelists for a pass — called BEFORE it reads either side (see the module docs
 	/// on alignment). What arrives afterwards belongs to the next pass.
+	///
+	/// The pass gets its id here ([`PassScope::pass_id`]), minted under the same lock as the take,
+	/// so the id order of two passes of a pair is the order they took its lists in. Minting it
+	/// anywhere else would let an id name a pass that covers less than an earlier-numbered one: the
+	/// mint and the take must stay in this one critical section.
 	pub(super) fn take(&self) -> PassScope {
 		let mut state = self.state();
+		let pass_id = self.ids.mint();
 		let local = mem::take(&mut state.local);
 		let remote = mem::take(&mut state.remote);
 		// The previous pass's unfinished business: owed whatever the changelists hold, and not
@@ -1284,6 +1331,7 @@ impl PairChanges {
 			entries
 		};
 		PassScope {
+			pass_id,
 			local: paths,
 			remote: entries,
 			full,
@@ -1311,6 +1359,8 @@ impl PairChanges {
 /// What one pass took from the changelists.
 #[derive(Debug)]
 pub(super) struct PassScope {
+	/// The id the take minted for the pass (see [`PassIds`]).
+	pass_id: u64,
 	local: BTreeSet<String>,
 	remote: Vec<RemoteDeltaEntry>,
 	full: Option<FullPassReason>,
@@ -1320,6 +1370,11 @@ pub(super) struct PassScope {
 }
 
 impl PassScope {
+	/// The id of the pass that took these lists: every event it reports from the take on carries it.
+	pub(super) fn pass_id(&self) -> u64 {
+		self.pass_id
+	}
+
 	/// The watch that covered the pair when this pass took its lists: the one whose root a
 	/// narrowed pass checks (see [`PairChanges::degrade_if_root_replaced`]). `None` when no watch
 	/// covered it, and then the pass reads the local side whole

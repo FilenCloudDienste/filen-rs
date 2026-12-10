@@ -14,7 +14,7 @@ use std::{
 	ops::RangeInclusive,
 	path::{Path, PathBuf},
 	sync::{
-		Arc, MutexGuard, PoisonError, Weak,
+		Arc, MutexGuard, OnceLock, PoisonError, Weak,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, Instant, SystemTime},
@@ -45,7 +45,8 @@ use super::{
 	},
 	bin,
 	changes::{
-		DIRTY_CAP, FullPassReason, PairChanges, PassScope, RemoteDeltaEntry, WatchId, past_cap,
+		DIRTY_CAP, FullPassReason, PairChanges, PassIds, PassScope, RemoteDeltaEntry, WatchId,
+		past_cap,
 	},
 	derive,
 	facts::{self, PairFacts},
@@ -1936,6 +1937,9 @@ pub struct SyncEngine {
 	/// How many stages this engine has made: the number the next one is named by (see
 	/// [`stage`](super::stage)).
 	stages: AtomicU64,
+	/// The ids of this engine's passes, shared with every pair's changelists, whose take mints a
+	/// pass's id (see [`PassIds`]).
+	pass_ids: Arc<PassIds>,
 	/// The lock that keeps every other engine off the baseline DB while this one lives (see
 	/// [`BaselineLock::take`]), or `None` where the platform has no file locks. Last, as fields drop
 	/// in order: the engine lets go of its connections to the baseline before it lets go of this.
@@ -2364,6 +2368,17 @@ pub(super) enum WhenIdle {
 	/// Skip it entirely. A watch wake with nothing announced has nothing to do, and reading two
 	/// trees to discover that is the whole cost change-scoping exists to remove.
 	Skip,
+}
+
+/// What [`SyncEngine::run_pass`] holds for a pass it found to run, handed whole to
+/// [`SyncEngine::run_started_pass`].
+struct HeldPass {
+	/// The pair's pass gate, through which a pause or a removal reaches the pass.
+	gate: PassGate,
+	/// The pair's reading lock (see [`SyncEngine::reading_lock`]).
+	reading: Arc<Mutex<()>>,
+	/// The pair's changelists, which the pass takes.
+	changes: Arc<PairChanges>,
 }
 
 /// A pass's changelists, taken while the cache held the pair's remote root converged at
@@ -4143,6 +4158,7 @@ impl SyncEngine {
 			problems: KnownProblems::default(),
 			user_ignore_changed: tokio::sync::watch::channel(0).0,
 			stages: AtomicU64::new(0),
+			pass_ids: Arc::default(),
 			_lock: lock,
 		};
 		// Pairs registered by an earlier session are live again from here on, so they need their
@@ -4327,7 +4343,7 @@ impl SyncEngine {
 				.lock()
 				.await
 				.entry(pair)
-				.or_insert_with(|| Arc::new(PairChanges::new())),
+				.or_insert_with(|| Arc::new(PairChanges::with_ids(Arc::clone(&self.pass_ids)))),
 		)
 	}
 
@@ -7510,20 +7526,45 @@ impl SyncEngine {
 		pair: PairId,
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
 	) -> Result<SyncReport, Error> {
+		self.sync_once_with_ids(pair, &mut |_, event| observer(event))
+			.await
+	}
+
+	/// [`sync_once_observed`](Self::sync_once_observed), with each event handed to `observer` with
+	/// the id of the pass it belongs to (see [`PassObserver`](super::events::PassObserver)).
+	pub(super) async fn sync_once_with_ids(
+		&self,
+		pair: PairId,
+		observer: &mut (dyn FnMut(u64, SyncEvent) + Send),
+	) -> Result<SyncReport, Error> {
 		self.sync_pass(pair, observer, WhenIdle::Run).await
 	}
 
-	/// [`sync_once_observed`](Self::sync_once_observed) plus what a finished pass owes the next one:
+	/// [`sync_once_with_ids`](Self::sync_once_with_ids) plus what a finished pass owes the next one:
 	/// its outcome decides whether that pass may narrow itself to its changelists (see
 	/// [`next_pass_scope`]).
+	///
+	/// Every event goes to `observer` with the id of this pass, minted when it takes its pair's
+	/// changelists (see [`PassIds`]). An event from before the take gets an id minted for it alone
+	/// instead: the pass may never take them (a wait for the remote view that ends it, a failure
+	/// first), and the take decides what the pass covers, so an id minted earlier would claim a
+	/// pass whose changes it does not know yet. A pass that returns before it reads (paused, or a
+	/// wake with nothing to do) reports nothing and mints nothing.
 	pub(super) async fn sync_pass(
 		&self,
 		pair: PairId,
-		observer: &mut (dyn FnMut(SyncEvent) + Send),
+		observer: &mut (dyn FnMut(u64, SyncEvent) + Send),
 		when_idle: WhenIdle,
 	) -> Result<SyncReport, Error> {
 		let known = self.problems.begin_pass(pair);
-		let mut contained = super::events::contain_panics(observer);
+		// The pass's id, set once it has taken its changelists. A `OnceLock` only for `Send`: the
+		// pass and this observer read and write it on one task.
+		let taken = OnceLock::new();
+		let mut tagged = |event: SyncEvent| {
+			let pass_id = taken.get().copied().unwrap_or_else(|| self.pass_ids.mint());
+			observer(pass_id, event);
+		};
+		let mut contained = super::events::contain_panics(&mut tagged);
 		let mut noting = |event: SyncEvent| {
 			known.note_event(&event);
 			contained(event);
@@ -7541,7 +7582,7 @@ impl SyncEngine {
 		let result = pass_panics_as_errors(
 			pair,
 			"the pass",
-			Box::pin(self.run_pass(pair, observer, when_idle, &known)),
+			Box::pin(self.run_pass(pair, observer, when_idle, &known, &taken)),
 		)
 		.await;
 		// What this pass's outcome means for the NEXT one's scope, wherever it ended. A pass that
@@ -8079,12 +8120,16 @@ impl SyncEngine {
 	/// pair, and a watch wake with nothing announced, read neither side, so their release would give
 	/// back none of the pair's pages and only make every other connection in the process read its
 	/// own back.
+	///
+	/// `taken` is where the pass leaves its id once it has taken its changelists, for the observer
+	/// to tag what it reports from then on (see [`sync_pass`](Self::sync_pass)).
 	async fn run_pass(
 		&self,
 		pair: PairId,
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
 		when_idle: WhenIdle,
 		known: &PassProblems,
+		taken: &OnceLock<u64>,
 	) -> Result<SyncReport, Error> {
 		if self.is_paused(pair).await {
 			tracing::debug!("sync_once[pair {pair}]: paused — neither side was read");
@@ -8133,7 +8178,17 @@ impl SyncEngine {
 		let ran = pass_panics_as_errors(
 			pair,
 			"the pass",
-			self.run_started_pass(pair, observer, gate, reading, changes, known),
+			self.run_started_pass(
+				pair,
+				observer,
+				HeldPass {
+					gate,
+					reading,
+					changes,
+				},
+				known,
+				taken,
+			),
 		)
 		.await;
 		self.save_problems(pair, known).await;
@@ -8187,17 +8242,21 @@ impl SyncEngine {
 		}
 	}
 
-	/// The pass [`run_pass`](Self::run_pass) found to run, from its first read on, holding `gate`
-	/// and `reading` as that does.
+	/// The pass [`run_pass`](Self::run_pass) found to run, from its first read on, holding what
+	/// that holds, and leaving its id in `taken` as it takes its changelists.
 	async fn run_started_pass(
 		&self,
 		pair: PairId,
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
-		gate: PassGate,
-		reading: Arc<Mutex<()>>,
-		changes: Arc<PairChanges>,
+		held: HeldPass,
 		known: &PassProblems,
+		taken: &OnceLock<u64>,
 	) -> Result<SyncReport, Error> {
+		let HeldPass {
+			gate,
+			reading,
+			changes,
+		} = held;
 		// The remote view this pass may plan against, waited for BEFORE the changelists are taken:
 		// a change-scoped read checks that the cache still holds the root at this generation once
 		// it has read the delta, which only proves that nothing relisted the root across the take
@@ -8226,6 +8285,9 @@ impl SyncEngine {
 		// in the snapshot this pass is about to read (a harmless duplicate) or not yet, and this
 		// pass has it. What arrives from here on belongs to the next pass (see `changes`).
 		let mut scope = changes.take();
+		// Everything the pass reports from here on is this pass's, under the id the take minted.
+		// A pass takes its changelists once, so this sets it.
+		taken.get_or_init(|| scope.pass_id());
 		// What reading both sides costs this pair — measured over the read and nothing else, since
 		// the watch's safety net scales its interval by it (see `SyncReport::read_cost`). The
 		// migration's walk is housekeeping that runs once, and is taken back out. A catch-up below

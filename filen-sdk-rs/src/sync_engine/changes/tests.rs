@@ -66,6 +66,40 @@ fn create(name: &str) -> Event {
 	)
 }
 
+/// A pass's id is minted when it takes the lists, so every take gets its own, one up from the last.
+#[test]
+fn a_take_mints_increasing_pass_ids() {
+	let changes = PairChanges::new();
+	assert_eq!(
+		[1, 2, 3].map(|_| changes.take().pass_id()),
+		[1, 2, 3],
+		"each take mints the next id"
+	);
+}
+
+/// The pairs of one engine share its ids: a take of either pair mints the next one, so no two
+/// passes of the engine carry the same id, whichever pairs they sync.
+#[test]
+fn pairs_sharing_their_ids_interleave() {
+	let ids = Arc::new(PassIds::default());
+	let first = PairChanges::with_ids(Arc::clone(&ids));
+	let second = PairChanges::with_ids(Arc::clone(&ids));
+	assert_eq!(
+		[
+			first.take().pass_id(),
+			second.take().pass_id(),
+			second.take().pass_id(),
+			first.take().pass_id(),
+		],
+		[1, 2, 3, 4]
+	);
+	assert_eq!(
+		ids.mint(),
+		5,
+		"an id minted outside a take comes from the same counter"
+	);
+}
+
 /// The carry-over set is not a changelist entry, and the cap must not touch it: [`dirty_cap`]
 /// scales with the tree as the pair last RECORDED it, which is nothing before a first sync, so
 /// a plan of any size would otherwise collapse the next pass to a whole-tree read and report

@@ -18,7 +18,7 @@
 //!
 //! Every pass's events go through an observer that only records and queues (it runs inside the
 //! pass, under the account-wide drive-write lock), and reach the listener on the delivery thread
-//! (see [`delivery`]), tagged with the pair and a pass id the binding mints.
+//! (see [`delivery`]), tagged with the pair and the pass id the engine minted for the pass.
 //!
 //! # Single instance
 //!
@@ -75,9 +75,10 @@ use crate::{
 		Backlog, BaselineInUse, ConflictReason, ConflictResolution, DeleteGuard, IgnoredPath,
 		LegacyImport, LocalScanProgress, PairId, PairParams, PairPreparation, PauseMode,
 		PauseOptions, PlanOutcome, PlannedAction, PlannedConflict, SyncEngine, SyncEvent,
-		SyncFailure, SyncFailureStep, SyncKnownProblem, SyncMode, SyncObserver, SyncProblemCause,
+		SyncFailure, SyncFailureStep, SyncKnownProblem, SyncMode, SyncProblemCause,
 		SyncProblemPage, UnsyncablePath, WatchConfig, WatchHandle, WatchState, WatchStatus,
 		engine::{closing, unknown_pair},
+		events::PassObserver,
 	},
 };
 
@@ -292,17 +293,6 @@ struct PauseRecord {
 	options: SyncPauseOptions,
 }
 
-/// Where an observer's passes stand, for the `pass_id` the next event is sent under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PassTag {
-	/// No pass in flight.
-	Idle,
-	/// A pass whose walk has reported progress, and which has not started yet.
-	Scanning(u64),
-	/// A pass that has sent its `PassStarted`, or an event that found no pass in flight.
-	Started(u64),
-}
-
 /// The part of the core every pass's observer writes to. Its own `Arc` rather than the core's, so
 /// a watch loop holds no strong core, and the events of a pass still running when the core drops
 /// still reach the listener.
@@ -312,8 +302,6 @@ struct LiveState {
 	/// `PassCompleted`.
 	recent: Mutex<VecDeque<SyncPassEvent>>,
 	deliveries: UnboundedSender<Delivery>,
-	/// The next pass id.
-	passes: AtomicU64,
 }
 
 impl LiveState {
@@ -324,40 +312,21 @@ impl LiveState {
 		pair: PairId,
 		pair_id: u64,
 		loop_alive: Option<oneshot::Sender<()>>,
-	) -> SyncObserver {
+	) -> PassObserver {
 		let live = Arc::clone(self);
-		let mut pass = PassTag::Idle;
-		Box::new(move |event| {
+		Box::new(move |pass_id, event| {
 			let _loop_alive = &loop_alive;
-			live.observe(pair, pair_id, &mut pass, event);
+			live.observe(pair, pair_id, pass_id, event);
 		})
 	}
 
-	/// Tag `event` with its pass, record it, and queue it for the listener. `pass` is the pass in
-	/// flight: every `PassStarted` mints a fresh id, as does any other event that finds none, and
-	/// the pass's terminal event clears it. An `AwaitingRemote` comes before the pass's
-	/// `PassStarted` and stands alone, so it clears it too. A `PassStarted` that follows the same
-	/// pass's `Scanning` events takes the id they were sent under instead, since they are that
-	/// pass's own walk.
-	///
-	/// A pass cancelled while it was still reading sends no terminal event, as before: one that had
-	/// sent `Scanning` leaves its id to the next pass of the pair.
-	fn observe(&self, pair: PairId, pair_id: u64, pass: &mut PassTag, event: SyncEvent) {
-		let started = matches!(event, SyncEvent::PassStarted { .. });
-		let pass_id = match *pass {
-			PassTag::Scanning(pass_id) => pass_id,
-			PassTag::Started(pass_id) if !started => pass_id,
-			PassTag::Started(_) | PassTag::Idle => self.passes.fetch_add(1, Ordering::Relaxed),
-		};
-		*pass = match &event {
-			SyncEvent::PassCompleted { .. }
-			| SyncEvent::PassFailed { .. }
-			| SyncEvent::AwaitingRemote => PassTag::Idle,
-			SyncEvent::Scanning { .. } if !matches!(*pass, PassTag::Started(_)) => {
-				PassTag::Scanning(pass_id)
-			}
-			_ => PassTag::Started(pass_id),
-		};
+	/// Record `event` of the pass the engine calls `pass_id`, and queue it for the listener under
+	/// that id. The engine mints a pass's id when the pass takes its changelists, so every event it
+	/// reports from then on carries it, and nothing here keeps a pass from one event to the next: a
+	/// pass cancelled while still reading, which sends no terminal event, leaves its id to no other
+	/// pass. An event from before a take (an `AwaitingRemote`, a `PassFailed` of a pass that never
+	/// got that far) carries an id of its own.
+	fn observe(&self, pair: PairId, pair_id: u64, pass_id: u64, event: SyncEvent) {
 		let event = SyncPassEvent {
 			pair_id,
 			pass_id,
@@ -485,7 +454,6 @@ impl SyncEngineCore {
 				pairs: Mutex::default(),
 				recent: Mutex::default(),
 				deliveries,
-				passes: AtomicU64::new(1),
 			}),
 			listener,
 			watches: AtomicU64::new(1),
@@ -791,7 +759,7 @@ impl SyncEngineCore {
 		let observer = self.live.observer(pair, pair_id, Some(loop_alive));
 		let config = config.map_or_else(WatchConfig::default, Into::into);
 		let handle = Arc::clone(&open.engine)
-			.watch_with(pair, config, observer)
+			.watch_with_ids(pair, config, observer)
 			.await?;
 		drop(open);
 		let status = handle.status();
@@ -846,7 +814,7 @@ impl SyncEngineCore {
 			|taken| taken.refuses_pass(pair_id),
 		)?;
 		let mut observer = self.live.observer(pair, pair_id, None);
-		let report = open.engine.sync_once_observed(pair, &mut *observer).await;
+		let report = open.engine.sync_once_with_ids(pair, &mut *observer).await;
 		drop(syncing);
 		report.map(Into::into)
 	}

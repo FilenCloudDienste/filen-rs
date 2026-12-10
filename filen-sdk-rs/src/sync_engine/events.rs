@@ -239,6 +239,14 @@ pub enum TransferDirection {
 /// panic hook, and under `panic = "abort"` there is nothing to catch.)
 pub type SyncObserver = Box<dyn FnMut(SyncEvent) + Send + 'static>;
 
+/// A [`SyncObserver`] that is also handed the id of the pass each event belongs to, for the
+/// bindings, which tag every event they deliver with it. A pass's id is minted when it takes its
+/// changelists, and every event it reports from then on carries it; an event from before the take
+/// (an [`AwaitingRemote`](SyncEvent::AwaitingRemote), a [`PassFailed`](SyncEvent::PassFailed) of a
+/// pass that never got that far) carries an id minted for it alone. Ids are unique within the
+/// engine and only go up, with gaps.
+pub(super) type PassObserver = Box<dyn FnMut(u64, SyncEvent) + Send + 'static>;
+
 /// Wrap `observer` so a panic inside it stays inside it: caught, logged once, and the observer is
 /// skipped from then on. A pass calls its observer while holding the drive-write lock and between
 /// the steps that keep the baseline and the two trees in step, so an unwind out of it could leave a

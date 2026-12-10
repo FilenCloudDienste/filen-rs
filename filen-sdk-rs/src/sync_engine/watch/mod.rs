@@ -75,6 +75,7 @@ use super::{
 	baseline::PairId,
 	changes::{FullPassReason, PairChanges, WatchId, removes_root},
 	engine::SyncEngine,
+	events::PassObserver,
 	problem::{self, SyncFailure, SyncFailureStep},
 	scan::{PairRoot, QUARANTINE_DIR, is_account_data, is_legacy_trash},
 };
@@ -313,7 +314,19 @@ impl SyncEngine {
 		self: Arc<Self>,
 		pair: PairId,
 		config: WatchConfig,
-		observer: SyncObserver,
+		mut observer: SyncObserver,
+	) -> Result<WatchHandle, Error> {
+		self.watch_with_ids(pair, config, Box::new(move |_, event| observer(event)))
+			.await
+	}
+
+	/// [`watch_with`](Self::watch_with), with each event handed to `observer` with the id of the
+	/// pass it belongs to (see [`PassObserver`]).
+	pub(super) async fn watch_with_ids(
+		self: Arc<Self>,
+		pair: PairId,
+		config: WatchConfig,
+		observer: PassObserver,
 	) -> Result<WatchHandle, Error> {
 		config.validate()?;
 		// The pair AND the signal that ends the loop, in one step: everything below — the cache
@@ -456,7 +469,7 @@ struct WatchLoop {
 	/// Changes whenever the engine's user ignore rules do.
 	rules: tokio::sync::watch::Receiver<u64>,
 	stop: Stop,
-	observer: SyncObserver,
+	observer: PassObserver,
 	status: tokio::sync::watch::Sender<WatchStatus>,
 	/// The pair's remote root, which [`remote`](Self::remote) subscribes to.
 	remote_root: Uuid,
@@ -1006,7 +1019,8 @@ pub fn backoff(failures: u32) -> Option<Duration> {
 }
 
 /// Run one pass, logging (not propagating) any failure — the loop is best-effort and the next
-/// trigger or the periodic tick retries. `observer` receives this pass's [`SyncEvent`]s.
+/// trigger or the periodic tick retries. `observer` receives this pass's [`SyncEvent`]s, each with
+/// the pass's id.
 ///
 /// Returns the pass's own error, if any (per-action errors inside a completed pass do not count on
 /// their own; a drive lock it could not take does, so does a pass that found a side full — see
@@ -1016,7 +1030,7 @@ pub fn backoff(failures: u32) -> Option<Duration> {
 async fn run_pass(
 	engine: &SyncEngine,
 	pair: PairId,
-	observer: &mut (dyn FnMut(SyncEvent) + Send),
+	observer: &mut (dyn FnMut(u64, SyncEvent) + Send),
 ) -> PassEnd {
 	match engine
 		.sync_pass(pair, observer, super::engine::WhenIdle::Skip)

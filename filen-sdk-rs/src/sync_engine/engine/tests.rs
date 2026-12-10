@@ -10,6 +10,7 @@ use std::{
 
 use filen_types::{crypto::Blake3Hash, fs::StableUuid};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
 #[cfg(unix)]
@@ -8111,7 +8112,7 @@ async fn an_idle_wake_keeps_the_pair_writers_page_cache() {
 
 	// Offline, so a pass that read would fail at the remote side: `Ok` is a pass never started.
 	engine
-		.sync_pass(pair, &mut |_| {}, WhenIdle::Skip)
+		.sync_pass(pair, &mut |_, _| {}, WhenIdle::Skip)
 		.await
 		.expect("an idle wake runs no pass");
 
@@ -11108,6 +11109,13 @@ fn a_path_that_always_fails_on_an_outage_is_blocked_after_two_spacings() {
 /// A pair whose cache holds its remote root converged, so a pass gets past its wait for the remote
 /// view without asking a server, over an empty local root in `dir`. Answers the cache DB's path.
 async fn engine_with_a_converged_pair(dir: &Path) -> (SyncEngine, PairId, PathBuf) {
+	engine_with_a_cached_pair(dir, true).await
+}
+
+/// [`engine_with_a_converged_pair`], with the cache holding the pair's remote root converged only
+/// if `converged`: otherwise a pass waits for the cache to finish listing it, until the test records
+/// it converged in the cache DB.
+async fn engine_with_a_cached_pair(dir: &Path, converged: bool) -> (SyncEngine, PairId, PathBuf) {
 	let local = dir.join("local");
 	std::fs::create_dir(&local).unwrap();
 	let account = Uuid::from_u128(1);
@@ -11117,7 +11125,9 @@ async fn engine_with_a_converged_pair(dir: &Path) -> (SyncEngine, PairId, PathBu
 	state
 		.upsert_dirs([&cacheable_dir(remote_root, account, "pair")].into_iter())
 		.unwrap();
-	state.add_converged_roots(&[remote_root]).unwrap();
+	if converged {
+		state.add_converged_roots(&[remote_root]).unwrap();
+	}
 	let client = Arc::new(offline_client());
 	client.configure_cache(cache.clone(), |_| {}).await.unwrap();
 	let engine = SyncEngine::open(client, dir.join("sync.db")).await.unwrap();
@@ -11140,10 +11150,22 @@ async fn a_pass_parked_in_its_read(
 	tokio::task::JoinHandle<Result<SyncReport, Error>>,
 	tokio::sync::MutexGuard<'_, CacheSlot>,
 ) {
+	a_pass_reporting_to_parked_in_its_read(engine, pair, |_, _| {}).await
+}
+
+/// [`a_pass_parked_in_its_read`], whose events go to `observer` with their pass ids.
+async fn a_pass_reporting_to_parked_in_its_read(
+	engine: &Arc<SyncEngine>,
+	pair: PairId,
+	mut observer: impl FnMut(u64, SyncEvent) + Send + 'static,
+) -> (
+	tokio::task::JoinHandle<Result<SyncReport, Error>>,
+	tokio::sync::MutexGuard<'_, CacheSlot>,
+) {
 	let held = engine.legacy_trash_looked.lock().await;
 	let pass = tokio::spawn({
 		let engine = Arc::clone(engine);
-		async move { engine.sync_once(pair).await }
+		async move { engine.sync_once_with_ids(pair, &mut observer).await }
 	});
 	parked(engine, pair).await;
 	let slot = engine.client.cache_slot.lock().await;
@@ -11383,6 +11405,220 @@ async fn cutting_a_pass_loose_ends_its_wait_for_the_remote() {
 	drop(slot);
 	assert_eq!(failed.kind(), ErrorKind::StaleState, "{failed}");
 	assert!(!engine.is_paused(pair).await);
+
+	drop(engine);
+	std::fs::remove_file(&path).ok();
+}
+
+/// What a pass reported, with the pass ids it reported under, from the receiving end of the channel
+/// its observer sends to.
+fn reported(seen: &mut UnboundedReceiver<(u64, SyncEvent)>) -> Vec<(u64, SyncEvent)> {
+	std::iter::from_fn(|| seen.try_recv().ok()).collect()
+}
+
+/// A pass cancelled while it reads has taken its pair's changelists, and with them an id, but sends
+/// nothing: neither its id nor anything else. The next pass is given an id of its own, so whatever
+/// waits for a terminal event of the cancelled one never mistakes the next one's for it.
+#[tokio::test(start_paused = true)]
+async fn a_read_cancelled_after_its_take_leaves_its_id_to_no_pass() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let (mut pass, slot) = a_pass_reporting_to_parked_in_its_read(&engine, pair, {
+		let sent = sent.clone();
+		move |pass_id, event| sent.send((pass_id, event)).unwrap()
+	})
+	.await;
+
+	engine
+		.pause_pair_with(
+			pair,
+			PauseOptions {
+				mode: PauseMode::Cancel,
+				cancel_after: None,
+			},
+		)
+		.await
+		.unwrap();
+	let report = ended(&mut pass)
+		.await
+		.expect("the cancel never reached the pass reading the two sides")
+		.unwrap();
+	drop(slot);
+	assert!(report.paused, "{report:?}");
+	let events = reported(&mut seen);
+	assert!(
+		events.is_empty(),
+		"a pass cancelled in its read reports nothing: {events:?}"
+	);
+
+	engine.resume_pair(pair).await.unwrap();
+	let report = engine
+		.sync_once_with_ids(pair, &mut |pass_id, event| {
+			sent.send((pass_id, event)).unwrap();
+		})
+		.await
+		.unwrap();
+	let events = reported(&mut seen);
+	// Compared as they read: a report is not comparable.
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(2, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+	assert!(
+		events.iter().all(|(pass_id, _)| *pass_id == 2),
+		"the cancelled pass's id went to an event: {events:?}"
+	);
+	assert_eq!(
+		engine.pass_ids.mint(),
+		3,
+		"the cancelled pass took its lists under id 1, and the next one under 2"
+	);
+}
+
+/// A pass whose read a suspension lets run on stays the pass it was: it reports under the id it took
+/// its changelists with, up to its terminal event once the pair is resumed.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_read_runs_on_under_its_own_id() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, _) = engine_with_a_converged_pair(dir.path()).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let (pass, slot) =
+		a_pass_reporting_to_parked_in_its_read(&engine, pair, move |pass_id, event| {
+			sent.send((pass_id, event)).unwrap();
+		})
+		.await;
+
+	engine
+		.pause_pair_with(
+			pair,
+			PauseOptions {
+				mode: PauseMode::Suspend,
+				cancel_after: None,
+			},
+		)
+		.await
+		.unwrap();
+	drop(slot);
+	tokio::time::sleep(SETTLED).await;
+	engine.resume_pair(pair).await.unwrap();
+	let report = pass.await.unwrap().unwrap();
+
+	let events = reported(&mut seen);
+	assert!(
+		matches!(
+			events.first(),
+			Some((
+				1,
+				SyncEvent::PassStarted {
+					mode: SyncMode::TwoWay
+				}
+			))
+		),
+		"{events:?}"
+	);
+	// Compared as they read: a report is not comparable.
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(1, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+	assert!(
+		events.iter().all(|(pass_id, _)| *pass_id == 1),
+		"{events:?}"
+	);
+}
+
+/// A pass that waits for the cache to finish listing the remote reports the wait before it takes
+/// its changelists, so the wait's `AwaitingRemote` stands alone under an id of its own, and the pass
+/// it led to reports under the id its take minted.
+#[tokio::test(start_paused = true)]
+async fn an_awaiting_remote_before_the_take_stands_alone() {
+	let dir = tempfile::tempdir().unwrap();
+	let (engine, pair, cache) = engine_with_a_cached_pair(dir.path(), false).await;
+	// Subscribed already, so the pass asks the cache for no subscription, which would list the
+	// root on a server.
+	let _subscribed = stand_in_subscription(&engine, pair, Uuid::from_u128(2)).await;
+	let engine = Arc::new(engine);
+	let (sent, mut seen) = unbounded_channel();
+	let pass = tokio::spawn({
+		let engine = Arc::clone(&engine);
+		async move {
+			engine
+				.sync_once_with_ids(pair, &mut |pass_id, event| {
+					sent.send((pass_id, event)).unwrap();
+				})
+				.await
+		}
+	});
+	let first = seen.recv().await;
+	assert!(
+		matches!(first, Some((1, SyncEvent::AwaitingRemote))),
+		"{first:?}"
+	);
+
+	CacheState::new_on_path(&cache, Uuid::from_u128(1))
+		.add_converged_roots(&[Uuid::from_u128(2)])
+		.unwrap();
+	let report = pass.await.unwrap().unwrap();
+	let events = reported(&mut seen);
+	assert!(
+		matches!(
+			events.first(),
+			Some((
+				2,
+				SyncEvent::PassStarted {
+					mode: SyncMode::TwoWay
+				}
+			))
+		),
+		"{events:?}"
+	);
+	// Compared as they read: a report is not comparable.
+	assert_eq!(
+		format!("{:?}", events.last()),
+		format!("{:?}", Some(&(2, SyncEvent::PassCompleted { report }))),
+		"{events:?}"
+	);
+	assert!(
+		events.iter().all(|(pass_id, _)| *pass_id == 2),
+		"{events:?}"
+	);
+}
+
+/// A pass that fails before it takes its changelists has no id of its own yet: its `PassFailed` is
+/// given a fresh one, and so is the next such failure.
+#[tokio::test]
+async fn a_pass_failing_before_its_take_fails_under_a_fresh_id() {
+	let (_root, engine, pair, path) = engine_with_pair("pass_failed_before_take").await;
+	engine.remove_pair(pair).await.unwrap();
+
+	for pass_id in [1, 2] {
+		let mut events = Vec::new();
+		let error = engine
+			.sync_once_with_ids(pair, &mut |pass_id, event| events.push((pass_id, event)))
+			.await
+			.unwrap_err();
+		let [
+			(
+				heard_id,
+				SyncEvent::PassFailed {
+					error: heard,
+					cause,
+				},
+			),
+		] = events.as_slice()
+		else {
+			panic!("{events:?}");
+		};
+		assert_eq!(*heard_id, pass_id);
+		assert_eq!(*cause, SyncProblemCause::Unknown);
+		assert_eq!(heard.kind(), ErrorKind::InvalidState);
+		assert_eq!(heard.to_string(), error.to_string());
+	}
 
 	drop(engine);
 	std::fs::remove_file(&path).ok();
@@ -17933,7 +18169,7 @@ async fn a_pass_whose_problems_cannot_be_kept_is_as_good() {
 	watched(&changes);
 	let _left = changes.take();
 	engine
-		.sync_pass(pair, &mut |_| {}, WhenIdle::Skip)
+		.sync_pass(pair, &mut |_, _| {}, WhenIdle::Skip)
 		.await
 		.unwrap();
 	unlock(&local);
@@ -18080,7 +18316,7 @@ async fn an_idle_wake_ends_no_problem() {
 	assert_eq!(before.total, 1);
 
 	engine
-		.sync_pass(pair, &mut |_| {}, WhenIdle::Skip)
+		.sync_pass(pair, &mut |_, _| {}, WhenIdle::Skip)
 		.await
 		.unwrap();
 	engine.plan_pair(pair).await.unwrap();
@@ -18156,7 +18392,7 @@ async fn a_pass_is_not_over_until_its_problems_are_kept() {
 	fill_account(&engine, pair);
 	let control = engine.control_channel(pair).await;
 
-	let mut observer = |_| {};
+	let mut observer = |_, _| {};
 	let mut pass = Box::pin(engine.sync_pass(pair, &mut observer, WhenIdle::Skip));
 	{
 		let _busy = locked(&store);

@@ -89,7 +89,16 @@ impl Scene {
 
 	/// An open core with one pair, prepared and confirmed against the drive root.
 	async fn with_pair(&self) -> (Arc<SyncEngineCore>, u64) {
-		let core = self.open(offline_client()).await.unwrap();
+		let (core, pair, _deliveries) = self.with_pair_heard().await;
+		(core, pair)
+	}
+
+	/// [`with_pair`](Self::with_pair), with what the core delivers to its listener.
+	async fn with_pair_heard(&self) -> (Arc<SyncEngineCore>, u64, mpsc::Receiver<Delivery>) {
+		let (listener, deliveries) = recording();
+		let core = SyncEngineCore::open(Arc::new(offline_client()), self.db(), HOST, listener)
+			.await
+			.unwrap();
 		let token = core
 			.prepare_pair(drive_root_params(self, &core), &mut |_| {})
 			.await
@@ -98,7 +107,7 @@ impl Scene {
 			.token
 			.expect("the drive root and an empty local root are refused nothing");
 		let pair = core.confirm_pair(&token).await.unwrap();
-		(core, pair)
+		(core, pair, deliveries)
 	}
 }
 
@@ -465,7 +474,6 @@ fn live() -> (
 		pairs: Mutex::default(),
 		recent: Mutex::default(),
 		deliveries,
-		passes: std::sync::atomic::AtomicU64::new(1),
 	});
 	(live, received)
 }
@@ -507,23 +515,62 @@ fn completed() -> SyncEvent {
 	}
 }
 
+/// The observer delivers every event under the id the engine handed it with, and keeps nothing from
+/// one event to the next: a pass that never ended, a walk's progress, a failure and an event outside
+/// any pass all carry what they were given.
 #[test]
-fn a_pass_shares_one_id_and_every_start_mints_a_fresh_one() {
+fn every_event_is_delivered_under_the_engines_pass_id() {
 	let (live, mut received) = live();
 	let mut observer = live.observer(1, 1, None);
 
-	for event in [started(), planned(), completed()] {
-		observer(event);
+	for (pass_id, event) in [
+		(1, started()),
+		(1, planned()),
+		(3, scanning(1)),
+		(3, started()),
+		(3, completed()),
+		(4, failed()),
+		(6, SyncEvent::AwaitingRemote),
+		(6, planned()),
+		(5, failed()),
+	] {
+		observer(pass_id, event);
 	}
-	// A pass that never ended, then one that did.
-	for event in [started(), planned(), started(), failed()] {
-		observer(event);
-	}
-	// A failure with no pass started, then an event outside any pass.
-	observer(failed());
-	observer(planned());
 
-	assert_eq!(pass_ids(&mut received), vec![1, 1, 1, 2, 2, 3, 3, 4, 5]);
+	assert_eq!(pass_ids(&mut received), vec![1, 1, 3, 3, 3, 4, 6, 6, 5]);
+}
+
+/// The events a pass delivers carry the id the engine gave the pass, not one the binding counts:
+/// here the engine has given id 1 to a take of the pair's changelists that no pass reported, and
+/// the next pass, which fails before it takes them, is delivered under the id it was given.
+#[tokio::test]
+async fn observer_ids_come_from_the_engine() {
+	let scene = Scene::new();
+	let (core, pair, deliveries) = scene.with_pair_heard().await;
+	let engine = Arc::clone(&core.engine().unwrap().engine);
+	let taken = engine
+		.pair_changes(super::pair_id_in(pair).unwrap())
+		.await
+		.take();
+	assert_eq!(taken.pass_id(), 1);
+
+	let failed = core.sync_once(pair).await.unwrap_err();
+	let delivered = loop {
+		match deliveries.recv_timeout(Duration::from_secs(30)).unwrap() {
+			Delivery::Event(event) => break event,
+			Delivery::Status { .. } => {}
+		}
+	};
+	assert_eq!(
+		(delivered.pair_id, delivered.pass_id),
+		(pair, 2),
+		"{delivered:?}"
+	);
+	assert!(
+		matches!(&delivered.event, SyncEventMessage::PassFailed { error, .. } if error.to_string() == failed.to_string()),
+		"{delivered:?}"
+	);
+	Arc::clone(&core).close().await.unwrap();
 }
 
 fn scanning(entries: u64) -> SyncEvent {
@@ -536,31 +583,11 @@ fn scanning(entries: u64) -> SyncEvent {
 }
 
 #[test]
-fn a_walks_progress_takes_the_id_of_the_pass_it_precedes() {
-	let (live, mut received) = live();
-	let mut observer = live.observer(1, 1, None);
-
-	for event in [scanning(1), scanning(2), started(), planned(), completed()] {
-		observer(event);
-	}
-	// A pass whose walk failed it before it started.
-	for event in [scanning(1), failed()] {
-		observer(event);
-	}
-	// A pass that walked nothing whole.
-	for event in [started(), completed()] {
-		observer(event);
-	}
-
-	assert_eq!(pass_ids(&mut received), vec![1, 1, 1, 1, 1, 2, 2, 3, 3]);
-}
-
-#[test]
 fn a_walks_progress_is_neither_a_pass_in_flight_nor_a_recent_event() {
 	let (live, _received) = live();
 	let mut observer = live.observer(1, 1, None);
 
-	observer(scanning(3));
+	observer(1, scanning(3));
 	assert_eq!(
 		lock(&live.pairs)
 			.get(&1)
@@ -569,7 +596,7 @@ fn a_walks_progress_is_neither_a_pass_in_flight_nor_a_recent_event() {
 	);
 	assert!(lock(&live.recent).is_empty());
 
-	observer(started());
+	observer(1, started());
 	assert_eq!(lock(&live.pairs)[&1].pass_in_flight, Some(1));
 }
 
@@ -578,10 +605,10 @@ fn a_pairs_live_state_follows_its_passes() {
 	let (live, _received) = live();
 	let mut observer = live.observer(1, 1, None);
 
-	observer(started());
+	observer(1, started());
 	assert_eq!(lock(&live.pairs)[&1].pass_in_flight, Some(1));
 
-	observer(completed());
+	observer(1, completed());
 	{
 		let pairs = lock(&live.pairs);
 		let pair = &pairs[&1];
@@ -595,11 +622,14 @@ fn a_pairs_live_state_follows_its_passes() {
 	}
 
 	let error = Arc::new(Error::custom(ErrorKind::Reqwest, "offline"));
-	observer(started());
-	observer(SyncEvent::PassFailed {
-		error: Arc::clone(&error),
-		cause: SyncProblemCause::ServerUnreachable,
-	});
+	observer(2, started());
+	observer(
+		2,
+		SyncEvent::PassFailed {
+			error: Arc::clone(&error),
+			cause: SyncProblemCause::ServerUnreachable,
+		},
+	);
 	{
 		let pairs = lock(&live.pairs);
 		assert_eq!(pairs[&1].pass_in_flight, None);
@@ -628,14 +658,17 @@ fn a_pairs_live_state_follows_its_passes() {
 
 	// A pass that completes but failed takes what failed it.
 	let halted = halt_failure(HaltReason::RemoteUnavailable);
-	observer(started());
-	observer(SyncEvent::PassCompleted {
-		report: SyncReport {
-			halted: Some(HaltReason::RemoteUnavailable),
-			halted_by: Some(halted.clone()),
-			..SyncReport::default()
+	observer(3, started());
+	observer(
+		3,
+		SyncEvent::PassCompleted {
+			report: SyncReport {
+				halted: Some(HaltReason::RemoteUnavailable),
+				halted_by: Some(halted.clone()),
+				..SyncReport::default()
+			},
 		},
-	});
+	);
 	let pairs = lock(&live.pairs);
 	let Some(failure) = &pairs[&1].last_pass_failure else {
 		panic!("a halted pass leaves no failure");
@@ -649,20 +682,26 @@ fn the_recent_ring_keeps_the_latest_events_without_progress_or_reports() {
 	let (live, _received) = live();
 	let mut observer = live.observer(1, 1, None);
 
-	observer(started());
+	observer(1, started());
 	for index in 0..RECENT_EVENTS {
-		observer(SyncEvent::Conflict {
-			rel_path: format!("conflict-{index}"),
-			reason: ConflictReason::Diverged,
-		});
-		observer(SyncEvent::Progress {
-			rel_path: "a".to_owned(),
-			direction: TransferDirection::Upload,
-			bytes: 1,
-			total: 2,
-		});
+		observer(
+			1,
+			SyncEvent::Conflict {
+				rel_path: format!("conflict-{index}"),
+				reason: ConflictReason::Diverged,
+			},
+		);
+		observer(
+			1,
+			SyncEvent::Progress {
+				rel_path: "a".to_owned(),
+				direction: TransferDirection::Upload,
+				bytes: 1,
+				total: 2,
+			},
+		);
 	}
-	observer(completed());
+	observer(1, completed());
 
 	let recent = lock(&live.recent);
 	assert_eq!(recent.len(), RECENT_EVENTS);

@@ -692,7 +692,9 @@ pub enum SyncEventMessage {
 		cause: SyncProblemCause,
 	},
 	/// The pass waits for the cache to finish listing the pair's remote folder; sent before its
-	/// `PassStarted`, under a pass id of its own.
+	/// `PassStarted`. Under a pass id of its own when the pass waits before it takes its
+	/// changelists (see `SyncPassEvent::pass_id`), and under the pass's when it waits again after
+	/// having the cache catch up with the server.
 	AwaitingRemote,
 	/// How far the local walk of a whole read has got: at most one every 500 ms, BEFORE the pass's
 	/// `PassStarted`, and under the same `pass_id`.
@@ -763,10 +765,13 @@ impl From<SyncEvent> for SyncEventMessage {
 pub struct SyncPassEvent {
 	/// The pair whose pass this is.
 	pub pair_id: u64,
-	/// Minted by the binding, increasing across the engine: every event of one pass carries the
-	/// same id, and every `PassStarted` mints a fresh one unless the same pass's `Scanning` events
-	/// came first, whose id it takes. A pass's events end with its `PassCompleted` or
-	/// `PassFailed`.
+	/// Minted by the engine when the pass takes its pair's changelists, which decides what the pass
+	/// covers, and carried by every event the pass reports from then on, its `Scanning` included.
+	/// Unique within an open engine and never reused: a pass cancelled while it reads sends no
+	/// terminal event, and its id goes to no other pass. Ids only go up, with gaps, and start again
+	/// at 1 when the engine is opened again. An event from before the take, an `AwaitingRemote` or
+	/// the `PassFailed` of a pass that never got that far, carries an id minted for it alone. A
+	/// pass's events end with its `PassCompleted` or `PassFailed`.
 	pub pass_id: u64,
 	/// When (Unix epoch milliseconds) the binding saw the event.
 	pub emitted_at_ms: u64,
