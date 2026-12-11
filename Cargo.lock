@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "filen-sdk-rs"
-version = "0.5.48"
+version = "0.5.49"
 dependencies = [
  "aes-gcm",
  "argon2",
