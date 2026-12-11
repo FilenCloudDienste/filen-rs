@@ -662,6 +662,80 @@ async fn file_callbacks() {
 	test_callback_sums(client, test_dir, 0).await;
 }
 
+/// Uploads `contents_len` bytes from a reader declared to hold `known_size`, which must differ,
+/// and checks that the upload fails with `expected_message` and leaves no file.
+async fn assert_size_mismatch_fails(
+	client: &Client,
+	test_dir: &RemoteDirectory,
+	contents_len: usize,
+	known_size: u64,
+	expected_message: &str,
+) {
+	let mut contents = vec![0u8; contents_len];
+	rand::rng().try_fill_bytes(&mut contents).unwrap();
+	let file_name = format!("size_mismatch_{contents_len}_declared_{known_size}.bin");
+	let file = client
+		.make_file_builder(&file_name, test_dir.uuid())
+		.unwrap();
+
+	let err = client
+		.upload_file_from_reader(file, &mut &contents[..], None, Some(known_size))
+		.await
+		.unwrap_err();
+
+	assert_eq!(err.kind(), ErrorKind::IO, "{file_name}: {err}");
+	assert_eq!(
+		err.downcast_ref::<std::io::Error>()
+			.map(std::io::Error::kind),
+		Some(std::io::ErrorKind::InvalidData),
+		"{file_name}: {err}"
+	);
+	assert_eq!(
+		err.inner_message().as_deref(),
+		Some(expected_message),
+		"{file_name}"
+	);
+	assert!(
+		client
+			.find_item_at_path(&format!("{}/{}", test_dir.name().unwrap(), file_name))
+			.await
+			.unwrap()
+			.is_none(),
+		"{file_name}: a failed upload left a file"
+	);
+}
+
+#[shared_test_runtime]
+async fn file_upload_from_reader_fails_when_the_reader_does_not_match_its_declared_size() {
+	let (resources, _lock) = test_utils::RESOURCES.get_resources_with_lock().await;
+	let client = &resources.client;
+	let test_dir = &resources.dir;
+	let multi_chunk = usize::try_from(CHUNK_SIZE_U64 * 3).unwrap();
+
+	for len in [10, multi_chunk] {
+		let short_of = u64::try_from(len + 1).unwrap();
+		assert_size_mismatch_fails(
+			client,
+			test_dir,
+			len,
+			short_of,
+			&format!(
+				"reader produced fewer bytes than the declared size of {short_of} bytes: it ended after {len} bytes"
+			),
+		)
+		.await;
+		let past = u64::try_from(len - 1).unwrap();
+		assert_size_mismatch_fails(
+			client,
+			test_dir,
+			len,
+			past,
+			&format!("reader produced more bytes than the declared size of {past} bytes"),
+		)
+		.await;
+	}
+}
+
 #[shared_test_runtime]
 async fn file_favorite() {
 	let resources = test_utils::RESOURCES.get_resources().await;

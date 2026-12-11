@@ -728,6 +728,64 @@ test("an upload from a locked stream rejects with a conversion error", async () 
 	lock.releaseLock()
 })
 
+/// The sources a picked file reaches the SDK through: `Blob.stream()`, as the web app's
+/// `file.stream()` is, and both kinds of stream built by hand, 64 KiB a pull as a disk-backed
+/// stream hands out about.
+const SIZED_SOURCES = ["a default stream", "a byte stream", "Blob.stream()"] as const
+
+function sizedSource(source: (typeof SIZED_SOURCES)[number], bytes: Uint8Array<ArrayBuffer>): ReadableStream<Uint8Array> {
+	if (source === "Blob.stream()") {
+		return new Blob([bytes]).stream()
+	}
+	const chunks: Uint8Array<ArrayBuffer>[] = []
+	for (let offset = 0; offset < bytes.length; offset += 65_536) {
+		chunks.push(bytes.slice(offset, offset + 65_536))
+	}
+	return streamOfChunks(source === "a byte stream" ? "byte" : "default", chunks)
+}
+
+// one chunk's worth of bytes and several chunks'
+const SIZE_MISMATCH_CASES = SIZED_SOURCES.flatMap(source => [10, 3 * 1024 * 1024].map(size => [source, size] as const))
+
+// A picked file truncated while it is read: Chromium ends its stream early and cleanly, and
+// Firefox yields what the file holds now.
+test.each(SIZE_MISMATCH_CASES)(
+	"an upload from %s yielding %i bytes, one short of its knownSize, rejects and leaves no file",
+	async (source, size) => {
+		const name = `short-${source.replace(/\W/g, "")}-${size}.bin`
+		const bytes = Uint8Array.from({ length: size }, (_, i) => i % 251)
+
+		const error = await state
+			.uploadFileFromReader({ parent: testDir, name, reader: sizedSource(source, bytes), knownSize: size + 1 })
+			.catch((e: unknown) => e)
+
+		expect(error).toBeInstanceOf(FilenSdkError)
+		expect((error as FilenSdkError).kind).toBe("IO")
+		expect((error as FilenSdkError).message).toContain(
+			`reader produced fewer bytes than the declared size of ${size + 1} bytes: it ended after ${size} bytes`
+		)
+		await expectNoFileNamed(name)
+	}
+)
+
+// A picked file that grew while it is read, as Firefox yields it.
+test.each(SIZE_MISMATCH_CASES)(
+	"an upload from %s yielding %i bytes, one past its knownSize, rejects and leaves no file",
+	async (source, size) => {
+		const name = `long-${source.replace(/\W/g, "")}-${size}.bin`
+		const bytes = Uint8Array.from({ length: size }, (_, i) => i % 251)
+
+		const error = await state
+			.uploadFileFromReader({ parent: testDir, name, reader: sizedSource(source, bytes), knownSize: size - 1 })
+			.catch((e: unknown) => e)
+
+		expect(error).toBeInstanceOf(FilenSdkError)
+		expect((error as FilenSdkError).kind).toBe("IO")
+		expect((error as FilenSdkError).message).toContain(`reader produced more bytes than the declared size of ${size - 1} bytes`)
+		await expectNoFileNamed(name)
+	}
+)
+
 test("abort", async () => {
 	const abortController = new AbortController()
 	const fileAPromise = state.uploadFile(new TextEncoder().encode("file a"), {

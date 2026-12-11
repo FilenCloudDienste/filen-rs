@@ -517,8 +517,10 @@ where
 /// chunk, and returns `file`. No buffer outside the memory budget: an upload waiting for the
 /// budget to grant its next chunk holds nothing the size of a chunk.
 ///
-/// A file that ends early leaves the shortfall to the writer's completion check. One that goes on
-/// past `size` fails as any reader yielding more than its declared size does.
+/// A file that ends early returns here, and closing `writer` fails the upload: a confirm callback
+/// comparing the bytes written with `size` reports it first, and the writer's own check, which
+/// fails any reader yielding fewer bytes than its declared size, otherwise. One that goes on past
+/// `size` fails as any reader yielding more than its declared size does.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 async fn read_file_into_chunks<'a, F, Fut>(
 	writer: &mut FileWriter<'a, F, Fut>,
@@ -1489,12 +1491,13 @@ mod path_transfer_tests {
 	};
 
 	use filen_types::fs::Uuid;
+	use futures::AsyncWriteExt;
 	use tempfile::TempDir;
 	use tokio::sync::Semaphore;
 
 	use super::{IoSharedClientExt, fill_from, read_file_into_chunks};
 	use crate::{
-		ErrorKind,
+		Error, ErrorKind,
 		alloc_meter::peak_bytes,
 		auth::{Client, http::ClientConfig, test_support::offline_client, unauth::UnauthClient},
 		consts::{CHUNK_SIZE, CHUNK_SIZE_U64},
@@ -1660,6 +1663,57 @@ mod path_transfer_tests {
 			err.inner_message().as_deref(),
 			Some("reader produced more bytes than the declared size of 5 bytes")
 		);
+	}
+
+	// The writer fails before it asks for the drive lock, so the offline client is never sent a
+	// request: nothing is registered.
+	#[tokio::test]
+	async fn a_file_that_ended_before_its_declared_size_fails_on_close() {
+		let client = offline_client();
+		let (_dir, file) = file_holding(b"");
+		let mut writer = writer_declaring(&client, 5);
+		read_file_into_chunks(&mut writer, file, 5).await.unwrap();
+
+		let err = Error::from(writer.close().await.unwrap_err());
+
+		assert_eq!(err.kind(), ErrorKind::IO);
+		assert_eq!(
+			err.downcast_ref::<std::io::Error>()
+				.map(std::io::Error::kind),
+			Some(IoErrorKind::InvalidData)
+		);
+		assert_eq!(
+			err.inner_message().as_deref(),
+			Some(
+				"reader produced fewer bytes than the declared size of 5 bytes: it ended after 0 bytes"
+			)
+		);
+		assert!(writer.into_remote_file().is_none());
+	}
+
+	#[tokio::test]
+	async fn a_confirm_callback_failure_is_reported_over_a_size_shortfall() {
+		let client = offline_client();
+		let file = client
+			.make_file_builder("payload.bin", Uuid::from_u128(1))
+			.unwrap()
+			.build();
+		let mut writer = client.inner_get_file_writer(
+			Arc::new(file),
+			None,
+			Some(5),
+			Some(|_hash, _written| async {
+				Err(Error::custom(
+					ErrorKind::FileChangedDuringSync,
+					"modified during upload",
+				))
+			}),
+			None,
+		);
+
+		let err = Error::from(writer.close().await.unwrap_err());
+
+		assert_eq!(err.kind(), ErrorKind::FileChangedDuringSync);
 	}
 
 	/// The most bytes `transfer` holds while it waits for its first chunk: the whole memory `budget`

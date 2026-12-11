@@ -206,11 +206,12 @@ where
 
 /// `uploadFileFromReader`'s body: the bytes `params.reader` gives become a file as the
 /// `FileBuilderParams` fields of `params` describe it, read a buffer at a time as the upload needs
-/// them (see [`StreamReader`]). `params.knownSize`, when given, sizes the upload's reads and caps
-/// it: a stream longer than that fails the upload. `params.progress` gets the bytes read from the
-/// stream so far after each read, a running total as on wasm, every call before the promise
-/// settles unless the upload was aborted. Without `params.managedFuture` the upload can still be
-/// aborted through `asyncOpts_`; either abort, or a failed upload, cancels the stream.
+/// them (see [`StreamReader`]). `params.knownSize`, when given, sizes the upload's reads and is
+/// the file's exact size: a stream longer or shorter than that fails the upload, which leaves no
+/// file. `params.progress` gets the bytes read from the stream so far after each read, a running
+/// total as on wasm, every call before the promise settles unless the upload was aborted. Without
+/// `params.managedFuture` the upload can still be aborted through `asyncOpts_`; either abort, or a
+/// failed upload, cancels the stream.
 ///
 /// A `params.reader` that is no object with a `getReader` method, or a mistyped field, throws
 /// napi's own error synchronously; a stream that cannot be read (locked already), file params, a

@@ -296,14 +296,23 @@ where
 			Err(arc) => (*arc).get().cloned().unwrap_or_default(),
 		};
 
+		let (size, written) = (self.size, self.written);
 		let combined_future = Box::pin(async move {
-			futures::try_join!(lock_future, async {
-				if let Some(confirm_upload_callback) = self.confirm_upload_callback {
-					confirm_upload_callback(hash, self.written).await
-				} else {
-					Ok(())
-				}
-			})
+			// The confirm callback runs before the size check, so that its own verdict on the
+			// upload (a path upload's `FileChangedDuringSync`) is the one reported. The lock is
+			// waited for alongside them and dropped, so released, when either fails: an upload they
+			// fail is never registered. Polled first, a check that fails at once (no callback)
+			// never asks for the lock at all.
+			let ((), drive_lock) = futures::try_join!(
+				async {
+					if let Some(confirm_upload_callback) = self.confirm_upload_callback {
+						confirm_upload_callback(hash, written).await?;
+					}
+					check_known_size_reached(size, written).map_err(Error::from)
+				},
+				lock_future
+			)?;
+			Ok(drive_lock)
 		});
 
 		Ok(FileWriterWaitingForDriveLockState {
@@ -326,6 +335,21 @@ where
 /// an opaque [`std::io::ErrorKind::WriteZero`]; detecting the overflow lets us report it clearly.
 fn would_exceed_known_size(known_size: Option<u64>, written: u64, buf_len: usize) -> bool {
 	known_size.is_some_and(|size| written >= size) && buf_len > 0
+}
+
+/// Fails when a reader ended after `written` bytes, short of its declared `known_size`, the
+/// counterpart of [`would_exceed_known_size`]: the upload would otherwise be saved as a complete
+/// file holding only what was read (e.g. a picked file truncated while it was read).
+fn check_known_size_reached(known_size: Option<u64>, written: u64) -> std::io::Result<()> {
+	match known_size {
+		Some(size) if written < size => Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			format!(
+				"reader produced fewer bytes than the declared size of {size} bytes: it ended after {written} bytes"
+			),
+		)),
+		Some(_) | None => Ok(()),
+	}
 }
 
 impl<'a, F, Fut> FileWriterUploadingState<'a, F, Fut>
@@ -635,7 +659,7 @@ where
 
 struct FileWriterWaitingForDriveLockState<'a> {
 	file: Arc<BaseFile>,
-	lock_and_confirm_upload_future: MaybeSendBoxFuture<'a, Result<(Arc<ResourceLock>, ()), Error>>,
+	lock_and_confirm_upload_future: MaybeSendBoxFuture<'a, Result<Arc<ResourceLock>, Error>>,
 	hash: Blake3Hash,
 	remote_file_info: RemoteFileInfo,
 	upload_key: Arc<String>,
@@ -680,7 +704,7 @@ impl<'a> FileWriterWaitingForDriveLockState<'a> {
 		cx: &mut std::task::Context<'_>,
 	) -> std::task::Poll<std::io::Result<Arc<ResourceLock>>> {
 		match self.lock_and_confirm_upload_future.poll_unpin(cx) {
-			std::task::Poll::Ready(Ok((res, _))) => std::task::Poll::Ready(Ok(res)),
+			std::task::Poll::Ready(Ok(drive_lock)) => std::task::Poll::Ready(Ok(drive_lock)),
 			std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
 			std::task::Poll::Pending => std::task::Poll::Pending,
 		}
@@ -1060,7 +1084,8 @@ mod tests {
 	};
 
 	use super::{
-		RemoteFileInfo, UploadCompletion, remote_file_from_upload, would_exceed_known_size,
+		RemoteFileInfo, UploadCompletion, check_known_size_reached, remote_file_from_upload,
+		would_exceed_known_size,
 	};
 	use crate::{
 		crypto::{file::FileKey, shared::CreateRandom, v3::EncryptionKey},
@@ -1153,5 +1178,29 @@ mod tests {
 		assert!(would_exceed_known_size(Some(100), 101, 1));
 		// A zero declared size with any incoming byte is an overflow.
 		assert!(would_exceed_known_size(Some(0), 0, 1));
+	}
+
+	#[test]
+	fn an_undeclared_size_is_always_reached() {
+		assert!(check_known_size_reached(None, 0).is_ok());
+		assert!(check_known_size_reached(None, u64::MAX).is_ok());
+	}
+
+	#[test]
+	fn reaching_the_declared_size_exactly_passes() {
+		assert!(check_known_size_reached(Some(0), 0).is_ok());
+		assert!(check_known_size_reached(Some(100), 100).is_ok());
+		assert!(check_known_size_reached(Some(u64::MAX), u64::MAX).is_ok());
+	}
+
+	#[test]
+	fn ending_one_byte_short_of_the_declared_size_fails() {
+		let err = check_known_size_reached(Some(100), 99).unwrap_err();
+
+		assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+		assert_eq!(
+			err.to_string(),
+			"reader produced fewer bytes than the declared size of 100 bytes: it ended after 99 bytes"
+		);
 	}
 }
