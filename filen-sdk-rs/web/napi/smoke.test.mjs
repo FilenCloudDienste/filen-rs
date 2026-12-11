@@ -262,6 +262,8 @@ describe("exports", () => {
 			"SyncUnverifiedHold_Tags",
 			"TransferDirection",
 			"TransferDirectionNapi",
+			"TransferNetStateTags",
+			"TransferNetState_Tags",
 			"UnauthJsClient",
 			"UnsyncableReasonTags",
 			"UnsyncableReason_Tags",
@@ -278,7 +280,8 @@ describe("exports", () => {
 			"rcloneFuseStatus",
 			"rcloneRecoverStale",
 			"rcloneStopUnder",
-			"setLogLevel"
+			"setLogLevel",
+			"setNetworkOnline"
 		])
 		assert.equal(sdk.__napiBindingTarget, "native")
 		for (const name of ["FilenSdkError", "JsClient", "UnauthJsClient", "init", "setLogLevel"]) {
@@ -456,6 +459,7 @@ describe("exports", () => {
 				"Uploading",
 				"Downloading",
 				"Progress",
+				"NetworkState",
 				"CreatingRemoteDir",
 				"CreatingLocalDir",
 				"TrashingRemote",
