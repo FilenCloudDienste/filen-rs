@@ -342,10 +342,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wasm-bindgen"
           tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1
           echo "runner=$RUNNER_TEMP/wasm-bindgen/wasm-bindgen-test-runner" >> "$GITHUB_OUTPUT"
-      # The crate's other unit tests do not build for wasm32, so the web clock's run as a test
-      # target of their own, under node, with the threaded build's flags and std rebuilt for them.
-      - name: Run the web clock's tests
-        run: cargo test --target wasm32-unknown-unknown -F wasm-full --test web_clock_tests -Z build-std=panic_abort,std
+      # The crate's other unit tests do not build for wasm32, so the web clock's and the network
+      # state's run as test targets of their own, under node, with the threaded build's flags and
+      # std rebuilt for them.
+      - name: Run the web clock's and the network state's tests
+        run: cargo test --target wasm32-unknown-unknown -F wasm-full --test web_clock_tests --test web_network_tests -Z build-std=panic_abort,std
         working-directory: ./filen-sdk-rs
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: ${{ steps.wasm-bindgen.outputs.runner }}

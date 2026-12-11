@@ -20,7 +20,7 @@ use super::{
 	apply::SyncReport,
 	problem::{SyncFailure, SyncProblemCause},
 };
-use crate::Error;
+use crate::{Error, network::TransferNetState};
 
 /// A single event from a sync pass, delivered to a [`SyncObserver`] in the order it happens.
 ///
@@ -99,6 +99,13 @@ pub enum SyncEvent {
 		direction: TransferDirection,
 		bytes: u64,
 		total: u64,
+	},
+	/// The upload or download of `rel_path` started or stopped waiting for the network (see
+	/// [`TransferNetState`]): changes only, in order with its [`Progress`](Self::Progress).
+	NetworkState {
+		rel_path: String,
+		direction: TransferDirection,
+		state: TransferNetState,
 	},
 	/// Creating a directory on the remote.
 	CreatingRemoteDir { rel_path: String },

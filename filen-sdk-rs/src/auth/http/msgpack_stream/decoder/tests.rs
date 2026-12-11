@@ -162,7 +162,7 @@ fn is_retried(e: &RetryError<Error>) -> bool {
 		| RetryError::RetryIfReplaySafe(_)
 		| RetryError::RetryAfterBackoff(_)
 		| RetryError::RetryLostTransport(_) => true,
-		RetryError::NoRetry(_) => false,
+		RetryError::RetryIfTransfer(_) | RetryError::NoRetry(_) => false,
 	}
 }
 

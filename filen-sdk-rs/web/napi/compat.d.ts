@@ -12,8 +12,8 @@
  * Promise, where ubrn's async methods reject. So does a cache listener without an onMessages
  * method, a sync engine listener without onEvents and onWatchStatus methods, and a transfer
  * callback without one of its methods (onUpdate, the six of a JsDirDownloadCallback, the five
- * of a JsDirUploadCallback, or a listing's onProgress or onErrors), and a preparePair callback
- * without onProgress. Every
+ * of a JsDirUploadCallback, or a listing's onProgress or onErrors; onNetworkState may be left
+ * out), and a preparePair callback without onProgress. Every
  * SDK error of an async call rejects, as under ubrn, and so
  * does a managedFuture whose abortSignal or pauseSignal is null or of another class (a
  * Conversion error).
@@ -189,6 +189,11 @@ export interface JsFileDownloadCallback {
 	 * not a running total. Their sum is the file's size once the download completes.
 	 */
 	onUpdate(downloadedBytes: bigint): void
+	/**
+	 * The transfer's requests started or stopped waiting for the network: changes only, in order
+	 * with the other calls. A callback without it still works and hears none.
+	 */
+	onNetworkState?(state: TransferNetState): void
 }
 
 /** Receives a file upload's progress. */
@@ -198,6 +203,11 @@ export interface JsFileUploadCallback {
 	 * running total. Their sum is the file's size once the upload completes.
 	 */
 	onUpdate(uploadedBytes: bigint): void
+	/**
+	 * The transfer's requests started or stopped waiting for the network: changes only, in order
+	 * with the other calls. A callback without it still works and hears none.
+	 */
+	onNetworkState?(state: TransferNetState): void
 }
 
 /** Receives a directory download's progress. */
@@ -214,6 +224,11 @@ export interface JsDirDownloadCallback {
 	onDownloadUpdate(downloadedDirs: Array<DirWithPath>, downloadedFiles: Array<FileWithPath>, downloadedBytes: bigint): void
 	/** Called when errors occur during the download process. */
 	onDownloadErrors(errors: Array<DownloadError>): void
+	/**
+	 * The transfer's requests started or stopped waiting for the network: changes only, in order
+	 * with the other calls. A callback without it still works and hears none.
+	 */
+	onNetworkState?(state: TransferNetState): void
 }
 
 /** Receives a directory upload's progress. */
@@ -228,6 +243,11 @@ export interface JsDirUploadCallback {
 	onUploadUpdate(uploadedDirs: Array<Dir>, uploadedFiles: Array<File>, uploadedBytes: bigint): void
 	/** Called when errors occur during the upload process, each with the local path that failed. */
 	onUploadErrors(errors: Array<UploadError>): void
+	/**
+	 * The transfer's requests started or stopped waiting for the network: changes only, in order
+	 * with the other calls. A callback without it still works and hears none.
+	 */
+	onNetworkState?(state: TransferNetState): void
 }
 
 /** Receives a recursive listing's download progress (listDirRecursiveWithPaths). */

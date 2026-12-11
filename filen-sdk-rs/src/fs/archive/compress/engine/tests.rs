@@ -57,7 +57,7 @@ use crate::{
 		file::RemoteFile,
 	},
 	job::{
-		report::{JobState, RunState},
+		report::{JobState, JobTick, RunState},
 		test_support::{controls, settled_run_states},
 	},
 };
@@ -370,6 +370,19 @@ fn members(archive: &[u8], codec: Option<StreamCodec>) -> Vec<(String, Vec<u8>)>
 		.into_iter()
 		.map(|(member, data)| (member.path, data))
 		.collect()
+}
+
+/// Every request of a compress job, its reads, uploads and registration, is sent again through
+/// an outage within the job's transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_request_runs_in_the_jobs_transfer() {
+	let setup = setup(|_, _| {});
+	let job = start(&setup, Run::tar());
+	job.running.await.unwrap().unwrap();
+	setup.backend.assert_in_transfer(
+		job.reporter.transfer(),
+		&[Request::Fetch, Request::Upload, Request::Finish],
+	);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

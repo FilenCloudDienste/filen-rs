@@ -36,7 +36,12 @@ where
 		items,
 		items.len(),
 		body,
-		client.post_raw_bytes_auth(Bytes::new(), &url, "v3/bulk/trash".into()),
+		client.post_raw_bytes_auth(
+			Bytes::new(),
+			&url,
+			"v3/bulk/trash".into(),
+			crate::network::TransferNet::new(None),
+		),
 	)
 	.await;
 	drop(server.await.unwrap());

@@ -192,11 +192,11 @@ mod boxed {
 				let mut stream = resp.bytes_stream();
 				let mut last_update_time = Instant::now();
 				// fails fast once the body stops arriving, as a read timeout does on the other
-				// targets
+				// targets, but for a chunk of a transfer
 				while let Some(chunk_res) = stream
 					.next_chunk()
 					.await
-					.map_err(|timeout| RetryError::NoRetry(timeout.into()))?
+					.map_err(|timeout| RetryError::RetryIfTransfer(timeout.into()))?
 				{
 					let chunk = match chunk_res {
 						Ok(c) => c,
@@ -358,6 +358,7 @@ mod native {
 								}
 							}
 							Poll::Ready(Some(Err(e))) => {
+								let is_timeout = e.is_timeout();
 								// A mid-body read timeout must fail fast, not retry: the request
 								// timeout classification (see execute_request) treats timeouts as
 								// non-retryable, and retrying a stalled stream would burn another
@@ -369,10 +370,13 @@ mod native {
 								// A body error names no URL of its own (reqwest sets one only on errors
 								// before the response), so it gets the request's: what tells the sync
 								// engine which server it failed on (`sync_engine::apply::reach`).
-								return Poll::Ready(Err(RetryError::replayable_if(
-									!e.is_timeout(),
-									Error::from(e.with_url(url.clone())),
-								)));
+								let error = Error::from(e.with_url(url.clone()));
+								// a timeout is final, but for a chunk of a transfer
+								return Poll::Ready(Err(if is_timeout {
+									RetryError::RetryIfTransfer(error)
+								} else {
+									RetryError::RetryIfReplaySafe(error)
+								}));
 							}
 							Poll::Ready(None) => {
 								// Clean EOF short of the declared length = truncated body.

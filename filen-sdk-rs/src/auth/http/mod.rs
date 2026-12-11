@@ -53,7 +53,6 @@ mod bandwidth_limit;
 mod class_limit;
 mod deserialize;
 mod download_body;
-#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
 mod fetch_timeout;
 mod limit;
 mod logging;
@@ -67,6 +66,7 @@ mod serialize;
 #[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
 pub(crate) mod test_support;
 mod tower_wasm_time;
+mod transfer;
 mod url_parser;
 
 #[cfg(feature = "sync-engine")]
@@ -75,7 +75,6 @@ pub(crate) use answers::ServerAnswers;
 use class_limit::{RequestClass, RequestLimits};
 use deserialize::{Accepted, DeserializeLayer, Json, Msgpack, ResponseSlot, WireFormat};
 use resizable::ResizableSemaphore;
-pub(crate) use retry::transport_pauses;
 use tower_wasm_time::tps_budget::TpsBudget;
 
 impl Client {
@@ -328,41 +327,48 @@ impl ClientConfig {
 	pub(crate) fn build_http(&self) -> Result<HttpClients, Error> {
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		{
-			let builder = self.reqwest_builder(resolver::SystemLookup);
 			#[cfg(platform_net)]
-			let (builder, socket_transport) = {
-				let tls = crate::platform_net::client_tls()?;
+			let tls = crate::platform_net::client_tls()?;
+			let build = |read_timeout| {
+				let builder = self.reqwest_builder(resolver::SystemLookup, read_timeout);
+				#[cfg(platform_net)]
 				let builder = match &tls {
 					Some(tls) => builder.use_preconfigured_tls(tls.clone()),
 					None => builder,
 				};
-				(
-					builder,
-					Arc::new(crate::platform_net::SocketTransport::new(
-						tls,
-						self.connect_timeout,
-					)),
-				)
+				builder.build().map_err(Error::from)
 			};
 			Ok(HttpClients {
-				reqwest: builder.build().map_err(Error::from)?,
+				reqwest: build(self.read_timeout)?,
+				// reqwest's read timeout counts from the request's start, which would cut a slow
+				// upload short: a transfer's timers are the SDK's own (see `transfer`)
+				transfer: build(None)?,
 				#[cfg(platform_net)]
-				socket_transport,
+				socket_transport: Arc::new(crate::platform_net::SocketTransport::new(
+					tls,
+					self.connect_timeout,
+				)),
 			})
 		}
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
 			let _ = (self.connect_timeout, self.read_timeout);
+			let reqwest = reqwest::Client::new();
 			Ok(HttpClients {
-				reqwest: reqwest::Client::new(),
+				transfer: reqwest.clone(),
+				reqwest,
 			})
 		}
 	}
 
 	/// The native [`reqwest::ClientBuilder`] [`build_http`](Self::build_http) starts from, its
-	/// host names resolved by `lookup`, before the TLS configuration.
+	/// host names resolved by `lookup`, before the TLS configuration, with `read_timeout`.
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-	fn reqwest_builder(&self, lookup: impl resolver::Lookup) -> reqwest::ClientBuilder {
+	fn reqwest_builder(
+		&self,
+		lookup: impl resolver::Lookup,
+		read_timeout: Option<Duration>,
+	) -> reqwest::ClientBuilder {
 		let mut builder = reqwest::Client::builder()
 			.tcp_keepalive(TCP_KEEPALIVE_IDLE)
 			.tcp_keepalive_interval(TCP_KEEPALIVE_INTERVAL)
@@ -381,7 +387,7 @@ impl ClientConfig {
 					Some(connect_timeout),
 				)));
 		}
-		if let Some(read_timeout) = self.read_timeout {
+		if let Some(read_timeout) = read_timeout {
 			builder = builder.read_timeout(read_timeout);
 		}
 		builder
@@ -397,6 +403,9 @@ impl ClientConfig {
 /// What [`ClientConfig::build_http`] builds once per client.
 pub(crate) struct HttpClients {
 	pub(crate) reqwest: reqwest::Client,
+	/// What chunks of a transfer go out on: natively without a read timeout, over fetch the
+	/// same client.
+	pub(crate) transfer: reqwest::Client,
 	#[cfg(platform_net)]
 	pub(crate) socket_transport: Arc<crate::platform_net::SocketTransport>,
 }
@@ -792,6 +801,19 @@ pub(crate) struct SharedClientState {
 	upload_limiter: limit::RateLimiter,
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	download_limiter: DownloadBandwidthLimiterLayer,
+	/// How long a response body may go quiet ([`ClientConfig::with_read_timeout`]): what bounds a
+	/// transfer's body, whose client has no read timeout (see [`transfer`]).
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	read_timeout: Option<Duration>,
+	/// The upload limit as last set, kilobytes per second, `0` for none: what a chunk upload's
+	/// response deadline is measured against when it is slower than the floor.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	upload_kbps: Arc<std::sync::atomic::AtomicU32>,
+	/// Whether a chunk of a transfer waits for its answer as any other request: for a test on
+	/// the paused clock against a scripted server, which answers in real time while a deadline
+	/// passes at once.
+	#[cfg(test)]
+	pub(crate) untimed_transfers: bool,
 	/// The file-IO memory budget, in bytes: one permit per byte. Its size is the total budget, which
 	/// a stream sizes its read-ahead against and `available_permits()` cannot give. `Arc`: every
 	/// client sharing this state shares the budget, and a resize reaches them all.
@@ -872,6 +894,16 @@ impl SharedClientState {
 			upload_limiter,
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			download_limiter,
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			read_timeout: config.read_timeout,
+			#[cfg(test)]
+			untimed_transfers: false,
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			upload_kbps: Arc::new(std::sync::atomic::AtomicU32::new(
+				config
+					.upload_bandwidth_kilobytes_per_sec
+					.map_or(0, NonZeroU32::get),
+			)),
 			memory: Arc::new(ResizableSemaphore::new(config.file_io_memory_budget)),
 			thumbnails,
 			#[cfg(feature = "archive")]
@@ -1062,6 +1094,7 @@ fn ignore_failed_attempt(_: &Error) {}
 async fn execute_request(
 	request: RequestBuilder,
 	answers: Arc<ServerAnswers>,
+	timing: transfer::Timing,
 ) -> Result<AttemptResponse, retry::RetryError<Error>> {
 	let (client, request) = request.build_split();
 	let request = request
@@ -1073,12 +1106,52 @@ async fn execute_request(
 		.and_then(reqwest::Body::as_bytes)
 		.map_or(0, |body| u64::try_from(body.len()).unwrap_or(u64::MAX));
 	let response = client.execute(request);
+	// A timeout ends a chunk of a transfer for another attempt, any other request for good. So
+	// does the network's return while a chunk still waits for its response.
+	let returned = |returned: transfer::NetworkReturned| {
+		retry::RetryError::RetryLostTransport(Error::custom_with_source(
+			crate::ErrorKind::Reqwest,
+			returned,
+			None::<&str>,
+		))
+	};
+	let timed_out = |timeout| retry::RetryError::RetryIfTransfer(Error::from(timeout));
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	let (response, timer) = fetch_timeout::FetchTimer::await_response(body_len, response)
+	let (response, timer) = match timing {
+		transfer::Timing::Standard => {
+			let deadline = fetch_timeout::response_deadline(body_len);
+			fetch_timeout::FetchTimer::await_response(deadline, None, response)
+				.await
+				.map_err(timed_out)?
+		}
+		transfer::Timing::Transfer {
+			response: deadline,
+			net,
+		} => transfer::unless_returned(fetch_timeout::FetchTimer::await_response(
+			deadline,
+			Some(net),
+			response,
+		))
 		.await
-		.map_err(|timeout| retry::RetryError::NoRetry(Error::from(timeout)))?;
+		.map_err(returned)?
+		.map_err(timed_out)?,
+	};
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-	let response = response.await;
+	let response = match timing {
+		transfer::Timing::Standard => response.await,
+		transfer::Timing::Transfer {
+			response: deadline,
+			net,
+			body_idle,
+		} => transfer::unless_returned(transfer::await_response(deadline, &net, response))
+			.await
+			.map_err(returned)?
+			.map_err(timed_out)?
+			.map(|response| match body_idle {
+				Some(idle) => transfer::bound_body(response, idle, net),
+				None => response,
+			}),
+	};
 	let response = response
 		.inspect(|resp| answers.note(resp.url(), resp.status()))
 		.and_then(|resp| resp.error_for_status())
@@ -1088,9 +1161,11 @@ async fn execute_request(
 			// rather than the instant re-attempt every other retryable class gets.
 			// A rejected certificate is rejected again: a retry would repeat the handshake, and
 			// the OS's check with its revocation fetches, for the same answer.
+			// A captive portal presents a certificate of its own until the network lets the device
+			// through, which a transfer waits out.
 			#[cfg(platform_net)]
 			if crate::platform_net::rejected_certificate(&e) {
-				return retry::RetryError::NoRetry(Error::from(e));
+				return retry::RetryError::RetryIfTransfer(Error::from(e));
 			}
 			if is_pre_send_connect_failure(&e) {
 				return retry::RetryError::RetryAfterBackoff(Error::from(e));
@@ -1124,6 +1199,10 @@ async fn execute_request(
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			match dead_connection(&e) {
 				Some(dead) => tag_dead_connection(dead, Error::from(e)),
+				// a connect or read timeout: final, but for a chunk of a transfer
+				None if e.status().is_none() && e.is_timeout() => {
+					retry::RetryError::RetryIfTransfer(Error::from(e))
+				}
 				None => {
 					tag_failed_attempt(e.status(), e.is_builder(), e.is_request(), Error::from(e))
 				}
@@ -1214,7 +1293,8 @@ fn is_rejected_fetch(
 
 /// [`tag_failed_attempt`] for an attempt over fetch, which adds one class to it: a rejected
 /// `fetch()` ([`is_rejected_fetch`]) is a lost transport,
-/// [`retry::RetryError::RetryLostTransport`]. A timeout fails fast, as everywhere.
+/// [`retry::RetryError::RetryLostTransport`]. A timeout fails fast, as everywhere, but for a chunk
+/// of a transfer ([`retry::RetryError::RetryIfTransfer`]).
 #[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
 fn tag_fetch_failure(
 	status: Option<reqwest::StatusCode>,
@@ -1225,6 +1305,8 @@ fn tag_fetch_failure(
 ) -> retry::RetryError<Error> {
 	if is_rejected_fetch(status, is_request, is_timeout) {
 		retry::RetryError::RetryLostTransport(error)
+	} else if status.is_none() && is_timeout {
+		retry::RetryError::RetryIfTransfer(error)
 	} else {
 		tag_failed_attempt(status, is_builder, is_request, error)
 	}
@@ -1510,6 +1592,10 @@ impl AuthClient {
 		upload_kbps: Option<NonZeroU32>,
 		download_kbps: Option<NonZeroU32>,
 	) {
+		self.unauthed.state.upload_kbps.store(
+			upload_kbps.map_or(0, NonZeroU32::get),
+			std::sync::atomic::Ordering::Relaxed,
+		);
 		futures::join!(
 			set_upload_bandwidth_limit(&self.unauthed.state.upload_limiter, upload_kbps),
 			self.unauthed
@@ -1615,7 +1701,13 @@ impl UnauthClient {
 		};
 
 		builder
-			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.service_fn(move |request| {
+				execute_request(
+					request,
+					Arc::clone(&self.state.answers),
+					transfer::Timing::Standard,
+				)
+			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
 				url,
@@ -1661,7 +1753,13 @@ impl UnauthClient {
 		};
 
 		builder
-			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.service_fn(move |request| {
+				execute_request(
+					request,
+					Arc::clone(&self.state.answers),
+					transfer::Timing::Standard,
+				)
+			})
 			.oneshot(Request::new(
 				RequestMethod::Get,
 				url,
@@ -1730,7 +1828,13 @@ impl UnauthClient {
 		};
 
 		builder
-			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.service_fn(move |request| {
+				execute_request(
+					request,
+					Arc::clone(&self.state.answers),
+					transfer::Timing::Standard,
+				)
+			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
 				url,
@@ -1795,7 +1899,13 @@ impl UnauthClient {
 		};
 
 		builder
-			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.service_fn(move |request| {
+				execute_request(
+					request,
+					Arc::clone(&self.state.answers),
+					transfer::Timing::Standard,
+				)
+			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
 				url,
@@ -1810,9 +1920,9 @@ impl UnauthClient {
 	/// fully buffered — important for heavily-parallel downloads, where every in-flight chunk shares
 	/// bandwidth and none completes (so none would report) for the first several seconds.
 	///
-	/// A chunk download: sent as a [`RequestClass::Transfer`], like its upload counterpart
-	/// [`AuthClient::post_raw_bytes_auth`], and marked as one for the retry layer
-	/// ([`Replay::Transfer`]). Any other GET sent through it would be waited for through an
+	/// A chunk download of `net`: sent as a [`RequestClass::Transfer`], like its upload
+	/// counterpart [`AuthClient::post_raw_bytes_auth`], and retried as one (see
+	/// [`Self::transfer_stack`]). Any other GET sent through it would be waited for through an
 	/// outage it has no claim to.
 	pub(crate) async fn get_raw_bytes_with_callback<F>(
 		&self,
@@ -1820,6 +1930,7 @@ impl UnauthClient {
 		endpoint: Cow<'static, str>,
 		max_body_len: Option<usize>,
 		callback: Option<&F>,
+		net: crate::network::TransferNet,
 	) -> Result<Vec<u8>, Error>
 	where
 		F: Fn(u64, Option<u64>) + MaybeSendSync,
@@ -1832,8 +1943,9 @@ impl UnauthClient {
 		let builder = ServiceBuilder::new()
 			.layer(logging::LogLayer::new(endpoint)) // optional logging
 			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
+			.layer(transfer::CountRequestsLayer) // the transfer's requests in flight, waits included
+			.layer(self.state.retry.clone()) // required to map RetryError to Error; waits hold no place
 			.layer(self.state.limits.layer(RequestClass::Transfer)) // the class's concurrency limits
-			.layer(self.state.retry.clone()) // required to map RetryError to Error
 			.layer(self.state.rate_limiter.clone()) // optional
 			.map_request(|request: Request<(), reqwest::Url>| {
 				request.into_builder_map_body(|()| bytes::Bytes::new())
@@ -1849,13 +1961,51 @@ impl UnauthClient {
 				builder
 			}
 		};
+		let timing = self.transfer_timing(0, net.clone());
 		builder
-			.service_fn(move |request| execute_request(request, Arc::clone(&self.state.answers)))
+			.service_fn(move |request| {
+				execute_request(request, Arc::clone(&self.state.answers), timing.clone())
+			})
 			.oneshot(
-				Request::new(RequestMethod::Get, url, self.reqwest_client.clone())
-					.with_replay(Replay::Transfer),
+				Request::new(RequestMethod::Get, url, self.transfer_client.clone())
+					.with_replay(Replay::Transfer(net)),
 			)
 			.await
+	}
+
+	/// How a chunk of a transfer whose request body is `body_len` bytes waits for its answer (see
+	/// [`transfer::response_deadline`]), with as many transfers sharing the link as may run.
+	fn transfer_timing(
+		&self,
+		body_len: usize,
+		net: crate::network::TransferNet,
+	) -> transfer::Timing {
+		#[cfg(test)]
+		if self.state.untimed_transfers {
+			return transfer::Timing::Standard;
+		}
+		// The upload limit, a body's to go out at when it is slower than the floor.
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		let upload_limit = match self
+			.state
+			.upload_kbps
+			.load(std::sync::atomic::Ordering::Relaxed)
+		{
+			0 => None,
+			kbps => Some(u64::from(kbps).saturating_mul(1000)),
+		};
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		let upload_limit = None;
+		transfer::Timing::Transfer {
+			response: transfer::response_deadline(
+				u64::try_from(body_len).unwrap_or(u64::MAX),
+				self.state.limits.transfer_concurrency(),
+				transfer::body_rate(upload_limit),
+			),
+			net,
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			body_idle: self.state.read_timeout,
+		}
 	}
 }
 
@@ -1905,7 +2055,11 @@ impl AuthClient {
 		builder
 			.layer(auth::AuthLayer::new(&self.api_key))
 			.service_fn(move |request| {
-				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					transfer::Timing::Standard,
+				)
 			})
 			.oneshot(Request::new(
 				RequestMethod::Get,
@@ -1976,7 +2130,11 @@ impl AuthClient {
 		builder
 			.layer(AuthLayer::new(&self.api_key))
 			.service_fn(move |request| {
-				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					transfer::Timing::Standard,
+				)
 			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
@@ -2120,7 +2278,11 @@ impl AuthClient {
 		builder
 			.layer(auth::AuthLayer::new(&self.api_key))
 			.service_fn(move |request| {
-				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					transfer::Timing::Standard,
+				)
 			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
@@ -2188,7 +2350,11 @@ impl AuthClient {
 		builder
 			.layer(auth::AuthLayer::new(&self.api_key))
 			.service_fn(move |request| {
-				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					transfer::Timing::Standard,
+				)
 			})
 			.oneshot(Request::new(
 				RequestMethod::Post(body),
@@ -2198,29 +2364,88 @@ impl AuthClient {
 			.await
 	}
 
-	/// Uploads one file chunk: sent as a [`RequestClass::Transfer`], so it waits for a transfer
-	/// place before it takes a place in the request pool, and marked as a chunk for the retry
-	/// layer ([`Replay::Transfer`]): a repeat stores the same chunk. Its only production caller is
-	/// `api::v3::upload::upload_file_chunk`; any other raw body sent through it would take a
-	/// transfer place, and be sent again, with no claim to either.
+	/// Uploads one file chunk of `net`: sent as a [`RequestClass::Transfer`], so it waits for a
+	/// transfer place before it takes a place in the request pool, and marked as a chunk for the
+	/// retry layer ([`Replay::Transfer`]): a repeat stores the same chunk. Its only production
+	/// caller is `api::v3::upload::upload_file_chunk`; any other raw body sent through it would take
+	/// a transfer place, and be sent again, with no claim to either.
+	///
+	/// The retry layer sits above the transfer places, so a chunk that waits out a pause or an
+	/// outage holds none, and every attempt waits for one anew.
 	pub(crate) async fn post_raw_bytes_auth<Res>(
 		&self,
 		request: Bytes,
 		url: &str,
 		endpoint: Cow<'static, str>,
+		net: crate::network::TransferNet,
 	) -> Result<Res, Error>
 	where
 		Res: DeserializeOwned + Debug + MaybeSend,
 	{
-		self.post_raw_bytes_auth_with(
-			request,
-			url,
-			endpoint,
-			RequestClass::Transfer,
-			Replay::Transfer,
-			ignore_failed_attempt,
-		)
-		.await
+		let slot = ResponseSlot::new();
+		let timing = self.unauthed.transfer_timing(request.len(), net.clone());
+		let accepted = self
+			.post_chunk_stack(
+				Request::new(
+					RequestMethod::Post(request),
+					url,
+					self.unauthed.transfer_client.clone(),
+				)
+				.with_replay(Replay::Transfer(net)),
+				endpoint,
+				timing,
+				DeserializeLayer::<Json>::new(&slot),
+			)
+			.await?;
+		slot.into_response(accepted)
+	}
+
+	/// The stack of [`Self::post_raw_bytes_auth`].
+	async fn post_chunk_stack<W: WireFormat>(
+		&self,
+		request: Request<Bytes, &str>,
+		endpoint: Cow<'static, str>,
+		timing: transfer::Timing,
+		decode: DeserializeLayer<'_, W>,
+	) -> Result<Accepted, Error> {
+		let builder = ServiceBuilder::new()
+			.layer(logging::LogLayer::new(endpoint)) // optional logging
+			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
+			.layer(transfer::CountRequestsLayer) // the transfer's requests in flight, waits included
+			.layer(self.unauthed.state.retry.clone()) // required to map RetryError to Error; waits hold no place
+			.layer(self.unauthed.state.limits.layer(RequestClass::Transfer)) // the class's concurrency limits
+			.layer(self.unauthed.state.rate_limiter.clone()) // optional
+			.layer(decode) // required to decode the body into the response, and retry one cut short
+			.layer(download_body::full::DownloadLayer::new()); // required to download full response body to bytes
+
+		let builder = {
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			{
+				builder
+					.layer(UploadBandwidthLimiterLayer::new(
+						&self.unauthed.state.upload_limiter,
+					)) // required to map Request to RequestBuilder
+					.layer(self.unauthed.state.download_limiter.clone()) // optional
+			}
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			{
+				builder.map_request(|r: Request<Bytes, reqwest::Url>| -> RequestBuilder {
+					r.into_builder_map_body(|b| b)
+				})
+			}
+		};
+
+		builder
+			.layer(auth::AuthLayer::new(&self.api_key))
+			.service_fn(move |request| {
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					timing.clone(),
+				)
+			})
+			.oneshot(request)
+			.await
 	}
 
 	/// [`Self::post_raw_bytes_auth`] for a lock request: sent as a [`RequestClass::Lock`], in the
@@ -2271,9 +2496,8 @@ impl AuthClient {
 		.await
 	}
 
-	/// [`Self::post_raw_bytes_auth`] under the limits of `class`, `replay` saying whether the
-	/// request can be sent a second time, handing the error of each failed attempt to
-	/// `on_failed_attempt`.
+	/// A raw body under the limits of `class`, `replay` saying whether the request can be sent a
+	/// second time, handing the error of each failed attempt to `on_failed_attempt`.
 	async fn post_raw_bytes_auth_with<Res, F>(
 		&self,
 		request: Bytes,
@@ -2344,7 +2568,11 @@ impl AuthClient {
 		builder
 			.layer(auth::AuthLayer::new(&self.api_key))
 			.service_fn(move |request| {
-				execute_request(request, Arc::clone(&self.unauthed.state.answers))
+				execute_request(
+					request,
+					Arc::clone(&self.unauthed.state.answers),
+					transfer::Timing::Standard,
+				)
 			})
 			.oneshot(request)
 			.await
@@ -2377,16 +2605,16 @@ struct Request<Body, Url> {
 }
 
 /// What says whether a request can be sent a second time (see [`retry::Replayable`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Replay {
 	/// Its method and URL, by the list in [`replay`].
 	Listed,
 	/// Its caller, for a request whose URL does not tell: a lock Acquire, which shares its path
 	/// with the lock's other operations.
 	Safe,
-	/// Its caller, for a chunk of a transfer, up or down: it can be sent a second time, and is
+	/// Its caller, for a chunk of the transfer, up or down: it can be sent a second time, and is
 	/// worth waiting for while the network is away.
-	Transfer,
+	Transfer(crate::network::TransferNet),
 }
 
 impl<Body, Url> Request<Body, Url> {
@@ -2407,8 +2635,8 @@ impl<Body, Url> Request<Body, Url> {
 
 impl<Body> retry::Replayable for Request<Body, reqwest::Url> {
 	fn is_replay_safe(&self) -> bool {
-		match (self.replay, &self.method) {
-			(Replay::Safe | Replay::Transfer, _) => true,
+		match (&self.replay, &self.method) {
+			(Replay::Safe | Replay::Transfer(_), _) => true,
 			(Replay::Listed, RequestMethod::Get) => {
 				replay::is_replay_safe(&reqwest::Method::GET, &self.url)
 			}
@@ -2418,8 +2646,18 @@ impl<Body> retry::Replayable for Request<Body, reqwest::Url> {
 		}
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		self.replay == Replay::Transfer
+	fn transfer(&self) -> Option<&crate::network::TransferNet> {
+		match &self.replay {
+			Replay::Transfer(net) => Some(net),
+			Replay::Listed | Replay::Safe => None,
+		}
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		let next = self.url.host_str().and_then(crate::network::rotated_host)?;
+		// a host name of the list always parses
+		self.url.set_host(Some(next)).ok()?;
+		Some(next)
 	}
 }
 

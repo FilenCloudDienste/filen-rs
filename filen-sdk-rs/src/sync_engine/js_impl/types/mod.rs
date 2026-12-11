@@ -24,6 +24,7 @@ pub use self::survey::{
 use crate::{
 	Error, ErrorKind,
 	job::millis,
+	network::TransferNetState,
 	sync_engine::{
 		BaselineInUse, BaselineSchemaMismatch, ConflictReason, ConflictResolution,
 		ConflictResolved, DeleteGuard, DeletionDecisionOutcome, GuardReason, HaltReason,
@@ -647,6 +648,12 @@ pub enum SyncEventMessage {
 		bytes: u64,
 		total: u64,
 	},
+	/// A transfer started or stopped waiting for the network: changes only.
+	NetworkState {
+		rel_path: String,
+		direction: TransferDirection,
+		state: TransferNetState,
+	},
 	CreatingRemoteDir {
 		rel_path: String,
 	},
@@ -732,6 +739,15 @@ impl From<SyncEvent> for SyncEventMessage {
 				direction,
 				bytes,
 				total,
+			},
+			SyncEvent::NetworkState {
+				rel_path,
+				direction,
+				state,
+			} => Self::NetworkState {
+				rel_path,
+				direction,
+				state,
 			},
 			SyncEvent::CreatingRemoteDir { rel_path } => Self::CreatingRemoteDir { rel_path },
 			SyncEvent::CreatingLocalDir { rel_path } => Self::CreatingLocalDir { rel_path },

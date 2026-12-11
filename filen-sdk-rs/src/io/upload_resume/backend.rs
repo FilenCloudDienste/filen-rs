@@ -20,6 +20,7 @@ use crate::{
 			},
 		},
 	},
+	sync::lock::ResourceLock,
 };
 
 /// The server side of a resuming upload.
@@ -69,12 +70,40 @@ pub(crate) trait ResumeBackend: Sync {
 	) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-/// [`ResumeBackend`] over a logged-in client.
-pub(crate) struct ClientResumeBackend<'a> {
-	pub(crate) client: &'a Client,
+/// How a resuming upload takes the drive lock it registers under.
+pub(crate) trait RegisterLock: Sync {
+	/// Takes the drive lock: before the upload is registered, and again after each wait for the
+	/// network while registering, during which the lock is let go.
+	fn lock_drive(&self) -> impl Future<Output = Result<Arc<ResourceLock>, Error>> + Send;
+
+	/// Runs under `lock` each time it is taken to register the upload of the file `own`; an
+	/// error ends the upload with nothing more sent.
+	fn check_target(
+		&self,
+		own: Uuid,
+		lock: &Arc<ResourceLock>,
+	) -> impl Future<Output = Result<(), Error>> + Send {
+		let _ = (own, lock);
+		std::future::ready(Ok(()))
+	}
 }
 
-impl ResumeBackend for ClientResumeBackend<'_> {
+/// The client's own lock cache and acquisition schedule.
+pub(crate) struct ClientLock<'a>(pub(crate) &'a Client);
+
+impl RegisterLock for ClientLock<'_> {
+	fn lock_drive(&self) -> impl Future<Output = Result<Arc<ResourceLock>, Error>> + Send {
+		self.0.lock_drive()
+	}
+}
+
+/// [`ResumeBackend`] over a logged-in client, taking the drive lock as `lock` does.
+pub(crate) struct ClientResumeBackend<'a, L> {
+	pub(crate) client: &'a Client,
+	pub(crate) lock: L,
+}
+
+impl<L: RegisterLock> ResumeBackend for ClientResumeBackend<'_, L> {
 	fn state(&self) -> &SharedClientState {
 		self.client.client().state()
 	}
@@ -116,9 +145,21 @@ impl ResumeBackend for ClientResumeBackend<'_> {
 		completion: UploadCompletion,
 		info: RemoteFileInfo,
 	) -> Result<RemoteFile, Error> {
-		let lock = self.client.lock_drive().await?;
-		let (response, lock) =
-			register_upload_under_lock(self.client, lock, file, upload_key, completion).await?;
+		// Every lock taken to register under is checked, the first and each taken again.
+		let locked = || async {
+			let lock = self.lock.lock_drive().await?;
+			self.lock.check_target(file.uuid(), &lock).await?;
+			Ok(lock)
+		};
+		let (response, lock) = register_upload_under_lock(
+			self.client,
+			locked().await?,
+			file,
+			upload_key,
+			completion,
+			locked,
+		)
+		.await?;
 		// The caller keeps `file` to start the upload over if registering fails.
 		let remote = remote_file_from_upload(file.clone(), response, info, completion);
 		// `lock` is held until the file is added to its parent's links and shares.
@@ -133,7 +174,7 @@ impl ResumeBackend for ClientResumeBackend<'_> {
 	}
 
 	async fn propagate_existing(&self, file: &RemoteFile) -> Result<(), Error> {
-		let lock = self.client.lock_drive().await?;
+		let lock = self.lock.lock_drive().await?;
 		self.client
 			.update_item_with_maybe_connected_parent(
 				&lock,

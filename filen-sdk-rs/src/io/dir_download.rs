@@ -7,6 +7,7 @@ use std::{
 	},
 };
 
+use crate::network::TransferNet;
 use crate::{
 	Error,
 	auth::shared_client::SharedClient,
@@ -289,6 +290,8 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 		keep: KeepLocalWhen,
 		partial: PartialDownload,
 	) -> crate::runtime::TaskJoin<()> {
+		// The downloads run on tasks of their own, which the caller's transfer does not reach.
+		let net = TransferNet::current();
 		crate::runtime::spawn_erased(async move {
 			let semaphore = Arc::new(tokio::sync::Semaphore::new(
 				client.get_unauth_client().state().max_concurrency(),
@@ -300,7 +303,7 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 				let client = Arc::clone(&client);
 				let entry_complete_sender = entry_complete_sender.clone();
 				let counts = Arc::clone(&counts);
-				join_set.spawn(async move {
+				join_set.spawn(TransferNet::within(net.clone(), async move {
 					let (res, _, file) = Self::download_file_to_path_in_dir_download(
 						&client,
 						remote_file,
@@ -319,7 +322,7 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 						))
 						.await;
 					drop(permit);
-				});
+				}));
 			}
 			join_set.join_all().await;
 		})

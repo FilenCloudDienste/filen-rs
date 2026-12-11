@@ -27,6 +27,7 @@ use crate::{
 	cache::{CacheState, hydrate_by_uuids},
 	connect::ConnectedTargets,
 	fs::{bulk::create_dirs::CreateDirsError, file::cache::CacheableFile},
+	network::TransferNetState,
 	sync::lock::test_support::{held_lock, undriven_runtime},
 	sync_engine::{
 		ConflictReason, SyncMode,
@@ -293,6 +294,176 @@ async fn a_pass_rests_from_when_its_real_release_settles() {
 	};
 	assert!(at > let_go + LockBudget::default().rest);
 	assert_eq!(Instant::now(), at + Duration::from_secs(5));
+}
+
+/// A hold the pass let go because every upload in flight waits is released for real, and counted,
+/// so that those uploads check their target before they register.
+#[tokio::test(start_paused = true)]
+async fn a_hold_is_let_go_while_every_upload_waits() {
+	let borrowed = Borrowed::new();
+	let ctx = borrowed.ctx(Uuid::from_u128(1), None);
+	let waits = PassWaits::new();
+	let mut lease = Lease::Held {
+		lock: Arc::new(crate::sync::lock::test_support::test_lock(
+			tokio::runtime::Handle::try_current().ok(),
+		)),
+		since: Instant::now(),
+	};
+	lease.release_while_waiting(&ctx, &waits);
+	assert!(matches!(lease, Lease::Released { .. }));
+	assert_eq!(waits.released.load(Ordering::Acquire), 1);
+	// nothing held, nothing let go
+	lease.release_while_waiting(&ctx, &waits);
+	assert_eq!(waits.released.load(Ordering::Acquire), 1);
+}
+
+/// The register lock of an upload of `ctx` to `name` that replaces `replaces`, started when the
+/// pass had let the lock go `since` times.
+fn register_lock<'p, 'a>(
+	ctx: &'p ApplyContext<'a>,
+	waits: &'p PassWaits,
+	since: u64,
+	replaces: Option<Uuid>,
+) -> PassRegisterLock<'p, 'a> {
+	PassRegisterLock {
+		ctx,
+		waits,
+		since,
+		started_under: None,
+		parent: Uuid::from_u128(1),
+		name: "f.txt".to_owned(),
+		rel_path: "f.txt",
+		replaces,
+		found: std::sync::Mutex::new(None),
+	}
+}
+
+/// A lock for a register-lock test.
+fn a_lock() -> Arc<ResourceLock> {
+	Arc::new(crate::sync::lock::test_support::test_lock(
+		tokio::runtime::Handle::try_current().ok(),
+	))
+}
+
+/// An upload under the lock it started under, never let go, registers without asking the server
+/// about its target (the offline client would fail any request).
+#[tokio::test]
+async fn an_upload_under_a_lock_kept_throughout_checks_nothing() {
+	let borrowed = Borrowed::new();
+	let ctx = borrowed.ctx(Uuid::from_u128(1), None);
+	let waits = PassWaits::new();
+	let lock = a_lock();
+	let mut register = register_lock(&ctx, &waits, 0, None);
+	register.started_under = Some(Arc::downgrade(&lock));
+	assert!(
+		(&register)
+			.check_target(Uuid::from_u128(9), &lock)
+			.await
+			.is_ok()
+	);
+	assert!(register.found().is_none());
+}
+
+/// One whose lock is another than the one it started under (its lease lapsed and was taken
+/// again) asks for its target first, though the pass let nothing go: a failure to read it is no
+/// conflict.
+#[tokio::test]
+async fn an_upload_under_a_lock_taken_again_checks_its_target_first() {
+	let borrowed = Borrowed::new();
+	let ctx = borrowed.ctx(Uuid::from_u128(1), None);
+	let waits = PassWaits::new();
+	let (started, retaken) = (a_lock(), a_lock());
+	let mut register = register_lock(&ctx, &waits, 0, None);
+	register.started_under = Some(Arc::downgrade(&started));
+	assert!(
+		(&register)
+			.check_target(Uuid::from_u128(9), &retaken)
+			.await
+			.is_err()
+	);
+	assert!(register.found().is_none());
+}
+
+/// One whose pass let the lock go meanwhile asks for its target first, each time it takes the lock.
+#[tokio::test]
+async fn an_upload_after_the_lock_was_let_go_checks_its_target_first() {
+	let borrowed = Borrowed::new();
+	let ctx = borrowed.ctx(Uuid::from_u128(1), None);
+	let waits = PassWaits::new();
+	let lock = a_lock();
+	let mut register = register_lock(&ctx, &waits, 0, None);
+	register.started_under = Some(Arc::downgrade(&lock));
+	waits.released.store(1, Ordering::Release);
+	for _ in 0..2 {
+		assert!(
+			(&register)
+				.check_target(Uuid::from_u128(9), &lock)
+				.await
+				.is_err()
+		);
+	}
+	assert!(register.found().is_none());
+}
+
+/// A one-way pass's local side is the authority: its upload registers whatever the remote holds.
+#[tokio::test]
+async fn a_one_way_upload_registers_whatever_the_remote_holds() {
+	let borrowed = Borrowed::new();
+	let mut ctx = borrowed.ctx(Uuid::from_u128(1), None);
+	ctx.mode = SyncMode::LocalToRemote;
+	let waits = PassWaits::new();
+	waits.released.store(1, Ordering::Release);
+	let register = register_lock(&ctx, &waits, 0, Some(Uuid::from_u128(5)));
+	assert!(
+		(&register)
+			.check_target(Uuid::from_u128(9), &a_lock())
+			.await
+			.is_ok()
+	);
+}
+
+/// What an upload may register over once the lock went from under it: the file read, none where
+/// none was, or itself, registered by an earlier send whose answer was lost. Anything else is a
+/// conflict.
+#[test]
+fn an_upload_registers_only_over_what_the_pass_read_or_itself() {
+	let (read, own, other) = (Uuid::from_u128(5), Uuid::from_u128(9), Uuid::from_u128(7));
+	assert!(still_the_target(Some(read), Some(read), own));
+	assert!(still_the_target(None, None, own));
+	assert!(still_the_target(Some(own), Some(read), own));
+	assert!(still_the_target(Some(own), None, own));
+	assert!(!still_the_target(Some(other), Some(read), own));
+	assert!(!still_the_target(None, Some(read), own));
+	assert!(!still_the_target(Some(other), None, own));
+}
+
+/// A transfer's network states reach the apply loop as events of its path and direction, in
+/// order.
+#[test]
+fn network_states_reach_the_loop_as_events_of_the_transfer() {
+	let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+	let callback = network_callback(&sender, "dir/f.bin", TransferDirection::Download);
+	callback(TransferNetState::WaitingForNetwork);
+	callback(TransferNetState::Resumed);
+	drop(callback);
+	for state in [
+		TransferNetState::WaitingForNetwork,
+		TransferNetState::Resumed,
+	] {
+		let SyncEvent::NetworkState {
+			rel_path,
+			direction,
+			state: heard,
+		} = receiver.try_recv().unwrap()
+		else {
+			panic!("a network state is heard");
+		};
+		assert_eq!(
+			(rel_path.as_str(), direction, heard),
+			("dir/f.bin", TransferDirection::Download, state)
+		);
+	}
+	assert!(receiver.try_recv().is_err());
 }
 
 /// [`note_failure`] of `error` as the pass takes it when no server was shown answering while its
@@ -2254,6 +2425,7 @@ async fn an_edit_uploads_under_a_rejected_name_only_the_remote_holds() {
 					parent: Some(root),
 				},
 				&progress,
+				(&PassWaits::new(), None),
 				&mut None,
 			)
 			.await

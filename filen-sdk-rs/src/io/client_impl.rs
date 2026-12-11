@@ -38,7 +38,8 @@ use crate::{
 		CanonicalPath, FilenMetaExt, PartialDownload,
 		meta_ext::FileTimesExt,
 		upload_resume::{
-			ClientResumeBackend, ResumeCallbacks, ResumeSource, UploadJournalStore, upload_resuming,
+			ClientLock, ClientResumeBackend, RegisterLock, ResumeCallbacks, ResumeSource,
+			UploadJournalStore, upload_resuming,
 		},
 	},
 	util::AtomicDropCanceller,
@@ -400,10 +401,34 @@ impl Client {
 		callback: Option<MaybeSendCallback<'_, u64>>,
 		on_resumed: Option<MaybeSendCallback<'_, u64>>,
 	) -> Result<(RemoteFile, std::fs::File), Error> {
+		self.upload_file_from_path_resuming_with(
+			builder,
+			path,
+			journal,
+			ResumeCallbacks {
+				callback,
+				on_resumed,
+			},
+			ClientLock(self),
+		)
+		.await
+	}
+
+	/// [`upload_file_from_path_resuming`](Self::upload_file_from_path_resuming), registering the
+	/// upload under the drive lock as `lock` takes it.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) async fn upload_file_from_path_resuming_with(
+		&self,
+		builder: FileBuilderOptionalName,
+		path: PathBuf,
+		journal: &dyn UploadJournalStore,
+		callbacks: ResumeCallbacks<'_>,
+		lock: impl RegisterLock,
+	) -> Result<(RemoteFile, std::fs::File), Error> {
 		let (meta, file, path) = open_source(path).await?;
 		let builder = self.resolve_path_builder(builder, &path, &meta)?;
 		upload_resuming(
-			&ClientResumeBackend { client: self },
+			&ClientResumeBackend { client: self, lock },
 			ResumeSource {
 				builder,
 				file,
@@ -411,10 +436,7 @@ impl Client {
 				path,
 			},
 			journal,
-			ResumeCallbacks {
-				callback,
-				on_resumed,
-			},
+			callbacks,
 		)
 		.await
 	}

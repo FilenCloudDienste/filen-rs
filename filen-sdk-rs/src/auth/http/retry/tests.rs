@@ -12,10 +12,26 @@ use tokio::time::Duration;
 use tower::{Layer, Service, ServiceExt, retry::Policy};
 
 use super::{
-	MAX_CONNECT_RETRIES, MAX_LOST_TRANSPORT_RETRIES, MAX_RETRIES, MAX_TRANSPORT_RETRIES,
+	AttemptErrorKind, MAX_CONNECT_RETRIES, MAX_LOST_TRANSPORT_RETRIES, MAX_RETRIES,
 	OnFailedAttemptLayer, Replayable, RetryError, RetryMapLayer, RetryPolicy,
 };
-use crate::auth::http::{test_support::pauses, tower_wasm_time::tps_budget::TpsBudget};
+use crate::{
+	ErrorKind,
+	auth::http::{test_support::pauses, tower_wasm_time::tps_budget::TpsBudget},
+	network::{MAX_BACKOFF, TRANSFER_RETRY_BUDGET, TransferNet},
+};
+
+impl AttemptErrorKind for () {
+	fn attempt_error_kind(&self) -> ErrorKind {
+		ErrorKind::Reqwest
+	}
+}
+
+impl AttemptErrorKind for &'static str {
+	fn attempt_error_kind(&self) -> ErrorKind {
+		ErrorKind::Reqwest
+	}
+}
 
 /// The request most tests here send: one that cannot be sent a second time, which is how every
 /// class behaved before a request could say otherwise.
@@ -24,23 +40,38 @@ impl Replayable for () {
 		false
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		false
+	fn transfer(&self) -> Option<&TransferNet> {
+		None
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		None
 	}
 }
 
-/// A chunk of a transfer: it can be sent a second time, and is waited for while the network is
-/// away.
+/// A chunk of a transfer: it can be sent a second time, is waited for while the network is away,
+/// and counts the hosts it was pointed at.
 #[derive(Clone)]
-struct Chunk;
+struct Chunk(TransferNet, Arc<AtomicUsize>);
+
+impl Chunk {
+	fn new() -> Self {
+		Self(TransferNet::new(None), Arc::default())
+	}
+}
 
 impl Replayable for Chunk {
 	fn is_replay_safe(&self) -> bool {
 		true
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		true
+	fn transfer(&self) -> Option<&TransferNet> {
+		Some(&self.0)
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		self.1.fetch_add(1, Ordering::SeqCst);
+		None
 	}
 }
 
@@ -53,8 +84,12 @@ impl Replayable for Read {
 		true
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		false
+	fn transfer(&self) -> Option<&TransferNet> {
+		None
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		None
 	}
 }
 
@@ -68,8 +103,12 @@ impl Replayable for Asked {
 		true
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		false
+	fn transfer(&self) -> Option<&TransferNet> {
+		None
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		None
 	}
 }
 
@@ -79,13 +118,24 @@ const CONNECT_PAUSES: [Duration; 3] = [
 	Duration::from_millis(800),
 ];
 
-const TRANSPORT_PAUSES: [Duration; 5] = [
-	Duration::from_secs(1),
-	Duration::from_secs(2),
-	Duration::from_secs(4),
-	Duration::from_secs(8),
-	Duration::from_secs(16),
-];
+/// Checks the pauses a chunk was sent again after: each doubling up to [`MAX_BACKOFF`], less
+/// its jitter, and all of them within the transfer's budget, which they nearly spend.
+fn assert_transfer_schedule(pauses: &[Duration]) {
+	for (retry, pause) in pauses.iter().enumerate() {
+		let nominal = Duration::from_secs(1u64 << retry.min(5)).min(MAX_BACKOFF);
+		assert!(
+			// the timers round a pause up to the millisecond
+			*pause >= nominal / 2 && *pause <= nominal + Duration::from_millis(1),
+			"retry {retry} paused {pause:?}"
+		);
+	}
+	let total: Duration = pauses.iter().sum();
+	assert!(
+		total <= TRANSFER_RETRY_BUDGET + Duration::from_secs(1),
+		"{total:?}"
+	);
+	assert!(total > TRANSFER_RETRY_BUDGET - MAX_BACKOFF, "{total:?}");
+}
 
 /// A single request that always fails with a retryable error must give up after `MAX_RETRIES`
 /// retries — even though the budget (with its constant `reserve` floor) would otherwise keep
@@ -191,22 +241,77 @@ async fn connect_cap_does_not_consume_the_immediate_cap() {
 
 /// A failure that leaves open whether the request was processed is retried at once, under the
 /// instant class's cap, for a request that can be sent a second time, and not at all for one
-/// that cannot.
+/// that cannot. A chunk of a transfer is retried on its transfer's budget.
 #[tokio::test(start_paused = true)]
 async fn an_ambiguous_failure_is_retried_only_for_a_replay_safe_request() {
 	let ambiguous = || RetryError::RetryIfReplaySafe(());
 	assert_eq!(pauses(Read, ambiguous).await, [Duration::ZERO; 10]);
-	assert_eq!(pauses(Chunk, ambiguous).await, [Duration::ZERO; 10]);
+	assert_transfer_schedule(&pauses(Chunk::new(), ambiguous).await);
 	assert_eq!(pauses((), ambiguous).await, [Duration::ZERO; 0]);
 }
 
-/// A lost transport under a chunk of a transfer is waited out on the transport schedule: 31s
-/// without a network, six sends.
+/// A chunk of a transfer is sent again on every failure but a final one, within its transfer's
+/// budget, after a pause that doubles up to its cap: a lost transport, a refused connect, an
+/// instant class, a timeout.
 #[tokio::test(start_paused = true)]
-async fn a_lost_transport_is_waited_out_for_a_chunk_of_a_transfer() {
-	let waited = pauses(Chunk, || RetryError::RetryLostTransport(())).await;
-	assert_eq!(waited, TRANSPORT_PAUSES);
-	assert_eq!(waited.iter().sum::<Duration>(), Duration::from_secs(31));
+async fn a_chunk_of_a_transfer_is_retried_within_its_budget_on_every_failure_but_a_final_one() {
+	for tag in [
+		RetryError::Retry(()),
+		RetryError::RetryLostTransport(()),
+		RetryError::RetryAfterBackoff(()),
+		RetryError::RetryIfTransfer(()),
+	] {
+		assert_transfer_schedule(&pauses(Chunk::new(), || tag.clone()).await);
+	}
+	assert_eq!(
+		pauses(Chunk::new(), || RetryError::NoRetry(())).await,
+		[Duration::ZERO; 0]
+	);
+}
+
+/// A timeout, or a certificate a captive portal presented, is final for any request but a chunk
+/// of a transfer.
+#[tokio::test(start_paused = true)]
+async fn a_transfer_only_failure_is_final_for_any_other_request() {
+	let transfer_only = || RetryError::RetryIfTransfer(());
+	assert_eq!(pauses(Read, transfer_only).await, [Duration::ZERO; 0]);
+	assert_eq!(pauses((), transfer_only).await, [Duration::ZERO; 0]);
+}
+
+/// Each retry of a chunk goes to another host; a request of no transfer keeps its own.
+#[tokio::test(start_paused = true)]
+async fn each_retry_of_a_chunk_goes_to_another_host() {
+	let chunk = Chunk::new();
+	let retries = pauses(chunk.clone(), || RetryError::RetryLostTransport(())).await;
+	assert_eq!(chunk.1.load(Ordering::SeqCst), retries.len());
+}
+
+/// An answered chunk is the transfer's progress, which starts every other chunk's budget over
+/// but not its pauses: a chunk that keeps failing beside answered ones goes on backing off.
+#[tokio::test(start_paused = true)]
+async fn an_answered_chunk_starts_its_transfers_budget_over_but_not_the_others_pauses() {
+	let chunk = Chunk::new();
+	let mut failing = RetryPolicy::new(TpsBudget::default());
+	let mut lost: Result<(), RetryError<()>> = Err(RetryError::RetryLostTransport(()));
+	for _ in 0..4 {
+		failing
+			.retry(&mut chunk.clone(), &mut lost)
+			.expect("within the budget")
+			.await;
+	}
+	let mut answered: Result<(), RetryError<()>> = Ok(());
+	assert!(
+		RetryPolicy::new(TpsBudget::default())
+			.retry(&mut chunk.clone(), &mut answered)
+			.is_none()
+	);
+	let start = tokio::time::Instant::now();
+	failing
+		.retry(&mut chunk.clone(), &mut lost)
+		.expect("within the budget")
+		.await;
+	// the fifth pause, 16 s less up to half of it
+	assert!(start.elapsed() >= Duration::from_secs(8));
 }
 
 /// Under any other request that can be sent a second time it is retried at once, twice: enough
@@ -221,16 +326,13 @@ async fn a_lost_transport_is_retried_twice_at_once_for_a_request_of_no_transfer(
 }
 
 /// A connect that keeps failing means the network is away for longer than a blip. A chunk of a
-/// transfer goes on from the connect class's pauses to the transport schedule's: 32.4s, nine
-/// sends. Any other request still gives up after the connect class's, also one that can be sent
-/// a second time: a device without a network hears so promptly.
+/// transfer waits it out within its budget. Any other request still gives up after the connect
+/// class's pauses, also one that can be sent a second time: a device without a network hears so
+/// promptly.
 #[tokio::test(start_paused = true)]
 async fn only_a_chunk_of_a_transfer_outlasts_the_connect_backoff() {
 	let refused = || RetryError::RetryAfterBackoff(());
-	assert_eq!(
-		pauses(Chunk, refused).await,
-		[&CONNECT_PAUSES[..], &TRANSPORT_PAUSES[..]].concat()
-	);
+	assert_transfer_schedule(&pauses(Chunk::new(), refused).await);
 	assert_eq!(pauses(Read, refused).await, CONNECT_PAUSES);
 	assert_eq!(pauses((), refused).await, CONNECT_PAUSES);
 }
@@ -297,7 +399,8 @@ async fn lost_transport_retries_leave_the_shared_budget_untouched() {
 	for _ in 0..CONCURRENT_REQUESTS {
 		let (mut chunk, mut read) = (policy.clone(), policy.clone());
 		let mut lost: Result<(), RetryError<()>> = Err(RetryError::RetryLostTransport(()));
-		while chunk.retry(&mut Chunk, &mut lost).is_some() {}
+		let mut request = Chunk::new();
+		while chunk.retry(&mut request, &mut lost).is_some() {}
 		while read.retry(&mut Read, &mut lost).is_some() {}
 	}
 
@@ -358,16 +461,16 @@ where
 		.collect()
 }
 
-/// Every chunk of many failing together gets its whole transport schedule, whatever the budget.
+/// Every chunk of many failing together keeps going for its transfer's whole budget, whatever
+/// the shared budget, and spends it at the pace of the clock, not once per chunk.
 #[tokio::test(start_paused = true)]
-async fn every_chunk_failing_together_gets_its_whole_transport_schedule() {
+async fn every_chunk_failing_together_gets_its_whole_budget() {
 	let start = tokio::time::Instant::now();
-	let sends = sends_of_requests_failing_together(Chunk, CONCURRENT_REQUESTS).await;
-	assert_eq!(start.elapsed(), Duration::from_secs(31));
-	assert_eq!(
-		sends,
-		[(MAX_TRANSPORT_RETRIES + 1) as usize; CONCURRENT_REQUESTS]
-	);
+	let sends = sends_of_requests_failing_together(Chunk::new(), CONCURRENT_REQUESTS).await;
+	// the timers round each pause up to the millisecond
+	assert!(start.elapsed() <= TRANSFER_RETRY_BUDGET + Duration::from_secs(1));
+	assert!(start.elapsed() > TRANSFER_RETRY_BUDGET - MAX_BACKOFF);
+	assert!(sends.iter().all(|sends| *sends > 30), "{sends:?}");
 }
 
 /// Every other replay-safe request of many failing together is sent three times at most, with
@@ -391,30 +494,35 @@ async fn a_single_attempt_is_not_retried_after_a_lost_transport() {
 			calls: calls.clone(),
 			error: RetryError::RetryLostTransport("fetch failed"),
 		});
-	assert_eq!(stack.clone().oneshot(Chunk).await, Err("fetch failed"));
+	assert_eq!(
+		stack.clone().oneshot(Chunk::new()).await,
+		Err("fetch failed")
+	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 	assert_eq!(stack.oneshot(Read).await, Err("fetch failed"));
 	assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// Dropping a request's future during a pause ends it there: the request is not sent again and
-/// nothing waits the pause out. This is how an aborted or failed transfer stops its chunks.
+/// Dropping a request's future during a pause ends it there: the request is not sent again,
+/// nothing waits the pause out, and its transfer no longer counts it as waiting. This is how an
+/// aborted, paused or failed transfer stops its chunks.
 #[tokio::test(start_paused = true)]
-async fn dropping_the_request_during_a_transport_pause_sends_nothing_more() {
+async fn dropping_the_request_during_a_pause_sends_nothing_more() {
 	let calls = Arc::new(AtomicUsize::new(0));
 	let stack = RetryMapLayer::new(RetryPolicy::new(TpsBudget::default())).layer(AlwaysFails {
 		calls: calls.clone(),
 		error: RetryError::RetryLostTransport("fetch failed"),
 	});
+	let chunk = Chunk::new();
 
-	// 1s + 2s of pauses have passed and the third attempt has failed: the request is dropped
-	// half a second into its 4s pause.
-	let dropped = tokio::time::timeout(Duration::from_millis(3500), stack.oneshot(Chunk)).await;
+	let dropped = tokio::time::timeout(Duration::from_secs(20), stack.oneshot(chunk.clone())).await;
 	assert!(dropped.is_err(), "the request was still pausing");
-	assert_eq!(calls.load(Ordering::SeqCst), 3);
+	let sent = calls.load(Ordering::SeqCst);
+	assert!(sent > 1);
+	assert_eq!(*chunk.0.waiting().borrow(), 0);
 
 	tokio::time::sleep(Duration::from_secs(60)).await;
-	assert_eq!(calls.load(Ordering::SeqCst), 3);
+	assert_eq!(calls.load(Ordering::SeqCst), sent);
 }
 
 // ---- Reproduction of the nightly hang (deterministic, via tokio's paused clock) ----

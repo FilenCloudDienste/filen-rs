@@ -35,7 +35,14 @@ pub(crate) async fn upload_file_chunk(
 		hex::display(data_hash.as_slice()),
 	);
 
+	// The transfer this chunk belongs to, if its caller runs it as part of one; else a transfer
+	// of its own.
 	client
-		.post_raw_bytes_auth(chunk, &url, ingest_url.into())
+		.post_raw_bytes_auth(
+			chunk,
+			&url,
+			ingest_url.into(),
+			crate::network::TransferNet::current_or_new(),
+		)
 		.await
 }

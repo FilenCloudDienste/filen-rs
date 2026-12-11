@@ -77,8 +77,9 @@ where
 						// API documents are still caught by the deserialize layer's EOF
 						// classification, which is target-agnostic.
 						Ok(Some(Err(e))) => return Err(RetryError::RetryLostTransport(e.into())),
-						// fails fast, as a read timeout does on the other targets
-						Err(timeout) => return Err(RetryError::NoRetry(timeout.into())),
+						// fails fast, as a read timeout does on the other targets, but for a
+						// chunk of a transfer
+						Err(timeout) => return Err(RetryError::RetryIfTransfer(timeout.into())),
 					}
 				}
 			})
@@ -189,6 +190,7 @@ mod native {
 								}
 							}
 							Poll::Ready(Some(Err(e))) => {
+								let is_timeout = e.is_timeout();
 								// A mid-body read timeout must fail fast, not retry: the request
 								// timeout classification (see execute_request) treats timeouts as
 								// non-retryable, and retrying a stalled stream would burn another
@@ -201,10 +203,13 @@ mod native {
 								// A body error names no URL of its own (reqwest sets one only on errors
 								// before the response), so it gets the request's: what tells the sync
 								// engine which server it failed on (`sync_engine::apply::reach`).
-								return Poll::Ready(Err(RetryError::replayable_if(
-									!e.is_timeout(),
-									Error::from(e.with_url(url.clone())),
-								)));
+								let error = Error::from(e.with_url(url.clone()));
+								// a timeout is final, but for a chunk of a transfer
+								return Poll::Ready(Err(if is_timeout {
+									RetryError::RetryIfTransfer(error)
+								} else {
+									RetryError::RetryIfReplaySafe(error)
+								}));
 							}
 							Poll::Ready(None) => {
 								// A clean end-of-stream short of the declared length means the
@@ -258,9 +263,9 @@ mod tests {
 	use crate::auth::http::{ClientConfig, retry::RetryError};
 
 	/// A host that streams part of a body then stalls trips the read timeout mid-body. The
-	/// documented HTTP policy is to fail fast on timeouts, so this must be classified NoRetry —
-	/// not retried for another full read timeout (which, over MAX_RETRIES at 300s spacing, would
-	/// let a single stalled chunk hang for ~55 minutes on mobile).
+	/// documented HTTP policy is to fail fast on timeouts, so this must be final for any request
+	/// but a chunk of a transfer — not retried for another full read timeout. A chunk is sent again
+	/// within its transfer's budget, on another host.
 	#[tokio::test]
 	async fn mid_body_read_timeout_is_not_retryable() {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -286,9 +291,10 @@ mod tests {
 		let fut =
 			DownloadBodyFuture::new(async move { Ok::<_, RetryError<crate::Error>>(response) });
 		match fut.await {
-			Err(RetryError::NoRetry(_)) => {}
+			// final, but for a chunk of a transfer
+			Err(RetryError::RetryIfTransfer(_)) => {}
 			Err(tagged) => {
-				panic!("a mid-body read timeout must be NoRetry (fail-fast), but was {tagged:?}")
+				panic!("a mid-body read timeout must fail fast, but was {tagged:?}")
 			}
 			Ok(_) => panic!("the body read must not complete while the server stalls mid-body"),
 		}

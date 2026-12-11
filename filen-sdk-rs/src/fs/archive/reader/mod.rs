@@ -43,6 +43,7 @@ use crate::{
 		file::enums::RemoteFileType,
 	},
 	job::{JobControl, report::JobFailed},
+	network::TransferNet,
 	thumbnail::EmbeddedPreview,
 	util::{MaybeSend, SeededMap},
 };
@@ -187,7 +188,9 @@ impl ArchiveReader {
 		entry: ArchiveEntryId,
 		control: JobControl,
 	) -> Result<EntryByteAccess, Arc<Error>> {
-		self.reader.entry_byte_access(entry, &control).await
+		TransferNet::current_or_new()
+			.scope(self.reader.entry_byte_access(entry, &control))
+			.await
 	}
 
 	/// Writes bytes `start..end` of `entry`, which has to be [`EntryByteAccess::Mapped`] or
@@ -219,8 +222,11 @@ impl ArchiveReader {
 	where
 		W: AsyncWrite + Unpin + MaybeSend,
 	{
-		self.reader
-			.read_entry_range(entry, start, end, writer, &control)
+		TransferNet::current_or_new()
+			.scope(
+				self.reader
+					.read_entry_range(entry, start, end, writer, &control),
+			)
 			.await
 	}
 
@@ -280,9 +286,8 @@ impl ArchiveReader {
 		callback: impl ListCallback,
 		control: JobControl,
 	) -> Result<ArchiveReader, ListFailed> {
-		let (bytes, name) = self
-			.reader
-			.entry_bytes(entry, &control)
+		let (bytes, name) = TransferNet::current_or_new()
+			.scope(self.reader.entry_bytes(entry, &control))
 			.await
 			.map_err(|error| JobFailed {
 				report: ListReport::empty(),
@@ -310,8 +315,11 @@ impl ArchiveReader {
 	where
 		W: AsyncWrite + Unpin + MaybeSend,
 	{
-		self.reader
-			.write_entry_embedded_preview(entry, writer, &control)
+		TransferNet::current_or_new()
+			.scope(
+				self.reader
+					.write_entry_embedded_preview(entry, writer, &control),
+			)
 			.await
 	}
 
@@ -692,18 +700,26 @@ impl Reader {
 	{
 		let reporter = EntryDownloadReporter::new(callback, self.source.len());
 		reporter.set_phase(EntryDownloadPhase::Reading);
-		let read = match self.resolve(entry, control).await {
-			Ok(Resolved::Mapped { size, .. }) => {
-				reporter.entry_found(Some(size));
-				self.read_entry_range(entry, 0, size, writer, control)
-					.await
-					.map(|()| size)
-			}
-			Ok(
-				Resolved::Seekable { .. } | Resolved::Whole { .. } | Resolved::Sequential { .. },
-			) => Err(Arc::new(EntryDownloadError::NotIndexed.into())),
-			Err(error) => Err(error),
-		};
+		// the member's resolution and its read are the download's transfer
+		let read = reporter
+			.ops()
+			.in_transfer(async {
+				match self.resolve(entry, control).await {
+					Ok(Resolved::Mapped { size, .. }) => {
+						reporter.entry_found(Some(size));
+						self.read_entry_range(entry, 0, size, writer, control)
+							.await
+							.map(|()| size)
+					}
+					Ok(
+						Resolved::Seekable { .. }
+						| Resolved::Whole { .. }
+						| Resolved::Sequential { .. },
+					) => Err(Arc::new(EntryDownloadError::NotIndexed.into())),
+					Err(error) => Err(error),
+				}
+			})
+			.await;
 		match read {
 			Ok(size) => {
 				reporter.wrote(size);

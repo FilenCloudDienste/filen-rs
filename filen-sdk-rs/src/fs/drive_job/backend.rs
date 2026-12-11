@@ -339,8 +339,8 @@ impl DriveBackend for ClientBackend {
 		// the upload is shared with its chunk uploads; register a copy that carries the final name
 		let mut file = upload.file.clone();
 		file.root.name = name.clone();
-		// The job confirmed its lock right before this. A send after a pause, which could
-		// outlast that lease, takes the drive lock through the client's lock cache instead (the
+		// The job confirmed its lock right before this. A send after a pause, during which the
+		// lock was let go, takes the drive lock through the client's lock cache instead (the
 		// job's lock while its lease stands, see `set_dir_color`) and confirms it first.
 		let relocked = async |held: Option<Arc<ResourceLock>>| -> Result<_, Error> {
 			let lock = match held {
@@ -353,7 +353,7 @@ impl DriveBackend for ClientBackend {
 		let (response, _lock) = send_through_an_outage(
 			None,
 			|| complete_upload(&self.client, &file, &upload.upload_key, completion),
-			relocked,
+			async || relocked(None).await,
 		)
 		.await?;
 		Ok(remote_file_from_upload(file, response, info, completion))

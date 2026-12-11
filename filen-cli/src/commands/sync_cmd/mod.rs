@@ -268,6 +268,7 @@ use clap::{ArgGroup, Subcommand};
 use console::style;
 use filen_sdk_rs::{
 	auth::Client,
+	network::TransferNetState,
 	sync_engine::{
 		BaselineInUse, ConflictReason, ConflictResolution, ConflictResolved, GuardReason, PairId,
 		PairRecord, PlannedActionKind, ResolutionRefused, SyncEngine, SyncEvent, SyncMode,
@@ -844,6 +845,7 @@ fn line_kind(event: &SyncEvent) -> LineKind {
 		| SyncEvent::Uploading { .. }
 		| SyncEvent::Downloading { .. }
 		| SyncEvent::Progress { .. }
+		| SyncEvent::NetworkState { .. }
 		| SyncEvent::CreatingRemoteDir { .. }
 		| SyncEvent::CreatingLocalDir { .. }
 		| SyncEvent::TrashingRemote { .. }
@@ -1548,6 +1550,18 @@ fn format_sync_event(event: &SyncEvent) -> Option<String> {
 		SyncEvent::Uploading { rel_path } => format!("Uploaded {rel_path}"),
 		SyncEvent::Downloading { rel_path } => format!("Downloaded {rel_path}"),
 		SyncEvent::Progress { .. } => return None,
+		SyncEvent::NetworkState {
+			rel_path, state, ..
+		} => match state {
+			TransferNetState::Retrying { next_in_ms, .. } => {
+				format!("Retrying {rel_path} in {}s", next_in_ms.div_ceil(1000))
+			}
+			TransferNetState::WaitingForNetwork => {
+				format!("Waiting for the network to go on with {rel_path}")
+			}
+			TransferNetState::Resumed => format!("Resumed {rel_path}"),
+			TransferNetState::Ended => return None,
+		},
 		// The other actions report their event before they run, so an `ActionFailed` can follow; the
 		// pass's summary counts what was done.
 		SyncEvent::CreatingRemoteDir { rel_path } => {

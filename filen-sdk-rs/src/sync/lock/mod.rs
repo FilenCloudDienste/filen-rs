@@ -23,12 +23,13 @@ use tracing::debug;
 // paused-clock unit tests (and wasm) stay coherent: tokio's Instant on native, the clock every
 // thread shares on wasm.
 use crate::clock::{Instant, sleep, timeout};
+use crate::network::{OutageClock, TransferNet};
 
 use crate::{
 	ErrorKind, api,
 	auth::{
 		Client,
-		http::{AuthClient, failed_before_sending, is_lost_transport, transport_pauses},
+		http::{AuthClient, failed_before_sending, is_lost_transport},
 	},
 	consts::gateway_url,
 	error::{Error, LockLostError},
@@ -1854,39 +1855,67 @@ where
 }
 
 /// Sends with `send`, under a lease its caller confirmed right before, and waits out a network
-/// that is away between sends: after one that failed with a lost transport
-/// ([`is_lost_transport`]) it pauses as the retry layer does for a chunk of a transfer
-/// ([`transport_pauses`]), hands `lease` to `reconfirm` for the lease to send under next, which
-/// confirms the held one or takes a new one (see [`confirm_or_retake`]), and sends again. So a
-/// request that must only go out under the lock is never sent again under a lease that may have
-/// lapsed during the pause, which the retry layer, sending it again itself, could not promise.
+/// that is away between sends as a chunk of a transfer does (see [`crate::network`]): after a send
+/// that failed with a lost transport ([`is_lost_transport`]) it lets the lease go, so that the
+/// account's other devices are not held up while it waits, pauses within the transfer's budget, or
+/// waits for the network while the device is offline, then takes a lease anew with `retake`, which
+/// confirms what it takes (see [`confirm_or_retake`]), and sends again. So a request that must only
+/// go out under the lock is never sent again under a lease that may have lapsed during the pause,
+/// which the retry layer, sending it again itself, could not promise.
 ///
-/// Returns the answer with the lease the answered send went out under. A failure to reconfirm
-/// ends it with nothing more sent, as does any other failure of `send`, and a transport still
-/// lost after the last pause.
-pub(crate) async fn send_through_an_outage<L, T, SendFut, ReconfirmFut>(
-	mut lease: L,
+/// The waits count as the current transfer's ([`TransferNet::current_or_new`]): its observer
+/// hears of them, and a success of any of its requests starts the budget over.
+///
+/// Returns the answer with the lease the answered send went out under. A failure to retake ends it
+/// with nothing more sent, as does any other failure of `send`, and a transport still lost once the
+/// budget is spent.
+pub(crate) async fn send_through_an_outage<L, T, SendFut, RetakeFut>(
+	lease: L,
 	mut send: impl FnMut() -> SendFut,
-	mut reconfirm: impl FnMut(L) -> ReconfirmFut,
+	mut retake: impl FnMut() -> RetakeFut,
 ) -> Result<(T, L), Error>
 where
 	SendFut: Future<Output = Result<T, Error>>,
-	ReconfirmFut: Future<Output = Result<L, Error>>,
+	RetakeFut: Future<Output = Result<L, Error>>,
 {
-	let mut pauses = transport_pauses();
+	let net = TransferNet::current_or_new();
+	let _request = net.request();
+	let mut clock = OutageClock::default();
+	let mut lease = Some(lease);
 	loop {
-		match send().await {
-			Ok(answer) => return Ok((answer, lease)),
-			Err(error) if is_lost_transport(&error) => {
-				let Some(pause) = pauses.next() else {
-					return Err(error);
-				};
-				tracing::warn!("{error}; sending again under the lock in {pause:?}");
-				sleep(pause).await;
-				lease = reconfirm(lease).await?;
+		// The lease to send under: the one held, or one taken again after a wait. Taking it fails
+		// in transport as a send does while the network is away, and is waited out the same way;
+		// the time it waits behind another holder of the lock is no outage, and charges nothing.
+		let held = match lease.take() {
+			Some(held) => Ok(held),
+			None => retake().await,
+		};
+		let error = match held {
+			Ok(held) => {
+				clock.start_attempt(&net);
+				match send().await {
+					Ok(answer) => {
+						net.note_answered();
+						return Ok((answer, held));
+					}
+					// let go during the wait, so the account's other devices are not held up
+					Err(error) => error,
+				}
 			}
-			Err(error) => return Err(error),
+			Err(error) => error,
+		};
+		if !is_lost_transport(&error) {
+			return Err(error);
 		}
+		let Some(pause) = clock.after_failure(&net, error.kind()) else {
+			return Err(error);
+		};
+		tracing::warn!(
+			"{error}; sending again under the lock in {:?} (online: {})",
+			pause.delay,
+			crate::network::is_online(),
+		);
+		crate::network::wait_out(net.clone(), pause).await;
 	}
 }
 

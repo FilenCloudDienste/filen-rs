@@ -166,6 +166,11 @@ required-features = ["sync-engine", "bench-internals"]
 name = "web_clock_tests"
 required-features = ["wasm-full"]
 
+# The network state's unit tests, which run on wasm32 only (the file says how).
+[[test]]
+name = "web_network_tests"
+required-features = ["wasm-full"]
+
 [[bench]]
 name = "cache_insertion"
 harness = false

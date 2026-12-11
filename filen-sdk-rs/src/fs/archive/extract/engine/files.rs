@@ -176,8 +176,12 @@ impl<B: DisposalBackend> Driver<B> {
 		let upload = Arc::clone(&file.upload);
 		let backend = Arc::clone(&self.backend);
 		let op = self.reporter.op();
+		let upload_chunk = self
+			.reporter
+			.ops()
+			.in_transfer(async move { backend.upload_chunk(&upload, index, data).await });
 		self.uploads.push(Box::pin(async move {
-			let result = backend.upload_chunk(&upload, index, data).await;
+			let result = upload_chunk.await;
 			drop((permit, op));
 			(ordinal, len, result)
 		}) as MaybeSendBoxFuture<'static, _>);

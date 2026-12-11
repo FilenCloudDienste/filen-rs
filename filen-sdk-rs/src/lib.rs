@@ -75,6 +75,7 @@ pub(crate) mod job;
 	feature = "napi"
 ))]
 pub mod js;
+pub mod network;
 pub mod notes;
 pub mod obs;
 // The OS's certificate verifier and proxy settings, on the desktop and mobile targets (build.rs's

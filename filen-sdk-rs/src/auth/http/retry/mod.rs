@@ -5,14 +5,19 @@ use std::{
 	time::Duration,
 };
 
-use futures::future::{self, Either, Map};
+use futures::future::Map;
 use tower::{
 	Layer, Service,
 	retry::{Policy, Retry, RetryLayer},
 };
 
 use super::tower_wasm_time::tps_budget::TpsBudget;
-use crate::clock::{Sleep, sleep};
+use crate::{
+	ErrorKind,
+	clock::{Sleep, sleep},
+	network::{self, AttemptStart, OutageClock, TransferNet},
+	util::MaybeSendBoxFuture,
+};
 
 /// Hard per-request ceiling on retries, independent of the [`TpsBudget`].
 ///
@@ -23,14 +28,14 @@ use crate::clock::{Sleep, sleep};
 /// permanently-missing chunk.) This cap bounds any one request to a finite number of attempts
 /// regardless of the budget. Each request session gets a fresh count because tower clones the
 /// `Policy` per request (the shared budget lives behind an `Arc`, so only the rate state is shared).
+/// A transfer's request is bounded by its time budget instead ([`network::TRANSFER_RETRY_BUDGET`]).
 const MAX_RETRIES: u32 = 10;
 
 /// Per-request ceiling on retries of a *pre-send connect* failure — the class that pauses before
 /// re-attempting (see [`RetryError::RetryAfterBackoff`]). It is separate from [`MAX_RETRIES`], and
 /// much smaller, because these retries cost wall-clock time: a device that is genuinely offline
 /// answers every lookup instantly, so this cap times [`CONNECT_BACKOFF_BASE`] is the latency such a
-/// device pays before the error reaches the caller. Only a transfer's request waits out the
-/// transport schedule after it ([`Replayable::outlasts_an_outage`]).
+/// device pays before the error reaches the caller.
 const MAX_CONNECT_RETRIES: u32 = 3;
 
 /// Pause before the first re-attempt of a pre-send connect failure, doubled per attempt: the
@@ -40,23 +45,6 @@ const MAX_CONNECT_RETRIES: u32 = 3;
 /// offline device pays on every single request.
 const CONNECT_BACKOFF_BASE: Duration = Duration::from_millis(200);
 
-/// Per-request ceiling on the paced retries of a transfer's request while the network is away
-/// (see [`RetryPolicy::after_transport_backoff`]). Separate from [`MAX_CONNECT_RETRIES`], and
-/// larger, because the outages it covers last longer than a resolver blip and the request it
-/// saves is one chunk of a transfer of thousands: giving up fails the whole transfer. With
-/// [`TRANSPORT_BACKOFF_BASE`] it is these retries' only bound: unlike the other two classes they
-/// take nothing from the [`TpsBudget`].
-const MAX_TRANSPORT_RETRIES: u32 = 5;
-
-/// Pause before the first of those retries, doubled per attempt: the schedule is 1s, 2s, 4s, 8s,
-/// 16s ([`transport_pauses`]). A connection closed under the request is replaced by the first
-/// pause; a Wi-Fi roam, a VPN reconnect or a wake from sleep takes seconds to tens of seconds,
-/// which the later ones cover. Over fetch, where every attempt is rejected at once, a transfer's
-/// request rides out 31s in six sends. Natively, where a connect fails first, the connect
-/// class's pauses come before these: 1.4s and 31s, nine sends. Either sum is also what a device
-/// that is simply offline waits before a transfer fails.
-const TRANSPORT_BACKOFF_BASE: Duration = Duration::from_secs(1);
-
 /// Per-request ceiling on the instant retries of a lost transport under a request that is no
 /// part of a transfer (see [`RetryError::RetryLostTransport`]). One replaces a connection closed
 /// under the request. A network that is away fails them all at once, so they are few, and
@@ -64,22 +52,33 @@ const TRANSPORT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// shared budget for the requests that follow.
 const MAX_LOST_TRANSPORT_RETRIES: u32 = 2;
 
-/// The pauses of the transport schedule, in order.
-pub(crate) fn transport_pauses() -> impl Iterator<Item = Duration> {
-	(0..MAX_TRANSPORT_RETRIES).map(|attempt| TRANSPORT_BACKOFF_BASE * (1 << attempt))
-}
-
 /// A request that knows whether it can be sent a second time: whether a repeat of it changes
 /// nothing more and is answered as the first was. The retry policy asks it only once an attempt
 /// has failed in a way that leaves open whether the request was processed.
 pub(crate) trait Replayable {
 	fn is_replay_safe(&self) -> bool;
 
-	/// Whether the request, a replay-safe one, is also worth waiting for while the network is
-	/// away: a chunk of a transfer, whose failure throws away the work of every chunk before
-	/// it. Any other request is given the instant and the connect class's retries only, so that
-	/// a device without a network hears so promptly.
-	fn outlasts_an_outage(&self) -> bool;
+	/// The transfer the request, a replay-safe one, is a chunk of. A chunk is sent again within
+	/// its transfer's time budget, waiting for the network while the device is offline: its
+	/// failure throws away the work of every chunk before it. Any other request is given the
+	/// instant and the connect class's retries only, so that a device without a network hears so
+	/// promptly.
+	fn transfer(&self) -> Option<&TransferNet>;
+
+	/// Points a chunk of a transfer at another host serving it, for its next attempt, and returns
+	/// that host, if it has one to go to.
+	fn rotate_host(&mut self) -> Option<&'static str>;
+}
+
+/// The kind of a failed attempt's error, for the transfer's observer.
+pub(crate) trait AttemptErrorKind {
+	fn attempt_error_kind(&self) -> ErrorKind;
+}
+
+impl AttemptErrorKind for crate::Error {
+	fn attempt_error_kind(&self) -> ErrorKind {
+		self.kind()
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -91,12 +90,16 @@ pub(crate) struct RetryPolicy {
 	/// Retries left for the pre-send connect class specifically, counted separately because each
 	/// one sleeps. Cloned per request like `retries_remaining`, so it too bounds a single call.
 	connect_retries_remaining: u32,
-	/// Paced transport retries left, counted separately for the same reason. Cloned per request
-	/// like `retries_remaining`.
-	transport_retries_remaining: u32,
 	/// Instant retries of a lost transport left ([`MAX_LOST_TRANSPORT_RETRIES`]). Cloned per
 	/// request like `retries_remaining`.
 	lost_transport_retries_remaining: u32,
+	/// Whether a chunk of a transfer is sent again at all.
+	transfers: bool,
+	/// When the attempt under way started: set as each attempt of a chunk is sent.
+	attempt: Option<AttemptStart>,
+	/// The time a chunk of a transfer spent failing, made on its first failure: per request, as
+	/// tower clones the policy for each before its first failure.
+	clock: OutageClock,
 	/// What the request answered when a failed attempt made the policy ask whether it can be
 	/// sent a second time: asked at most once per request, and never of one whose attempts all
 	/// succeed.
@@ -109,8 +112,10 @@ impl RetryPolicy {
 			budget: Arc::new(budget),
 			retries_remaining: MAX_RETRIES,
 			connect_retries_remaining: MAX_CONNECT_RETRIES,
-			transport_retries_remaining: MAX_TRANSPORT_RETRIES,
 			lost_transport_retries_remaining: MAX_LOST_TRANSPORT_RETRIES,
+			transfers: true,
+			attempt: None,
+			clock: OutageClock::default(),
 			replayable: None,
 		}
 	}
@@ -127,7 +132,7 @@ impl RetryPolicy {
 	fn at_once(&mut self) -> Option<RetryDelay> {
 		if self.retries_remaining > 0 && self.budget.withdraw() {
 			self.retries_remaining -= 1;
-			Some(Either::Left(future::ready(())))
+			Some(RetryDelay::Now)
 		} else {
 			None
 		}
@@ -140,22 +145,12 @@ impl RetryPolicy {
 		if self.connect_retries_remaining > 0 && self.budget.withdraw() {
 			let attempt = MAX_CONNECT_RETRIES - self.connect_retries_remaining;
 			self.connect_retries_remaining -= 1;
-			Some(Either::Right(sleep(CONNECT_BACKOFF_BASE * (1 << attempt))))
+			Some(RetryDelay::After(sleep(
+				CONNECT_BACKOFF_BASE * (1 << attempt),
+			)))
 		} else {
 			None
 		}
-	}
-
-	/// A retry after the transport schedule's next pause, for a transfer's request. The cap alone
-	/// gates it. A network that goes away fails every request in flight at once, and a transfer's
-	/// are many: charged to the shared budget they would empty it within the first pauses, for
-	/// themselves and for every other request's retries. The pauses already keep the retries
-	/// apart.
-	fn after_transport_backoff(&mut self) -> Option<RetryDelay> {
-		let spent = MAX_TRANSPORT_RETRIES - self.transport_retries_remaining;
-		let pause = transport_pauses().nth(usize::try_from(spent).ok()?)?;
-		self.transport_retries_remaining -= 1;
-		Some(Either::Right(sleep(pause)))
 	}
 
 	/// An instant retry of a lost transport, for a replay-safe request that is no part of a
@@ -163,18 +158,60 @@ impl RetryPolicy {
 	fn at_once_after_lost_transport(&mut self) -> Option<RetryDelay> {
 		self.lost_transport_retries_remaining =
 			self.lost_transport_retries_remaining.checked_sub(1)?;
-		Some(Either::Left(future::ready(())))
+		Some(RetryDelay::Now)
+	}
+
+	/// A retry of a chunk of `net`, its attempt failed with an error of `kind`: after the pause
+	/// its [`OutageClock`] grants, waiting for the network while the device is offline, on
+	/// another host. `None` once its budget is spent. Nothing is charged to the shared budget: a
+	/// network that goes away fails every chunk in flight at once, which would empty it for every
+	/// other request, and the pauses keep the retries apart already.
+	fn transfer_retry(
+		&mut self,
+		req: &mut impl Replayable,
+		net: TransferNet,
+		kind: ErrorKind,
+	) -> Option<RetryDelay> {
+		self.clock.attempted(self.attempt.take());
+		let pause = self.clock.after_failure(&net, kind)?;
+		let host = req.rotate_host();
+		tracing::warn!(
+			next_host = host.unwrap_or("unchanged"),
+			delay_ms = u64::try_from(pause.delay.as_millis()).unwrap_or(u64::MAX),
+			online = network::is_online(),
+			?kind,
+			"transfer request failed; sending it again",
+		);
+		Some(RetryDelay::Wait(Box::pin(network::wait_out(net, pause))))
 	}
 }
 
-/// `Left` retries immediately, `Right` after a pause. Naming both branches keeps the delay off
-/// the hot path: an instant retry still resolves without touching a timer.
-type RetryDelay = Either<future::Ready<()>, Sleep>;
+/// When a failed attempt is sent again: at once, after a pause, or once a chunk of a transfer has
+/// waited out its outage. Naming the first two keeps the delay off the hot path: an instant retry
+/// still resolves without touching a timer.
+#[pin_project::pin_project(project = RetryDelayProj)]
+pub(crate) enum RetryDelay {
+	Now,
+	After(#[pin] Sleep),
+	Wait(MaybeSendBoxFuture<'static, ()>),
+}
+
+impl Future for RetryDelay {
+	type Output = ();
+
+	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+		match self.project() {
+			RetryDelayProj::Now => Poll::Ready(()),
+			RetryDelayProj::After(sleep) => sleep.poll(cx),
+			RetryDelayProj::Wait(wait) => wait.as_mut().poll(cx),
+		}
+	}
+}
 
 /// How the retry layer treats a failed attempt. An attempt's own layers tag it by what the
 /// failure says about the request having reached the server; whether the request can be sent a
 /// second time is the policy's to ask ([`Replayable`]), so that it is asked of failed requests
-/// only.
+/// only. A chunk of a transfer is sent again on every tag but [`Self::NoRetry`].
 #[derive(Clone, Debug)]
 pub(crate) enum RetryError<E> {
 	/// Retried at once, whatever the request: it provably was not processed (a pooled connection
@@ -190,17 +227,17 @@ pub(crate) enum RetryError<E> {
 	/// a refused connect — so an immediate re-attempt would just re-ask the same broken resolver
 	/// and burn the per-request cap in a few milliseconds. Paced by [`MAX_CONNECT_RETRIES`] and
 	/// [`CONNECT_BACKOFF_BASE`] instead of the instant [`Self::Retry`] path, whatever the request.
-	/// A transfer's request ([`Replayable::outlasts_an_outage`]) goes on, once that cap is spent,
-	/// on the transport schedule: nothing connects while the network is away.
 	RetryAfterBackoff(E),
 	/// A lost transport: the attempt failed with no word on whether the request was sent, as a
 	/// rejected `fetch()` does, or the network went away under a request already written.
-	/// Retried only when the request can be sent a second time. The network may be what is gone,
-	/// so a transfer's request ([`Replayable::outlasts_an_outage`]) is retried on the transport
-	/// schedule ([`MAX_TRANSPORT_RETRIES`], [`TRANSPORT_BACKOFF_BASE`]). Any other is retried at
-	/// once and only [`MAX_LOST_TRANSPORT_RETRIES`] times, which a connection closed under it
-	/// needs and a device without a network fails promptly on.
+	/// Retried only when the request can be sent a second time: at once and only
+	/// [`MAX_LOST_TRANSPORT_RETRIES`] times, which a connection closed under it needs and a device
+	/// without a network fails promptly on.
 	RetryLostTransport(E),
+	/// Final for any request but a chunk of a transfer: a timeout, which another attempt of a
+	/// request that is no transfer would likely wait out again on the same dead path, or a
+	/// certificate the network presented in place of the server's (a captive portal).
+	RetryIfTransfer(E),
 	NoRetry(E),
 }
 
@@ -220,6 +257,7 @@ impl<E> RetryError<E> {
 		| RetryError::RetryIfReplaySafe(e)
 		| RetryError::RetryAfterBackoff(e)
 		| RetryError::RetryLostTransport(e)
+		| RetryError::RetryIfTransfer(e)
 		| RetryError::NoRetry(e)) = self;
 		e
 	}
@@ -230,6 +268,7 @@ impl<E> RetryError<E> {
 		| RetryError::RetryIfReplaySafe(e)
 		| RetryError::RetryAfterBackoff(e)
 		| RetryError::RetryLostTransport(e)
+		| RetryError::RetryIfTransfer(e)
 		| RetryError::NoRetry(e)) = self;
 		e
 	}
@@ -245,6 +284,19 @@ impl RetryMapLayer {
 		Self { policy }
 	}
 
+	/// This layer sending a chunk of a transfer again as any other request, without its budget's
+	/// waits: for a test on the paused clock against a scripted server, which answers in real
+	/// time while the waits pass at once.
+	#[cfg(test)]
+	pub(crate) fn without_transfer_waits(&self) -> Self {
+		Self {
+			policy: RetryPolicy {
+				transfers: false,
+				..self.policy.clone()
+			},
+		}
+	}
+
 	/// This layer without retries: one attempt, its error mapped as any other's. The shared
 	/// budget is still credited for a success.
 	pub(crate) fn single_attempt(&self) -> Self {
@@ -252,8 +304,8 @@ impl RetryMapLayer {
 			policy: RetryPolicy {
 				retries_remaining: 0,
 				connect_retries_remaining: 0,
-				transport_retries_remaining: 0,
 				lost_transport_retries_remaining: 0,
+				transfers: false,
 				..self.policy.clone()
 			},
 		}
@@ -279,7 +331,7 @@ impl<S, Req, Res, E> Service<Req> for RetryMapService<S>
 where
 	S: Service<Req, Response = Res, Error = RetryError<E>> + Clone,
 	Req: Clone + Replayable,
-	E: std::fmt::Debug,
+	E: std::fmt::Debug + AttemptErrorKind,
 {
 	type Response = Res;
 	type Error = E;
@@ -302,7 +354,7 @@ where
 
 impl<Req, Res, E> Policy<Req, Res, RetryError<E>> for RetryPolicy
 where
-	E: std::fmt::Debug,
+	E: std::fmt::Debug + AttemptErrorKind,
 	Req: Clone + Replayable,
 {
 	type Future = RetryDelay;
@@ -312,42 +364,51 @@ where
 		req: &mut Req,
 		result: &mut Result<Res, RetryError<E>>,
 	) -> Option<Self::Future> {
-		match result {
+		let error = match result {
 			Ok(_) => {
 				self.budget.deposit();
-				None
+				network::note_answered();
+				if let Some(net) = req.transfer() {
+					net.note_answered();
+				}
+				return None;
 			}
-			Err(RetryError::Retry(_)) => self.at_once(),
-			Err(RetryError::RetryIfReplaySafe(_)) => {
+			Err(error) => error,
+		};
+		if let RetryError::NoRetry(_) = error {
+			return None;
+		}
+		if self.transfers
+			&& let Some(net) = req.transfer().cloned()
+		{
+			let kind = error.inner().attempt_error_kind();
+			return self.transfer_retry(req, net, kind);
+		}
+		match error {
+			RetryError::Retry(_) => self.at_once(),
+			RetryError::RetryIfReplaySafe(_) => {
 				if self.can_replay(req) {
 					self.at_once()
 				} else {
 					None
 				}
 			}
-			Err(RetryError::RetryAfterBackoff(_)) => {
-				// The connect class first, for every request, as nothing was sent. Once it is
-				// spent, or the budget refuses it, the network is away for longer than a blip.
-				match self.after_connect_backoff() {
-					Some(delay) => Some(delay),
-					None if req.outlasts_an_outage() => self.after_transport_backoff(),
-					None => None,
-				}
-			}
-			Err(RetryError::RetryLostTransport(_)) => {
-				if !self.can_replay(req) {
-					None
-				} else if req.outlasts_an_outage() {
-					self.after_transport_backoff()
-				} else {
+			RetryError::RetryAfterBackoff(_) => self.after_connect_backoff(),
+			RetryError::RetryLostTransport(_) => {
+				if self.can_replay(req) {
 					self.at_once_after_lost_transport()
+				} else {
+					None
 				}
 			}
-			Err(RetryError::NoRetry(_)) => None,
+			RetryError::RetryIfTransfer(_) | RetryError::NoRetry(_) => None,
 		}
 	}
 
 	fn clone_request(&mut self, req: &Req) -> Option<Req> {
+		if let Some(net) = req.transfer() {
+			self.attempt = Some(net.attempt_start());
+		}
 		Some(req.clone())
 	}
 }

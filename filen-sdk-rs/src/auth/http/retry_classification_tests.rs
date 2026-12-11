@@ -23,6 +23,7 @@ use super::{dead_connection_in_chain, network_gone_in_chain};
 use crate::{
 	Error, ErrorKind,
 	consts::{gateway_url, random_egest_url, random_ingest_url},
+	network::{MAX_BACKOFF, TRANSFER_RETRY_BUDGET},
 };
 
 fn failed() -> Error {
@@ -55,7 +56,7 @@ fn chunks() -> [Request<(), Url>; 2] {
 	]
 	.map(|(method, url)| {
 		Request::new(method, Url::parse(&url).unwrap(), reqwest::Client::new())
-			.with_replay(Replay::Transfer)
+			.with_replay(Replay::Transfer(crate::network::TransferNet::new(None)))
 	})
 }
 
@@ -95,30 +96,43 @@ const CONNECT_PAUSES: [Duration; 3] = [
 	Duration::from_millis(400),
 	Duration::from_millis(800),
 ];
-const TRANSPORT_PAUSES: [Duration; 5] = [
-	Duration::from_secs(1),
-	Duration::from_secs(2),
-	Duration::from_secs(4),
-	Duration::from_secs(8),
-	Duration::from_secs(16),
-];
+
+/// Whether a chunk of a transfer is sent again on a failure: within its transfer's budget, or not
+/// at all.
+#[derive(Clone, Copy, PartialEq)]
+enum Chunks {
+	Retried,
+	Final,
+}
+use Chunks::{Final, Retried};
 
 /// Asserts the pauses the retry layer sends a request again after, until it gives up, when every
 /// attempt of it fails as `tag` tags it: `chunk` for the chunks of a transfer, `safe` for every
 /// other request that can be sent a second time, `other` for every one that cannot.
 async fn assert_pauses(
 	tag: impl Fn() -> RetryError<Error>,
-	chunk: &[Duration],
+	chunk: Chunks,
 	safe: &[Duration],
 	other: &[Duration],
 ) {
 	for request in chunks() {
-		assert_eq!(
-			pauses(request.clone(), &tag).await,
-			chunk,
-			"{}",
-			request.url
-		);
+		let pauses = pauses(request.clone(), &tag).await;
+		match chunk {
+			Final => assert_eq!(pauses, NEVER, "{}", request.url),
+			Retried => {
+				let total: Duration = pauses.iter().sum();
+				assert!(
+					// the timers round a pause up to the millisecond
+					pauses
+						.iter()
+						.all(|pause| *pause <= MAX_BACKOFF + Duration::from_millis(1))
+						&& total <= TRANSFER_RETRY_BUDGET + Duration::from_secs(1)
+						&& total > TRANSFER_RETRY_BUDGET - MAX_BACKOFF,
+					"{}: {pauses:?}",
+					request.url
+				);
+			}
+		}
 	}
 	for request in replay_safe() {
 		assert_eq!(pauses(request.clone(), &tag).await, safe, "{}", request.url);
@@ -155,7 +169,7 @@ async fn permanent_4xx_status_is_not_retried() {
 		StatusCode::GONE,
 	] {
 		for tag in ON_EVERY_TARGET {
-			assert_pauses(|| tag(Some(status)), &NEVER, &NEVER, &NEVER).await;
+			assert_pauses(|| tag(Some(status)), Final, &NEVER, &NEVER).await;
 		}
 	}
 }
@@ -173,12 +187,12 @@ async fn transient_statuses_are_retried() {
 		StatusCode::REQUEST_TIMEOUT,
 	] {
 		for tag in ON_EVERY_TARGET {
-			assert_pauses(|| tag(Some(status)), &AT_ONCE, &AT_ONCE, &NEVER).await;
+			assert_pauses(|| tag(Some(status)), Retried, &AT_ONCE, &NEVER).await;
 		}
 	}
 	let status = StatusCode::TOO_MANY_REQUESTS;
 	for tag in ON_EVERY_TARGET {
-		assert_pauses(|| tag(Some(status)), &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
+		assert_pauses(|| tag(Some(status)), Retried, &AT_ONCE, &AT_ONCE).await;
 	}
 }
 
@@ -188,11 +202,11 @@ async fn transient_statuses_are_retried() {
 #[tokio::test(start_paused = true)]
 async fn transport_errors_without_status_keep_prior_behavior() {
 	let builder = || tag_failed_attempt(None, true, false, failed());
-	assert_pauses(builder, &NEVER, &NEVER, &NEVER).await;
+	assert_pauses(builder, Final, &NEVER, &NEVER).await;
 	let request_or_timeout = || tag_failed_attempt(None, false, true, failed());
-	assert_pauses(request_or_timeout, &NEVER, &NEVER, &NEVER).await;
+	assert_pauses(request_or_timeout, Final, &NEVER, &NEVER).await;
 	for tag in ON_EVERY_TARGET {
-		assert_pauses(|| tag(None), &AT_ONCE, &AT_ONCE, &NEVER).await;
+		assert_pauses(|| tag(None), Retried, &AT_ONCE, &NEVER).await;
 	}
 }
 
@@ -201,7 +215,7 @@ async fn transport_errors_without_status_keep_prior_behavior() {
 #[tokio::test(start_paused = true)]
 async fn dispatch_gone_is_always_retryable() {
 	let gone = || tag_dead_connection(DeadConnection::BeforeSend, failed());
-	assert_pauses(gone, &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
+	assert_pauses(gone, Retried, &AT_ONCE, &AT_ONCE).await;
 }
 
 /// A connection that died while or after the request was written (`IncompleteMessage`, a reset)
@@ -210,7 +224,7 @@ async fn dispatch_gone_is_always_retryable() {
 #[tokio::test(start_paused = true)]
 async fn a_connection_dead_after_the_send_is_retried_only_for_a_replay_safe_request() {
 	let died = || tag_dead_connection(DeadConnection::AfterSend, failed());
-	assert_pauses(died, &AT_ONCE, &AT_ONCE, &NEVER).await;
+	assert_pauses(died, Retried, &AT_ONCE, &NEVER).await;
 }
 
 /// A lost transport: natively the network gone under a request already written, over fetch a
@@ -221,18 +235,20 @@ async fn a_connection_dead_after_the_send_is_retried_only_for_a_replay_safe_requ
 #[tokio::test(start_paused = true)]
 async fn a_lost_transport_is_waited_out_only_for_a_chunk_of_a_transfer() {
 	let network_gone = || tag_dead_connection(DeadConnection::NetworkGone, failed());
-	assert_pauses(network_gone, &TRANSPORT_PAUSES, &TWICE_AT_ONCE, &NEVER).await;
+	assert_pauses(network_gone, Retried, &TWICE_AT_ONCE, &NEVER).await;
 	let rejected_fetch = || tag_fetch_failure(None, false, true, false, failed());
-	assert_pauses(rejected_fetch, &TRANSPORT_PAUSES, &TWICE_AT_ONCE, &NEVER).await;
+	assert_pauses(rejected_fetch, Retried, &TWICE_AT_ONCE, &NEVER).await;
 }
 
-/// A fetch that timed out, or could not be built, fails fast like its native counterparts.
+/// A fetch that timed out fails fast like its native counterparts, but for a chunk of a
+/// transfer, which goes on within its budget on another host. One that could not be built
+/// fails for every request.
 #[tokio::test(start_paused = true)]
-async fn a_fetch_timeout_and_a_fetch_builder_error_are_not_retried() {
+async fn a_fetch_timeout_is_final_but_for_a_chunk_and_a_fetch_builder_error_for_all() {
 	let timeout = || tag_fetch_failure(None, false, true, true, failed());
-	assert_pauses(timeout, &NEVER, &NEVER, &NEVER).await;
+	assert_pauses(timeout, Retried, &NEVER, &NEVER).await;
 	let builder = || tag_fetch_failure(None, true, false, false, failed());
-	assert_pauses(builder, &NEVER, &NEVER, &NEVER).await;
+	assert_pauses(builder, Final, &NEVER, &NEVER).await;
 }
 
 /// The gateway's `internal_error` answer asks for the request again, whatever the request; any
@@ -247,24 +263,52 @@ async fn an_internal_error_answer_is_sent_again_whatever_the_request() {
 			})
 		}
 	};
-	assert_pauses(answer("internal_error"), &AT_ONCE, &AT_ONCE, &AT_ONCE).await;
-	assert_pauses(answer("folder_not_found"), &NEVER, &NEVER, &NEVER).await;
+	assert_pauses(answer("internal_error"), Retried, &AT_ONCE, &AT_ONCE).await;
+	assert_pauses(answer("folder_not_found"), Final, &NEVER, &NEVER).await;
 }
 
 /// A connect that failed sent nothing, so every request tries again on the connect class's
-/// pauses. Only a chunk of a transfer then goes on to the transport schedule. Every other
+/// pauses, but a chunk of a transfer, which waits the outage out within its budget. Every other
 /// request gives up after the 1.4s it always took a device without a network to hear so: a
 /// lock Acquire among them, and the two requests that register an upload, which their callers
 /// send again themselves, under a lock confirmed anew.
 #[tokio::test(start_paused = true)]
 async fn only_a_chunk_of_a_transfer_waits_a_failed_connect_out() {
 	let refused = || RetryError::RetryAfterBackoff(failed());
-	let ridden_out = [&CONNECT_PAUSES[..], &TRANSPORT_PAUSES[..]].concat();
-	assert_pauses(refused, &ridden_out, &CONNECT_PAUSES, &CONNECT_PAUSES).await;
+	assert_pauses(refused, Retried, &CONNECT_PAUSES, &CONNECT_PAUSES).await;
 	assert_eq!(
 		CONNECT_PAUSES.iter().sum::<Duration>(),
 		Duration::from_millis(1400)
 	);
+}
+
+/// A chunk sent again goes to another host of its kind, with the rest of its URL unchanged; any
+/// other request keeps its host.
+#[test]
+fn a_chunk_is_sent_again_to_another_host_of_its_kind() {
+	use super::retry::Replayable;
+
+	for mut chunk in chunks() {
+		let before = chunk.url.clone();
+		let kind = before
+			.host_str()
+			.unwrap()
+			.split('.')
+			.next()
+			.unwrap()
+			.to_owned();
+		let next = chunk.rotate_host().unwrap();
+		assert_eq!(chunk.url.host_str(), Some(next));
+		assert_ne!(chunk.url.host_str(), before.host_str());
+		assert!(next.starts_with(&format!("{kind}.")));
+		assert_eq!(chunk.url.path(), before.path());
+		assert_eq!(chunk.url.query(), before.query());
+	}
+	for mut request in replay_safe() {
+		let before = request.url.clone();
+		assert_eq!(request.rotate_host(), None);
+		assert_eq!(request.url, before);
+	}
 }
 
 #[derive(Debug)]

@@ -46,6 +46,7 @@ use crate::{
 		name::ValidatedName,
 	},
 	job::report::{JobState, Reporter},
+	network::TransferNet,
 	sync::lock::Lease,
 };
 
@@ -277,6 +278,8 @@ pub(crate) struct FakeLog {
 	/// Requests that waited while held by name ([`FakeBackend::hold_named`]), in the order they
 	/// came.
 	pub(crate) held_named: Vec<(Request, String)>,
+	/// The transfer each fetch, upload and registration ran in, by [`TransferNet::id`].
+	pub(crate) transfers: Vec<(Request, Option<usize>)>,
 }
 
 /// A request to a [`FakeBackend`] that a test can hold, to stop a job at that step: one about an
@@ -463,6 +466,32 @@ impl FakeBackend {
 
 	pub(crate) fn log(&self) -> MutexGuard<'_, FakeLog> {
 		self.log.lock().unwrap()
+	}
+
+	/// Notes the transfer a `request` runs in.
+	fn note_transfer(&self, request: Request) {
+		let current = TransferNet::current().map(|net| net.id());
+		self.log().transfers.push((request, current));
+	}
+
+	/// Asserts every fetch, upload and registration ran in the job's `transfer`, each kind at
+	/// least once when `kinds` lists it.
+	pub(crate) fn assert_in_transfer(&self, transfer: Option<TransferNet>, kinds: &[Request]) {
+		let id = transfer.expect("a job has a transfer").id();
+		let log = self.log();
+		for kind in kinds {
+			assert!(
+				log.transfers.iter().any(|(request, _)| request == kind),
+				"no {kind:?} ran"
+			);
+		}
+		for (request, current) in &log.transfers {
+			assert_eq!(
+				*current,
+				Some(id),
+				"{request:?} ran outside the job's transfer"
+			);
+		}
 	}
 
 	/// Asserts a job that ended holds nothing of the backend (every memory reservation and drive
@@ -790,6 +819,7 @@ impl DriveBackend for FakeBackend {
 		file: &RemoteFileType<'static>,
 		index: u64,
 	) -> Result<Vec<u8>, Error> {
+		self.note_transfer(Request::Fetch);
 		self.hold(Request::Fetch, file.uuid()).await;
 		let held_from = |from: &Option<u64>| from.is_some_and(|from| index >= from);
 		if held_from(&self.fetches_held_from.borrow()) {
@@ -838,6 +868,7 @@ impl DriveBackend for FakeBackend {
 		data: Vec<u8>,
 	) -> Result<RemoteFileInfo, Error> {
 		let name = upload.spec.name.as_ref();
+		self.note_transfer(Request::Upload);
 		self.log().upload_starts.push((upload.spec.uuid, index));
 		self.hold_name(Request::Upload, name).await;
 		self.wait(name).await;
@@ -873,6 +904,7 @@ impl DriveBackend for FakeBackend {
 			self.live_locks.load(Ordering::SeqCst) > 0,
 			"finalizing holds the drive lock"
 		);
+		self.note_transfer(Request::Finish);
 		let _running = Running::start(&self.finishes, |running| {
 			let mut log = self.log();
 			log.peak_finishes = log.peak_finishes.max(running);

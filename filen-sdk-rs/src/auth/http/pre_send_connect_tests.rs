@@ -40,6 +40,7 @@ async fn refused_connect_is_classified_as_pre_send_connect() {
 	match super::execute_request(
 		client.get(format!("http://{addr}/")),
 		std::sync::Arc::default(),
+		super::transfer::Timing::Standard,
 	)
 	.await
 	{
@@ -59,10 +60,12 @@ async fn a_rejected_certificate_is_not_retried() {
 	match super::execute_request(
 		client.get(format!("https://127.0.0.1:{port}/")),
 		std::sync::Arc::default(),
+		super::transfer::Timing::Standard,
 	)
 	.await
 	{
-		Err(retry::RetryError::NoRetry(error)) => {
+		// final for any request but a chunk of a transfer, which waits out a captive portal
+		Err(retry::RetryError::RetryIfTransfer(error)) => {
 			assert_eq!(error.kind(), crate::ErrorKind::TlsVerification, "{error}");
 		}
 		Err(other) => panic!("a rejected certificate must not be retried, got {other:?}"),

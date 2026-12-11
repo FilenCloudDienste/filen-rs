@@ -7,7 +7,7 @@ use crate::{
 	auth::{
 		http::{
 			ClientConfig,
-			test_support::{client, read_head},
+			test_support::{read_head, single_attempt_client},
 		},
 		unauth,
 	},
@@ -188,13 +188,14 @@ async fn body_cut_short() -> crate::Error {
 				.ok();
 		}
 	});
-	let error = client(ClientConfig::default())
+	let error = single_attempt_client(ClientConfig::default())
 		.unauthed
 		.get_raw_bytes_with_callback(
 			&format!("http://{addr}/chunk"),
 			"chunk".into(),
 			None,
 			None::<&fn(u64, Option<u64>)>,
+			crate::network::TransferNet::new(None),
 		)
 		.await
 		.unwrap_err();

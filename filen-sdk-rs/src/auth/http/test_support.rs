@@ -31,8 +31,12 @@ impl<Body> Replayable for Request<Body, ()> {
 		true
 	}
 
-	fn outlasts_an_outage(&self) -> bool {
-		false
+	fn transfer(&self) -> Option<&crate::network::TransferNet> {
+		None
+	}
+
+	fn rotate_host(&mut self) -> Option<&'static str> {
+		None
 	}
 }
 
@@ -45,11 +49,14 @@ pub(crate) async fn pauses<Req, E>(
 ) -> Vec<Duration>
 where
 	Req: Replayable + Clone,
-	E: std::fmt::Debug,
+	E: std::fmt::Debug + super::retry::AttemptErrorKind,
 {
 	let mut policy = RetryPolicy::new(TpsBudget::default());
 	let mut pauses = Vec::new();
 	loop {
+		// the attempt starts, as the retry layer starts each
+		let _ =
+			<RetryPolicy as Policy<Req, (), RetryError<E>>>::clone_request(&mut policy, &request);
 		let mut result: Result<(), RetryError<E>> = Err(tag());
 		let Some(delay) = policy.retry(&mut request, &mut result) else {
 			return pauses;
@@ -73,6 +80,14 @@ pub(crate) fn client(config: ClientConfig) -> AuthClient {
 	)
 }
 
+/// A [`client`] that sends every request once: for a test of how a failed attempt reads, which
+/// a chunk of a transfer would otherwise send again for its whole budget.
+pub(crate) fn single_attempt_client(config: ClientConfig) -> AuthClient {
+	let mut unauthed = UnauthClient::from_config(config).expect("a test config is valid");
+	unauthed.state.retry = unauthed.state.retry.single_attempt();
+	AuthClient::from_unauthed(unauthed, test_key())
+}
+
 /// A [`client`] whose every request goes through the scripted HTTP proxy at `proxy`: an `https`
 /// request arrives there as `CONNECT <host>:443`, an `http` one as an absolute-form request the
 /// proxy answers as the server would. Reading a head proves its request got past the client's
@@ -93,6 +108,19 @@ pub(crate) fn unauthed_via_proxy(config: ClientConfig, proxy_url: &str) -> Unaut
 		.proxy(reqwest::Proxy::all(proxy_url).expect("a valid proxy URL"))
 		.build()
 		.expect("a client with a proxy builds");
+	// as a transfer goes out natively: without a read timeout, its timers the SDK's own
+	unauthed.transfer_client = reqwest::Client::builder()
+		.proxy(reqwest::Proxy::all(proxy_url).expect("a valid proxy URL"))
+		.build()
+		.expect("a client with a proxy builds");
+	unauthed
+}
+
+/// `unauthed`, sending a chunk of a transfer, and waiting for its answer, as any other request
+/// (see `RetryMapLayer::without_transfer_waits`).
+pub(crate) fn without_transfer_waits(mut unauthed: UnauthClient) -> UnauthClient {
+	unauthed.state.retry = unauthed.state.retry.without_transfer_waits();
+	unauthed.state.untimed_transfers = true;
 	unauthed
 }
 
@@ -127,6 +155,7 @@ impl Stall {
 						Bytes::new(),
 						&format!("{ingest}/v3/upload"),
 						ingest.into(),
+						crate::network::TransferNet::new(None),
 					)
 					.await;
 			}

@@ -51,6 +51,18 @@ pub(crate) fn bound_method<Args: JsValuesTupleIntoVec, Return: FromNapiValue>(
 	method.bind(callback)?.create_ref()
 }
 
+/// `callback`'s method `name`, bound to it, when it has one: for a method added after callbacks
+/// were written without it.
+pub(crate) fn optional_bound_method<Args: JsValuesTupleIntoVec, Return: FromNapiValue>(
+	callback: &Object<'_>,
+	name: &str,
+) -> napi::Result<Option<FunctionRef<Args, Return>>> {
+	let method: Option<Function<'_, Args, Return>> = callback.get_named_property(name)?;
+	method
+		.map(|method| method.bind(callback)?.create_ref())
+		.transpose()
+}
+
 /// What the queue carries: a call, or the marker [`Listener::flushed`] waits for.
 enum Message<C> {
 	Call(C),

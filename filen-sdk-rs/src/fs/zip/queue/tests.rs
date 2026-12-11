@@ -21,6 +21,7 @@ use crate::{
 		file::read::chunk_plaintext_len,
 		zip::walk::DirEntry,
 	},
+	network::TransferNet,
 };
 
 const FULL_CHUNK: u64 = FULL_CHUNK_BYTES as u64;
@@ -30,6 +31,8 @@ struct FakeBackend {
 	client: UnauthClient,
 	/// The file whose first chunk fails to download.
 	fail_first_chunk: Option<Uuid>,
+	/// The transfer each read ran in, by [`TransferNet::id`].
+	transfers: std::sync::Mutex<Vec<Option<usize>>>,
 }
 
 impl FakeBackend {
@@ -38,6 +41,7 @@ impl FakeBackend {
 		Self {
 			client: UnauthClient::from_config(config).unwrap(),
 			fail_first_chunk: None,
+			transfers: std::sync::Mutex::default(),
 		}
 	}
 }
@@ -70,6 +74,7 @@ impl ZipBackend for FakeBackend {
 		let (uuid, size) = (file.uuid(), file.size());
 		let wanted = first_chunk_size(file).is_some();
 		async move {
+			self.note_transfer();
 			if self.fail_first_chunk == Some(uuid) {
 				return Err(Error::custom(ErrorKind::Server, "download failed"));
 			}
@@ -85,7 +90,15 @@ impl ZipBackend for FakeBackend {
 		file: &'f RemoteFileType<'_>,
 		read_ahead: u64,
 	) -> impl Remainder<'f> + 'f {
+		self.note_transfer();
 		FakeReader::new(self.client.state(), file, 1, read_ahead)
+	}
+}
+
+impl FakeBackend {
+	fn note_transfer(&self) {
+		let current = TransferNet::current().map(|net| net.id());
+		self.transfers.lock().unwrap().push(current);
 	}
 }
 
@@ -609,4 +622,21 @@ async fn only_an_idle_window_takes_an_entry_heavier_than_its_budget() {
 	assert_eq!(window.len(), 1);
 	fill(&mut window, true).await;
 	assert_eq!(window.len(), 1);
+}
+
+/// Every read of a zip download runs in the transfer it was started in, sent again through an
+/// outage within it.
+#[tokio::test]
+async fn every_read_runs_in_the_downloads_transfer() {
+	let backend = FakeBackend::with_memory(4);
+	let entries = vec![
+		file(1, "small.bin", 10),
+		file(2, "big.bin", 2 * CHUNK_SIZE_U64 + 5),
+	];
+	let net = TransferNet::new(None);
+	let id = net.id();
+	net.scope(write_away(&backend, entries)).await.unwrap();
+	let transfers = backend.transfers.lock().unwrap();
+	assert!(transfers.len() >= 3, "every file's chunks were read");
+	assert!(transfers.iter().all(|seen| *seen == Some(id)));
 }

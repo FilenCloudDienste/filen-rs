@@ -31,6 +31,7 @@ use crate::{
 		JobControl, Stopped,
 		report::{JobFailed, JobReport},
 	},
+	network::TransferNet,
 	util::MaybeSend,
 };
 
@@ -99,7 +100,10 @@ impl Reader {
 		if matches!(self.format(), Some(ArchiveFormat::Tar { codec: None }))
 			&& self.retained.is_some()
 		{
-			return self.read_members(&selection, writer_for, &control).await;
+			// one transfer for the whole pass, its listing read again too
+			return TransferNet::current_or_new()
+				.scope(self.read_members(&selection, writer_for, &control))
+				.await;
 		}
 		if let Some(limit) = max_solid_skip
 			&& let Some(skipped) = self.tar_thrown_away(&selection)

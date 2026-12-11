@@ -17,7 +17,6 @@ const GATEWAY_URLS: [&str; 8] = [
 	"https://gateway.filen-6.net",
 ];
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 const EGEST_URLS: [&str; 8] = [
 	"https://egest.filen.io",
 	"https://egest.filen.net",
@@ -29,7 +28,6 @@ const EGEST_URLS: [&str; 8] = [
 	"https://egest.filen-6.net",
 ];
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 const INGEST_URLS: [&str; 8] = [
 	"https://ingest.filen.io",
 	"https://ingest.filen.net",
@@ -73,6 +71,17 @@ pub fn random_ingest_url() -> &'static str {
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub fn random_ingest_url() -> &'static str {
 	"https://ingest.filen.io"
+}
+
+/// The hosts that serve the same kind of transfer as `host` (a host name, no scheme), when it is
+/// one of them: the egest hosts for an egest host, the ingest hosts for an ingest one. A transfer's
+/// request that failed is sent to another of them.
+pub(crate) fn transfer_hosts(host: &str) -> Option<[&'static str; 8]> {
+	let host_of = |url: &'static str| url.strip_prefix("https://").unwrap_or(url);
+	[INGEST_URLS, EGEST_URLS]
+		.into_iter()
+		.map(|urls| urls.map(host_of))
+		.find(|hosts| hosts.contains(&host))
 }
 
 pub const V2FILE_ENCRYPTION_VERSION: FileEncryptionVersion = FileEncryptionVersion::V2;

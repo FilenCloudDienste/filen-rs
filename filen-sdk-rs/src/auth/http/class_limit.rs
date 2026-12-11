@@ -80,7 +80,6 @@ impl RequestLimits {
 	}
 
 	/// How many chunk transfers run at once: the gate's size.
-	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub(super) fn transfer_concurrency(&self) -> usize {
 		self.transfers.size()
 	}
@@ -273,6 +272,47 @@ mod tests {
 		let mut fifth = send(RequestClass::Control);
 		assert!(futures::poll!(fifth.as_mut()).is_pending());
 		assert_eq!(free(&limits), (0, 0, 4));
+	}
+
+	/// A chunk of a transfer, failing every attempt in transport.
+	#[derive(Clone)]
+	struct FailingChunk(crate::network::TransferNet);
+
+	impl super::super::retry::Replayable for FailingChunk {
+		fn is_replay_safe(&self) -> bool {
+			true
+		}
+
+		fn transfer(&self) -> Option<&crate::network::TransferNet> {
+			Some(&self.0)
+		}
+
+		fn rotate_host(&mut self) -> Option<&'static str> {
+			None
+		}
+	}
+
+	/// A chunk waiting to be sent again holds no transfer place and no pool place: the retry
+	/// layer sits above the limits, so another transfer, or a preview, gets them meanwhile.
+	#[tokio::test(start_paused = true)]
+	async fn a_chunk_waiting_to_be_sent_again_holds_no_place() {
+		use super::super::{
+			retry::{RetryError, RetryMapLayer, RetryPolicy},
+			tower_wasm_time::tps_budget::TpsBudget,
+		};
+
+		let limits = RequestLimits::new(1);
+		let mut sent = Box::pin(
+			ServiceBuilder::new()
+				.layer(RetryMapLayer::new(RetryPolicy::new(TpsBudget::default())))
+				.layer(limits.layer(RequestClass::Transfer))
+				.service(tower::service_fn(|_: FailingChunk| async {
+					Err::<(), _>(RetryError::RetryLostTransport("fetch failed"))
+				}))
+				.oneshot(FailingChunk(crate::network::TransferNet::new(None))),
+		);
+		assert!(futures::poll!(sent.as_mut()).is_pending());
+		assert_eq!(free(&limits), (5, 1, 4));
 	}
 
 	#[tokio::test]

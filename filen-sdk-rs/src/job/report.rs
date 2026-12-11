@@ -3,6 +3,7 @@
 //! into throttled, ordered callbacks. What a job counts and what its updates carry stays with the
 //! job, behind [`JobState`].
 
+use crate::network::{TransferNet, TransferNetListener, TransferNetState};
 use std::{
 	fmt,
 	sync::{
@@ -47,6 +48,11 @@ pub enum RunState {
 	Paused,
 	/// Cancelled and winding down; a cancel overrides a pause.
 	Cancelling,
+	/// Running, while its transfers send failed requests again (see
+	/// [`TransferNetState`](crate::network::TransferNetState)).
+	Retrying,
+	/// Running, while its transfers wait for the device's network.
+	WaitingForNetwork,
 }
 
 /// A job's phase. A terminal phase ends the job: no time is left to estimate once it is reached.
@@ -97,6 +103,8 @@ pub(crate) struct Snapshot<E, P> {
 #[derive(Debug)]
 pub(crate) struct RunCore<E, P> {
 	phase: P,
+	/// Where the job's transfers stand on the network, as last heard.
+	network: Option<TransferNetState>,
 	pause_requested: bool,
 	paused: bool,
 	winding_down: WindingDown,
@@ -124,6 +132,7 @@ impl<E, P: JobPhase> RunCore<E, P> {
 		clock.resume(Duration::ZERO);
 		Self {
 			phase,
+			network: None,
 			pause_requested: false,
 			paused: false,
 			winding_down: WindingDown::No,
@@ -143,7 +152,13 @@ impl<E, P: JobPhase> RunCore<E, P> {
 			// a job an error ended runs on to its end whatever was asked
 			RunState::Pausing
 		} else {
-			RunState::Running
+			match self.network {
+				Some(TransferNetState::Retrying { .. }) => RunState::Retrying,
+				Some(TransferNetState::WaitingForNetwork) => RunState::WaitingForNetwork,
+				Some(TransferNetState::Resumed | TransferNetState::Ended) | None => {
+					RunState::Running
+				}
+			}
 		}
 	}
 
@@ -228,6 +243,10 @@ pub(crate) trait JobTick: MaybeSendSync {
 	/// The job winds down, cancelled through `control` or ended by an error: a stop overrides
 	/// a pause (see [`Reporter::wind_down`]).
 	fn wind_down(&self, control: &JobControl);
+	/// The transfer the job's chunk transfers belong to, whose network states its updates carry.
+	fn transfer(&self) -> Option<TransferNet> {
+		None
+	}
 }
 
 /// A handle to a job's reporter for code that does not know which job it works for.
@@ -253,6 +272,14 @@ impl Ops {
 
 	pub(crate) fn wind_down(&self, control: &JobControl) {
 		self.0.wind_down(control);
+	}
+
+	/// Runs `fut`, chunk transfers of the job, as part of the job's transfer.
+	pub(crate) fn in_transfer<F: Future>(&self, fut: F) -> crate::network::Scoped<F> {
+		self.0
+			.transfer()
+			.unwrap_or_else(|| TransferNet::new(None))
+			.scope(fut)
 	}
 
 	/// Waits out a pause, reporting it; `Err` once the job is stopping.
@@ -296,16 +323,40 @@ pub(crate) struct Reporter<S: JobState> {
 	callback: Box<S::Callback>,
 	start: Instant,
 	ops_in_flight: AtomicU64,
+	/// The job's transfer, whose states reach the job through a weak handle.
+	net: TransferNet,
 }
 
 impl<S: JobState> Reporter<S> {
 	pub(crate) fn from_parts(state: S, callback: Box<S::Callback>) -> MaybeArc<Self> {
-		MaybeArc::new(Self {
-			state: Mutex::new(state),
-			callback,
-			start: Instant::now(),
-			ops_in_flight: AtomicU64::new(0),
+		MaybeArc::new_cyclic(|this: &crate::util::MaybeArcWeak<Self>| {
+			let this = this.clone();
+			let listener: TransferNetListener = MaybeArc::new(move |network| {
+				if let Some(reporter) = this.upgrade() {
+					reporter.set_network(network);
+				}
+			});
+			Self {
+				state: Mutex::new(state),
+				callback,
+				start: Instant::now(),
+				ops_in_flight: AtomicU64::new(0),
+				net: TransferNet::new(Some(listener)),
+			}
 		})
+	}
+
+	/// Where the job's transfers stand on the network, which its next update carries at once.
+	fn set_network(&self, network: TransferNetState) {
+		self.with_state(|state| {
+			let core = state.core();
+			core.network = match network {
+				TransferNetState::Resumed | TransferNetState::Ended => None,
+				network => Some(network),
+			};
+			core.mark_changed();
+			core.mark_urgent();
+		});
 	}
 
 	fn now(&self) -> Duration {
@@ -488,6 +539,10 @@ impl<S: JobState> Reporter<S> {
 }
 
 impl<S: JobState> JobTick for Reporter<S> {
+	fn transfer(&self) -> Option<TransferNet> {
+		Some(self.net.clone())
+	}
+
 	fn op_started(&self) {
 		self.ops_in_flight.fetch_add(1, Ordering::SeqCst);
 		self.tick();
@@ -634,6 +689,81 @@ mod tests {
 				(RunState::Running, false),
 				(RunState::Cancelling, false),
 			]
+		);
+	}
+
+	/// A job's transfers waiting for a retry or for the network show in its run state at once,
+	/// and running again once they resume or end; a pause still wins.
+	#[test]
+	fn a_job_reports_its_transfers_waiting_on_the_network() {
+		let reporter = Reporter::from_parts(
+			State {
+				core: RunCore::new(Phase::Working),
+				done: 0,
+			},
+			Box::new(Seen::default()),
+		);
+		let net = reporter.ops().0.transfer().expect("a job has a transfer");
+		let listener = |state| {
+			reporter.set_network(state);
+		};
+		listener(TransferNetState::Retrying {
+			attempt: 2,
+			next_in_ms: 2000,
+			error_kind: crate::ErrorKind::Reqwest,
+		});
+		listener(TransferNetState::WaitingForNetwork);
+		reporter.set_pause_requested(true);
+		reporter.set_pause_requested(false);
+		listener(TransferNetState::Resumed);
+		listener(TransferNetState::WaitingForNetwork);
+		listener(TransferNetState::Ended);
+		drop(net);
+		let states: Vec<_> = reporter
+			.callback
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|(state, _)| *state)
+			.collect();
+		assert_eq!(
+			states,
+			[
+				RunState::Retrying,
+				RunState::WaitingForNetwork,
+				RunState::Paused,
+				RunState::WaitingForNetwork,
+				RunState::Running,
+				RunState::WaitingForNetwork,
+				RunState::Running,
+			]
+		);
+	}
+
+	/// A job's chunk transfers run in its transfer: they share its budget, and what they report
+	/// reaches its run state.
+	#[tokio::test]
+	async fn a_jobs_chunk_transfers_run_in_the_jobs_transfer() {
+		let reporter = Reporter::from_parts(
+			State {
+				core: RunCore::new(Phase::Working),
+				done: 0,
+			},
+			Box::new(Seen::default()),
+		);
+		let job = reporter.ops().0.transfer().expect("a job has a transfer");
+		let seen = reporter
+			.ops()
+			.in_transfer(async {
+				crate::network::report_for_test(TransferNetState::WaitingForNetwork);
+				TransferNet::current()
+			})
+			.await
+			.expect("the chunk runs in a transfer");
+		assert!(seen.is(&job));
+		assert_eq!(
+			reporter.read(|state| state.core.run_state()),
+			RunState::WaitingForNetwork
 		);
 	}
 

@@ -882,7 +882,7 @@ async fn a_single_range_body_ends_with_its_read_error() {
 		unreadable_file(),
 		(0, 10),
 		1024,
-		client,
+		(client, crate::network::TransferNet::new(None)),
 		Response::builder(),
 	)
 	.unwrap();
@@ -899,7 +899,7 @@ async fn a_multiple_range_body_ends_with_its_read_error() {
 		unreadable_file(),
 		vec![(0, 2), (4, 6)],
 		1024,
-		client,
+		(client, crate::network::TransferNet::new(None)),
 		Response::builder(),
 	)
 	.unwrap();
@@ -917,4 +917,61 @@ async fn a_multiple_range_body_ends_with_its_read_error() {
 		"{header:?}"
 	);
 	assert_eq!(error, &Err(UNREADABLE_FILE_ERROR.to_owned()));
+}
+
+/// A connection waiting on a response whose transfer waits out an outage is kept past its idle
+/// time, but not once the peer stops reading, nor past the exemption's bound.
+mod idle_exemption {
+	use std::{pin::pin, time::Duration};
+
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	use crate::{
+		http_provider::{ConnectionTransfer, IDLE_TIMEOUT, IdleTimeout, MAX_IDLE_EXEMPTION},
+		network::TransferNet,
+	};
+
+	/// A connection over an in-memory pipe whose transfer waits now, and the pipe's other end.
+	fn waiting_connection() -> (
+		IdleTimeout<tokio::io::DuplexStream>,
+		tokio::io::DuplexStream,
+		TransferNet,
+		impl Drop,
+	) {
+		let (ours, theirs) = tokio::io::duplex(16);
+		let mut connection = IdleTimeout::new(ours, IDLE_TIMEOUT);
+		connection.transfer = ConnectionTransfer::default();
+		let net = TransferNet::new(None);
+		connection.transfer.streams(net.clone());
+		let waiting = crate::network::waiting_for_test(&net);
+		(connection, theirs, net, waiting)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_connection_whose_transfer_waits_is_kept_past_its_idle_time() {
+		let (mut connection, _peer, _net, _waiting) = waiting_connection();
+		let mut buf = [0u8; 1];
+		let mut read = pin!(connection.read(&mut buf));
+		assert!(futures::poll!(read.as_mut()).is_pending());
+		tokio::time::advance(IDLE_TIMEOUT * 3).await;
+		assert!(futures::poll!(read.as_mut()).is_pending());
+		tokio::time::advance(MAX_IDLE_EXEMPTION).await;
+		assert!(matches!(
+			futures::poll!(read.as_mut()),
+			std::task::Poll::Ready(Err(_))
+		));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_peer_that_stopped_reading_is_reaped_whatever_the_transfer_does() {
+		let (mut connection, _peer, _net, _waiting) = waiting_connection();
+		let begin = tokio::time::Instant::now();
+		let error = loop {
+			if let Err(error) = connection.write_all(&[0; 64]).await {
+				break error;
+			}
+		};
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+		assert!(begin.elapsed() <= IDLE_TIMEOUT + Duration::from_secs(1));
+	}
 }

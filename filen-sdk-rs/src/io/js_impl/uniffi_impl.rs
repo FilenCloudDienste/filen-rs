@@ -1,4 +1,9 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+	path::PathBuf,
+	sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+use tokio::sync::oneshot;
 
 use crate::{
 	Error,
@@ -7,8 +12,9 @@ use crate::{
 	io::{DirDownloadCallback, RemoteDirectory, RemoteFile, client_impl::IoSharedClientExt},
 	js::{
 		AnyDirWithContext, AnyFile, Dir, DirWithPath, File, FileBuilderParamsOptionalName,
-		FileWithPath, LinkedFile, ManagedFuture, NonRootDir, NonRootItem,
+		FileWithPath, LinkedFile, ManagedFuture, NonRootDir, NonRootItem, spawn_ordered_dispatch,
 	},
+	network::{TransferNet, TransferNetListener, TransferNetState},
 	util::MaybeSendCallback,
 };
 
@@ -26,6 +32,9 @@ pub trait JsDirUploadCallback: Send + Sync {
 		uploaded_bytes: u64,
 	);
 	fn on_upload_errors(&self, errors: Vec<UploadError>);
+	/// The upload's requests started or stopped waiting for the network (see
+	/// [`TransferNetState`]). Only changes are reported, in order.
+	fn on_network_state(&self, state: TransferNetState);
 }
 
 impl crate::io::DirUploadCallback for Arc<dyn JsDirUploadCallback> {
@@ -116,6 +125,9 @@ pub trait JsDirDownloadCallback: Send + Sync {
 	);
 	/// Called when errors occur during the download process
 	fn on_download_errors(&self, errors: Vec<DownloadError>);
+	/// The download's requests started or stopped waiting for the network (see
+	/// [`TransferNetState`]). Only changes are reported, in order.
+	fn on_network_state(&self, state: TransferNetState);
 }
 
 // because uniffi
@@ -229,6 +241,9 @@ pub trait JsFileDownloadCallback: Send + Sync {
 	/// **cumulative** total transferred so far. Treating this delta as a cumulative total leaves
 	/// progress stuck near zero.
 	fn on_update(&self, downloaded_bytes: u64);
+	/// The download's requests started or stopped waiting for the network (see
+	/// [`TransferNetState`]). Only changes are reported, in order.
+	fn on_network_state(&self, state: TransferNetState);
 }
 
 #[uniffi::export(with_foreign)]
@@ -241,6 +256,76 @@ pub trait JsFileUploadCallback: Send + Sync {
 	/// **cumulative** total transferred so far. Treating this delta as a cumulative total leaves
 	/// progress stuck near zero.
 	fn on_update(&self, uploaded_bytes: u64);
+	/// The upload's requests started or stopped waiting for the network (see
+	/// [`TransferNetState`]). Only changes are reported, in order.
+	fn on_network_state(&self, state: TransferNetState);
+}
+
+/// The transfer of a call, with what tells when every network state it reported was delivered.
+struct Reporting {
+	net: TransferNet,
+	/// Resolves once the dispatch thread has delivered every state, when one was started.
+	delivered: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+impl Reporting {
+	/// A transfer that reports nothing.
+	fn silent() -> Self {
+		Self {
+			net: TransferNet::new(None),
+			delivered: Arc::default(),
+		}
+	}
+
+	/// The transfer a call's requests belong to, its network states handed to `deliver` in
+	/// order, on a thread of their own (a foreign callback may block). The thread starts with the
+	/// first state: most transfers never report one.
+	fn to(deliver: impl Fn(TransferNetState) + Send + Sync + 'static) -> Self {
+		let deliver = Arc::new(deliver);
+		let dispatch = OnceLock::new();
+		let delivered: Arc<Mutex<Option<oneshot::Receiver<()>>>> = Arc::default();
+		let handled = Arc::clone(&delivered);
+		let listener: TransferNetListener = Arc::new(move |state| {
+			let sender = dispatch.get_or_init(|| {
+				let deliver = Arc::clone(&deliver);
+				let (sender, done) = spawn_ordered_dispatch(move |state| deliver(state));
+				*handled.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
+				sender
+			});
+			// the dispatch runs until this listener, its only sender, is dropped
+			let _ = sender.send(state);
+		});
+		Self {
+			net: TransferNet::new(Some(listener)),
+			delivered,
+		}
+	}
+
+	/// Runs `fut` as the call's transfer, and returns once every network state it reported was
+	/// delivered: none comes after the call settles.
+	async fn run<T>(self, fut: impl Future<Output = T>) -> T {
+		let output = self.net.scope(fut).await;
+		let done = self
+			.delivered
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+		if let Some(done) = done {
+			let _ = done.await;
+		}
+		output
+	}
+}
+
+/// The transfer of a file download, reporting its network states to `callback`.
+fn download_transfer(callback: Option<&Arc<dyn JsFileDownloadCallback>>) -> Reporting {
+	match callback {
+		Some(callback) => {
+			let callback = Arc::clone(callback);
+			Reporting::to(move |state| callback.on_network_state(state))
+		}
+		None => Reporting::silent(),
+	}
 }
 
 /// The progress callback of a file download, calling `callback` off the runtime's threads.
@@ -265,7 +350,10 @@ impl JsClient {
 		let this = self.inner();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
-				super::upload_dir(this, dir_path, target, &callback).await
+				let reporting = Arc::clone(&callback);
+				Reporting::to(move |state| reporting.on_network_state(state))
+					.run(super::upload_dir(this, dir_path, target, &callback))
+					.await
 			})
 			.await
 	}
@@ -280,7 +368,14 @@ impl JsClient {
 		let this = self.inner();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
-				super::download_dir(this, dir_path, target, &DownloadCallbackWrapper(callback))
+				let reporting = Arc::clone(&callback);
+				Reporting::to(move |state| reporting.on_network_state(state))
+					.run(super::download_dir(
+						this,
+						dir_path,
+						target,
+						&DownloadCallbackWrapper(callback),
+					))
 					.await
 			})
 			.await
@@ -296,6 +391,13 @@ impl JsClient {
 		let this = self.inner();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
+				let reporting = match &callback {
+					Some(cb) => {
+						let cb = Arc::clone(cb);
+						Reporting::to(move |state| cb.on_network_state(state))
+					}
+					None => Reporting::silent(),
+				};
 				let callback = callback.map(|cb| {
 					Arc::new(move |uploaded_bytes| {
 						let inner_cb = Arc::clone(&cb);
@@ -304,7 +406,9 @@ impl JsClient {
 						});
 					}) as MaybeSendCallback<'static, u64>
 				});
-				super::upload_file(this, params, file_path, callback).await
+				reporting
+					.run(super::upload_file(this, params, file_path, callback))
+					.await
 			})
 			.await
 	}
@@ -319,7 +423,13 @@ impl JsClient {
 		let this = self.inner();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
-				super::download_file_to_path(this, file, file_path, callback.map(download_progress))
+				download_transfer(callback.as_ref())
+					.run(super::download_file_to_path(
+						this,
+						file,
+						file_path,
+						callback.map(download_progress),
+					))
 					.await
 			})
 			.await
@@ -339,13 +449,39 @@ impl UnauthJsClient {
 		managed_future
 			.into_js_managed_commander_future(move || async move {
 				let file: crate::fs::file::LinkedFile = file.try_into()?;
-				this.download_file_to_path(
-					&file,
-					file_path.as_ref(),
-					callback.map(download_progress),
-				)
-				.await
+				download_transfer(callback.as_ref())
+					.run(this.download_file_to_path(
+						&file,
+						file_path.as_ref(),
+						callback.map(download_progress),
+					))
+					.await
 			})
 			.await
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Every state a call's transfer reported, its end included, is delivered before the call
+	/// returns, in order.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_call_returns_once_its_network_states_were_delivered() {
+		let heard = Arc::new(Mutex::new(Vec::new()));
+		let sink = Arc::clone(&heard);
+		Reporting::to(move |state| {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			sink.lock().unwrap().push(state);
+		})
+		.run(async {
+			crate::network::report_for_test(TransferNetState::WaitingForNetwork);
+		})
+		.await;
+		assert_eq!(
+			*heard.lock().unwrap(),
+			[TransferNetState::WaitingForNetwork, TransferNetState::Ended]
+		);
 	}
 }

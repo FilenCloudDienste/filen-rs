@@ -47,6 +47,9 @@ use super::{v1, v2, v3};
 pub struct UnauthClient {
 	pub(crate) state: SharedClientState,
 	pub(crate) reqwest_client: reqwest::Client,
+	/// What chunks of a transfer go out on: natively a client without a read timeout, whose
+	/// timers are the transfer's own.
+	pub(crate) transfer_client: reqwest::Client,
 	/// How the websocket connects: the same TLS configuration as `reqwest_client`, and the
 	/// system's proxy.
 	#[cfg(platform_net)]
@@ -61,6 +64,7 @@ impl UnauthClient {
 		let state = SharedClientState::new(client_config)?;
 		Ok(Self {
 			reqwest_client: http.reqwest,
+			transfer_client: http.transfer,
 			#[cfg(platform_net)]
 			socket_transport: http.socket_transport,
 			state,
@@ -800,16 +804,26 @@ pub(crate) mod test_support {
 
 	/// A logged-in [`offline_unauthed`] client. The error a call fails with names the URL of the
 	/// request that failed, so a test can tell which request the call sent first.
+	///
+	/// A chunk of a transfer fails as any other request: its budget's waits would pass on the
+	/// paused clock while the refused connection takes real time, so how far it got would vary.
 	pub(crate) fn offline_client() -> Client {
-		logged_in(offline_unauthed())
+		logged_in(crate::auth::http::test_support::without_transfer_waits(
+			offline_unauthed(),
+		))
 	}
 
 	#[cfg(feature = "sync-engine")]
 	/// A logged-in client built from `config` whose every request goes through the HTTP proxy at
 	/// `proxy`: an `https` request arrives there as `CONNECT <host>:443`, and whatever the proxy
 	/// answers it with is what the request fails with.
+	///
+	/// A chunk of a transfer is sent again as any other request: the scripted proxy answers in
+	/// real time while a transfer's waits pass at once on the paused clock.
 	pub(crate) fn client_via_proxy(config: ClientConfig, proxy: std::net::SocketAddr) -> Client {
-		logged_in(unauthed_via_proxy(config, &format!("http://{proxy}")))
+		logged_in(crate::auth::http::test_support::without_transfer_waits(
+			unauthed_via_proxy(config, &format!("http://{proxy}")),
+		))
 	}
 
 	/// `unauthed`, logged in to an account that does not exist.

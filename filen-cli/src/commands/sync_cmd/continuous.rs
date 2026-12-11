@@ -188,6 +188,7 @@ impl Update {
 				| SyncEvent::Uploading { .. }
 				| SyncEvent::Downloading { .. }
 				| SyncEvent::Progress { .. }
+				| SyncEvent::NetworkState { .. }
 				| SyncEvent::CreatingRemoteDir { .. }
 				| SyncEvent::CreatingLocalDir { .. }
 				| SyncEvent::TrashingRemote { .. }

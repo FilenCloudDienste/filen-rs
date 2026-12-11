@@ -23,6 +23,7 @@ use crate::{
 	},
 	error::Error,
 	fs::{categories::NonRootItemType, file::chunk::Chunk},
+	network::TransferNet,
 	progress::ThrottledProgress,
 	runtime::{blocking_join, do_cpu_intensive},
 	sync::lock::{ResourceLock, confirm_or_retake, send_through_an_outage},
@@ -193,28 +194,34 @@ pub(crate) async fn complete_upload(
 }
 
 /// Registers an uploaded file with [`complete_upload`] under `drive_lock`, a lock taken before
-/// the caller finished other work, and hands on the lock it registered under.
-pub(crate) async fn register_upload_under_lock(
+/// the caller finished other work, and hands on the lock it registered under. The lock is taken
+/// again with `lock_drive`.
+pub(crate) async fn register_upload_under_lock<LockFut>(
 	client: &Client,
 	drive_lock: Arc<ResourceLock>,
 	file: &BaseFile,
 	upload_key: &str,
 	completion: UploadCompletion,
-) -> Result<(UploadResponse, Arc<ResourceLock>), Error> {
+	lock_drive: impl Fn() -> LockFut,
+) -> Result<(UploadResponse, Arc<ResourceLock>), Error>
+where
+	LockFut: Future<Output = Result<Arc<ResourceLock>, Error>>,
+{
 	// The lock may have been taken long before, as the writer waits for it together with the
 	// confirm callback, which can take long. Nothing was read under it, so a lost lease is taken
 	// again rather than the uploaded chunks thrown away.
 	let confirmed = async |drive_lock: Arc<ResourceLock>| -> Result<_, Error> {
-		Ok(confirm_or_retake(&drive_lock, || client.lock_drive())
+		Ok(confirm_or_retake(&drive_lock, &lock_drive)
 			.await?
 			.unwrap_or(drive_lock))
 	};
 	// Registering is not left to the retry layer to send again while the network is away: its
-	// pauses could outlast the lease. It is sent again here, the lease confirmed before each.
+	// pauses could outlast the lease. It is sent again here, the lock let go during each wait and
+	// taken, and confirmed, again before each send.
 	send_through_an_outage(
 		confirmed(drive_lock).await?,
 		|| complete_upload(client, file, upload_key, completion),
-		confirmed,
+		async || confirmed(lock_drive().await?).await,
 	)
 	.await
 }
@@ -277,6 +284,9 @@ where
 	// Tees written bytes into the parser channel and produces resolved times at
 	// finalization time.
 	exif_tee: Option<ExifTeeState>,
+	/// The transfer every request of this upload belongs to: the one the writer was made in, or
+	/// one of its own.
+	net: TransferNet,
 	client: &'a Client,
 }
 
@@ -324,6 +334,7 @@ where
 			written: self.written,
 			num_chunks: self.next_chunk_idx,
 			final_times: self.final_times,
+			net: self.net,
 			client: self.client,
 		})
 	}
@@ -381,17 +392,19 @@ where
 		let progress = self.progress.clone();
 		self.hasher.update_maybe_par(out_data.as_ref());
 		let remote_file_info = self.remote_file_info.clone();
-		self.futures.push(Box::pin(async move {
-			let len = out_data.as_ref().len() as u64;
-			let (chunk, info) =
-				encrypt_and_upload_chunk(client, &file, &upload_key, chunk_idx, out_data).await?;
-			if let Some(progress) = progress {
-				progress.report(len);
-			}
-			// don't care if this errors because that means another thread set it
-			let _ = remote_file_info.set(info);
-			Ok(chunk)
-		}));
+		self.futures
+			.push(Box::pin(self.net.clone().scope(async move {
+				let len = out_data.as_ref().len() as u64;
+				let (chunk, info) =
+					encrypt_and_upload_chunk(client, &file, &upload_key, chunk_idx, out_data)
+						.await?;
+				if let Some(progress) = progress {
+					progress.report(len);
+				}
+				// don't care if this errors because that means another thread set it
+				let _ = remote_file_info.set(info);
+				Ok(chunk)
+			})));
 	}
 
 	pub fn write_next_chunk(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -666,6 +679,7 @@ struct FileWriterWaitingForDriveLockState<'a> {
 	written: u64,
 	num_chunks: u64,
 	final_times: Option<(DateTime<Utc>, DateTime<Utc>)>,
+	net: TransferNet,
 	client: &'a Client,
 }
 
@@ -686,9 +700,17 @@ impl<'a> FileWriterWaitingForDriveLockState<'a> {
 		let file = self.file.clone();
 		let upload_key = self.upload_key.clone();
 		let future: MaybeSendBoxFuture<'a, Result<(UploadResponse, Arc<ResourceLock>), Error>> =
-			Box::pin(async move {
-				register_upload_under_lock(client, drive_lock, &file, &upload_key, completion).await
-			});
+			Box::pin(self.net.scope(async move {
+				register_upload_under_lock(
+					client,
+					drive_lock,
+					&file,
+					&upload_key,
+					completion,
+					|| client.lock_drive(),
+				)
+				.await
+			}));
 
 		Ok(FileWriterCompletingState {
 			file: self.file,
@@ -847,6 +869,7 @@ where
 			)),
 			final_times: None,
 			exif_tee,
+			net: TransferNet::current_or_new(),
 			client,
 			alloc_future: None,
 			allocated_chunks: Vec::new(),

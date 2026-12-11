@@ -37,6 +37,8 @@ use std::{future::Future, time::Duration};
 use filen_macros::js_type;
 use tokio::{sync::watch, time::Instant};
 
+use crate::network::TransferNet;
+
 /// How long a [`Suspend`](PauseMode::Suspend) pause parks before it converts itself into a
 /// [`Cancel`](PauseMode::Cancel) — the default [`PauseOptions::cancel_after`]. Long enough that a
 /// pause a user reverses within a few minutes keeps its transfers, short enough that a forgotten
@@ -248,6 +250,47 @@ impl PassGate {
 		tokio::select! {
 			output = work => Some(output),
 			() = cancelled => None,
+		}
+	}
+}
+
+impl PassGate {
+	/// [`guard`](Self::guard) for a transfer of `net`, which a pause (either kind) also drops while
+	/// every request of it in flight waits for a retry or for the network: such a transfer moves
+	/// nothing, and the next pass continues it. A transfer with a request still moving finishes, as
+	/// under [`guard`](Self::guard).
+	pub(super) async fn guard_transfer<F>(&self, net: &TransferNet, work: F) -> Option<F::Output>
+	where
+		F: Future,
+	{
+		let Some(control) = &self.control else {
+			return Some(work.await);
+		};
+		let paused_while_waiting = async {
+			let mut state = control.subscribe();
+			let mut waiting = net.waiting();
+			loop {
+				let paused = state.borrow_and_update().is_paused();
+				waiting.borrow_and_update();
+				// none of its requests moves: each waits for a retry or for the network
+				if paused && net.all_waiting() {
+					return;
+				}
+				// Both senders outlive the transfer: the gate holds one, the transfer the other.
+				tokio::select! {
+					changed = state.changed() => if changed.is_err() {
+						std::future::pending::<()>().await;
+					},
+					changed = waiting.changed() => if changed.is_err() {
+						std::future::pending::<()>().await;
+					},
+				}
+			}
+		};
+		tokio::select! {
+			output = work => Some(output),
+			() = cancelled(control) => None,
+			() = paused_while_waiting => None,
 		}
 	}
 }

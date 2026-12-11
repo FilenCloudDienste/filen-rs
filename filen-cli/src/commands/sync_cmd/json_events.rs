@@ -1,9 +1,12 @@
 //! `sync --json`: one JSON object per line for each event, which a program can read as it comes.
 
-use filen_sdk_rs::sync_engine::{
-	ConflictReason, ConflictResolution, DeletionDecisionOutcome, GuardReason, HaltReason, PairId,
-	RestoreRefusal, SyncEvent, SyncFailure, SyncFailureStep, SyncProblemCause, TransferDirection,
-	UntrustedAbsence, WatchState, WatchStatus,
+use filen_sdk_rs::{
+	network::TransferNetState,
+	sync_engine::{
+		ConflictReason, ConflictResolution, DeletionDecisionOutcome, GuardReason, HaltReason,
+		PairId, RestoreRefusal, SyncEvent, SyncFailure, SyncFailureStep, SyncProblemCause,
+		TransferDirection, UntrustedAbsence, WatchState, WatchStatus,
+	},
 };
 use serde_json::{Map, Value, json};
 
@@ -291,6 +294,42 @@ fn event_fields(pair: PairId, event: &SyncEvent, transfers: &Transfers) -> (&'st
 				"pass_uploaded_bytes": moved(TransferDirection::Upload),
 				"pass_downloaded_bytes": moved(TransferDirection::Download),
 			}),
+		),
+		SyncEvent::NetworkState {
+			rel_path,
+			direction,
+			state,
+		} => (
+			"network_state",
+			match state {
+				TransferNetState::Retrying {
+					attempt,
+					next_in_ms,
+					error_kind,
+				} => json!({
+					"path": rel_path,
+					"direction": direction_str(*direction),
+					"state": "retrying",
+					"attempt": attempt,
+					"next_in_ms": next_in_ms,
+					"error_kind": format!("{error_kind:?}"),
+				}),
+				TransferNetState::WaitingForNetwork => json!({
+					"path": rel_path,
+					"direction": direction_str(*direction),
+					"state": "waiting_for_network",
+				}),
+				TransferNetState::Resumed => json!({
+					"path": rel_path,
+					"direction": direction_str(*direction),
+					"state": "resumed",
+				}),
+				TransferNetState::Ended => json!({
+					"path": rel_path,
+					"direction": direction_str(*direction),
+					"state": "ended",
+				}),
+			},
 		),
 		// The other actions are reported before they run.
 		SyncEvent::CreatingRemoteDir { rel_path } => {

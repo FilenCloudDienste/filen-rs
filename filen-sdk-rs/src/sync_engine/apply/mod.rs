@@ -92,7 +92,9 @@ use crate::{
 	io::{
 		RemoteDirectory, RemoteFile,
 		client_impl::{KeepLocalWhen, download_to_path},
+		upload_resume::{RegisterLock, ResumeCallbacks},
 	},
+	network::{TransferNet, TransferNetListener},
 	sync::lock::{ATTEMPTS_DEFAULT, LeaseRelease, ResourceLock, confirm_or_retake},
 	util::{MaybeArc, MaybeSendCallback},
 };
@@ -1118,9 +1120,17 @@ async fn apply_plan(
 		// observer this loop holds: they queue it here and the loop delivers it — between
 		// completions, and all of a transfer's progress ahead of that transfer's own event.
 		let (progress, mut progress_events) = tokio::sync::mpsc::unbounded_channel();
+		let waits = PassWaits::new();
+		let mut writes_waiting = waits.writes.subscribe();
 		let mut in_flight = FuturesUnordered::new();
 		// Uploads in flight use the lock, so it is let go only once none is; downloads do not.
 		let mut remote_in_flight = 0usize;
+		// Of them, those staged where a release would split what depends on one another: while
+		// one is in flight the lock is not let go for waits either.
+		let mut unreleasable_in_flight = 0usize;
+		// The lock taken again for the next upload while others still wait, after the lease was
+		// let go for their waits.
+		let mut relock: Option<Relock<'_>> = None;
 		loop {
 			while in_flight.len() < concurrency
 				&& admits_more(report)
@@ -1146,6 +1156,30 @@ async fn apply_plan(
 					lease.release_if_spent(&ctx, releasable, now);
 				}
 				if !lease.admits(&ctx.lock_budget, action, releasable, now) {
+					// A lease let go while every upload waited would hold the next upload back
+					// for as long as they wait: it is taken again beside them, once rested.
+					if relock.is_none()
+						&& mutates_remote(action)
+						&& !in_flight.is_empty()
+						&& crate::network::is_online()
+						&& let Some((at, mut release)) = lease.released()
+					{
+						let ctx = &ctx;
+						relock = Some(Box::pin(async move {
+							ctx.gate
+								.guard(rested(at, &mut release, ctx.lock_budget.rest))
+								.await?;
+							if !ctx.gate.wait_to_start().await {
+								return None;
+							}
+							ctx.gate
+								.guard(
+									ctx.client
+										.lock_drive_bounded(PASS_LOCK_MAX_SLEEP, ATTEMPTS_DEFAULT),
+								)
+								.await
+						}));
+					}
 					break;
 				}
 				let Some(Staged { entry, .. }) =
@@ -1174,8 +1208,19 @@ async fn apply_plan(
 					applied += 1;
 					continue;
 				}
-				remote_in_flight += usize::from(mutates_remote(&entry.action));
-				in_flight.push(run_transfer(&ctx, &reach, entry, target, &progress));
+				let remote = mutates_remote(&entry.action);
+				remote_in_flight += usize::from(remote);
+				unreleasable_in_flight += usize::from(remote && !releasable);
+				let held = lease.held().map(Arc::downgrade);
+				in_flight.push(run_transfer(
+					&ctx,
+					&reach,
+					entry,
+					target,
+					&progress,
+					&waits,
+					(releasable, held),
+				));
 			}
 			let next = tokio::select! {
 				biased;
@@ -1183,9 +1228,27 @@ async fn apply_plan(
 					observer(event);
 					continue;
 				}
+				// Every upload in flight waits for a retry or for the network: none uses the lock,
+				// which the account's other devices then get while they wait.
+				Ok(()) = writes_waiting.changed(), if remote_in_flight > 0 && lease.held().is_some() => {
+					if *writes_waiting.borrow_and_update() >= remote_in_flight
+						&& unreleasable_in_flight == 0
+					{
+						lease.release_while_waiting(&ctx, &waits);
+					}
+					continue;
+				}
+				Some(taken) = async { Some(relock.as_mut()?.await) }, if relock.is_some() => {
+					relock = None;
+					// one not taken is taken in turn, once nothing is in flight
+					if let Some(Ok(lock)) = taken {
+						lease.retaken(lock);
+					}
+					continue;
+				}
 				next = in_flight.next() => next,
 			};
-			let Some((action, quarantined, result)) = next else {
+			let Some((action, releasable, quarantined, result)) = next else {
 				// Nothing in flight: the transfers are done, or the next one waits on the lock.
 				if !admits_more(report) {
 					break;
@@ -1234,11 +1297,32 @@ async fn apply_plan(
 				{
 					return;
 				}
-				remote_in_flight += usize::from(mutates_remote(&entry.action));
-				in_flight.push(run_transfer(&ctx, &reach, entry, target, &progress));
+				let remote = mutates_remote(&entry.action);
+				remote_in_flight += usize::from(remote);
+				unreleasable_in_flight += usize::from(remote && !releasable);
+				let held = lease.held().map(Arc::downgrade);
+				in_flight.push(run_transfer(
+					&ctx,
+					&reach,
+					entry,
+					target,
+					&progress,
+					&waits,
+					(releasable, held),
+				));
 				continue;
 			};
-			remote_in_flight -= usize::from(mutates_remote(&action));
+			let remote = mutates_remote(&action);
+			remote_in_flight -= usize::from(remote);
+			unreleasable_in_flight -= usize::from(remote && !releasable);
+			// An upload that finished may leave only waiting ones in flight.
+			if remote_in_flight > 0
+				&& unreleasable_in_flight == 0
+				&& lease.held().is_some()
+				&& *writes_waiting.borrow() >= remote_in_flight
+			{
+				lease.release_while_waiting(&ctx, &waits);
+			}
 			// A transfer queues its last progress before it resolves.
 			while let Ok(event) = progress_events.try_recv() {
 				observer(event);
@@ -1282,6 +1366,16 @@ async fn apply_plan(
 						reason: conflict.reason,
 					});
 					note_overwrote(report, &action, *conflict, unrecorded);
+				}
+				// The remote target changed while the lock was let go for the upload's waits: the
+				// upload was not registered, and the path is held as a conflict.
+				Ok(Transfer::Conflicted(conflict)) => {
+					applied += 1;
+					observer(SyncEvent::Conflict {
+						rel_path: conflict.rel_path.clone(),
+						reason: conflict.reason,
+					});
+					report.conflicts.push(*conflict);
 				}
 				Err(Failed { error, verdict }) => {
 					applied += 1;
@@ -1485,21 +1579,33 @@ async fn run_transfer(
 	planned: PlannedEntry,
 	target: TransferTarget,
 	progress: &UnboundedSender<SyncEvent>,
+	waits: &PassWaits,
+	(releasable, started_under): (bool, Option<std::sync::Weak<ResourceLock>>),
 ) -> (
 	SyncAction,
+	bool,
 	Option<(String, PathBuf)>,
 	Result<Transfer, Failed>,
 ) {
 	let since = reach.mark();
 	let mut quarantined = None;
-	let result = match apply_transfer(ctx, &planned, target, progress, &mut quarantined).await {
+	let result = match apply_transfer(
+		ctx,
+		&planned,
+		target,
+		progress,
+		(waits, started_under),
+		&mut quarantined,
+	)
+	.await
+	{
 		Ok(transfer) => Ok(transfer),
 		Err(error) => {
 			let verdict = Verdict::of(reach.halt(&error, since).await);
 			Err(Failed::new(error, verdict))
 		}
 	};
-	(planned.action, quarantined, result)
+	(planned.action, releasable, quarantined, result)
 }
 
 /// What the pass has found out so far about where its actions can go: the sides found full, and
@@ -1693,6 +1799,41 @@ impl Lease {
 			*self = Self::Released { at: now, release };
 			ctx.client.forget_ended_hold_targets();
 		}
+	}
+
+	/// Let the hold go because every upload in flight waits for a retry or for the network (see
+	/// [`PassWaits`]): the account's other devices get the lock meanwhile, and each upload takes it
+	/// again before it registers.
+	fn release_while_waiting(&mut self, ctx: &ApplyContext<'_>, waits: &PassWaits) {
+		if let Self::Held { lock, .. } = std::mem::replace(self, Self::Unheld) {
+			tracing::info!("apply: every upload in flight waits; letting the drive lock go");
+			waits.released.fetch_add(1, Ordering::AcqRel);
+			let release = lock.release_watch();
+			drop(lock);
+			let at = Instant::now();
+			*waits
+				.last_release
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner) = Some((at, release.clone()));
+			*self = Self::Released { at, release };
+			ctx.client.forget_ended_hold_targets();
+		}
+	}
+
+	/// When the hold was let go, and where its release stands, if it was.
+	fn released(&self) -> Option<(Instant, watch::Receiver<LeaseRelease>)> {
+		match self {
+			Self::Released { at, release } => Some((*at, release.clone())),
+			Self::Unheld | Self::Held { .. } => None,
+		}
+	}
+
+	/// The lock was taken again, beside the transfers in flight.
+	fn retaken(&mut self, lock: Arc<ResourceLock>) {
+		*self = Self::Held {
+			lock,
+			since: Instant::now(),
+		};
 	}
 
 	/// Whether `action` may start now without the lease changing first: no spent hold is waiting to
@@ -3664,6 +3805,9 @@ enum Transfer {
 		/// pass, any word of the edit these bytes buried.
 		unrecorded: Option<crate::Error>,
 	},
+	/// The upload was not registered: the remote target changed since the pass read it, while
+	/// the pass had let the lock go for the upload's waits. The path is held as a conflict.
+	Conflicted(Box<PlannedConflict>),
 	/// The pass was cancelled: it never started, or a cancel dropped it mid-flight. Either way it
 	/// recorded nothing, and the next pass re-plans it.
 	Interrupted,
@@ -3714,6 +3858,7 @@ async fn apply_transfer(
 	planned: &PlannedEntry,
 	target: TransferTarget,
 	progress: &UnboundedSender<SyncEvent>,
+	(waits, started_under): (&PassWaits, Option<std::sync::Weak<ResourceLock>>),
 	quarantined: &mut Option<(String, PathBuf)>,
 ) -> Result<Transfer, crate::Error> {
 	if !ctx.gate.wait_to_start().await {
@@ -3768,20 +3913,28 @@ async fn apply_transfer(
 			// below records the path as holding the remote's bytes, and an mtime no older than the
 			// remote's says nothing of that — a same-size remote replacement stamped no newer than
 			// the local copy would leave the old bytes there, recorded as synced.
+			let net = TransferNet::new(Some(network_callback(
+				progress,
+				rel_path,
+				TransferDirection::Download,
+			)));
 			let Some(downloaded) = ctx
 				.gate
-				.guard(download_to_path(
-					ctx.client,
-					&remote_file,
-					&path,
-					Some(progress_callback(
-						progress,
-						rel_path,
-						TransferDirection::Download,
-						remote.as_deref().map_or(0, |node| node.size),
+				.guard_transfer(
+					&net,
+					net.clone().scope(download_to_path(
+						ctx.client,
+						&remote_file,
+						&path,
+						Some(progress_callback(
+							progress,
+							rel_path,
+							TransferDirection::Download,
+							remote.as_deref().map_or(0, |node| node.size),
+						)),
+						KeepLocalWhen::SameHash,
 					)),
-					KeepLocalWhen::SameHash,
-				))
+				)
 				.await
 			else {
 				// Dropped before it could put anything at the path — so the copy moved out of its
@@ -3896,24 +4049,77 @@ async fn apply_transfer(
 				TransferDirection::Upload,
 				local.as_deref().map_or(0, |node| node.size),
 			);
+			// Its waits count towards the pass letting the lock go (see `PassWaits`), and it
+			// registers under a lock taken as the pass takes it, after checking that what it
+			// replaces is still what the pass read.
+			let net = TransferNet::in_group(
+				Some(network_callback(
+					progress,
+					rel_path,
+					TransferDirection::Upload,
+				)),
+				Arc::clone(&waits.writes),
+			);
+			let register = PassRegisterLock {
+				ctx,
+				waits,
+				since: waits.released.load(Ordering::Acquire),
+				started_under,
+				parent: parent.uuid(),
+				name: leaf(rel_path).to_owned(),
+				rel_path,
+				replaces: remote
+					.as_deref()
+					.filter(|node| node.kind == NodeKind::File)
+					.map(|node| node.remote_uuid),
+				found: std::sync::Mutex::new(None),
+			};
 			// Boxed: the resuming upload's state is large, and held inline in every future that
 			// awaits a transfer it overflowed a 2 MiB test thread's stack in a debug build.
 			let Some(upload) = ctx
 				.gate
-				.guard(Box::pin(ctx.client.upload_file_from_path_resuming(
-					builder,
-					path,
-					&journal,
-					Some(Arc::clone(&sent)),
-					// The bytes an earlier pass sent count toward the transfer as well, so its
-					// progress still reaches the file's size.
-					Some(sent),
-				)))
+				.guard_transfer(
+					&net,
+					net.clone()
+						.scope(Box::pin(ctx.client.upload_file_from_path_resuming_with(
+							builder,
+							path,
+							&journal,
+							ResumeCallbacks {
+								callback: Some(Arc::clone(&sent)),
+								// The bytes an earlier pass sent count toward the transfer as
+								// well, so its progress still reaches the file's size.
+								on_resumed: Some(sent),
+							},
+							&register,
+						))),
+				)
 				.await
 			else {
 				return Ok(Transfer::Interrupted);
 			};
-			let (uploaded, _file) = upload?;
+			let (uploaded, _file) = match upload {
+				Ok(uploaded) => uploaded,
+				Err(error) => {
+					let Some(found) = register.found() else {
+						return Err(error);
+					};
+					tracing::info!("apply: {rel_path:?} not registered: {error}");
+					// held against what the remote holds now, not what the pass read
+					let remote = match &found {
+						FoundTarget::Nothing => None,
+						FoundTarget::Node(node) => Some(node),
+					};
+					let local = local.as_deref();
+					record_conflict(ctx.store, ctx.pair, rel_path, local, remote).await?;
+					return Ok(Transfer::Conflicted(Box::new(PlannedConflict::held(
+						ctx.mode,
+						rel_path.clone(),
+						local.map(|node| node.kind.into()),
+						remote.map(|node| node.kind.into()),
+					))));
+				}
+			};
 			let local = local.as_deref();
 			let new_uuid: Uuid = uploaded.uuid();
 			// A same-name upload versions whatever the path held: record that uuid, so the next
@@ -3993,6 +4199,210 @@ async fn apply_transfer(
 		_ => return Err(internal("apply_transfer called with a non-transfer action")),
 	}
 	Ok(Transfer::Done)
+}
+
+/// The drive lock taken again beside the transfers in flight: `None` when the pass was stopped
+/// first.
+type Relock<'a> =
+	crate::util::MaybeSendBoxFuture<'a, Option<Result<Arc<ResourceLock>, crate::Error>>>;
+
+/// What the transfers of a pass share about their waits for a retry or for the network.
+struct PassWaits {
+	/// How many of the pass's uploads have a request in a lasting wait now (see
+	/// `TransferNet::in_group`): once it reaches the uploads in flight, none of them uses the lock.
+	writes: Arc<watch::Sender<usize>>,
+	/// Bumped each time the pass lets the lock go for those waits: an upload that saw it change
+	/// checks its target before it registers.
+	released: std::sync::atomic::AtomicU64,
+	/// When the pass last let the lock go for those waits, and where its release stands: an
+	/// upload taking the lock again rests as the pass would.
+	last_release: std::sync::Mutex<Option<(Instant, watch::Receiver<LeaseRelease>)>>,
+}
+
+impl PassWaits {
+	fn new() -> Self {
+		Self {
+			writes: Arc::new(watch::Sender::new(0)),
+			released: std::sync::atomic::AtomicU64::new(0),
+			last_release: std::sync::Mutex::new(None),
+		}
+	}
+}
+
+/// How an upload of the pass takes the drive lock to register under: as the pass takes it, under
+/// the pass's gate and on its schedule, rested after the pass let it go. When the pass let the lock
+/// go during the upload, a two-way pass checks, each time it takes the lock, that the target is
+/// still what the pass read: the file it replaces or none, in a directory that is still there. Any
+/// other is a conflict the upload must not bury. A one-way pass's local side is the authority: its
+/// upload lands as the newest version whatever the remote holds.
+struct PassRegisterLock<'p, 'a> {
+	ctx: &'p ApplyContext<'a>,
+	waits: &'p PassWaits,
+	/// [`PassWaits::released`] when the upload started.
+	since: u64,
+	/// The pass's lock when the upload started: taken again after a lease lapsed, or let go and
+	/// taken again, it is another.
+	started_under: Option<std::sync::Weak<ResourceLock>>,
+	parent: Uuid,
+	/// The name the upload registers under.
+	name: String,
+	rel_path: &'p str,
+	/// The file the pass read at the target, which the upload replaces.
+	replaces: Option<Uuid>,
+	/// What was found at the target when it changed, which the upload's error then means.
+	found: std::sync::Mutex<Option<FoundTarget>>,
+}
+
+/// What a check found at an upload's target in place of what the pass read.
+enum FoundTarget {
+	/// Nothing: the file is gone, or its directory is gone or in the bin.
+	Nothing,
+	Node(RemoteNode),
+}
+
+impl PassRegisterLock<'_, '_> {
+	/// The upload is a conflict over `found`.
+	fn conflict(&self, found: FoundTarget) -> crate::Error {
+		*self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+		crate::Error::custom(
+			ErrorKind::FileChangedDuringSync,
+			"the remote target changed while the upload waited for the network",
+		)
+	}
+
+	/// What a conflict found at the target, if the upload ended in one.
+	fn found(&self) -> Option<FoundTarget> {
+		self.found
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take()
+	}
+}
+
+/// Whether `found` at an upload's target, once the lock went from under it, is what the upload
+/// may register over: the file the pass read (`replaces`), or none where none was, or `own`, this
+/// very upload, registered by a send whose answer was lost (the server answers a repeated
+/// `upload/done` as it answered the first, and writes nothing more).
+fn still_the_target(found: Option<Uuid>, replaces: Option<Uuid>, own: Uuid) -> bool {
+	found == replaces || found == Some(own)
+}
+
+impl RegisterLock for &PassRegisterLock<'_, '_> {
+	async fn lock_drive(&self) -> Result<Arc<ResourceLock>, crate::Error> {
+		let cancelled = || {
+			crate::Error::custom(
+				ErrorKind::Cancelled,
+				"the pass was cancelled before the upload was registered",
+			)
+		};
+		// After the pass let the lock go, the rest the pass would take before asking again.
+		let released = self
+			.waits
+			.last_release
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone();
+		if let Some((at, mut release)) = released {
+			self.ctx
+				.gate
+				.guard(rested(at, &mut release, self.ctx.lock_budget.rest))
+				.await
+				.ok_or_else(cancelled)?;
+		}
+		self.ctx
+			.gate
+			.guard(
+				self.ctx
+					.client
+					.lock_drive_bounded(PASS_LOCK_MAX_SLEEP, ATTEMPTS_DEFAULT),
+			)
+			.await
+			.unwrap_or_else(|| Err(cancelled()))
+	}
+
+	async fn check_target(&self, own: Uuid, lock: &Arc<ResourceLock>) -> Result<(), crate::Error> {
+		// The lock the upload started under, still held: nobody else could write the target.
+		let same_lock = self
+			.started_under
+			.as_ref()
+			.and_then(std::sync::Weak::upgrade)
+			.is_some_and(|held| Arc::ptr_eq(&held, lock));
+		if self.ctx.mode != super::SyncMode::TwoWay
+			|| (same_lock && self.waits.released.load(Ordering::Acquire) == self.since)
+		{
+			return Ok(());
+		}
+		// A name the validator refuses is kept as the remote spells it (see `refused_names`):
+		// nothing could have been put at it since but by renaming onto it, which a pass reads.
+		let Ok(name) = ValidatedName::try_from(self.name.as_str()) else {
+			return Ok(());
+		};
+		let client = self.ctx.client;
+		if self.parent != self.ctx.root_remote.uuid() {
+			match crate::api::v3::dir::post(
+				client.client(),
+				&crate::api::v3::dir::Request { uuid: self.parent },
+			)
+			.await
+			{
+				Ok(dir) if !dir.trash => {}
+				Ok(_) => return Err(self.conflict(FoundTarget::Nothing)),
+				Err(error) if error.kind() == ErrorKind::FolderNotFound => {
+					return Err(self.conflict(FoundTarget::Nothing));
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		if let Some(dir) = client.inner_dir_exists(self.parent, &name).await? {
+			return Err(self.conflict(FoundTarget::Node(RemoteNode {
+				rel_path: self.rel_path.to_owned(),
+				kind: NodeKind::Dir,
+				remote_uuid: dir,
+				stable_uuid: None,
+				content_hash: None,
+				size: 0,
+				modified_millis: 0,
+			})));
+		}
+		let found = client.inner_file_exists(&name, self.parent).await?;
+		if still_the_target(found, self.replaces, own) {
+			return Ok(());
+		}
+		let Some(found) = found else {
+			return Err(self.conflict(FoundTarget::Nothing));
+		};
+		let file = client.get_file(found).await?;
+		Err(self.conflict(FoundTarget::Node(RemoteNode {
+			rel_path: self.rel_path.to_owned(),
+			kind: NodeKind::File,
+			remote_uuid: found,
+			stable_uuid: Some(file.stable_uuid()),
+			content_hash: crate::fs::file::traits::HasRemoteFileInfo::hash(&file),
+			size: file.size(),
+			modified_millis: file
+				.last_modified()
+				.map_or(0, |modified| modified.timestamp_millis()),
+		})))
+	}
+}
+
+/// The callback that hands the network states of the transfer of `rel_path` going `direction` to
+/// the apply loop, in order with its progress.
+fn network_callback(
+	progress: &UnboundedSender<SyncEvent>,
+	rel_path: &str,
+	direction: TransferDirection,
+) -> TransferNetListener {
+	let progress = progress.clone();
+	let rel_path = rel_path.to_owned();
+	Arc::new(move |state| {
+		// The receiver lives until every transfer of the pass has resolved.
+		let _ = progress.send(SyncEvent::NetworkState {
+			rel_path: rel_path.clone(),
+			direction,
+			state,
+		});
+	})
 }
 
 /// The SDK progress callback for the transfer of `rel_path` going `direction`. The SDK hands it byte

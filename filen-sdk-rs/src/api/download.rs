@@ -78,6 +78,8 @@ where
 			endpoint.into(),
 			Some(MAX_ENCRYPTED_CHUNK_SIZE),
 			callback,
+			// the transfer this chunk belongs to, if its caller runs it as part of one
+			crate::network::TransferNet::current_or_new(),
 		)
 		.await
 		.map_err(map_chunk_download_error)

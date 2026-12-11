@@ -820,6 +820,33 @@ async fn a_compressed_tar_not_listed_is_held_to_what_a_pass_may_throw_away() {
 	assert_eq!(written[0].2, small);
 }
 
+/// The transfers a bare tar member's reads ran in since the last call: one, whichever.
+fn one_transfer(backend: &FakeBackend) {
+	let seen = std::mem::take(&mut backend.log().transfers);
+	assert!(!seen.is_empty(), "the member's chunks were fetched");
+	assert!(seen.iter().all(|(_, id)| id.is_some() && *id == seen[0].1));
+}
+
+/// A bare tar member downloaded or read in a pass as a range of the archive is one transfer,
+/// sent again through an outage within it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_tars_member_reads_are_one_transfer() {
+	let (tar, _) = spread_tar();
+	let (backend, archive, config) = drive("t.tar", tar, 64 << 20);
+	let reader = reader_of(&backend, &archive, &config, None);
+	reader.open(Ignore, JobControl::default()).await.unwrap();
+	reader.list(Ignore, JobControl::default()).await.unwrap();
+	backend.log().transfers.clear();
+	let mut written = futures::io::Cursor::new(Vec::new());
+	reader
+		.download_entry(entry(1), &mut written, None, Ignore, JobControl::default())
+		.await
+		.unwrap();
+	one_transfer(&backend);
+	read_entries(&reader, &[1], None).await.0.unwrap();
+	one_transfer(&backend);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_tars_members_are_read_as_ranges_with_no_job() {
 	let (tar, big) = spread_tar();

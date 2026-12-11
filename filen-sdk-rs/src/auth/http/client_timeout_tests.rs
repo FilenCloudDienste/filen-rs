@@ -171,6 +171,7 @@ async fn incomplete_message_is_retryable() {
 	let err = super::execute_request(
 		client.get(format!("http://{addr}/")),
 		std::sync::Arc::default(),
+		super::transfer::Timing::Standard,
 	)
 	.await
 	.expect_err("a connection closed before responding must error");
@@ -186,10 +187,12 @@ async fn incomplete_message_is_retryable() {
 			"IncompleteMessage is a response-read failure, not a pre-send connect failure, so \
 				 it must retry immediately rather than pay a backoff: {e}"
 		),
-		super::retry::RetryError::NoRetry(e) => panic!(
-			"IncompleteMessage (stale-pool connection close) must be classified retryable, \
-				 but was NoRetry: {e}"
-		),
+		super::retry::RetryError::RetryIfTransfer(e) | super::retry::RetryError::NoRetry(e) => {
+			panic!(
+				"IncompleteMessage (stale-pool connection close) must be classified retryable, \
+				 but was final: {e}"
+			)
+		}
 	}
 }
 
@@ -361,7 +364,12 @@ async fn connection_reset_after_request_written_is_retried() {
 		// An empty body keeps each request to one header block: a non-empty one is streamed
 		// chunked by the upload limiter, and the reset could then land before it is all read.
 		client
-			.post_raw_bytes_auth::<()>(Bytes::new(), &url, "v3/upload".into())
+			.post_raw_bytes_auth::<()>(
+				Bytes::new(),
+				&url,
+				"v3/upload".into(),
+				crate::network::TransferNet::new(None),
+			)
 			.await
 			.unwrap_or_else(|e| panic!("call {call} must succeed, got {e:?}"));
 	}
@@ -391,7 +399,13 @@ async fn connection_reset_after_request_written_is_retried_for_a_chunk_download(
 	for call in 1..=2 {
 		client
 			.unauthed
-			.get_raw_bytes_with_callback(&url, "test".into(), None, None::<&fn(u64, Option<u64>)>)
+			.get_raw_bytes_with_callback(
+				&url,
+				"test".into(),
+				None,
+				None::<&fn(u64, Option<u64>)>,
+				crate::network::TransferNet::new(None),
+			)
 			.await
 			.unwrap_or_else(|e| panic!("call {call} must succeed, got {e:?}"));
 	}

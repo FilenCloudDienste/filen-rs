@@ -159,7 +159,13 @@ mod sent_tests {
 	) -> Result<Vec<u8>, crate::Error> {
 		client
 			.unauthed
-			.get_raw_bytes_with_callback(url, "test".into(), None, None::<&fn(u64, Option<u64>)>)
+			.get_raw_bytes_with_callback(
+				url,
+				"test".into(),
+				None,
+				None::<&fn(u64, Option<u64>)>,
+				crate::network::TransferNet::new(None),
+			)
 			.await
 	}
 
@@ -174,11 +180,12 @@ mod sent_tests {
 		assert!(answers.answered_since("127.0.0.1", mark));
 	}
 
-	/// A server that answers every attempt with a 503, and one nothing listens on: neither is an
-	/// answer, however many times the retries ask.
+	/// A server that answers with a 503, and one nothing listens on: neither is an answer.
 	#[tokio::test(start_paused = true)]
 	async fn a_transient_status_or_no_response_is_no_answer() {
-		let client = client(ClientConfig::default());
+		// one attempt each: a transfer's retries would wait out its budget on the paused clock
+		// while the scripted server answers in real time
+		let client = super::super::test_support::single_attempt_client(ClientConfig::default());
 		let answers = client.unauthed.state().answers();
 		let mark = answers.mark();
 

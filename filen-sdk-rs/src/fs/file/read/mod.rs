@@ -14,6 +14,7 @@ use crate::{
 	consts::{CHUNK_SIZE_U64, FILE_CHUNK_SIZE, FILE_CHUNK_SIZE_EXTRA},
 	crypto::shared::DataCrypter,
 	error::{ContentHashMismatchError, Error, ErrorKind, MetadataWasNotDecryptedError},
+	network::TransferNet,
 	util::{MaybeParallelHasher, MaybeSendBoxFuture, MaybeSendCallback},
 };
 
@@ -42,6 +43,9 @@ pub struct FileReader<'a> {
 	// Checks the plaintext against the file's declared hash, on a read of the whole file of a file
 	// declaring one: a range cannot be checked.
 	content_check: ContentCheck,
+	/// The transfer every chunk of the read belongs to: the one the reader was built in, or one
+	/// of its own.
+	net: TransferNet,
 }
 
 /// Where a reader's check of the file's content against its declared hash stands.
@@ -65,6 +69,7 @@ pub struct FileReaderBuilder<'a> {
 	end: Option<u64>,
 	max_buffer_size: Option<u64>,
 	progress: Option<MaybeSendCallback<'a, u64>>,
+	net: Option<TransferNet>,
 }
 
 impl<'a> FileReaderBuilder<'a> {
@@ -76,6 +81,7 @@ impl<'a> FileReaderBuilder<'a> {
 			end: None,
 			max_buffer_size: None,
 			progress: None,
+			net: None,
 		}
 	}
 
@@ -97,6 +103,13 @@ impl<'a> FileReaderBuilder<'a> {
 
 	pub fn with_max_buffer_size(mut self, max_buffer_size: u64) -> Self {
 		self.max_buffer_size = Some(max_buffer_size);
+		self
+	}
+
+	/// Reads as part of `net`, rather than of the transfer the reader is built in.
+	#[cfg(feature = "http-provider")]
+	pub(crate) fn in_transfer(mut self, net: TransferNet) -> Self {
+		self.net = Some(net);
 		self
 	}
 
@@ -125,6 +138,7 @@ impl<'a> FileReaderBuilder<'a> {
 			max_buffer_size: self.max_buffer_size.unwrap_or(size),
 			progress: self.progress,
 			content_check,
+			net: self.net.unwrap_or_else(TransferNet::current_or_new),
 		};
 
 		if chunks_consistent {
@@ -416,17 +430,19 @@ impl<'a> FileReader<'a> {
 		let client = self.client;
 		let file = self.file;
 		let progress = self.progress.clone();
-		self.futures.push_back(Box::pin(async move {
-			let chunk = fetch_decrypted_chunk(client, file, chunk_idx, out_data, progress).await?;
+		self.futures
+			.push_back(Box::pin(self.net.clone().scope(async move {
+				let chunk =
+					fetch_decrypted_chunk(client, file, chunk_idx, out_data, progress).await?;
 
-			Ok(if first_chunk {
-				let mut cursor = Cursor::new(chunk);
-				cursor.set_position(index % CHUNK_SIZE_U64);
-				cursor
-			} else {
-				Cursor::new(chunk)
-			})
-		}));
+				Ok(if first_chunk {
+					let mut cursor = Cursor::new(chunk);
+					cursor.set_position(index % CHUNK_SIZE_U64);
+					cursor
+				} else {
+					Cursor::new(chunk)
+				})
+			})));
 	}
 
 	/// Reads into `buf` from `self.curr_chunk` and returns the number of bytes read

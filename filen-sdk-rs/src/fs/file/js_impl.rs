@@ -32,6 +32,9 @@ use futures::AsyncRead;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen::prelude::JsValue;
 
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::network::{TransferNet, TransferNetListener, TransferNetState, call_js_listener};
+
 /// The bytes of a JS `ReadableStream`, which a task on the calling thread reads because the stream
 /// cannot be moved to the commander, and the commander puts into `receiver` (`spawn_stream_pump`).
 /// A read error arrives in-band as the last item and is returned as one, so the upload fails rather
@@ -117,6 +120,14 @@ impl JsClient {
 				}))
 			})
 			.unzip();
+		let (network_sender, network_delivered) = params
+			.on_network_state
+			.map(|listener| {
+				spawn_local_dispatch(move |state: TransferNetState| {
+					call_js_listener(&listener, &state);
+				})
+			})
+			.unzip();
 
 		let this = self.inner();
 
@@ -137,15 +148,26 @@ impl JsClient {
 								let _ = sender.send(uploaded);
 							})
 						});
-					this.upload_file_from_reader(builder, &mut reader, progress, params.known_size)
+					network_transfer(network_sender)
+						.scope(this.upload_file_from_reader(
+							builder,
+							&mut reader,
+							progress,
+							params.known_size,
+						))
 						.await
 				}
 			})?
-			.await?;
+			.await;
 
-		// The upload has ended and dropped its sender, so this returns once every report is
-		// delivered: the last one, the file's size, before the call resolves. A failed or aborted
-		// call does not wait for its reports.
+		// The upload has ended and dropped its senders. Its network states, the last that it
+		// ended, are delivered before the call settles, whatever its outcome; an abort that drops
+		// the upload ends it as well. Its progress reports are waited for once it succeeded: the
+		// last one, the file's size, before the call resolves.
+		if let Some(delivered) = network_delivered {
+			let _ = delivered.await;
+		}
+		let file = file?;
 		if let Some(delivered) = progress_delivered {
 			let _ = delivered.await;
 		}
@@ -343,19 +365,28 @@ where
 		progress_callback,
 		"got error when converting to WritableStream",
 	)?;
+	// The download reports on the commander, where the JS function cannot go.
+	let (network_sender, network_delivered) = params
+		.on_network_state
+		.map(|listener| {
+			crate::js::spawn_local_dispatch(move |state: TransferNetState| {
+				call_js_listener(&listener, &state);
+			})
+		})
+		.unzip();
 
-	params
+	let downloaded = params
 		.managed_future
 		.into_js_managed_commander_future(move || async move {
 			let file = RemoteFileType::try_from(params.file)?;
-			client
-				.download_file_to_writer_for_range(
+			network_transfer(network_sender)
+				.scope(client.download_file_to_writer_for_range(
 					&file,
 					&mut writer,
 					None,
 					params.start.unwrap_or(0),
 					params.end.unwrap_or(file.size()),
-				)
+				))
 				.await?;
 			result_receiver.await.unwrap_or_else(|_| {
 				Err(Error::custom(
@@ -364,7 +395,25 @@ where
 				))
 			})
 		})?
-		.await
+		.await;
+	if let Some(delivered) = network_delivered {
+		let _ = delivered.await;
+	}
+	downloaded
+}
+
+/// The transfer of a call on the commander whose network states cross to the JS thread through
+/// `sender`.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn network_transfer(
+	sender: Option<tokio::sync::mpsc::UnboundedSender<TransferNetState>>,
+) -> TransferNet {
+	TransferNet::new(sender.map(|sender| {
+		std::rc::Rc::new(move |state| {
+			// the dispatch ends only once every sender is gone
+			let _ = sender.send(state);
+		}) as TransferNetListener
+	}))
 }
 
 #[filen_macros::js_exports]

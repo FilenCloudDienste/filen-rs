@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 
-pub(crate) use backend::ClientResumeBackend;
+pub(crate) use backend::{ClientLock, ClientResumeBackend, RegisterLock};
 pub(crate) use engine::{ResumeCallbacks, ResumeSource, upload_resuming};
 pub use store::{FileUploadJournalStore, SealedUploadJournal, UploadJournalId, UploadJournalStore};
 

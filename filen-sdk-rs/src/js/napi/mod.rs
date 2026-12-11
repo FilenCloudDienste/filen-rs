@@ -32,7 +32,7 @@ use napi_derive::napi;
 pub(crate) use error::throw;
 #[cfg(test)]
 pub(crate) use listener::test_support as listener_test_support;
-pub(crate) use listener::{Listener, ListenerCall, bound_method};
+pub(crate) use listener::{Listener, ListenerCall, bound_method, optional_bound_method};
 pub(crate) use managed::{
 	ManagedAbortController, ManagedAbortSignal, PauseSignal, read_managed_future,
 };
@@ -171,6 +171,16 @@ impl IntoWire for crate::rclone::JsRcloneDaemon {
 #[napi(js_name = "init", ts_args_type = "", ts_return_type = "void")]
 pub fn init() {
 	crate::obs::try_init(LogLevel::Info);
+}
+
+/// Tells the SDK whether the device has a network (see [`crate::network::set_network_online`]).
+#[napi(
+	js_name = "setNetworkOnline",
+	ts_args_type = "online: boolean",
+	ts_return_type = "void"
+)]
+pub fn set_network_online(online: bool) {
+	crate::network::set_network_online(online);
 }
 
 /// Set the SDK's global log level at runtime (e.g. a "verbose logging" toggle on a device).

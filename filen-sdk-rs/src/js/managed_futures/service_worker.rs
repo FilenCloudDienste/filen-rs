@@ -24,6 +24,8 @@ mod pausable {
 			#[pin]
 			fut: F,
 			signal: Option<PauseSignalRust>,
+			// When the pause stopped the future, which its transfers charge no budget for.
+			clock: crate::network::PauseClock,
 		}
 	}
 
@@ -47,6 +49,7 @@ mod pausable {
 		{
 			let pausable = Pausable {
 				fut,
+				clock: crate::network::PauseClock::default(),
 				signal: if self.0.is_undefined() {
 					None
 				} else {
@@ -153,9 +156,11 @@ mod pausable {
 			let this = self.project();
 			if let Some(signal) = this.signal {
 				let mut controller = signal.inner_mut();
+				this.clock.set(controller.paused);
 				if !controller.paused {
 					std::mem::drop(controller);
-					this.fut.poll(cx)
+					let fut = this.fut;
+					crate::network::polled_with_pause(this.clock, || fut.poll(cx))
 				} else {
 					controller.wakers.push(cx.waker().clone());
 					Poll::Pending

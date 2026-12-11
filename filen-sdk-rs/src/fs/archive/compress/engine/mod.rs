@@ -541,10 +541,11 @@ impl<B: DisposalBackend> Driver<B> {
 			self.next_fetch = self.after(key);
 			let backend = Arc::clone(&self.backend);
 			let op = self.reporter.op();
-			self.fetches.push_back(Box::pin(async move {
-				let result = backend.fetch_chunk(&file, key.1).await;
-				(key, result, permit, op)
-			}) as MaybeSendBoxFuture<'static, _>);
+			self.fetches
+				.push_back(Box::pin(self.reporter.ops().in_transfer(async move {
+					let result = backend.fetch_chunk(&file, key.1).await;
+					(key, result, permit, op)
+				})) as MaybeSendBoxFuture<'static, _>);
 		}
 		if let Some(chunk) = self.held.take() {
 			self.take_chunk(chunk);
@@ -723,8 +724,12 @@ impl<B: DisposalBackend> Driver<B> {
 		let backend = Arc::clone(&self.backend);
 		let upload = Arc::clone(&self.upload);
 		let op = self.reporter.op();
+		let upload_chunk = self
+			.reporter
+			.ops()
+			.in_transfer(async move { backend.upload_chunk(&upload, index, data).await });
 		self.uploads.push(Box::pin(async move {
-			let result = backend.upload_chunk(&upload, index, data).await;
+			let result = upload_chunk.await;
 			drop((permit, op));
 			(len, result)
 		}) as MaybeSendBoxFuture<'static, _>);

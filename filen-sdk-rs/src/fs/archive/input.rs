@@ -372,10 +372,10 @@ impl ArchiveInput {
 			self.next_fetch += 1;
 			let source = Arc::clone(&self.source);
 			let op = ops.op();
-			self.fetches.push_back(Box::pin(async move {
+			self.fetches.push_back(Box::pin(ops.in_transfer(async move {
 				let result = source.chunk(index).await;
 				(index, result, permit, op)
-			}) as MaybeSendBoxFuture<'static, _>);
+			})) as MaybeSendBoxFuture<'static, _>);
 		}
 	}
 

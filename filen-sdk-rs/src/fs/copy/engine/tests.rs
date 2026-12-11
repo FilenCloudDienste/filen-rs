@@ -21,7 +21,7 @@ use crate::{
 		},
 		file::{enums::RemoteFileType, meta::FileMeta},
 	},
-	job::test_support::controls,
+	job::{report::JobTick, test_support::controls},
 };
 
 fn source_file(name: &str, size: u64) -> RemoteFileType<'static> {
@@ -305,6 +305,22 @@ async fn stored_chunks_without_data_are_not_copied() {
 		assert_eq!(completion.num_chunks, chunks);
 		assert_eq!(completion.written, source.size());
 	}
+}
+
+/// Every request of a copy, its registrations too, is sent again through an outage within the
+/// job's transfer.
+#[tokio::test(start_paused = true)]
+async fn every_request_runs_in_the_jobs_transfer() {
+	let destination = Uuid::new_v4();
+	let source = source_file("f", CHUNK_SIZE_U64 + 1);
+	let backend = Arc::new(FakeBackend::new(destination));
+	let plan = plan(destination, vec![PlanSource::File(source)]);
+	let (running, _recorder, reporter) = start(&backend, plan, JobControl::default());
+	running.await.unwrap().unwrap();
+	backend.assert_in_transfer(
+		reporter.transfer(),
+		&[Request::Fetch, Request::Upload, Request::Finish],
+	);
 }
 
 async fn copy_many(memory_chunks: usize, files: usize, chunks_per_file: u64) {

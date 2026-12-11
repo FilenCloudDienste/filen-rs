@@ -172,7 +172,7 @@ const UNRESOLVABLE: &str = "http://resolver-test.invalid/";
 fn client_resolving_to(connect_timeout: Duration, addrs: Vec<SocketAddr>) -> reqwest::Client {
 	ClientConfig::default()
 		.with_connect_timeout(Some(connect_timeout))
-		.reqwest_builder(FixedLookup(addrs))
+		.reqwest_builder(FixedLookup(addrs), Some(super::super::DEFAULT_READ_TIMEOUT))
 		.no_proxy()
 		.build()
 		.unwrap()

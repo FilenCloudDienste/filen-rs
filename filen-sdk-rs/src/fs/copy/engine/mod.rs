@@ -952,12 +952,12 @@ async fn copy_file_inner<B: DriveBackend>(
 					written += data.len() as u64;
 					let backend = Arc::clone(&backend);
 					let upload = Arc::clone(&upload);
-					uploads.push(Box::pin(async move {
+					uploads.push(Box::pin(reporter.ops().in_transfer(async move {
 						let len = data.len() as u64;
 						let result = backend.upload_chunk(&upload, chunk, data).await;
 						drop(reservation);
 						result.map(|info| (info, len))
-					}) as MaybeSendBoxFuture<'static, _>);
+					})) as MaybeSendBoxFuture<'static, _>);
 				}
 				Err(error) => return Err(FileError::Failed(CopyStage::Download, error)),
 			},
@@ -973,10 +973,10 @@ async fn copy_file_inner<B: DriveBackend>(
 				next += 1;
 				let backend = Arc::clone(&backend);
 				let source = Arc::clone(&source);
-				fetches.push_back(Box::pin(async move {
+				fetches.push_back(Box::pin(reporter.ops().in_transfer(async move {
 					let result = backend.fetch_chunk(&source, chunk).await;
 					(chunk, result, reservation)
-				}) as MaybeSendBoxFuture<'static, _>);
+				})) as MaybeSendBoxFuture<'static, _>);
 			}
 		}
 	}

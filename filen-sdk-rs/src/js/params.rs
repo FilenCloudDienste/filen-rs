@@ -168,6 +168,11 @@ pub struct UploadFileStreamParams {
 	#[tsify(type = "(bytes: bigint) => void", optional)]
 	#[serde(default, deserialize_with = "crate::js::optional_function")]
 	pub progress: Option<js_sys::Function>,
+	/// Hears the upload's requests start and stop waiting for the network, changes only, in
+	/// order.
+	#[tsify(type = "(state: TransferNetState) => void", optional)]
+	#[serde(default, deserialize_with = "crate::js::optional_function")]
+	pub on_network_state: Option<js_sys::Function>,
 	// Direct (non-flattened) field so serde_wasm_bindgen::preserve keeps the abort/pause
 	// signals as live JS references. Flattening buffers the params into a serde map, which
 	// strips the preserved values — the download stream params keep it direct for the same reason.

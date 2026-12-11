@@ -332,13 +332,15 @@ impl<B: DisposalBackend> Driver<B> {
 			let index = file.next_index;
 			let backend = Arc::clone(&self.backend);
 			let op = self.reporter.op();
-			self.links.chunks.push(Box::pin(async move {
-				let result = backend
-					.fetch_chunk(&source, index)
-					.await
-					.and_then(|data| whole_chunk(&source, index, data));
-				(ordinal, result, permit, op)
-			}));
+			self.links
+				.chunks
+				.push(Box::pin(self.reporter.ops().in_transfer(async move {
+					let result = backend
+						.fetch_chunk(&source, index)
+						.await
+						.and_then(|data| whole_chunk(&source, index, data));
+					(ordinal, result, permit, op)
+				})));
 		}
 	}
 

@@ -158,8 +158,9 @@ async fn register<B: DriveBackend>(
 			.await?
 			.map_err(FinalizeError::Failed)?;
 	}
-	let file = backend
-		.finish_upload(upload, &name, completion, info)
+	// sent again through an outage within the job's transfer, like its chunks
+	let file = ops
+		.in_transfer(backend.finish_upload(upload, &name, completion, info))
 		.await
 		.map_err(FinalizeError::Failed)?;
 	let registered_as_version = file.stable_uuid != file.uuid;

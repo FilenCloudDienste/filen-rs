@@ -57,7 +57,7 @@ use crate::{
 		},
 	},
 	job::{
-		report::RunState,
+		report::{JobTick, RunState},
 		test_support::{controls, run_states},
 	},
 };
@@ -305,6 +305,20 @@ fn created_dirs(setup: &Setup) -> Vec<String> {
 		.iter()
 		.map(|(_, name)| name.clone())
 		.collect()
+}
+
+/// Every request of an extraction, its archive reads, uploads and registrations, is sent again
+/// through an outage within the job's transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_request_runs_in_the_jobs_transfer() {
+	let tar = tar_with(&[TarMember::Data("a.txt", b"alpha")]);
+	let setup = setup("sample.tar", tar, |_| {});
+	let job = start(&setup, Options::default());
+	job.running.await.unwrap().unwrap();
+	setup.backend.assert_in_transfer(
+		job.reporter.transfer(),
+		&[Request::Fetch, Request::Upload, Request::Finish],
+	);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

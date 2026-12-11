@@ -514,6 +514,26 @@ where
 	W: AsyncWrite + Unpin,
 	C: ZipProgressCallback,
 {
+	// One transfer for the whole archive: its files' chunks share their budget and their waits.
+	crate::network::TransferNet::current_or_new()
+		.scope(write_entries_in(backend, entries, writer, state, callback))
+		.await
+}
+
+/// [`write_entries`], within the archive's transfer.
+async fn write_entries_in<'a, B, S, W, C>(
+	backend: &'a B,
+	entries: S,
+	writer: W,
+	state: &'a Mutex<ZipState>,
+	callback: Option<&'a C>,
+) -> Result<W, Error>
+where
+	B: ZipBackend,
+	S: Stream<Item = Result<Entry<'a>, Error>> + Unpin,
+	W: AsyncWrite + Unpin,
+	C: ZipProgressCallback,
+{
 	let split = BudgetSplit::new(backend.memory_budget());
 	let mut lookahead = Lookahead::new(backend, entries, split.window);
 	let mut entry_writer = EntryWriter {

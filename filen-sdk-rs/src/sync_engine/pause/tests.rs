@@ -315,3 +315,49 @@ async fn a_re_issued_pause_restarts_the_escalation_window() {
 	tokio::time::advance(Duration::from_secs(2)).await;
 	assert_eq!(futures::poll!(next.as_mut()), Poll::Ready(false));
 }
+
+/// A pause drops a transfer one of whose requests waits for a retry or for the network — it moves
+/// nothing, and the next pass continues it — and lets one still moving finish.
+#[tokio::test(start_paused = true)]
+async fn a_pause_drops_a_transfer_only_while_it_waits() {
+	let (tx, gate) = gate(PassControl::Run);
+	let net = TransferNet::new(None);
+	let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+	let mut moving = std::pin::pin!(gate.guard_transfer(&net, finished));
+	assert!(futures::poll!(moving.as_mut()).is_pending());
+
+	tx.send(PassControl::Suspended { escalate_at: None })
+		.unwrap();
+	assert!(
+		futures::poll!(moving.as_mut()).is_pending(),
+		"a moving transfer finishes through a suspension"
+	);
+	finish.send(()).unwrap();
+	assert!(matches!(
+		futures::poll!(moving.as_mut()),
+		Poll::Ready(Some(Ok(())))
+	));
+
+	let mut waiting = std::pin::pin!(gate.guard_transfer(&net, std::future::pending::<()>()));
+	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	let wait = net.clone().scope(crate::network::wait_out_for_test());
+	let mut wait = std::pin::pin!(wait);
+	assert!(futures::poll!(wait.as_mut()).is_pending());
+	assert_eq!(
+		futures::poll!(waiting.as_mut()),
+		Poll::Ready(None),
+		"a waiting transfer is dropped at the pause"
+	);
+}
+
+/// Resumed, a pass lets its waiting transfers wait on.
+#[tokio::test(start_paused = true)]
+async fn a_running_pass_keeps_a_waiting_transfer() {
+	let (_tx, gate) = gate(PassControl::Run);
+	let net = TransferNet::new(None);
+	let mut waiting = std::pin::pin!(gate.guard_transfer(&net, std::future::pending::<()>()));
+	let wait = net.clone().scope(crate::network::wait_out_for_test());
+	let mut wait = std::pin::pin!(wait);
+	assert!(futures::poll!(wait.as_mut()).is_pending());
+	assert!(futures::poll!(waiting.as_mut()).is_pending());
+}

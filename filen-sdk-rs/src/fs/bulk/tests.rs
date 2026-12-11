@@ -78,8 +78,12 @@ impl Scripted {
 			items,
 			MAX_WRITE_ITEMS,
 			Body::ItemsOnly,
-			self.client
-				.post_raw_bytes_auth(Bytes::new(), &url, endpoint.into()),
+			self.client.post_raw_bytes_auth(
+				Bytes::new(),
+				&url,
+				endpoint.into(),
+				crate::network::TransferNet::new(None),
+			),
 		)
 		.await;
 		drop(server.await.unwrap());

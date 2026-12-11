@@ -101,7 +101,12 @@ async fn post_answered(answers: &'static [&'static str]) -> (Result<Answer, Erro
 	let (url, served, server) = serve(answers).await;
 	let client = client(ClientConfig::default());
 	let result = client
-		.post_raw_bytes_auth::<Answer>(Bytes::new(), &url, "v3/test".into())
+		.post_raw_bytes_auth::<Answer>(
+			Bytes::new(),
+			&url,
+			"v3/test".into(),
+			crate::network::TransferNet::new(None),
+		)
 		.await;
 	server.abort();
 	(result, served.load(Ordering::SeqCst))

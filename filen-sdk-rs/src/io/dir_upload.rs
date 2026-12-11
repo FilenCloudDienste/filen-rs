@@ -28,6 +28,7 @@ use crate::{
 		fs_tree::{DirChildrenInfo, Entry},
 		upload_resume::UploadJournalStore,
 	},
+	network::TransferNet,
 	util::MaybeSendCallback,
 };
 
@@ -320,6 +321,8 @@ impl Client {
 		journal: Option<Arc<dyn UploadJournalStore>>,
 	) -> crate::runtime::TaskJoin<()> {
 		let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_SMALL_PARALLEL_REQUESTS));
+		// The uploads run on tasks of their own, which the caller's transfer does not reach.
+		let net = TransferNet::current();
 		crate::runtime::spawn_erased(async move {
 			// propagate aborts to all spawned tasks
 			let mut join_set = tokio::task::JoinSet::new();
@@ -337,7 +340,7 @@ impl Client {
 							let file_sender = file_upload_sender.clone();
 							let bytes = Arc::clone(&bytes);
 							let journal = journal.clone();
-							join_set.spawn(async move {
+							join_set.spawn(TransferNet::within(net.clone(), async move {
 								let result = client
 									.upload_child_file_unless_kept(
 										&path,
@@ -349,7 +352,7 @@ impl Client {
 									.await;
 								let _ = file_sender.send(FileUploadResult(result, path)).await;
 								std::mem::drop(permit);
-							});
+							}));
 						}
 						EntryToUpload::Dir(path, children_info) => {
 							let dir_sender = dir_upload_sender.clone();

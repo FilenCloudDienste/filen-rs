@@ -27,6 +27,11 @@ pub struct DownloadFileStreamParams {
 	#[tsify(type = "(bytes: bigint) => void", optional)]
 	#[serde(default, deserialize_with = "optional_function")]
 	pub progress: Option<js_sys::Function>,
+	/// Hears the download's requests start and stop waiting for the network, changes only, in
+	/// order.
+	#[tsify(type = "(state: TransferNetState) => void", optional)]
+	#[serde(default, deserialize_with = "optional_function")]
+	pub on_network_state: Option<js_sys::Function>,
 	#[serde(default)]
 	#[tsify(type = "bigint")]
 	pub start: Option<u64>,

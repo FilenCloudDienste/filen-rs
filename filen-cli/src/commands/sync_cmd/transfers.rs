@@ -77,6 +77,7 @@ impl PassTransfers {
 			| SyncEvent::MovingLocal { .. }
 			| SyncEvent::Quarantined { .. }
 			| SyncEvent::AdoptedBaseline { .. }
+			| SyncEvent::NetworkState { .. }
 			| SyncEvent::AwaitingRemote
 			| SyncEvent::Scanning { .. } => {}
 		}

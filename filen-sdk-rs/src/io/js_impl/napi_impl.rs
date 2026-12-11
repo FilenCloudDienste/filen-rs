@@ -34,32 +34,68 @@ use crate::{
 		FileBuilderParamsOptionalName, FileWithPath, ManagedFuture, NonRootDir, NonRootItem,
 		napi::{
 			FromWire, IntoWire, Listener, ListenerCall, OptionReturn, StreamReader, Wire,
-			bound_method, bytes, read_managed_future, spawn_promise,
+			bound_method, bytes, optional_bound_method, read_managed_future, spawn_promise,
 		},
 	},
+	network::{TransferNet, TransferNetListener, TransferNetState},
 	util::MaybeSendCallback,
 };
 
-/// The bytes a download or an upload moved since its last call, for its `onUpdate`.
-pub(crate) struct FileProgress(BigInt);
+/// One call of a file download's or upload's callback: the bytes it moved since its last call, for
+/// its `onUpdate`, or where it stands on the network, for its `onNetworkState`.
+pub(crate) enum FileProgress {
+	Update(BigInt),
+	NetworkState(NetworkStateWire),
+}
+
+/// A [`TransferNetState`] in its wire form.
+type NetworkStateWire = <TransferNetState as Wire>::Wire;
+
+/// A file transfer callback's methods, bound to it. `onNetworkState` is bound when the callback has
+/// one: a callback written before it existed still works, and hears no network states.
+pub(crate) struct FileProgressMethods {
+	on_update: FunctionRef<BigInt, ()>,
+	on_network_state: Option<FunctionRef<NetworkStateWire, ()>>,
+}
 
 impl ListenerCall for FileProgress {
-	type Methods = FunctionRef<BigInt, ()>;
+	type Methods = FileProgressMethods;
 
 	fn bind(callback: &Object<'_>) -> napi::Result<Self::Methods> {
-		bound_method(callback, "onUpdate")
+		Ok(FileProgressMethods {
+			on_update: bound_method(callback, "onUpdate")?,
+			on_network_state: optional_bound_method(callback, "onNetworkState")?,
+		})
 	}
 
-	fn call(self, env: &Env, on_update: &Self::Methods) -> napi::Result<()> {
+	fn call(self, env: &Env, methods: &Self::Methods) -> napi::Result<()> {
 		// `call`, not `apply`: it takes a throw out of the environment and returns it, where a
 		// pending one would end the process as an uncaught exception.
-		on_update.borrow_back(env)?.call(self.0)
+		match self {
+			Self::Update(bytes) => methods.on_update.borrow_back(env)?.call(bytes),
+			Self::NetworkState(state) => match &methods.on_network_state {
+				Some(on_network_state) => on_network_state.borrow_back(env)?.call(state),
+				None => Ok(()),
+			},
+		}
 	}
 }
 
 /// The SDK's progress callback for `listener`.
 fn file_progress(listener: Listener<FileProgress>) -> MaybeSendCallback<'static, u64> {
-	Arc::new(move |bytes: u64| listener.send(FileProgress(bytes.into_wire())))
+	Arc::new(move |bytes: u64| listener.send(FileProgress::Update(bytes.into_wire())))
+}
+
+/// The transfer of a call, its network states sent to its callback's `onNetworkState` in order
+/// with the rest of its calls, as `to_call` makes one of them.
+fn reporting_transfer<C: ListenerCall>(
+	listener: Option<Listener<C>>,
+	to_call: fn(NetworkStateWire) -> C,
+) -> TransferNet {
+	TransferNet::new(listener.map(|listener| {
+		Arc::new(move |state: TransferNetState| listener.send(to_call(state.into_wire())))
+			as TransferNetListener
+	}))
 }
 
 /// `downloadFileToPath`'s body, outside the module whose `#[napi] impl` needs the `unsafe_code`
@@ -87,9 +123,12 @@ fn download_file_to_path<'env>(
 		let file = file?;
 		let managed_future = managed_future?;
 		let progress = listener.clone().map(file_progress);
+		let net = reporting_transfer(listener.clone(), FileProgress::NetworkState);
 		let downloaded = managed_future
 			.into_js_managed_commander_future(move || {
-				super::download_file_to_path(client, file, file_path, progress)
+				net.scope(super::download_file_to_path(
+					client, file, file_path, progress,
+				))
 			})
 			.await;
 		if let Some(listener) = &listener {
@@ -123,9 +162,10 @@ fn upload_file<'env>(
 		let params = params?;
 		let managed_future = managed_future?;
 		let progress = listener.clone().map(file_progress);
+		let net = reporting_transfer(listener.clone(), FileProgress::NetworkState);
 		let uploaded = managed_future
 			.into_js_managed_commander_future(move || {
-				super::upload_file(client, params, file_path, progress)
+				net.scope(super::upload_file(client, params, file_path, progress))
 			})
 			.await;
 		if let Some(listener) = &listener {
@@ -278,6 +318,7 @@ pub(crate) enum DirDownloadCall {
 		BigInt,
 	),
 	DownloadErrors(Vec<<DownloadError as Wire>::Wire>),
+	NetworkState(NetworkStateWire),
 }
 
 /// `onQueryDownloadProgress`'s arguments: the bytes listed so far and the total, if known.
@@ -299,6 +340,8 @@ pub(crate) struct DirDownloadMethods {
 	on_scan_complete: FunctionRef<Counts, ()>,
 	on_download_update: FunctionRef<DownloadUpdateArgs, ()>,
 	on_download_errors: FunctionRef<Vec<<DownloadError as Wire>::Wire>, ()>,
+	/// Bound when the callback has one (see [`FileProgressMethods`]).
+	on_network_state: Option<FunctionRef<NetworkStateWire, ()>>,
 }
 
 impl ListenerCall for DirDownloadCall {
@@ -312,6 +355,7 @@ impl ListenerCall for DirDownloadCall {
 			on_scan_complete: bound_method(callback, "onScanComplete")?,
 			on_download_update: bound_method(callback, "onDownloadUpdate")?,
 			on_download_errors: bound_method(callback, "onDownloadErrors")?,
+			on_network_state: optional_bound_method(callback, "onNetworkState")?,
 		})
 	}
 
@@ -341,6 +385,10 @@ impl ListenerCall for DirDownloadCall {
 			Self::DownloadErrors(errors) => {
 				methods.on_download_errors.borrow_back(env)?.call(errors)
 			}
+			Self::NetworkState(state) => match &methods.on_network_state {
+				Some(on_network_state) => on_network_state.borrow_back(env)?.call(state),
+				None => Ok(()),
+			},
 		}
 	}
 }
@@ -458,9 +506,11 @@ fn download_dir_recursively<'env>(
 		let target = target?;
 		let managed_future = managed_future?;
 		let callback = NapiDirDownloadCallback(listener.clone());
+		let net = reporting_transfer(Some(listener.clone()), DirDownloadCall::NetworkState);
 		let downloaded = managed_future
 			.into_js_managed_commander_future(move || async move {
-				super::download_dir(client, dir_path, target, &callback).await
+				net.scope(super::download_dir(client, dir_path, target, &callback))
+					.await
 			})
 			.await;
 		listener.flushed().await;
@@ -475,6 +525,7 @@ pub(crate) enum DirUploadCall {
 	ScanComplete(BigInt, BigInt, BigInt),
 	UploadUpdate(Vec<<Dir as Wire>::Wire>, Vec<<File as Wire>::Wire>, BigInt),
 	UploadErrors(Vec<<UploadError as Wire>::Wire>),
+	NetworkState(NetworkStateWire),
 }
 
 /// `onUploadUpdate`'s arguments: the directories and files uploaded, and the bytes.
@@ -487,6 +538,8 @@ pub(crate) struct DirUploadMethods {
 	on_scan_complete: FunctionRef<Counts, ()>,
 	on_upload_update: FunctionRef<UploadUpdateArgs, ()>,
 	on_upload_errors: FunctionRef<Vec<<UploadError as Wire>::Wire>, ()>,
+	/// Bound when the callback has one (see [`FileProgressMethods`]).
+	on_network_state: Option<FunctionRef<NetworkStateWire, ()>>,
 }
 
 impl ListenerCall for DirUploadCall {
@@ -499,6 +552,7 @@ impl ListenerCall for DirUploadCall {
 			on_scan_complete: bound_method(callback, "onScanComplete")?,
 			on_upload_update: bound_method(callback, "onUploadUpdate")?,
 			on_upload_errors: bound_method(callback, "onUploadErrors")?,
+			on_network_state: optional_bound_method(callback, "onNetworkState")?,
 		})
 	}
 
@@ -519,6 +573,10 @@ impl ListenerCall for DirUploadCall {
 				.borrow_back(env)?
 				.call(FnArgs::from((dirs, files, bytes))),
 			Self::UploadErrors(errors) => methods.on_upload_errors.borrow_back(env)?.call(errors),
+			Self::NetworkState(state) => match &methods.on_network_state {
+				Some(on_network_state) => on_network_state.borrow_back(env)?.call(state),
+				None => Ok(()),
+			},
 		}
 	}
 }
@@ -611,9 +669,11 @@ fn upload_dir_recursively<'env>(
 		let target = target?;
 		let managed_future = managed_future?;
 		let callback = NapiDirUploadCallback(listener.clone());
+		let net = reporting_transfer(Some(listener.clone()), DirUploadCall::NetworkState);
 		let uploaded = managed_future
 			.into_js_managed_commander_future(move || async move {
-				super::upload_dir(client, dir_path, target, &callback).await
+				net.scope(super::upload_dir(client, dir_path, target, &callback))
+					.await
 			})
 			.await;
 		listener.flushed().await;

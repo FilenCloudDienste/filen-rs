@@ -5,6 +5,7 @@ use crate::{
 	auth::{Client, StringifiedClient, http::JsClientConfig, unauth::service_worker_client},
 	fs::file::{enums::RemoteFileType, traits::HasFileInfo},
 	io::client_impl::IoSharedClientExt,
+	network::{TransferNet, TransferNetListener, TransferNetState, call_js_listener},
 };
 
 use super::shared::*;
@@ -50,18 +51,23 @@ impl ServiceWorkerClient {
 		)?;
 
 		let this = self.inner();
+		// Called on this thread, where the download runs.
+		let net = TransferNet::new(params.on_network_state.map(|listener| {
+			Rc::new(move |state: TransferNetState| call_js_listener(&listener, &state))
+				as TransferNetListener
+		}));
 
 		params
 			.managed_future
 			.into_js_managed_future(async move {
 				let file = RemoteFileType::try_from(params.file)?;
-				this.download_file_to_writer_for_range(
+				net.scope(this.download_file_to_writer_for_range(
 					&file,
 					&mut writer,
 					None,
 					params.start.unwrap_or(0),
 					params.end.unwrap_or(file.size()),
-				)
+				))
 				.await?;
 				result_receiver.await.unwrap_or_else(|_| {
 					Err(Error::custom(

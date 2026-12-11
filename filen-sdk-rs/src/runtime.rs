@@ -760,6 +760,8 @@ mod commander_thread {
 			cancel_signal: tokio::sync::oneshot::Receiver<()>,
 			result_sender: Option<tokio::sync::oneshot::Sender<T>>,
 			paused: bool,
+			// When the pause stopped the future, which its transfers charge no budget for.
+			pause_clock: crate::network::PauseClock,
 			// Dropped after `pause_stream`, as declared after it (see `CommanderFutBuilder`).
 			_pause_open: tokio::sync::watch::Sender<bool>,
 		}
@@ -797,6 +799,7 @@ mod commander_thread {
 				cancel_signal: self.cancel_signal,
 				result_sender: Some(self.result_sender),
 				paused: false,
+				pause_clock: crate::network::PauseClock::default(),
 				_pause_open: self.pause_open,
 			}
 		}
@@ -912,11 +915,13 @@ mod commander_thread {
 					match pause_stream.as_mut().poll_next(cx) {
 						std::task::Poll::Ready(Some(paused)) => {
 							*this.paused = paused;
+							this.pause_clock.set(paused);
 						}
 						std::task::Poll::Ready(None) => {
 							// pause signal closed, treat as unpaused
 							this.pause_stream.set(None);
 							*this.paused = false;
+							this.pause_clock.set(false);
 							break;
 						}
 						std::task::Poll::Pending => {
@@ -929,7 +934,8 @@ mod commander_thread {
 			if *this.paused {
 				std::task::Poll::Pending
 			} else {
-				match this.inner.as_mut().poll(cx) {
+				let inner = this.inner.as_mut();
+				match crate::network::polled_with_pause(this.pause_clock, || inner.poll(cx)) {
 					std::task::Poll::Ready(v) => {
 						if let Some(sender) = this.result_sender.take() {
 							let _ = sender.send(v);

@@ -10,7 +10,8 @@ use std::{
 };
 
 use axum::{
-	extract::{Query, State},
+	Extension,
+	extract::{ConnectInfo, Query, State},
 	response::{IntoResponse, Response},
 	routing::get,
 };
@@ -33,6 +34,7 @@ use crate::{
 	consts::{CHUNK_SIZE_U64, FILE_CHUNK_SIZE_EXTRA},
 	fs::file::{enums::RemoteFileType, read::FileReaderBuilder},
 	io::HasFileInfo,
+	network::TransferNet,
 };
 
 /// Default streaming read-ahead window (8 MiB) used when the URL omits `?buffer=`.
@@ -52,9 +54,48 @@ const MAX_READ_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
 /// the streaming reader behind it and frees its budget. Covers both a peer that stopped reading
 /// (writes back up against a full socket buffer) and a peer that connected but never sent a
 /// complete request (no inbound bytes). Mirrors nginx's `send_timeout` + `client_header_timeout`.
-/// Longer than a chunk download waits for a network that is away (1.4s of connect pauses, then
-/// 31s), during which the stream writes nothing: a stream outlasts what its chunk does.
+/// A chunk the stream reads waits out an outage for longer (see [`crate::network`]), writing
+/// nothing: the timer does not fire on the connection meanwhile (see [`ConnectionTransfer`]).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The longest a connection whose response waits out an outage is kept although it moves
+/// nothing: a transfer's retry budget.
+const MAX_IDLE_EXEMPTION: Duration = crate::network::TRANSFER_RETRY_BUDGET;
+
+/// The transfers behind the responses a connection streams, shared by the connection's
+/// [`IdleTimeout`] and the handlers of its requests: while a chunk of one waits for a retry or for
+/// the network, or has just waited and starts again, the connection is not idle. A client that
+/// closes the connection ends the wait with it.
+#[derive(Clone, Default)]
+struct ConnectionTransfer(Arc<Mutex<Vec<TransferNet>>>);
+
+impl ConnectionTransfer {
+	/// One more response the connection streams; those it streamed to the end are forgotten.
+	fn streams(&self, net: TransferNet) {
+		let mut nets = self
+			.0
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		nets.retain(|net| !net.is_held_here_alone());
+		nets.push(net);
+	}
+
+	fn is_waiting(&self) -> bool {
+		self.0
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.iter()
+			.any(|net| !net.is_held_here_alone() && net.waited_within(IDLE_TIMEOUT))
+	}
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TimeoutListener>>
+	for ConnectionTransfer
+{
+	fn connect_info(stream: axum::serve::IncomingStream<'_, TimeoutListener>) -> Self {
+		stream.io().transfer.clone()
+	}
+}
 
 /// Resolves the effective read-ahead window from the optional `?buffer=` query value: applies the
 /// default, clamps to `[MIN, MAX]`, then caps at half the shared memory `budget` so a single stream
@@ -99,6 +140,11 @@ struct IdleTimeout<S> {
 	inner: S,
 	timeout: Duration,
 	idle: Option<Pin<Box<tokio::time::Sleep>>>,
+	transfer: ConnectionTransfer,
+	/// Whether the last write found the peer not reading.
+	write_blocked: bool,
+	/// Since when the idle timer has been moved on for a waiting transfer, until IO moves again.
+	exempt_since: Option<tokio::time::Instant>,
 }
 
 impl<S> IdleTimeout<S> {
@@ -107,16 +153,41 @@ impl<S> IdleTimeout<S> {
 			inner,
 			timeout,
 			idle: None,
+			transfer: ConnectionTransfer::default(),
+			write_blocked: false,
+			exempt_since: None,
 		}
 	}
 
-	/// Arms the idle timer if needed and polls it. `Ready` means the deadline elapsed.
+	/// IO moved: the idle timer starts over, and so does any exemption.
+	fn progressed(&mut self) {
+		self.idle = None;
+		self.write_blocked = false;
+		self.exempt_since = None;
+	}
+
+	/// Arms the idle timer if needed and polls it. `Ready` means the deadline elapsed. A deadline
+	/// that passes while the connection's transfer waits out an outage is moved on by another
+	/// timeout instead.
 	fn poll_idle_elapsed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
 		let timeout = self.timeout;
-		self.idle
-			.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)))
-			.as_mut()
-			.poll(cx)
+		let idle = self
+			.idle
+			.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+		loop {
+			std::task::ready!(idle.as_mut().poll(cx));
+			// Only a client waiting for the response is exempt: one that stopped reading backs the
+			// writes up, and is reaped as before. The exemption is bounded too.
+			let now = tokio::time::Instant::now();
+			let exempt_since = *self.exempt_since.get_or_insert(now);
+			if self.write_blocked
+				|| now.saturating_duration_since(exempt_since) >= MAX_IDLE_EXEMPTION
+				|| !self.transfer.is_waiting()
+			{
+				return Poll::Ready(());
+			}
+			idle.as_mut().reset(now + timeout);
+		}
 	}
 }
 
@@ -129,13 +200,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
 		let this = self.get_mut();
 		match Pin::new(&mut this.inner).poll_write(cx, buf) {
 			Poll::Ready(res) => {
-				this.idle = None;
+				this.progressed();
 				Poll::Ready(res)
 			}
-			Poll::Pending => match this.poll_idle_elapsed(cx) {
-				Poll::Ready(()) => Poll::Ready(Err(idle_timeout_error())),
-				Poll::Pending => Poll::Pending,
-			},
+			Poll::Pending => {
+				// the peer is not reading: no waiting transfer keeps this connection
+				this.write_blocked = true;
+				match this.poll_idle_elapsed(cx) {
+					Poll::Ready(()) => Poll::Ready(Err(idle_timeout_error())),
+					Poll::Pending => Poll::Pending,
+				}
+			}
 		}
 	}
 
@@ -143,7 +218,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
 		let this = self.get_mut();
 		match Pin::new(&mut this.inner).poll_flush(cx) {
 			Poll::Ready(res) => {
-				this.idle = None;
+				this.progressed();
 				Poll::Ready(res)
 			}
 			Poll::Pending => match this.poll_idle_elapsed(cx) {
@@ -171,7 +246,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
 			// here, but the concurrent writes keep the timer reset, so a long download is never
 			// reaped; only a connection idle in *both* directions trips the timeout.
 			Poll::Ready(res) => {
-				this.idle = None;
+				this.progressed();
 				Poll::Ready(res)
 			}
 			Poll::Pending => match this.poll_idle_elapsed(cx) {
@@ -388,12 +463,15 @@ impl HttpProviderHandle {
 					inner: listener,
 					idle_timeout: IDLE_TIMEOUT,
 				};
-				axum::serve(listener, router)
-					.with_graceful_shutdown(async {
-						let _ = cancel_receiver.await;
-					})
-					.await
-					.expect("Failed to start HTTP server");
+				axum::serve(
+					listener,
+					router.into_make_service_with_connect_info::<ConnectionTransfer>(),
+				)
+				.with_graceful_shutdown(async {
+					let _ = cancel_receiver.await;
+				})
+				.await
+				.expect("Failed to start HTTP server");
 			});
 		let port = port_receiver.await.unwrap()?;
 
@@ -552,7 +630,7 @@ fn single_range_response_builder(
 	file: RemoteFileType<'static>,
 	(start, end): (u64, u64),
 	read_ahead: u64,
-	client: Arc<UnauthClient>,
+	(client, net): (Arc<UnauthClient>, TransferNet),
 	mut builder: response::Builder,
 ) -> Result<Response, http::Error> {
 	let size = file.size();
@@ -576,6 +654,7 @@ fn single_range_response_builder(
 			.with_start(start)
 			.with_end(end)
 			.with_max_buffer_size(read_ahead)
+			.in_transfer(net.clone())
 			.build();
 		let mut buf = vec![0; 8192];
 		loop {
@@ -603,7 +682,7 @@ fn multiple_range_response_builder(
 	file: RemoteFileType<'static>,
 	ranges: Vec<(u64, u64)>,
 	read_ahead: u64,
-	client: Arc<UnauthClient>,
+	(client, net): (Arc<UnauthClient>, TransferNet),
 	mut builder: response::Builder,
 ) -> Result<Response, http::Error> {
 	let boundary = BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
@@ -630,6 +709,7 @@ fn multiple_range_response_builder(
 				.with_start(start)
 				.with_end(end)
 				.with_max_buffer_size(read_ahead)
+				.in_transfer(net.clone())
 				.build();
 			let mut buf = vec![0; 8192];
 			loop {
@@ -655,6 +735,7 @@ fn multiple_range_response_builder(
 async fn file_handler(
 	Query(params): Query<FileQuery>,
 	State(state): State<ProviderState>,
+	connection: Option<Extension<ConnectInfo<ConnectionTransfer>>>,
 	headers: HeaderMap,
 	range: Option<TypedHeader<Range>>,
 ) -> impl IntoResponse {
@@ -684,6 +765,11 @@ async fn file_handler(
 	};
 
 	let read_ahead = effective_read_ahead(params.buffer, state.client.state().memory_budget());
+	// One transfer for the response, which the connection's idle timer looks at.
+	let net = TransferNet::new(None);
+	if let Some(Extension(ConnectInfo(connection))) = connection {
+		connection.streams(net.clone());
+	}
 	let response_builder = http::Response::builder().header(http::header::ACCEPT_RANGES, "bytes");
 
 	match ranges {
@@ -691,7 +777,7 @@ async fn file_handler(
 			file,
 			range,
 			read_ahead,
-			state.client.clone(),
+			(state.client.clone(), net),
 			response_builder,
 		),
 		ranges if ranges.is_empty() => response_builder
@@ -706,7 +792,7 @@ async fn file_handler(
 			file,
 			ranges,
 			read_ahead,
-			state.client.clone(),
+			(state.client.clone(), net),
 			response_builder,
 		),
 	}

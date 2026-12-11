@@ -5585,6 +5585,26 @@ fn two_way_both_sides_diverge_is_a_conflict_but_same_edit_converges() {
 	);
 }
 
+/// An upload whose registration landed but whose answer was lost, its transfer then dropped by a
+/// pause while it waited to send it again, leaves the remote holding the local bytes under a new
+/// uuid: the next pass adopts them, an edit and a new file alike, rather than upload them again or
+/// hold a conflict.
+#[test]
+fn an_upload_registered_before_a_pause_dropped_it_is_adopted_next_pass() {
+	let (uuid, registered) = (Uuid::new_v4(), Uuid::new_v4());
+	let local = map(vec![("a.txt", local_file("a.txt", [7; 32]))]);
+	let remote = map(vec![("a.txt", remote_file("a.txt", registered, [7; 32]))]);
+	let adopted = vec![SyncAction::AdoptBaseline {
+		rel_path: "a.txt".to_string(),
+	}];
+	let edited = map(vec![("a.txt", base_file("a.txt", uuid, [0; 32]))]);
+	assert_eq!(plan(SyncMode::TwoWay, &edited, &local, &remote), adopted);
+	assert_eq!(
+		plan(SyncMode::TwoWay, &HashMap::new(), &local, &remote),
+		adopted
+	);
+}
+
 #[test]
 fn two_way_propagates_a_local_delete_to_the_remote() {
 	let uuid = Uuid::new_v4();

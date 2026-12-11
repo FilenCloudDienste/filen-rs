@@ -10,6 +10,8 @@ use crate::auth::http::{
 	test_support::{GATEWAY_CONNECT, client_via_proxy, read_head, respond_with},
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use crate::network::{MAX_BACKOFF, TRANSFER_RETRY_BUDGET};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::socket::LockTransport;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use filen_types::api::v3::socket::LockEventType;
@@ -888,116 +890,232 @@ fn lost_transports(count: usize) -> Vec<Error> {
 	errors
 }
 
+/// How a scripted retake fails.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+enum Retake {
+	Fails(ErrorKind),
+	/// In transport, as a lock request does while the network is away.
+	Lost(Error),
+}
+
 /// What [`send_through_an_outage`] did, in order.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[derive(Debug, PartialEq)]
 enum OutageStep {
 	Sent,
-	Reconfirmed,
+	Retaken,
 }
 
-/// Runs [`send_through_an_outage`] under the lease `1`: each send fails with
-/// the next of `failures` and succeeds once they are spent, and each reconfirmation gives the
-/// next of `leases`. Returns its result with the steps it took and the time they took.
+/// A lease that says when it was let go.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+struct OutageLease {
+	id: u8,
+	let_go: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+impl Drop for OutageLease {
+	fn drop(&mut self) {
+		self.let_go.set(self.let_go.get() + 1);
+	}
+}
+
+/// Runs [`send_through_an_outage`] under the lease `1`: each send fails with the next of
+/// `failures` and succeeds once they are spent, and each retake gives the next of `leases`,
+/// checking that every lease before it was let go. Returns its result with the steps it took
+/// and the time they took.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 async fn through_an_outage(
 	failures: Vec<Error>,
-	leases: impl IntoIterator<Item = Result<u8, ErrorKind>>,
+	leases: impl IntoIterator<Item = Result<u8, Retake>>,
 ) -> (Result<u8, Error>, Vec<OutageStep>, Duration) {
 	let steps = std::cell::RefCell::new(Vec::new());
 	let failures = std::cell::RefCell::new(failures.into_iter());
 	let leases = std::cell::RefCell::new(leases.into_iter());
+	let let_go = std::rc::Rc::new(std::cell::Cell::new(0));
+	let taken = std::cell::Cell::new(1);
 	let begin = Instant::now();
 	let result = send_through_an_outage(
-		1,
+		OutageLease {
+			id: 1,
+			let_go: std::rc::Rc::clone(&let_go),
+		},
 		|| {
 			steps.borrow_mut().push(OutageStep::Sent);
 			std::future::ready(failures.borrow_mut().next().map_or(Ok(()), Err))
 		},
-		|_held| {
-			steps.borrow_mut().push(OutageStep::Reconfirmed);
+		|| {
+			steps.borrow_mut().push(OutageStep::Retaken);
+			assert_eq!(
+				let_go.get(),
+				taken.get(),
+				"the lease is let go during the wait"
+			);
 			let lease = leases
 				.borrow_mut()
 				.next()
-				.expect("reconfirmed more often than scripted");
-			std::future::ready(lease.map_err(|kind| Error::custom(kind, "scripted confirmation")))
+				.expect("retaken more often than scripted");
+			taken.set(taken.get() + 1);
+			std::future::ready(match lease {
+				Ok(id) => Ok(OutageLease {
+					id,
+					let_go: std::rc::Rc::clone(&let_go),
+				}),
+				Err(Retake::Fails(kind)) => Err(Error::custom(kind, "scripted lock")),
+				Err(Retake::Lost(error)) => {
+					// a retake that never got its lease lets go of nothing
+					taken.set(taken.get() - 1);
+					Err(error)
+				}
+			})
 		},
 	)
 	.await
-	.map(|((), lease)| lease);
+	.map(|((), lease)| lease.id);
 	(result, steps.into_inner(), begin.elapsed())
 }
 
-/// A send whose transport was lost is sent again after the transport schedule's pause, and only
-/// once the lease was confirmed again: no send goes out under a lease that may have lapsed
-/// during the pause.
+/// A send whose transport was lost is sent again after a pause, the lock let go during it, and
+/// only once a lease was taken again: no send goes out under a lease that may have lapsed during
+/// the pause, and no other device waits on the lock meanwhile.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
-async fn a_send_after_an_outage_is_reconfirmed_first() {
+async fn a_send_after_an_outage_lets_the_lock_go_and_takes_it_again_first() {
 	let (result, steps, elapsed) = through_an_outage(lost_transports(2), [Ok(1), Ok(1)]).await;
 	assert_eq!(result.unwrap(), 1);
 	assert_eq!(
 		steps,
 		[
 			OutageStep::Sent,
-			OutageStep::Reconfirmed,
+			OutageStep::Retaken,
 			OutageStep::Sent,
-			OutageStep::Reconfirmed,
+			OutageStep::Retaken,
 			OutageStep::Sent
 		]
 	);
-	assert_eq!(elapsed, Duration::from_secs(1 + 2));
+	// a second at most, then two, less their jitter
+	assert!(elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_secs(3));
 }
 
-/// A lease lost during the outage is taken again by the reconfirmation, and the send that is
-/// answered went out under the new one.
+/// The send that is answered went out under the lease taken last.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
-async fn a_lease_lost_during_an_outage_is_retaken_before_the_next_send() {
+async fn the_answered_send_holds_the_lease_taken_last() {
 	let (result, steps, _) = through_an_outage(lost_transports(1), [Ok(2)]).await;
 	assert_eq!(result.unwrap(), 2);
 	assert_eq!(
 		steps,
-		[OutageStep::Sent, OutageStep::Reconfirmed, OutageStep::Sent]
+		[OutageStep::Sent, OutageStep::Retaken, OutageStep::Sent]
 	);
 }
 
-/// A lease that can be neither confirmed nor retaken ends it with that failure, and nothing is
-/// sent without it.
+/// A lease that cannot be taken again ends it with that failure, and nothing is sent without it.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
-async fn a_send_after_an_outage_is_not_sent_without_a_confirmed_lease() {
-	let (result, steps, _) =
-		through_an_outage(lost_transports(3), [Err(ErrorKind::LockLost)]).await;
+async fn a_send_after_an_outage_is_not_sent_without_a_lease() {
+	let (result, steps, _) = through_an_outage(
+		lost_transports(3),
+		[Err(Retake::Fails(ErrorKind::LockLost))],
+	)
+	.await;
 	assert_eq!(result.unwrap_err().kind(), ErrorKind::LockLost);
-	assert_eq!(steps, [OutageStep::Sent, OutageStep::Reconfirmed]);
+	assert_eq!(steps, [OutageStep::Sent, OutageStep::Retaken]);
 }
 
-/// A network that stays away is waited for through the whole transport schedule and no longer:
-/// six sends in 31s, each but the first after a reconfirmation, then the transport's failure.
+/// A network that stays away is waited for within a transfer's budget and no longer, then the
+/// transport's failure is returned.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
-async fn a_send_gives_up_once_the_transport_schedule_is_spent() {
-	let (result, steps, elapsed) = through_an_outage(lost_transports(6), [Ok(1); 5]).await;
+async fn a_send_gives_up_once_the_budget_is_spent() {
+	let (result, steps, elapsed) = through_an_outage(
+		lost_transports(200),
+		std::iter::repeat_with(|| Ok(1)).take(200),
+	)
+	.await;
 	assert!(is_lost_transport(&result.unwrap_err()));
+	let sends = steps
+		.iter()
+		.filter(|step| **step == OutageStep::Sent)
+		.count();
+	assert!((30..200).contains(&sends), "{sends} sends");
+	// the timers round each pause up to the millisecond
+	assert!(elapsed <= TRANSFER_RETRY_BUDGET + Duration::from_secs(1));
+	assert!(elapsed > TRANSFER_RETRY_BUDGET - MAX_BACKOFF);
+}
+
+/// A retake that fails in transport is waited out as a send is, and the lock taken again after
+/// it: a network away for longer than one pause does not end the registration.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[tokio::test(start_paused = true)]
+async fn a_retake_lost_in_transport_is_waited_out_too() {
+	let lost: Vec<_> = lost_transports(2)
+		.into_iter()
+		.map(|error| Err(Retake::Lost(error)))
+		.chain([Ok(3)])
+		.collect();
+	let (result, steps, _) = through_an_outage(lost_transports(1), lost).await;
+	assert_eq!(result.unwrap(), 3);
+	assert_eq!(
+		steps,
+		[
+			OutageStep::Sent,
+			OutageStep::Retaken,
+			OutageStep::Retaken,
+			OutageStep::Retaken,
+			OutageStep::Sent
+		]
+	);
+}
+
+/// The time a retake waits behind another holder of the lock is no outage: it charges nothing,
+/// however long it takes, so the send goes on.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[tokio::test(start_paused = true)]
+async fn a_retake_waiting_behind_another_holder_charges_no_budget() {
+	let failures = std::cell::RefCell::new(lost_transports(3).into_iter());
+	let result = send_through_an_outage(
+		1u8,
+		|| std::future::ready(failures.borrow_mut().next().map_or(Ok(()), Err)),
+		|| async {
+			// another device holds the lock for an hour
+			tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+			Ok(2u8)
+		},
+	)
+	.await;
+	assert_eq!(result.unwrap().1, 2);
+}
+
+/// While the device is offline it waits for the network instead, spending none of the budget: a
+/// day offline is waited out a probe a minute, and the send goes on once the network is back.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[tokio::test(start_paused = true)]
+async fn offline_a_send_waits_for_the_network_without_spending_its_budget() {
+	crate::network::set_online(false);
+	let back = async {
+		tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+		crate::network::set_online(true);
+	};
+	let ((result, steps, elapsed), ()) = tokio::join!(
+		through_an_outage(
+			lost_transports(25),
+			std::iter::repeat_with(|| Ok(1)).take(25)
+		),
+		back
+	);
+	assert_eq!(result.unwrap(), 1);
 	assert_eq!(
 		steps
 			.iter()
 			.filter(|step| **step == OutageStep::Sent)
 			.count(),
-		6
+		26
 	);
-	assert_eq!(
-		steps
-			.iter()
-			.filter(|step| **step == OutageStep::Reconfirmed)
-			.count(),
-		5
-	);
-	assert_eq!(elapsed, Duration::from_secs(31));
+	// 20 probes offline, then the rest within the budget
+	assert!(elapsed > Duration::from_secs(20 * 60));
 }
 
-/// Any other failure of a send is its end: it is returned at once, nothing reconfirmed.
+/// Any other failure of a send is its end: it is returned at once, nothing taken again.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[tokio::test(start_paused = true)]
 async fn a_send_failing_otherwise_is_not_sent_again() {
