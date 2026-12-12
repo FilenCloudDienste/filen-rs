@@ -96,6 +96,7 @@ mod native_timers {
 	#[tokio::test(start_paused = true)]
 	async fn a_deadline_the_request_was_stopped_through_is_armed_again() {
 		let net = TransferNet::new(None);
+		let start = crate::network::AttemptStart::for_test(Instant::now(), true, Duration::ZERO);
 		let mut waiting = pin!(await_response(
 			Duration::from_secs(120),
 			&net,
@@ -112,19 +113,14 @@ mod native_timers {
 		assert_eq!(resumed.elapsed(), Duration::from_secs(120));
 		// the 480 s it was stopped past its deadline, charged to no budget
 		let mut clock = crate::network::OutageClock::default();
-		clock.attempted(Some(start_before(&net, Duration::from_secs(720))));
+		// started 720 s ago: 600 s stopped, 120 s waited for again
+		clock.attempted(Some(start));
 		assert!(
 			clock
 				.after_failure(&net, crate::ErrorKind::Reqwest)
 				.is_some()
 		);
 		assert!(clock.stretch() <= Duration::from_secs(240) + Duration::from_secs(1));
-	}
-
-	/// An attempt start `ago` before now, with `net` stopped for none of it.
-	fn start_before(net: &TransferNet, ago: Duration) -> crate::network::AttemptStart {
-		let _ = net;
-		crate::network::AttemptStart::for_test(Instant::now() - ago, true, Duration::ZERO)
 	}
 
 	/// A request stopped over and over is armed again only so often.

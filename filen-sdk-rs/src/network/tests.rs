@@ -35,13 +35,12 @@ fn shared(clock: OutageClock) -> Arc<Mutex<OutageClock>> {
 	Arc::new(Mutex::new(clock))
 }
 
-/// Fails an attempt of `clock`'s request that took `took`, as the policy does.
-fn fail(clock: &mut OutageClock, net: &TransferNet, took: Duration) -> Option<Pause> {
-	clock.attempted(Some(AttemptStart::for_test(
-		Instant::now() - took,
-		is_online(),
-		net.stopped(),
-	)));
+/// Fails an attempt of `clock`'s request that took `took` on the paused clock, as the policy
+/// does.
+async fn fail(clock: &mut OutageClock, net: &TransferNet, took: Duration) -> Option<Pause> {
+	let start = AttemptStart::for_test(Instant::now(), is_online(), net.stopped());
+	tokio::time::advance(took).await;
+	clock.attempted(Some(start));
 	clock.after_failure(net, ErrorKind::Reqwest)
 }
 
@@ -78,7 +77,7 @@ async fn a_request_failing_online_gives_up_once_its_budget_is_spent() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
 	let mut retries = 0u32;
-	while let Some(pause) = fail(&mut clock, &net, Duration::from_secs(1)) {
+	while let Some(pause) = fail(&mut clock, &net, Duration::from_secs(1)).await {
 		assert!(pause.delay <= MAX_BACKOFF);
 		retries += 1;
 	}
@@ -94,9 +93,15 @@ async fn a_request_failing_online_gives_up_once_its_budget_is_spent() {
 async fn a_long_attempt_is_charged_in_full() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
-	fail(&mut clock, &net, Duration::from_secs(776)).unwrap();
+	fail(&mut clock, &net, Duration::from_secs(776))
+		.await
+		.unwrap();
 	assert!(clock.stretch() >= Duration::from_secs(776));
-	assert!(fail(&mut clock, &net, Duration::from_secs(776)).is_none());
+	assert!(
+		fail(&mut clock, &net, Duration::from_secs(776))
+			.await
+			.is_none()
+	);
 }
 
 /// The time an attempt's transfer was stopped (paused by the host) is not charged.
@@ -104,13 +109,11 @@ async fn a_long_attempt_is_charged_in_full() {
 async fn the_time_a_transfer_was_stopped_is_not_charged() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
-	let start = AttemptStart::for_test(
-		Instant::now() - Duration::from_secs(3600),
-		true,
-		net.stopped(),
-	);
+	let start = AttemptStart::for_test(Instant::now(), true, net.stopped());
+	tokio::time::advance(Duration::from_secs(10)).await;
 	// two timers of the transfer found the same stop of almost an hour: it counts once
-	let due = Instant::now() - Duration::from_secs(3590);
+	let due = Instant::now();
+	tokio::time::advance(Duration::from_secs(3590)).await;
 	net.note_stopped(due, Instant::now());
 	net.note_stopped(due, Instant::now());
 	clock.attempted(Some(start));
@@ -129,11 +132,15 @@ async fn an_answered_request_of_the_transfer_starts_only_the_budget_over() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
 	for _ in 0..5 {
-		fail(&mut clock, &net, Duration::from_secs(1)).unwrap();
+		fail(&mut clock, &net, Duration::from_secs(1))
+			.await
+			.unwrap();
 	}
 	assert!(clock.stretch() > Duration::ZERO);
 	net.note_answered();
-	let pause = fail(&mut clock, &net, Duration::from_secs(1)).unwrap();
+	let pause = fail(&mut clock, &net, Duration::from_secs(1))
+		.await
+		.unwrap();
 	assert!(pause.delay >= Duration::from_secs(15));
 	assert_eq!(clock.retries(), 6);
 	assert!(clock.stretch() <= Duration::from_secs(32));
@@ -145,7 +152,9 @@ async fn offline_failures_spend_no_budget_and_do_not_grow_the_pause() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
 	for _ in 0..10_000 {
-		let pause = fail(&mut clock, &net, Duration::from_secs(1)).unwrap();
+		let pause = fail(&mut clock, &net, Duration::from_secs(1))
+			.await
+			.unwrap();
 		assert_eq!(pause.delay, Duration::ZERO);
 		assert_eq!(pause.report, Some(TransferNetState::WaitingForNetwork));
 	}
@@ -159,13 +168,13 @@ async fn the_pauses_start_over_after_an_outage() {
 	let net = TransferNet::new(None);
 	let mut clock = OutageClock::default();
 	for _ in 0..6 {
-		fail(&mut clock, &net, Duration::ZERO).unwrap();
+		fail(&mut clock, &net, Duration::ZERO).await.unwrap();
 	}
 	{
 		let _offline = offline();
-		fail(&mut clock, &net, Duration::ZERO).unwrap();
+		fail(&mut clock, &net, Duration::ZERO).await.unwrap();
 	}
-	let pause = fail(&mut clock, &net, Duration::ZERO).unwrap();
+	let pause = fail(&mut clock, &net, Duration::ZERO).await.unwrap();
 	assert!(pause.delay <= Duration::from_secs(1));
 }
 
@@ -312,10 +321,10 @@ async fn a_dropped_wait_is_no_longer_counted() {
 async fn the_observer_hears_each_change_once_from_the_second_retry() {
 	let (net, states) = observed();
 	let mut clock = OutageClock::default();
-	let first = fail(&mut clock, &net, Duration::ZERO).unwrap();
+	let first = fail(&mut clock, &net, Duration::ZERO).await.unwrap();
 	assert_eq!(first.report, None);
 	for _ in 0..3 {
-		let pause = fail(&mut clock, &net, Duration::ZERO).unwrap();
+		let pause = fail(&mut clock, &net, Duration::ZERO).await.unwrap();
 		wait_out(net.clone(), pause).await;
 	}
 	net.note_answered();
