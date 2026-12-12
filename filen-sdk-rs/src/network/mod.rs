@@ -216,6 +216,8 @@ pub(crate) fn returned() -> impl Future<Output = ()> + 'static {
 thread_local! {
 	/// The stretches the host paused the future being polled on this thread, so far (see
 	/// [`polled_with_pause`]).
+	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
+	#[allow(clippy::missing_const_for_thread_local)]
 	static PAUSES: RefCell<Vec<(Instant, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -447,6 +449,8 @@ impl std::fmt::Debug for TransferNet {
 
 thread_local! {
 	/// The transfer the future being polled on this thread belongs to (see [`TransferNet::scope`]).
+	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
+	#[allow(clippy::missing_const_for_thread_local)]
 	static CURRENT: RefCell<Option<TransferNet>> = const { RefCell::new(None) };
 }
 

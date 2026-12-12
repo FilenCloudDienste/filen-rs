@@ -5314,6 +5314,7 @@ async fn an_upload_of_a_file_another_program_holds_is_held_up_by_it() {
 			parent: Some(root),
 		},
 		&progress,
+		(&PassWaits::new(), None),
 		&mut None,
 	)
 	.await
