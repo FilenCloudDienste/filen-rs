@@ -32,7 +32,7 @@ use std::{
 	ffi::OsString,
 	fs,
 	io::{self, IsTerminal as _},
-	num::NonZeroU32,
+	num::{NonZeroU32, NonZeroUsize},
 	path::{self, Path, PathBuf},
 	sync::Arc,
 	time::Duration,
@@ -186,6 +186,10 @@ pub(crate) struct CliArgs {
 	/// Connection timeout, in seconds
 	#[arg(long, global = true)]
 	connect_timeout_secs: Option<u64>,
+
+	/// How many files upload or download at once, 0 for no limit
+	#[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_FILES_AT_ONCE)]
+	files_at_once: usize,
 
 	/// Skip checking for updates
 	#[arg(long, global = true)]
@@ -1244,10 +1248,13 @@ pub(crate) struct CommandResult {
 
 const AUTH_CONFIG_PREFIX: &str = "filen_cli_auth_config_1:";
 
+/// How many files upload or download at once without `--files-at-once`.
+const DEFAULT_FILES_AT_ONCE: usize = 3;
+
 /// Raw CLI-provided overrides for [`ClientConfig`]. Kept separate from `ClientConfig` itself
 /// (which isn't `Clone`) so it can be cheaply threaded through the several auth code paths and
 /// used to build a fresh `ClientConfig` at whichever one actually ends up authenticating.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientConfigArgs {
 	pub concurrency: Option<usize>,
 	pub requests_per_sec: Option<NonZeroU32>,
@@ -1257,6 +1264,22 @@ pub struct ClientConfigArgs {
 	/// `Some(0)` disables the connect timeout; `Some(n)` (n > 0) sets it to `n` seconds; `None`
 	/// leaves the SDK default in place.
 	pub connect_timeout_secs: Option<u64>,
+	/// How many files upload or download at once, `None` for no limit.
+	pub files_at_once: Option<NonZeroUsize>,
+}
+
+impl Default for ClientConfigArgs {
+	fn default() -> Self {
+		Self {
+			concurrency: None,
+			requests_per_sec: None,
+			upload_bandwidth_kbps: None,
+			download_bandwidth_kbps: None,
+			memory_budget_bytes: None,
+			connect_timeout_secs: None,
+			files_at_once: NonZeroUsize::new(DEFAULT_FILES_AT_ONCE),
+		}
+	}
 }
 
 impl From<&CliArgs> for ClientConfigArgs {
@@ -1268,6 +1291,7 @@ impl From<&CliArgs> for ClientConfigArgs {
 			download_bandwidth_kbps: args.download_bandwidth_kbps,
 			memory_budget_bytes: args.memory_budget_bytes,
 			connect_timeout_secs: args.connect_timeout_secs,
+			files_at_once: NonZeroUsize::new(args.files_at_once),
 		}
 	}
 }
@@ -1288,7 +1312,7 @@ pub fn build_client_config(args: &ClientConfigArgs) -> ClientConfig {
 	if let Some(secs) = args.connect_timeout_secs {
 		config = config.with_connect_timeout((secs > 0).then(|| Duration::from_secs(secs)));
 	}
-	config
+	config.with_max_concurrent_files(args.files_at_once)
 }
 
 pub fn serialize_auth_config(client: &Client) -> Result<String> {
@@ -1863,10 +1887,11 @@ mod tests {
 		download_bandwidth_kbps: NonZeroU32::new(7),
 		memory_budget_bytes: Some(8),
 		connect_timeout_secs: Some(9),
+		files_at_once: NonZeroUsize::new(10),
 	};
 
 	/// Every client tuning flag, each set to its value in [`ALL_CLIENT_CONFIG_ARGS`].
-	const CLIENT_CONFIG_FLAGS: [&str; 12] = [
+	const CLIENT_CONFIG_FLAGS: [&str; 14] = [
 		"--concurrency",
 		"4",
 		"--requests-per-sec",
@@ -1879,6 +1904,8 @@ mod tests {
 		"8",
 		"--connect-timeout-secs",
 		"9",
+		"--files-at-once",
+		"10",
 	];
 
 	#[test]
@@ -1899,11 +1926,41 @@ mod tests {
 	}
 
 	#[test]
-	fn without_client_tuning_flags_the_client_config_args_keep_the_sdk_defaults() {
+	fn without_client_tuning_flags_the_client_config_args_keep_the_defaults() {
 		let cli_args = parse_args(["filen", "ls"]).unwrap().args;
 		assert_eq!(
 			ClientConfigArgs::from(&cli_args),
 			ClientConfigArgs::default()
 		);
+	}
+
+	#[test]
+	fn without_files_at_once_three_files_move_at_once() {
+		let cli_args = parse_args(["filen", "ls"]).unwrap().args;
+		assert_eq!(
+			ClientConfigArgs::from(&cli_args).files_at_once,
+			NonZeroUsize::new(3)
+		);
+	}
+
+	#[test]
+	fn files_at_once_zero_sets_no_limit() {
+		let cli_args = parse_args(["filen", "--files-at-once", "0", "ls"])
+			.unwrap()
+			.args;
+		assert_eq!(ClientConfigArgs::from(&cli_args).files_at_once, None);
+	}
+
+	#[test]
+	fn files_at_once_refuses_a_negative_count() {
+		assert!(parse_args(["filen", "--files-at-once", "-1", "ls"]).is_err());
+	}
+
+	#[test]
+	fn files_at_once_is_an_option_only_the_start_gives() {
+		assert!(matches!(
+			parse_repl_line("ls --files-at-once 2"),
+			Err(ReplLineError::StartupOptions(options)) if options == ["--files-at-once"]
+		));
 	}
 }

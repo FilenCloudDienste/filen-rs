@@ -4,6 +4,7 @@
 
 use std::{
 	mem,
+	num::NonZeroU32,
 	panic::AssertUnwindSafe,
 	path::PathBuf,
 	pin::pin,
@@ -249,9 +250,9 @@ enum Incoming {
 
 /// Reads frames from `input` and hands them on until the input ends or the loop closes its end.
 /// Sets `stop` as soon as it reads a `shutdown` or the input ends, so a request still waiting gives
-/// up, and `arrived` as it hands on the first line. A `network`, or a line that names itself one
-/// and is malformed, it answers itself on `out`, handing nothing on: the requests before it may
-/// wait long, and the network's state must not. Returns the
+/// up, and `arrived` as it hands on the first line. A `network` or `maxConcurrentFiles`, or a line
+/// that names itself one and is malformed, it answers itself on `out`, handing nothing on: the
+/// requests before it may wait long, and neither setting must. Returns the
 /// line it read but could not hand on, as the loop closed its end meanwhile, so the loop answers
 /// it.
 async fn read_input<R: AsyncRead + Unpin + Send>(
@@ -284,9 +285,22 @@ async fn read_input<R: AsyncRead + Unpin + Send>(
 					);
 					continue;
 				}
+				Ok(InMessage {
+					id,
+					request: Request::MaxConcurrentFiles { max },
+				}) => {
+					send(
+						&out,
+						OutMessage::Reply {
+							id,
+							outcome: Ok(max_concurrent_files(max)),
+						},
+					);
+					continue;
+				}
 				Err(ParseError {
 					id: Some(id),
-					network: true,
+					immediate: true,
 					code,
 					message,
 				}) => {
@@ -546,6 +560,17 @@ fn network(online: bool) -> ReplyValue {
 	ReplyValue::Empty {}
 }
 
+/// Sets how many files the cache's clients move at once, as a `maxConcurrentFiles` request says.
+fn max_concurrent_files(max: Option<NonZeroU32>) -> ReplyValue {
+	let max = max.map_or(0, NonZeroU32::get);
+	info!(
+		max,
+		"the parent sets the files moved at once, 0 for no limit"
+	);
+	filen_mobile_native_cache::env::set_max_concurrent_files(max);
+	ReplyValue::Empty {}
+}
+
 /// Starts the thumbnail server under `security` answering with `handler` on the blocking pool,
 /// detached, as the start blocks (on Windows up to the COM layer's own bound): what it answers
 /// comes through the receiver. Once the receiver is closed, as the helper's stop closes one still
@@ -662,8 +687,9 @@ impl<P: Platform, O: DriveOpener> Helper<P, O> {
 			Request::ListRoots => Ok(self.list_roots().await),
 			Request::GetState => Ok(ReplyValue::State(self.state().await)),
 			Request::Shutdown => Ok(ReplyValue::Empty {}),
-			// The reader answers it; here only for a match that stays exhaustive.
+			// The reader answers these; here only for a match that stays exhaustive.
 			Request::Network { online } => Ok(network(online)),
+			Request::MaxConcurrentFiles { max } => Ok(max_concurrent_files(max)),
 		}
 	}
 

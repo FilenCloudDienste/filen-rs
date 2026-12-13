@@ -1,7 +1,7 @@
 use std::{
 	borrow::Cow,
 	fmt::{Debug, Display},
-	num::NonZeroU32,
+	num::{NonZeroU32, NonZeroUsize},
 	str::FromStr,
 	sync::{Arc, Mutex, Weak},
 };
@@ -637,15 +637,30 @@ impl Client {
 	/// at once. Shrinking below what is held hands out no more until less than the new budget is
 	/// held. Streams and archives size their read-ahead against the budget in effect when they
 	/// start.
-	///
-	/// Call it within the SDK's runtime: a shrink below what is held takes the memory back on a
-	/// task of its own.
 	pub fn set_file_io_memory_budget(&self, budget: usize) -> Result<(), Error> {
 		self.client().state().set_file_io_memory_budget(budget)
 	}
 
-	/// Upload limits below 16 KB/s are clamped up to 16 KB/s, the upload chunking granularity.
-	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	/// How many files upload or download at once from now on, `None` for no limit (see
+	/// [`ClientConfig::with_max_concurrent_files`](http::ClientConfig::with_max_concurrent_files)).
+	/// Every client descended from the same `UnauthClient` shares the limit and sees the change.
+	///
+	/// Nothing in flight is stopped. Raised, the files waiting start at once; lowered, the files
+	/// moving finish and none starts until fewer than the new limit move. Directory downloads and
+	/// sync passes have up to as many files under way as chunks transfer at once, directory
+	/// uploads up to 64; of those, a file waiting for its place has opened nothing and holds no
+	/// memory, and starts the moment the limit lets it go.
+	pub fn set_max_concurrent_files(&self, max: Option<NonZeroUsize>) {
+		self.client().state().set_max_concurrent_files(max);
+	}
+
+	/// How many files upload or download at once, `None` for no limit, as last set.
+	pub fn max_concurrent_files(&self) -> Option<NonZeroUsize> {
+		self.client().state().file_slots().cap()
+	}
+
+	/// Upload limits below 16 KB/s are clamped up to 16 KB/s, the upload chunking granularity. On
+	/// the web a chunk goes out whole, so the limits hold on average over chunks.
 	pub async fn set_bandwidth_limits(
 		&self,
 		upload_kbps: Option<NonZeroU32>,

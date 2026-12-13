@@ -10,12 +10,10 @@ use std::{
 };
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use tokio::{
-	sync::{Semaphore, mpsc},
-	task::JoinHandle,
-};
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::*;
+use crate::schedule::Budget;
 use crate::{
 	auth::http::ClientConfig,
 	consts::{CHUNK_SIZE, CHUNK_SIZE_U64, FULL_CHUNK_BYTES},
@@ -52,7 +50,7 @@ use crate::{
 		drive_job::{
 			backend::ListedNames,
 			plan::{PlanTotals, SkipReason, SkippedEntry},
-			test_support::{FakeBackend, Quirk, Request, remote_file, wait_until},
+			test_support::{FakeBackend, Quirk, Request, job_budget, remote_file, wait_until},
 		},
 		file::RemoteFile,
 	},
@@ -67,7 +65,7 @@ struct Recorder {
 	created: Mutex<Vec<RemoteFile>>,
 	updates: Mutex<Vec<CompressUpdate>>,
 	/// The client's memory budget, to see what an update reading paused was sent with.
-	memory: Option<Arc<Semaphore>>,
+	memory: Option<Budget>,
 	/// The budget's free permits at each update reading paused.
 	free_when_paused: Mutex<Vec<usize>>,
 	/// What to hold once the archive is registered, the sources having been read.
@@ -269,7 +267,7 @@ fn start(setup: &Setup, run: Run) -> Job {
 		codec,
 	} = run;
 	let recorder = Arc::new(Recorder {
-		memory: Some(Arc::clone(&setup.backend.memory)),
+		memory: Some(job_budget(&setup.backend)),
 		hold_when_created: Some(HoldWhenCreated {
 			backend: Arc::clone(&setup.backend),
 			requests: setup.hold_after_registering.clone(),

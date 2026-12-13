@@ -1115,7 +1115,10 @@ async fn apply_plan(
 	if admits_more(report)
 		&& unless_unread(next_transfer(&mut plan, &ctx, &failed).await, report).is_some()
 	{
-		let concurrency = ctx.client.unauthed().state().max_concurrency().max(1);
+		// As many under way as chunks transfer at once, as that stands at each start: the
+		// files-at-once limit holds the rest back without memory, and lets them go as soon as it is
+		// raised.
+		let state = ctx.client.unauthed().state();
 		// Byte progress comes from inside the SDK's transfer futures, which cannot reach the
 		// observer this loop holds: they queue it here and the loop delivers it — between
 		// completions, and all of a transfer's progress ahead of that transfer's own event.
@@ -1132,7 +1135,7 @@ async fn apply_plan(
 		// let go for their waits.
 		let mut relock: Option<Relock<'_>> = None;
 		loop {
-			while in_flight.len() < concurrency
+			while in_flight.len() < state.max_concurrency().max(1)
 				&& admits_more(report)
 				&& let Some(staged) =
 					unless_unread(next_transfer(&mut plan, &ctx, &failed).await, report)

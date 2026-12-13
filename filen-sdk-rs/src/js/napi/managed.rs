@@ -72,9 +72,21 @@ pub(crate) fn read_managed_future(
 		Ok(signal) => signal.map(|signal| Arc::new(signal.0.clone())),
 		Err(e) => return Ok(Err(e)),
 	};
+	let interactive: Unknown = record.get_named_property("interactive")?;
+	let interactive = match interactive.get_type()? {
+		ValueType::Undefined => None,
+		ValueType::Boolean => Some(interactive.coerce_to_bool()?),
+		_ => {
+			return Ok(Err(Error::custom(
+				ErrorKind::Conversion,
+				"interactive is neither undefined nor a boolean",
+			)));
+		}
+	};
 	Ok(Ok(js::ManagedFuture {
 		abort_signal,
 		pause_signal,
+		interactive,
 	}))
 }
 

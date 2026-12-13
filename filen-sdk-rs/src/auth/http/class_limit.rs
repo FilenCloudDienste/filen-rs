@@ -1,13 +1,21 @@
 //! The concurrency limits each class of request is sent under: the request pool every request
-//! but a lock request takes a place in, the gate chunk transfers take a place in first, and the
-//! lock requests' own pool.
+//! but a lock request takes a place in, the gate chunk transfers take a place in first, oldest
+//! transfer first, and the lock requests' own pool.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+	pin::Pin,
+	sync::{Arc, Mutex, PoisonError},
+	task::{Context, Poll, ready},
+};
 
 use tokio::sync::Semaphore;
-use tower::{layer::util::Stack, limit::GlobalConcurrencyLimitLayer, util::Either};
+use tower::{Layer, Service, layer::util::Stack, limit::GlobalConcurrencyLimitLayer, util::Either};
 
-use super::resizable::ResizableSemaphore;
+use super::{resizable::ResizableSemaphore, retry::Replayable};
+use crate::{
+	network::{TransferNet, WaitGuard},
+	schedule::{Acquire, Permit, Priority, PrioritySemaphore},
+};
 
 /// How many lock requests (acquire, refresh, release) run at once, apart from every other
 /// request: a refresh queued behind chunk transfers, or behind listings that take minutes to
@@ -33,10 +41,8 @@ pub(super) enum RequestClass {
 
 /// A class's limits as one layer: a transfer's gate outside its pool place (`Left`), any other
 /// class's single limit (`Right`).
-pub(super) type ClassLimitLayer = Either<
-	Stack<GlobalConcurrencyLimitLayer, GlobalConcurrencyLimitLayer>,
-	GlobalConcurrencyLimitLayer,
->;
+pub(super) type ClassLimitLayer =
+	Either<Stack<GlobalConcurrencyLimitLayer, GateLayer>, GlobalConcurrencyLimitLayer>;
 
 /// How many chunk transfers run at once for a configured concurrency.
 ///
@@ -59,7 +65,8 @@ pub(super) struct RequestLimits {
 	requests: ResizableSemaphore,
 	/// The gate: [`transfer_concurrency`] places, taken by a chunk transfer BEFORE its pool place,
 	/// so transfers hold at most this many pool places and a transfer waiting here holds none.
-	transfers: ResizableSemaphore,
+	/// Served by the priority of the transfer the chunk belongs to (see [`crate::schedule`]).
+	transfers: Arc<PrioritySemaphore>,
 	/// [`LOCK_REQUEST_CONCURRENCY`] places for lock requests, apart from both.
 	locks: Arc<Semaphore>,
 	/// Held while the pool and the gate are resized, so two resizes never leave the pool sized
@@ -73,7 +80,7 @@ impl RequestLimits {
 		Self {
 			// cannot overflow or pass MAX_PERMITS: `transfer_concurrency` leaves room for it
 			requests: ResizableSemaphore::new(transfers + CONTROL_REQUEST_HEADROOM),
-			transfers: ResizableSemaphore::new(transfers),
+			transfers: Arc::new(PrioritySemaphore::new(transfers)),
 			locks: Arc::new(Semaphore::new(LOCK_REQUEST_CONCURRENCY)),
 			resizing: Mutex::new(()),
 		}
@@ -85,8 +92,8 @@ impl RequestLimits {
 	}
 
 	/// Resizes the gate to `transfer_concurrency(configured_concurrency)` and the pool to that plus
-	/// the headroom, as [`new`](Self::new) sizes them. Requests in flight keep their
-	/// places; see [`ResizableSemaphore`] for how a shrink takes them back.
+	/// the headroom, as [`new`](Self::new) sizes them. Requests in flight keep their places; see
+	/// [`PrioritySemaphore`] and [`ResizableSemaphore`] for how a shrink takes them back.
 	pub(super) fn set_concurrency(&self, configured_concurrency: usize) {
 		let transfers = transfer_concurrency(configured_concurrency);
 		let _resizing = self.resizing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -104,7 +111,7 @@ impl RequestLimits {
 			// and queued transfers would eat the headroom.
 			RequestClass::Transfer => Either::Left(Stack::new(
 				concurrency_limit(self.requests.semaphore()),
-				concurrency_limit(self.transfers.semaphore()),
+				GateLayer(Arc::clone(&self.transfers)),
 			)),
 			RequestClass::Lock => Either::Right(concurrency_limit(&self.locks)),
 		}
@@ -116,6 +123,132 @@ fn concurrency_limit(semaphore: &Arc<Semaphore>) -> GlobalConcurrencyLimitLayer 
 	GlobalConcurrencyLimitLayer::with_semaphore(Arc::clone(semaphore))
 }
 
+/// The transfer gate as a layer: each request takes a place of it at the priority of its
+/// transfer, which it carries (see [`Replayable::transfer`]), before the service below is asked
+/// whether it is ready.
+#[derive(Clone)]
+pub(super) struct GateLayer(Arc<PrioritySemaphore>);
+
+impl<S> Layer<S> for GateLayer {
+	type Service = Gate<S>;
+
+	fn layer(&self, inner: S) -> Self::Service {
+		Gate {
+			gate: Arc::clone(&self.0),
+			inner,
+		}
+	}
+}
+
+#[derive(Clone)]
+pub(super) struct Gate<S> {
+	gate: Arc<PrioritySemaphore>,
+	inner: S,
+}
+
+impl<S, R> Service<R> for Gate<S>
+where
+	S: Service<R> + Clone,
+	R: Replayable,
+{
+	type Response = S::Response;
+	type Error = S::Error;
+	type Future = Gated<S, R>;
+
+	/// Always ready: the place is waited for in the call, where the request says whose it is.
+	fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn call(&mut self, request: R) -> Self::Future {
+		let priority = request
+			.transfer()
+			.map_or(Priority::LAST, TransferNet::priority);
+		// The clone left here serves the next call; the one asked whether it is ready is the
+		// one that sends this request, as tower's contract wants.
+		let inner = self.inner.clone();
+		Gated::Queued {
+			acquire: self.gate.acquire_owned(1, priority),
+			place: None,
+			turn: None,
+			service: std::mem::replace(&mut self.inner, inner),
+			request: Some(request),
+		}
+	}
+}
+
+/// A request through the [`Gate`]: queued for its place, then sent holding it.
+#[pin_project::pin_project(project = GatedProj)]
+pub(super) enum Gated<S: Service<R>, R> {
+	Queued {
+		acquire: Acquire<Arc<PrioritySemaphore>>,
+		/// The place once it is had, while the service below gets ready.
+		place: Option<Permit<Arc<PrioritySemaphore>>>,
+		/// Counts the request as waiting while it waits for the place (see
+		/// [`TransferNet::waiting_for_place`]).
+		turn: Option<WaitGuard>,
+		service: S,
+		request: Option<R>,
+	},
+	Sent {
+		_place: Permit<Arc<PrioritySemaphore>>,
+		#[pin]
+		future: S::Future,
+	},
+	/// Polled after it completed, it stays pending.
+	Done,
+}
+
+impl<S: Service<R>, R: Replayable> Future for Gated<S, R> {
+	type Output = Result<S::Response, S::Error>;
+
+	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+		loop {
+			match self.as_mut().project() {
+				GatedProj::Queued {
+					acquire,
+					place,
+					turn,
+					service,
+					request,
+				} => {
+					if place.is_none() {
+						let Poll::Ready(granted) = Pin::new(acquire).poll(cx) else {
+							if turn.is_none() {
+								*turn = request
+									.as_ref()
+									.and_then(Replayable::transfer)
+									.map(TransferNet::waiting_for_place);
+							}
+							return Poll::Pending;
+						};
+						*place = Some(granted);
+						*turn = None;
+					}
+					ready!(service.poll_ready(cx))?;
+					let place = place.take().expect(
+						"a queued request holds its place until sent (should be impossible)",
+					);
+					let request = request
+						.take()
+						.expect("a queued request is sent once (should be impossible)");
+					let future = service.call(request);
+					self.set(Gated::Sent {
+						_place: place,
+						future,
+					});
+				}
+				GatedProj::Sent { future, .. } => {
+					let output = ready!(future.poll(cx));
+					self.set(Gated::Done);
+					return Poll::Ready(output);
+				}
+				GatedProj::Done => return Poll::Pending,
+			}
+		}
+	}
+}
+
 #[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
 mod tests {
 	use std::convert::Infallible;
@@ -125,6 +258,23 @@ mod tests {
 
 	use super::*;
 
+	/// A request that belongs to no transfer, answered once its sender fires.
+	struct Answered(oneshot::Receiver<()>);
+
+	impl Replayable for Answered {
+		fn is_replay_safe(&self) -> bool {
+			false
+		}
+
+		fn transfer(&self) -> Option<&TransferNet> {
+			None
+		}
+
+		fn rotate_host(&mut self) -> Option<&'static str> {
+			None
+		}
+	}
+
 	/// A request of `class` sent under `limits` to a service that answers once `done` fires.
 	fn request(
 		limits: &RequestLimits,
@@ -133,21 +283,19 @@ mod tests {
 	) -> impl Future<Output = Result<(), Infallible>> + use<> {
 		ServiceBuilder::new()
 			.layer(limits.layer(class))
-			.service(tower::service_fn(
-				|done: oneshot::Receiver<()>| async move {
-					// a dropped sender answers too: the test only needs the request to end
-					let _ = done.await;
-					Ok::<_, Infallible>(())
-				},
-			))
-			.oneshot(done)
+			.service(tower::service_fn(|Answered(done)| async move {
+				// a dropped sender answers too: the test only needs the request to end
+				let _ = done.await;
+				Ok::<_, Infallible>(())
+			}))
+			.oneshot(Answered(done))
 	}
 
 	/// (requests, transfers, locks) places free.
 	fn free(limits: &RequestLimits) -> (usize, usize, usize) {
 		(
 			limits.requests.semaphore().available_permits(),
-			limits.transfers.semaphore().available_permits(),
+			limits.transfers.available_permits(),
 			limits.locks.available_permits(),
 		)
 	}
@@ -222,7 +370,10 @@ mod tests {
 	#[tokio::test]
 	async fn a_transfer_waiting_for_a_transfer_place_holds_no_pool_place() {
 		let limits = RequestLimits::new(2);
-		let _gate = hold(limits.transfers.semaphore(), 2);
+		let _gate = limits
+			.transfers
+			.try_acquire_owned(2, Priority::LAST)
+			.expect("a fresh gate has the places");
 		let (_answer, done) = oneshot::channel();
 		let mut sent = Box::pin(request(&limits, RequestClass::Transfer, done));
 		assert!(futures::poll!(sent.as_mut()).is_pending());

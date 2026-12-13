@@ -15,10 +15,14 @@ use crate::{
 	crypto::shared::DataCrypter,
 	error::{ContentHashMismatchError, Error, ErrorKind, MetadataWasNotDecryptedError},
 	network::TransferNet,
+	schedule::FileSlot,
 	util::{MaybeParallelHasher, MaybeSendBoxFuture, MaybeSendCallback},
 };
 
-use super::{chunk::Chunk, traits::File};
+use super::{
+	chunk::{Chunk, Way},
+	traits::File,
+};
 
 /// Reads a file's decrypted bytes, or a range of them. A read of the whole file, of a file whose
 /// metadata declares a BLAKE3 hash, fails with [`ErrorKind::ContentHashMismatch`] when its bytes
@@ -46,6 +50,13 @@ pub struct FileReader<'a> {
 	/// The transfer every chunk of the read belongs to: the one the reader was built in, or one
 	/// of its own.
 	net: TransferNet,
+	/// The file's place among the files moving at once, taken with its first chunk's memory (at
+	/// build when it can be had then) and given back once no chunk is left to fetch, the read
+	/// fails, or the reader is dropped.
+	slot: Option<FileSlot>,
+	/// The kind of the error the read failed with: nothing more is fetched, its slot is given
+	/// back, and every later poll fails too.
+	failed: Option<ErrorKind>,
 }
 
 /// Where a reader's check of the file's content against its declared hash stands.
@@ -70,6 +81,8 @@ pub struct FileReaderBuilder<'a> {
 	max_buffer_size: Option<u64>,
 	progress: Option<MaybeSendCallback<'a, u64>>,
 	net: Option<TransferNet>,
+	/// A slot taken before the reader was built (see [`Self::with_slot`]).
+	slot: Option<FileSlot>,
 }
 
 impl<'a> FileReaderBuilder<'a> {
@@ -82,6 +95,7 @@ impl<'a> FileReaderBuilder<'a> {
 			max_buffer_size: None,
 			progress: None,
 			net: None,
+			slot: None,
 		}
 	}
 
@@ -106,8 +120,23 @@ impl<'a> FileReaderBuilder<'a> {
 		self
 	}
 
+	/// Moves the read into `slot`, taken before anything of the file was opened, in place of one
+	/// of its own.
+	pub(crate) fn with_slot(mut self, slot: FileSlot) -> Self {
+		self.slot = Some(slot);
+		self
+	}
+
 	/// Reads as part of `net`, rather than of the transfer the reader is built in.
-	#[cfg(feature = "http-provider")]
+	// Its callers (thumbnail reads, the http provider) are not built on the web without wasm-full.
+	#[cfg_attr(
+		all(
+			target_family = "wasm",
+			target_os = "unknown",
+			not(feature = "wasm-full")
+		),
+		allow(dead_code)
+	)]
 	pub(crate) fn in_transfer(mut self, net: TransferNet) -> Self {
 		self.net = Some(net);
 		self
@@ -126,6 +155,7 @@ impl<'a> FileReaderBuilder<'a> {
 			.map_or(ContentCheck::Unchecked, |verifier| {
 				ContentCheck::Hashing(Box::new(verifier))
 			});
+		let net = self.net.unwrap_or_else(TransferNet::current_or_new);
 		let mut new = FileReader {
 			file: self.file,
 			client: self.client,
@@ -138,7 +168,11 @@ impl<'a> FileReaderBuilder<'a> {
 			max_buffer_size: self.max_buffer_size.unwrap_or(size),
 			progress: self.progress,
 			content_check,
-			net: self.net.unwrap_or_else(TransferNet::current_or_new),
+			slot: self
+				.slot
+				.or_else(|| net.file_slot(self.client.state().file_slots())),
+			net,
+			failed: None,
 		};
 
 		if chunks_consistent {
@@ -319,10 +353,41 @@ pub(crate) async fn fetch_first_chunk<'a>(
 	let Some(chunk_size) = first_chunk_size(file) else {
 		return Ok(None);
 	};
-	let reservation = Chunk::acquire(chunk_size, client.state()).await;
+	let reservation = first_chunk_reservation(client, chunk_size).await;
 	fetch_decrypted_chunk(client, file, 0, reservation, None)
 		.await
 		.map(Some)
+}
+
+/// Memory for a file's first chunk of `chunk_size` bytes, ready to fetch: at the priority of the
+/// transfer it runs in, or of one of its own, a file's paced on the web as any of its chunks.
+pub(crate) async fn first_chunk_reservation(
+	client: &UnauthClient,
+	chunk_size: NonZeroU32,
+) -> Chunk<'_> {
+	let net = TransferNet::current_or_new();
+	let chunk = Chunk::reserve(chunk_size, client.state(), None, net.clone(), Way::Down).await;
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	let chunk = settled(client, &net, chunk, chunk_size).await;
+	chunk
+}
+
+/// `chunk`, its use as `net`'s chunk of `cost` bytes settled with the bandwidth limit.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+async fn settled<'a>(
+	client: &UnauthClient,
+	net: &TransferNet,
+	mut chunk: Chunk<'a>,
+	cost: NonZeroU32,
+) -> Chunk<'a> {
+	if net.paced_whole() {
+		let paid = chunk.take_paid();
+		client
+			.state()
+			.settle_chunk(Way::Down, paid, u64::from(cost.get()))
+			.await;
+	}
+	chunk
 }
 
 /// Plaintext length of chunk `index` of a `size`-byte file.
@@ -355,7 +420,20 @@ impl<'a> FileReader<'a> {
 		self.push_fetch_next_chunk(reservation);
 	}
 
+	/// The read failed with an error of `kind`: nothing more is fetched, and the next file may
+	/// move.
+	fn fail(&mut self, kind: ErrorKind) {
+		self.failed = Some(kind);
+		self.slot = None;
+		self.allocate_chunk_future = None;
+		// the fetches in flight are given up, their memory with them
+		self.futures = FuturesOrdered::new();
+	}
+
 	fn next_chunk_size(&self) -> Option<NonZeroU32> {
+		if self.failed.is_some() {
+			return None;
+		}
 		// Once the read position reaches the range limit no further bytes are ever
 		// wanted — without this an empty range (start == end mid-chunk) still fetches
 		// the chunk containing that position.
@@ -388,11 +466,19 @@ impl<'a> FileReader<'a> {
 
 	fn try_allocate_next_chunk(&self) -> Option<Chunk<'a>> {
 		let chunk_size = self.next_chunk_size()?;
-		if !self.within_buffer_budget(chunk_size) {
+		if !self.within_buffer_budget(chunk_size)
+			|| self.slot.as_ref().is_some_and(|slot| !slot.try_admit())
+		{
+			return None;
+		}
+		// On the web a file's chunk under a limit is paced before its memory is taken, which only
+		// the waiting allocation does.
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		if self.net.paced_whole() && self.client.state().paces(Way::Down) {
 			return None;
 		}
 
-		Chunk::try_acquire(chunk_size, self.client.state())
+		Chunk::try_acquire(chunk_size, self.client.state(), self.net.priority())
 	}
 
 	fn allocate_next_chunk(&self) -> Option<MaybeSendBoxFuture<'a, Chunk<'a>>> {
@@ -408,8 +494,13 @@ impl<'a> FileReader<'a> {
 		if !pipeline_empty && !self.within_buffer_budget(chunk_size) {
 			return None;
 		}
-		Some(Box::pin(Chunk::acquire(chunk_size, self.client.state()))
-			as MaybeSendBoxFuture<'a, Chunk<'a>>)
+		Some(Box::pin(Chunk::reserve(
+			chunk_size,
+			self.client.state(),
+			self.slot.clone(),
+			self.net.clone(),
+			Way::Down,
+		)) as MaybeSendBoxFuture<'a, Chunk<'a>>)
 	}
 
 	/// Pushes the future to fetch the next chunk.
@@ -430,8 +521,25 @@ impl<'a> FileReader<'a> {
 		let client = self.client;
 		let file = self.file;
 		let progress = self.progress.clone();
+		// On the web, a file's chunk is settled with the bandwidth limit as it goes: what was taken
+		// ahead for it counted, the whole chunk paced when nothing was (used again, taken at once).
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		let (settle, out_data) = {
+			let mut out_data = out_data;
+			let paid = out_data.take_paid();
+			let cost = self
+				.net
+				.paced_whole()
+				.then(|| encrypted_chunk_size(file, chunk_idx))
+				.flatten();
+			(cost.map(|cost| (paid, u64::from(cost.get()))), out_data)
+		};
 		self.futures
 			.push_back(Box::pin(self.net.clone().scope(async move {
+				#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+				if let Some((paid, cost)) = settle {
+					client.state().settle_chunk(Way::Down, paid, cost).await;
+				}
 				let chunk =
 					fetch_decrypted_chunk(client, file, chunk_idx, out_data, progress).await?;
 
@@ -537,7 +645,17 @@ impl<'a> FileReader<'a> {
 		if let ContentCheck::Mismatched(mismatch) = &self.content_check {
 			return Poll::Ready(Some(Err(mismatch.clone().into())));
 		}
+		// a failed read never ends as if it had succeeded
+		if let Some(kind) = self.failed {
+			return Poll::Ready(Some(Err(Error::custom(
+				kind,
+				"an earlier read of the file failed",
+			))));
+		}
 		let fetched = std::task::ready!(self.futures.poll_next_unpin(cx));
+		if let Some(Err(error)) = &fetched {
+			self.fail(error.kind());
+		}
 		let finished = match (&fetched, &mut self.content_check) {
 			(Some(Ok(cursor)), ContentCheck::Hashing(verifier)) => {
 				verifier.update(cursor.get_ref().as_ref());
@@ -554,6 +672,7 @@ impl<'a> FileReader<'a> {
 		{
 			// cloned to keep failing every later poll with it, the original goes to this one
 			self.content_check = ContentCheck::Mismatched(mismatch.clone());
+			self.fail(ErrorKind::ContentHashMismatch);
 			return Poll::Ready(Some(Err(mismatch.into())));
 		}
 		Poll::Ready(fetched)
@@ -565,30 +684,36 @@ impl FileReader<'_> {
 	/// allocation. Returns whether that allocation is still pending with chunks left to fetch,
 	/// in which case the reader must wait for it rather than report EOF.
 	fn poll_read_ahead(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+		// Nothing is left to fetch: the next file may move.
+		if self.futures.is_empty() && self.next_chunk_size().is_none() {
+			self.slot = None;
+		}
 		// first try to queue more chunks
 		while let Some(chunk) = self.try_allocate_next_chunk() {
 			self.push_fetch_next_chunk(chunk);
 		}
 
-		// then see if our allocation future is ready
-		let Some(mut fut) = self.allocate_chunk_future.take() else {
-			return false;
-		};
-		match fut.as_mut().poll(cx) {
-			std::task::Poll::Ready(chunk) => {
-				self.push_fetch_next_chunk(chunk);
-				self.allocate_chunk_future = self.allocate_next_chunk();
-				false
-			}
-			std::task::Poll::Pending => {
-				// allocation is still pending, we can't read anything yet
-				if self.next_chunk_size().is_some() {
-					// we have more chunks to allocate, so we put the future back
-					self.allocate_chunk_future = Some(fut);
-					return true;
+		// then take what the allocation hands out, as long as it is ready: where the eager fill
+		// steps aside it is what fills the read-ahead
+		loop {
+			let Some(mut fut) = self.allocate_chunk_future.take() else {
+				return false;
+			};
+			match fut.as_mut().poll(cx) {
+				std::task::Poll::Ready(chunk) => {
+					self.push_fetch_next_chunk(chunk);
+					self.allocate_chunk_future = self.allocate_next_chunk();
 				}
-				// if we don't have more chunks to allocate, we can drop the future
-				false
+				std::task::Poll::Pending => {
+					// allocation is still pending, we can't read anything yet
+					if self.next_chunk_size().is_some() {
+						// we have more chunks to allocate, so we put the future back
+						self.allocate_chunk_future = Some(fut);
+						return true;
+					}
+					// if we don't have more chunks to allocate, we can drop the future
+					return false;
+				}
 			}
 		}
 	}

@@ -21,7 +21,7 @@ use futures::{
 	StreamExt,
 	stream::{FuturesOrdered, FuturesUnordered},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
 	Error, ErrorKind,
@@ -78,6 +78,7 @@ use super::{
 		HashMismatch, Reporter,
 	},
 };
+use crate::schedule::{Budget, OwnedPermit};
 
 /// Archive chunks uploading at once.
 const UPLOADS_AT_ONCE: usize = 4;
@@ -216,9 +217,9 @@ struct Driver<B: DriveBackend> {
 	link: WorkerLink<CodecResult>,
 	/// The job's floor: one chunk of input and one of output it can always take, outside the
 	/// client's budget, so it never waits on memory a transfer or another job holds.
-	input_slot: Arc<Semaphore>,
-	output_slot: Arc<Semaphore>,
-	memory: Arc<Semaphore>,
+	input_slot: Budget,
+	output_slot: Budget,
+	memory: Budget,
 
 	sources: Vec<SourceState>,
 	/// The chunks the codec will read, in order: every chunk of every source with data.
@@ -229,8 +230,8 @@ struct Driver<B: DriveBackend> {
 	fetches: FuturesOrdered<MaybeSendBoxFuture<'static, FetchedChunk<ChunkKey>>>,
 	/// Fetched chunks the codec has not read yet; each counts as in flight, so the job does not
 	/// count as paused while one still holds memory.
-	ready: VecDeque<(ChunkKey, Vec<u8>, OwnedSemaphorePermit, OpGuard)>,
-	reading: Option<OwnedSemaphorePermit>,
+	ready: VecDeque<(ChunkKey, Vec<u8>, OwnedPermit, OpGuard)>,
+	reading: Option<OwnedPermit>,
 	ask: Option<(ChunkKey, oneshot::Sender<Arc<Vec<u8>>>)>,
 
 	destination: Uuid,
@@ -322,15 +323,15 @@ pub(crate) async fn run_compress<B: DisposalBackend>(
 		name: name.clone(),
 		mime: None,
 	});
-	let memory = backend.memory();
+	let memory = reporter.ops().budget(backend.memory());
 	let sources = sources.into_iter().map(SourceState::new).collect();
 	let mut driver = Driver {
 		backend,
 		control,
 		reporter,
 		link,
-		input_slot: Arc::new(Semaphore::new(1)),
-		output_slot: Arc::new(Semaphore::new(1)),
+		input_slot: Budget::own(1),
+		output_slot: Budget::own(1),
 		memory,
 		sources,
 		next_fetch: (0, 0),

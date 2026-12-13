@@ -123,7 +123,8 @@ fn download_file_to_path<'env>(
 		let file = file?;
 		let managed_future = managed_future?;
 		let progress = listener.clone().map(file_progress);
-		let net = reporting_transfer(listener.clone(), FileProgress::NetworkState);
+		let net = reporting_transfer(listener.clone(), FileProgress::NetworkState)
+			.in_lane(managed_future.download_lane());
 		let downloaded = managed_future
 			.into_js_managed_commander_future(move || {
 				net.scope(super::download_file_to_path(
@@ -279,6 +280,7 @@ fn upload_file_from_reader<'env>(
 		None => Ok(ManagedFuture {
 			abort_signal: None,
 			pause_signal: None,
+			interactive: None,
 		}),
 	};
 	// Last, once nothing else can throw: from here on the stream is locked to the upload, which

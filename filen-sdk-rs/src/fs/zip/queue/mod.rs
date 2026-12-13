@@ -514,8 +514,10 @@ where
 	W: AsyncWrite + Unpin,
 	C: ZipProgressCallback,
 {
-	// One transfer for the whole archive: its files' chunks share their budget and their waits.
+	// One transfer for the whole archive: its files' chunks share their budget and their waits,
+	// and it takes no file slots, as a job.
 	crate::network::TransferNet::current_or_new()
+		.in_lane(crate::schedule::Lane::Job)
 		.scope(write_entries_in(backend, entries, writer, state, callback))
 		.await
 }

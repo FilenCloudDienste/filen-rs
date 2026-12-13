@@ -882,6 +882,40 @@ async fn a_network_is_answered_ahead_of_a_sign_in_wait() {
 	assert_eq!(rig.task.await.unwrap(), ExitReason::Shutdown);
 }
 
+/// A `maxConcurrentFiles`, a malformed one too, is answered while the request before it still
+/// waits.
+#[tokio::test(start_paused = true)]
+async fn a_max_concurrent_files_is_answered_ahead_of_a_sign_in_wait() {
+	let disk = Disk::new();
+	let (platform, drive) = world();
+	drive.fail_root_always(Some(unauthenticated));
+	let mut rig = Rig::start(&disk, &platform, &drive);
+	ok(&rig.register(&disk).await);
+	let set_auth = rig
+		.send(json!({ "t": "setAuth", "userId": "42", "json": session("42", ACCOUNT_ROOT) }))
+		.await;
+	sleep(Duration::from_secs(2)).await;
+	// No limit, the default, so the process-wide setting stays as the other tests expect it.
+	let max = rig
+		.send(json!({ "t": "maxConcurrentFiles", "max": 0 }))
+		.await;
+	assert_eq!(ok(&rig.reply_to(max).await), &json!({}));
+	let malformed = rig
+		.send(json!({ "t": "maxConcurrentFiles", "max": -1 }))
+		.await;
+	assert_eq!(code(&rig.reply_to(malformed).await), "invalidMessage");
+	assert!(
+		!rig.lines
+			.iter()
+			.any(|line| line["t"] == "reply" && line["id"] == set_auth),
+		"the sign-in wait was answered first"
+	);
+	let shutdown = rig.send(json!({ "t": "shutdown" })).await;
+	assert_eq!(code(&rig.reply_to(set_auth).await), "shuttingDown");
+	ok(&rig.reply_to(shutdown).await);
+	assert_eq!(rig.task.await.unwrap(), ExitReason::Shutdown);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_state_asked_just_before_a_shutdown_counts_nothing() {
 	let disk = Disk::new();

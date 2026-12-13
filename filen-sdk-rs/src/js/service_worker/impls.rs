@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use crate::schedule::Lane;
 use crate::{
 	Error, ErrorKind,
 	auth::{Client, StringifiedClient, http::JsClientConfig, unauth::service_worker_client},
@@ -52,7 +53,7 @@ impl ServiceWorkerClient {
 
 		let this = self.inner();
 		// Called on this thread, where the download runs.
-		let net = TransferNet::heard_here(params.on_network_state);
+		let net = TransferNet::heard_here(params.on_network_state).in_lane(Lane::Interactive);
 
 		params
 			.managed_future

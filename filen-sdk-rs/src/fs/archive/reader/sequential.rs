@@ -9,6 +9,7 @@ use std::sync::Arc;
 use filen_types::fs::Uuid;
 use futures::{AsyncWrite, AsyncWriteExt};
 
+use crate::schedule::Lane;
 use crate::{
 	Error, ErrorKind,
 	fs::{
@@ -102,6 +103,7 @@ impl Reader {
 		{
 			// one transfer for the whole pass, its listing read again too
 			return TransferNet::current_or_new()
+				.in_lane(Lane::Interactive)
 				.scope(self.read_members(&selection, writer_for, &control))
 				.await;
 		}

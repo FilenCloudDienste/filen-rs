@@ -12,7 +12,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use filen_types::{crypto::Blake3Hash, fs::Uuid};
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use tokio::{sync::SemaphorePermit, time::Instant};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::{
@@ -29,7 +29,7 @@ use crate::{
 	error::ErrorExt as _,
 	fs::file::{
 		BaseFile, FileBuilder, RemoteFile,
-		chunk::Chunk,
+		chunk::{Chunk, MemoryPermit, Way},
 		client_impl::build_exif_tee_from_builder,
 		exif::ExifTeeState,
 		write::{RemoteFileInfo, UploadCompletion},
@@ -38,7 +38,9 @@ use crate::{
 		FilenMetaExt,
 		client_impl::{fill_from, on_blocking_thread},
 	},
+	network::TransferNet,
 	progress::ThrottledProgress,
+	schedule::FileSlot,
 	util::{MaybeArc, MaybeParallelHasher, MaybeSendCallback},
 };
 
@@ -50,6 +52,8 @@ pub(crate) struct ResumeSource {
 	pub(crate) file: std::fs::File,
 	pub(crate) meta: std::fs::Metadata,
 	pub(crate) path: PathBuf,
+	/// The file's slot, taken before the file was opened, which its first pass moves in.
+	pub(crate) slot: Option<FileSlot>,
 }
 
 /// How a resuming upload reports progress: `callback` gets the bytes sent, `on_resumed`, once
@@ -109,6 +113,7 @@ pub(crate) async fn upload_resuming<B: ResumeBackend>(
 		file: mut source,
 		meta,
 		path,
+		slot: source_slot,
 	} = source;
 	let stamp = SourceStamp::of(&meta);
 	let (mut exif_tee, mut file) = build_exif_tee_from_builder(builder);
@@ -169,9 +174,10 @@ pub(crate) async fn upload_resuming<B: ResumeBackend>(
 	// The times of the first pass that read the whole source, EXIF's if the parser ran, for a
 	// pass started over without the parser: the source is unchanged.
 	let mut final_times = None;
+	let mut slot = source_slot;
 	loop {
 		let read = match uploader
-			.pass(&file, &mut record, source, exif_tee.take())
+			.pass(&file, &mut record, source, exif_tee.take(), slot.take())
 			.await?
 		{
 			PassOutcome::Read(read) => read,
@@ -403,6 +409,7 @@ where
 		record: &mut UploadJournalRecord,
 		mut source: std::fs::File,
 		mut exif_tee: Option<ExifTeeState>,
+		slot: Option<FileSlot>,
 	) -> Result<PassOutcome, Error> {
 		// The chunk uploads borrow it while the record they update is borrowed mutably.
 		let upload_key = record.upload_key().to_owned();
@@ -413,6 +420,11 @@ where
 		let mut active_since = Instant::now();
 		let mut hasher = blake3::Hasher::new();
 		let mut in_flight = FuturesUnordered::new();
+		// The file's place among the files moving at once, taken with its first chunk's memory and
+		// given back once every chunk is sent.
+		let net = TransferNet::current_or_new();
+		// a later pass, the first one's slot given back, takes one again
+		let slot = slot.or_else(|| net.file_slot(self.backend.state().file_slots()));
 		let mut read = 0;
 		let mut idx = 0;
 		while read < self.size {
@@ -420,7 +432,13 @@ where
 			let budget = FILE_CHUNK_SIZE_EXTRA.saturating_add(
 				u32::try_from(len).expect("a chunk is at most 1 MiB (should be impossible)"),
 			);
-			let mut acquire = pin!(Chunk::acquire(budget, self.backend.state()));
+			let mut acquire = pin!(Chunk::reserve(
+				budget,
+				self.backend.state(),
+				slot.clone(),
+				net.clone(),
+				Way::Up,
+			));
 			// The uploads in flight hold the budget, so their answers are taken while waiting.
 			let chunk = loop {
 				tokio::select! {
@@ -473,6 +491,7 @@ where
 				return Ok(PassOutcome::Blacklisted { error, source });
 			}
 		}
+		drop(slot);
 		record.add_active_millis(elapsed_millis(active_since));
 
 		// The read that finds the end: a byte there means the source grew.
@@ -600,7 +619,7 @@ async fn send_chunk<'a, B: ResumeBackend>(
 	upload_key: &'a str,
 	idx: u64,
 	data: Vec<u8>,
-	permit: SemaphorePermit<'a>,
+	permit: MemoryPermit<'a>,
 ) -> SentChunk {
 	let len = data.len() as u64;
 	let answer = backend.upload_chunk(file, upload_key, idx, data).await;

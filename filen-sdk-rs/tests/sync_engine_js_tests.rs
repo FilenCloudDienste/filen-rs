@@ -57,6 +57,7 @@ fn js_client(base: &Client) -> JsClient {
 		#[cfg(feature = "archive")]
 		archive_job_concurrency: None,
 		batch_window_ms: None,
+		max_concurrent_files: None,
 	};
 	UnauthJsClient::from_config(config)
 		.unwrap()
@@ -87,6 +88,7 @@ fn unmanaged() -> ManagedFuture {
 	ManagedFuture {
 		abort_signal: None,
 		pause_signal: None,
+		interactive: None,
 	}
 }
 

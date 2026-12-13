@@ -24,6 +24,10 @@ mod consts;
 #[path = "../src/network/mod.rs"]
 mod network;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/schedule/mod.rs"]
+mod schedule;
+
 /// The crate's own aliases, as the web build has them.
 mod util {
 	pub(crate) type MaybeArc<T> = std::rc::Rc<T>;

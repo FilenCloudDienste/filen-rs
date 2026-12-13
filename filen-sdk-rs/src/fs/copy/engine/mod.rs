@@ -35,7 +35,6 @@ use futures::{
 	StreamExt,
 	stream::{FuturesOrdered, FuturesUnordered},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
 	Error, ErrorKind,
@@ -78,6 +77,7 @@ use super::report::{
 	ActiveFile, CopiedTopLevel, CopyEvent, CopyFailed, CopyFailure, CopyPhase, CopyReport,
 	CopyStage, FailureInfo, PlannedTopLevelItem, Reporter,
 };
+use crate::schedule::{Budget, OwnedPermit};
 
 /// A created directory with the name it got, or why it was not created.
 type DirResult = Result<CreatedDirOutcome, DirError>;
@@ -519,7 +519,7 @@ where
 	}
 
 	async fn copy_files(&mut self) -> Result<(), Stopped> {
-		let memory = self.backend.memory();
+		let memory = self.reporter.ops().budget(self.backend.memory());
 		let mut tasks = JobTasks::<FileOutcome>::new();
 		let mut next = 0;
 
@@ -546,7 +546,7 @@ where
 						backend: Arc::clone(&self.backend),
 						control: self.control.clone(),
 						reporter: MaybeArc::clone(&self.reporter),
-						memory: Arc::clone(&memory),
+						memory: memory.clone(),
 						targets: Arc::clone(&self.requests[file.request].targets),
 						file: file.clone(),
 						parent,
@@ -780,7 +780,7 @@ struct FileTask<B> {
 	backend: Arc<B>,
 	control: JobControl,
 	reporter: MaybeArc<Reporter>,
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	targets: Arc<ConnectedTargets>,
 	file: PlannedFile,
 	parent: Uuid,
@@ -813,7 +813,7 @@ struct FileOutcome {
 
 /// Memory reservation of one chunk, and its place among the job's in-flight operations.
 struct ChunkReservation {
-	_permit: OwnedSemaphorePermit,
+	_permit: OwnedPermit,
 	_op: OpGuard,
 }
 
@@ -822,13 +822,13 @@ struct ChunkReservation {
 async fn reserve_chunk(
 	control: JobControl,
 	reporter: MaybeArc<Reporter>,
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	size: u64,
 	index: u64,
 ) -> Result<ChunkReservation, Stopped> {
 	let bytes =
-		u32::try_from(chunk_plaintext_len(size, index) + u64::from(FILE_CHUNK_SIZE_EXTRA.get()))
-			.expect("a chunk fits in u32");
+		usize::try_from(chunk_plaintext_len(size, index) + u64::from(FILE_CHUNK_SIZE_EXTRA.get()))
+			.expect("a chunk fits in usize");
 	loop {
 		control.checkpoint().await?;
 		// In flight before anything is held, so the job is never reported paused holding memory.
@@ -838,9 +838,7 @@ async fn reserve_chunk(
 			() = control.stopping() => return Err(Stopped),
 			// a waiting acquisition is handed free memory as it comes; dropping it gives that back
 			() = control.pause_changed(false) => continue,
-			permit = Arc::clone(&memory).acquire_many_owned(bytes) => {
-				permit.expect("the memory semaphore is never closed")
-			}
+			permit = memory.acquire(bytes) => permit,
 		};
 		if !control.is_pause_requested() {
 			return Ok(ChunkReservation {
@@ -927,7 +925,7 @@ async fn copy_file_inner<B: DriveBackend>(
 			reserving = Some(Box::pin(reserve_chunk(
 				control.clone(),
 				MaybeArc::clone(&reporter),
-				Arc::clone(&memory),
+				memory.clone(),
 				size,
 				next,
 			)));

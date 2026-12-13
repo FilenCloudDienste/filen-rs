@@ -19,6 +19,7 @@ use filen_sdk_rs::{
 			traits::{HasFileInfo, HasRemoteFileInfo},
 		},
 	},
+	network::interactive,
 };
 use filen_types::fs::Uuid;
 use futures::io::AsyncBufReadExt;
@@ -274,7 +275,8 @@ async fn read_range<S: RangeSink>(
 	// Dropping the delivery mid-flight is safe: it writes nothing of the cache's, only to the
 	// sink, and an aborted read returns no `RangeRead` to present its bytes as the range.
 	let reached = with_abort(abort, async {
-		Ok::<_, CacheError>(deliver(client, file, range, sink).await)
+		// a read the provider's host waits on: served ahead, never held back by the files limit
+		Ok::<_, CacheError>(interactive(deliver(client, file, range, sink)).await)
 	})
 	.await??;
 	if reached < range.end() {

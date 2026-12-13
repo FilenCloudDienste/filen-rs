@@ -1,7 +1,8 @@
 use super::{ClientConfig, FULL_CHUNK_BYTES, SharedClientState};
+use crate::schedule::Lane;
 
-/// A budget below one full encrypted chunk can never satisfy `Chunk::acquire`'s `acquire_many`
-/// (it would await more permits than the semaphore will ever hold), hanging every transfer.
+/// A budget below one full encrypted chunk can never satisfy a chunk's reservation (`Chunk::reserve`
+/// takes a chunk's bytes at once, more than the semaphore will ever hold), hanging every transfer.
 /// `SharedClientState::new` must reject it in every build — not only when the `http-provider`
 /// feature (with its stricter half-budget rule) is compiled in.
 #[tokio::test]
@@ -90,10 +91,13 @@ async fn a_budget_set_below_what_is_held_hands_out_nothing_until_under_it() {
 	let state =
 		SharedClientState::new(ClientConfig::default().with_memory_budget(4 * FULL_CHUNK_BYTES))
 			.expect("a valid budget");
-	let chunk = u32::try_from(FULL_CHUNK_BYTES).expect("a chunk fits a u32");
 	let semaphore = state.memory_semaphore();
 	let mut held = (0..3)
-		.map(|_| semaphore.try_acquire_many(chunk).expect("free"))
+		.map(|seq| {
+			semaphore
+				.try_acquire(FULL_CHUNK_BYTES, Lane::File.priority(seq))
+				.expect("free")
+		})
 		.collect::<Vec<_>>();
 	state
 		.set_file_io_memory_budget(smallest_budget())
@@ -101,7 +105,7 @@ async fn a_budget_set_below_what_is_held_hands_out_nothing_until_under_it() {
 	assert_eq!(state.memory_budget(), smallest_budget());
 	assert_eq!(semaphore.available_permits(), 0);
 
-	let mut waiter = Box::pin(semaphore.acquire_many(chunk));
+	let mut waiter = Box::pin(semaphore.acquire(FULL_CHUNK_BYTES, Lane::File.priority(3)));
 	assert!(futures::poll!(waiter.as_mut()).is_pending());
 	// given back down to exactly the new budget: still nothing to hand out
 	held.truncate(smallest_budget() / FULL_CHUNK_BYTES);
@@ -112,7 +116,7 @@ async fn a_budget_set_below_what_is_held_hands_out_nothing_until_under_it() {
 	assert_eq!(semaphore.available_permits(), 0);
 
 	held.pop();
-	let permit = waiter.await.expect("never closed");
+	let permit = waiter.await;
 	assert_eq!(permit.num_permits(), FULL_CHUNK_BYTES);
 	drop(permit);
 	drop(held);

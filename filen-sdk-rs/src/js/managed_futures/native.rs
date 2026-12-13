@@ -225,6 +225,7 @@ mod managed {
 			cancel_grace::{CANCEL_GRACE, CancelOnAbort, cancel_on_request},
 		},
 		runtime::{self, CommanderFutHandle},
+		schedule::Lane,
 	};
 
 	use super::{abortable::*, pausable::*};
@@ -233,9 +234,23 @@ mod managed {
 	pub struct ManagedFuture {
 		pub abort_signal: Option<Arc<ManagedAbortSignal>>,
 		pub pause_signal: Option<Arc<PauseSignal>>,
+		/// For a download: one the user waits on (a file opened in an app, a preview), served
+		/// ahead of the other transfers and never held back by the files-at-once limit. A bulk
+		/// download when left out.
+		#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+		pub interactive: Option<bool>,
 	}
 
 	impl ManagedFuture {
+		/// The lane a download made under it runs in (see [`interactive`](Self::interactive)).
+		pub(crate) fn download_lane(&self) -> Lane {
+			if self.interactive == Some(true) {
+				Lane::Interactive
+			} else {
+				Lane::File
+			}
+		}
+
 		/// Runs the future `fut_builder` builds on the commander, unless the abort signal has
 		/// already aborted: then nothing is built or spawned, and the returned future resolves
 		/// to the abort's [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) error on its
@@ -363,6 +378,7 @@ mod managed {
 			let managed = ManagedFuture {
 				abort_signal: Some(Arc::new(controller.signal())),
 				pause_signal: Some(pause.clone()),
+				interactive: None,
 			};
 			let (paused_tx, paused_rx) = std::sync::mpsc::channel();
 			let job = managed.into_js_managed_commander_job(move |control| async move {
@@ -389,6 +405,7 @@ mod managed {
 			let managed = ManagedFuture {
 				abort_signal: Some(Arc::new(controller.signal())),
 				pause_signal: None,
+				interactive: None,
 			};
 			let grace = Duration::from_millis(50);
 			let job = managed.into_job_with_grace(
@@ -410,6 +427,7 @@ mod managed {
 			let managed = ManagedFuture {
 				abort_signal: Some(Arc::new(controller.signal())),
 				pause_signal,
+				interactive: None,
 			};
 			let (built_tx, built_rx) = std::sync::mpsc::channel();
 			let fut = managed.into_js_managed_commander_future(move || {
@@ -442,6 +460,7 @@ mod managed {
 			let managed = ManagedFuture {
 				abort_signal: Some(Arc::new(controller.signal())),
 				pause_signal: Some(Arc::new(PauseSignal::new())),
+				interactive: None,
 			};
 			let fut = managed.into_js_managed_commander_future(|| async { Ok::<_, Error>(7) });
 			assert_eq!(futures::executor::block_on(fut).unwrap(), 7);
@@ -452,6 +471,7 @@ mod managed {
 			let managed = ManagedFuture {
 				abort_signal: None,
 				pause_signal: None,
+				interactive: None,
 			};
 			let job = managed.into_js_managed_commander_job(|control| async move {
 				control

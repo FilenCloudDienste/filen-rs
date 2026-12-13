@@ -2,7 +2,7 @@ use std::{
 	borrow::Cow,
 	fmt::Debug,
 	io,
-	num::NonZeroU32,
+	num::{NonZeroU32, NonZeroUsize},
 	sync::{Arc, RwLock, atomic::AtomicU64},
 	time::Duration,
 };
@@ -44,12 +44,13 @@ use bandwidth_limit::{
 	new_upload_bandwidth_limiter, set_upload_bandwidth_limit,
 };
 
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+use crate::fs::file::chunk::Way;
+
 mod answers;
 mod auth;
-pub(crate) mod batch;
-// can't actually cap bandwidth in wasm, so this would just add overhead
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod bandwidth_limit;
+pub(crate) mod batch;
 mod class_limit;
 mod deserialize;
 mod download_body;
@@ -69,12 +70,35 @@ mod tower_wasm_time;
 mod transfer;
 mod url_parser;
 
+use crate::schedule::{FileSlots, PrioritySemaphore};
 #[cfg(feature = "sync-engine")]
 pub(crate) use answers::AnswerMark;
 pub(crate) use answers::ServerAnswers;
 use class_limit::{RequestClass, RequestLimits};
 use deserialize::{Accepted, DeserializeLayer, Json, Msgpack, ResponseSlot, WireFormat};
-use resizable::ResizableSemaphore;
+/// What the bandwidth limit took ahead for a chunk's next use (see
+/// [`SharedClientState::pace_chunk`]): given back to the limit in force when the chunk goes
+/// unused, its use, a reservation or the chunk dropped before it is settled.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+pub(crate) struct PaidAhead<'a> {
+	limiter: &'a limit::RateLimiter,
+	kilobytes: limit::Paid,
+}
+
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+impl PaidAhead<'_> {
+	/// What was paid, now counted by the use it was paid for.
+	fn spent(mut self) -> limit::Paid {
+		std::mem::take(&mut self.kilobytes)
+	}
+}
+
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+impl Drop for PaidAhead<'_> {
+	fn drop(&mut self) {
+		self.limiter.give_back(self.kilobytes);
+	}
+}
 use tower_wasm_time::tps_budget::TpsBudget;
 
 impl Client {
@@ -190,9 +214,23 @@ pub struct ClientConfig {
 	pub(crate) archive_retained_budget: u64,
 	/// See [`ClientConfig::with_batch_window`].
 	batch_window: Duration,
+	/// See [`ClientConfig::with_max_concurrent_files`].
+	max_concurrent_files: Option<NonZeroUsize>,
 }
 
 impl ClientConfig {
+	/// How many files upload or download at once, `None` (the default) for no limit. Later ones
+	/// wait, and start in the order they were started; a file waiting holds no memory, and one
+	/// to or from a path has opened nothing. A
+	/// directory transfer counts its files, not itself; a drive job, a zip download, a stream and
+	/// a thumbnail take no place. A file whose transfer feeds another file's (a download piped
+	/// into an upload) needs a place for each: with the limit full of such pairs' first halves
+	/// none moves, so the feeding side of such a pipe runs as an interactive read.
+	pub fn with_max_concurrent_files(mut self, max_concurrent_files: Option<NonZeroUsize>) -> Self {
+		self.max_concurrent_files = max_concurrent_files;
+		self
+	}
+
 	/// Memory for one archive job's codec state (a dictionary, window or model). Extracting an
 	/// archive whose decoder needs more fails with
 	/// [`ErrorKind::ArchiveTooLarge`](crate::ErrorKind::ArchiveTooLarge); compressing into a
@@ -437,6 +475,7 @@ impl Default for ClientConfig {
 			#[cfg(feature = "archive")]
 			archive_retained_budget: crate::fs::archive::config::RETAINED_BUDGET,
 			batch_window: DEFAULT_BATCH_WINDOW,
+			max_concurrent_files: None,
 			file_io_memory_budget: {
 				#[cfg(not(target_os = "ios"))]
 				{
@@ -532,6 +571,12 @@ pub struct JsClientConfig {
 	#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), serde(default))]
 	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
 	pub batch_window_ms: Option<u32>,
+	/// How many files upload or download at once, later ones waiting in the order they started;
+	/// no limit when left out or 0. A directory transfer counts its files; drive jobs, zip
+	/// downloads, streams, thumbnails and interactive downloads take no place.
+	#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), serde(default))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub max_concurrent_files: Option<u32>,
 }
 
 #[cfg(any(
@@ -566,8 +611,8 @@ impl From<JsClientConfig> for ClientConfig {
 			config = config.with_log_level(log_level);
 		}
 		if let Some(file_io_memory_budget) = value.file_io_memory_budget {
-			// tokio's Semaphore panics above MAX_PERMITS (usize::MAX >> 3), so clamp the budget to
-			// that ceiling instead of overflowing into a construction-time panic.
+			// The ceiling tokio's semaphores have (usize::MAX >> 3), kept as the budget's ceiling
+			// so a budget means the same on every platform.
 			let budget = usize::try_from(file_io_memory_budget)
 				.unwrap_or(usize::MAX)
 				.min(tokio::sync::Semaphore::MAX_PERMITS);
@@ -609,8 +654,21 @@ impl From<JsClientConfig> for ClientConfig {
 		if let Some(ms) = value.batch_window_ms {
 			config = config.with_batch_window(Duration::from_millis(u64::from(ms)));
 		}
+		if let Some(max) = value.max_concurrent_files {
+			config = config.with_max_concurrent_files(max_concurrent_files(max));
+		}
 		config
 	}
+}
+
+/// A files-at-once limit as the bindings take it: 0 for no limit.
+#[cfg(any(
+	feature = "uniffi",
+	feature = "napi",
+	all(target_family = "wasm", target_os = "unknown")
+))]
+pub(crate) fn max_concurrent_files(max: u32) -> Option<NonZeroUsize> {
+	NonZeroUsize::new(usize::try_from(max).unwrap_or(usize::MAX))
 }
 
 /// The thumbnail policy this client decodes under, plus the gate that bounds how many decodes
@@ -797,10 +855,12 @@ pub(crate) struct SharedClientState {
 	limits: Arc<RequestLimits>,
 	retry: retry::RetryMapLayer,
 	rate_limiter: limit::GlobalRateLimitLayer,
-	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	upload_limiter: limit::RateLimiter,
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	download_limiter: DownloadBandwidthLimiterLayer,
+	/// On the web, where chunks are paced whole (see [`bandwidth_limit`]).
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	download_limiter: limit::RateLimiter,
 	/// How long a response body may go quiet ([`ClientConfig::with_read_timeout`]): what bounds a
 	/// transfer's body, whose client has no read timeout (see [`transfer`]).
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -814,10 +874,17 @@ pub(crate) struct SharedClientState {
 	/// passes at once.
 	#[cfg(test)]
 	pub(crate) untimed_transfers: bool,
-	/// The file-IO memory budget, in bytes: one permit per byte. Its size is the total budget, which
-	/// a stream sizes its read-ahead against and `available_permits()` cannot give. `Arc`: every
-	/// client sharing this state shares the budget, and a resize reaches them all.
-	memory: Arc<ResizableSemaphore>,
+	/// Whether a file's chunks wait for the bandwidth limit whole, as on the web: for a test of
+	/// that pacing on the native clock.
+	#[cfg(test)]
+	pub(crate) paces_whole_chunks: bool,
+	/// The file-IO memory budget, in bytes: one permit per byte, served oldest transfer first. Its
+	/// size is the total budget, which a stream sizes its read-ahead against. `Arc`: every client
+	/// sharing this state shares the budget, and a resize reaches them all.
+	memory: Arc<PrioritySemaphore>,
+	/// How many files move at once (see [`ClientConfig::with_max_concurrent_files`]). `Arc`: every
+	/// client sharing this state shares the slots, and a change reaches them all.
+	files: Arc<FileSlots>,
 	thumbnails: ThumbnailConfig,
 	#[cfg(feature = "archive")]
 	archives: crate::fs::archive::ArchiveConfig,
@@ -875,6 +942,16 @@ impl SharedClientState {
 				limit::RateLimiter::default()
 			}
 		};
+		// a whole chunk at a time, so any rate is one the limiter can pace
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		let (upload_limiter, download_limiter) = (
+			config
+				.upload_bandwidth_kilobytes_per_sec
+				.map_or_else(limit::RateLimiter::default, limit::RateLimiter::new),
+			config
+				.download_bandwidth_kilobytes_per_sec
+				.map_or_else(limit::RateLimiter::default, limit::RateLimiter::new),
+		);
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		let download_limiter = {
 			if let Some(download_kbps) = config.download_bandwidth_kilobytes_per_sec {
@@ -890,21 +967,25 @@ impl SharedClientState {
 			limits: Arc::new(RequestLimits::new(config.concurrency)),
 			retry: retry::RetryMapLayer::new(retry::RetryPolicy::new(config.retry_budget)),
 			rate_limiter: limit::GlobalRateLimitLayer::new(config.rate_limit_per_sec),
-			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			upload_limiter,
-			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			download_limiter,
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			read_timeout: config.read_timeout,
 			#[cfg(test)]
 			untimed_transfers: false,
+			#[cfg(test)]
+			paces_whole_chunks: false,
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			upload_kbps: Arc::new(std::sync::atomic::AtomicU32::new(
 				config
 					.upload_bandwidth_kilobytes_per_sec
 					.map_or(0, NonZeroU32::get),
 			)),
-			memory: Arc::new(ResizableSemaphore::new(config.file_io_memory_budget)),
+			memory: Arc::new(PrioritySemaphore::with_share(
+				config.file_io_memory_budget,
+				FULL_CHUNK_BYTES,
+			)),
+			files: Arc::new(FileSlots::new(config.max_concurrent_files)),
 			thumbnails,
 			#[cfg(feature = "archive")]
 			archives,
@@ -938,8 +1019,63 @@ impl SharedClientState {
 		self.batch_window
 	}
 
-	pub(crate) fn memory_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
-		self.memory.semaphore()
+	/// On the web, waits for the bandwidth limit of `way` to let a chunk of `bytes` through, ahead
+	/// of its use: what it took, which [`settle_chunk`](Self::settle_chunk) counts.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) async fn pace_chunk(&self, way: Way, bytes: u64) -> Option<PaidAhead<'_>> {
+		if !self.paces(way) {
+			return None;
+		}
+		let limiter = self.limiter(way);
+		Some(PaidAhead {
+			limiter,
+			kilobytes: limiter.pace(bytes).await,
+		})
+	}
+
+	/// On the web, settles a chunk of `bytes` used now with what was `paid` for it ahead.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) async fn settle_chunk(&self, way: Way, paid: Option<PaidAhead<'_>>, bytes: u64) {
+		let paid = paid.map_or(0, PaidAhead::spent);
+		if self.paces(way) {
+			self.limiter(way).settle(paid, bytes).await;
+		}
+	}
+
+	/// On the web, whether a bandwidth limit of `way` is set: what a file's chunks wait for
+	/// whole. Natively the bodies are paced as they stream; a test can turn the web's pacing on.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) fn paces(&self, way: Way) -> bool {
+		#[cfg(test)]
+		if !self.paces_whole_chunks {
+			return false;
+		}
+		!self.limiter(way).is_unlimited()
+	}
+
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn limiter(&self, way: Way) -> &limit::RateLimiter {
+		match way {
+			Way::Up => &self.upload_limiter,
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+			Way::Down => &self.download_limiter,
+			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+			Way::Down => &self.download_limiter.limiter,
+		}
+	}
+
+	pub(crate) fn memory_semaphore(&self) -> &Arc<PrioritySemaphore> {
+		&self.memory
+	}
+
+	/// The slots files move in (see [`ClientConfig::with_max_concurrent_files`]).
+	pub(crate) fn file_slots(&self) -> &Arc<FileSlots> {
+		&self.files
+	}
+
+	/// See [`Client::set_max_concurrent_files`].
+	pub(crate) fn set_max_concurrent_files(&self, max: Option<NonZeroUsize>) {
+		self.files.set_cap(max);
 	}
 
 	pub(crate) fn thumbnails(&self) -> &ThumbnailConfig {
@@ -972,7 +1108,7 @@ impl SharedClientState {
 	}
 
 	/// See [`Client::set_file_io_memory_budget`]. Budgets above `Semaphore::MAX_PERMITS` count as
-	/// that, as they do in a `JsClientConfig`.
+	/// that, as they do in a `JsClientConfig`, so a budget reads back the same on every path.
 	pub(crate) fn set_file_io_memory_budget(&self, budget: usize) -> Result<(), Error> {
 		let budget = budget.min(tokio::sync::Semaphore::MAX_PERMITS);
 		check_memory_budget(budget)?;
@@ -983,9 +1119,9 @@ impl SharedClientState {
 
 /// Rejects a file-IO memory budget no transfer could run in.
 fn check_memory_budget(budget: usize) -> Result<(), Error> {
-	// A budget below one full encrypted chunk can never satisfy `Chunk::acquire`, which calls
-	// `acquire_many(chunk_size)` on the memory semaphore: it would await more permits than the
-	// semaphore will ever hold and hang every upload/download forever. Reject it in *every*
+	// A budget below one full encrypted chunk can never satisfy `Chunk::reserve`, which takes a
+	// chunk's bytes of the memory semaphore at once: it would wait for more than the semaphore
+	// will ever hold and hang every upload/download forever. Reject it in *every*
 	// build, not only when `http-provider` (with its stricter half-budget rule below) is
 	// compiled in.
 	if budget < FULL_CHUNK_BYTES {
@@ -1586,23 +1722,37 @@ impl AuthClient {
 		self.unauthed.clone()
 	}
 
-	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub(crate) async fn set_bandwidth_limits(
 		&self,
 		upload_kbps: Option<NonZeroU32>,
 		download_kbps: Option<NonZeroU32>,
 	) {
-		self.unauthed.state.upload_kbps.store(
-			upload_kbps.map_or(0, NonZeroU32::get),
-			std::sync::atomic::Ordering::Relaxed,
-		);
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		{
+			self.unauthed.state.upload_kbps.store(
+				upload_kbps.map_or(0, NonZeroU32::get),
+				std::sync::atomic::Ordering::Relaxed,
+			);
+			futures::join!(
+				set_upload_bandwidth_limit(&self.unauthed.state.upload_limiter, upload_kbps),
+				self.unauthed
+					.state
+					.download_limiter
+					.limiter
+					.change_rate_per_sec(download_kbps)
+			);
+		}
+		// whole chunks at a time, so no rate needs clamping
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		futures::join!(
-			set_upload_bandwidth_limit(&self.unauthed.state.upload_limiter, upload_kbps),
+			self.unauthed
+				.state
+				.upload_limiter
+				.change_paced_rate_per_sec(upload_kbps),
 			self.unauthed
 				.state
 				.download_limiter
-				.limiter
-				.change_rate_per_sec(download_kbps)
+				.change_paced_rate_per_sec(download_kbps)
 		);
 	}
 }
@@ -1945,6 +2095,7 @@ impl UnauthClient {
 			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
 			.layer(transfer::CountRequestsLayer) // the transfer's requests in flight, waits included
 			.layer(self.state.retry.clone()) // required to map RetryError to Error; waits hold no place
+			.layer(bandwidth_limit::pace_downloads(&self.state)) // the web's limit, holding no place
 			.layer(self.state.limits.layer(RequestClass::Transfer)) // the class's concurrency limits
 			.layer(self.state.rate_limiter.clone()) // optional
 			.map_request(|request: Request<(), reqwest::Url>| {
@@ -2413,6 +2564,7 @@ impl AuthClient {
 			.layer(url_parser::UrlParseLayer) // required to parse URL string to reqwest::Url
 			.layer(transfer::CountRequestsLayer) // the transfer's requests in flight, waits included
 			.layer(self.unauthed.state.retry.clone()) // required to map RetryError to Error; waits hold no place
+			.layer(bandwidth_limit::pace_uploads(&self.unauthed.state)) // the web's limit, holding no place
 			.layer(self.unauthed.state.limits.layer(RequestClass::Transfer)) // the class's concurrency limits
 			.layer(self.unauthed.state.rate_limiter.clone()) // optional
 			.layer(decode) // required to decode the body into the response, and retry one cut short
@@ -2724,6 +2876,10 @@ mod thumbnail_gate_tests;
 
 #[cfg(test)]
 mod min_memory_budget_tests;
+
+// Native-only: they run on tokio's paused clock.
+#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
+mod transfer_order_tests;
 
 #[cfg(all(test, feature = "http-provider"))]
 mod memory_budget_validation_tests;

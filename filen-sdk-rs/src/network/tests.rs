@@ -498,7 +498,7 @@ async fn a_scoped_future_sees_its_transfer_and_nothing_outside_it() {
 		})
 		.await
 		.unwrap();
-	assert!(MaybeArc::ptr_eq(&seen.0, &net.0));
+	assert!(seen.is(&net));
 	assert!(TransferNet::current().is_none());
 	let within = TransferNet::within(None, async { TransferNet::current() });
 	assert!(net.scope(within).await.is_none());

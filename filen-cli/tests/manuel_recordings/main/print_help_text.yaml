@@ -80,6 +80,8 @@
 #   Memory budget for file I/O, in bytes                                                     #
 # → --connect-timeout-secs <CONNECT_TIMEOUT_SECS>                                            #
 #   Connection timeout, in seconds                                                           #
+# → --files-at-once <N>                                                                      #
+#   How many files upload or download at once, 0 for no limit [default: 3]                   #
 # → --skip-update                                                                            #
 #   Skip checking for updates                                                                #
 # → --force-update-check                                                                     #
@@ -402,6 +404,8 @@
 #   Memory budget for file I/O, in bytes                                                     #
 # → --connect-timeout-secs <CONNECT_TIMEOUT_SECS>                                            #
 #   Connection timeout, in seconds                                                           #
+# → --files-at-once <N>                                                                      #
+#   How many files upload or download at once, 0 for no limit [default: 3]                   #
 # → --skip-update                                                                            #
 #   Skip checking for updates                                                                #
 # → --force-update-check                                                                     #

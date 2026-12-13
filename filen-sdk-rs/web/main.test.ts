@@ -330,12 +330,16 @@ test("the gateway's health check resolves through the unauthed and the logged-in
 	await state.health()
 })
 
-test("a client's concurrency, memory budget and request rate change live, and a budget too small is rejected", async () => {
+test("a client's concurrency, memory budget, files at once, bandwidth and request rate change live, and a budget too small is rejected", async () => {
 	// a client of its own, so the suite's client keeps its limits
-	const tuned = UnauthClient.from_config({}).fromStringified(await state.toStringified())
+	const tuned = UnauthClient.from_config({ maxConcurrentFiles: 3 }).fromStringified(await state.toStringified())
 	await tuned.setConcurrency(2)
 	await tuned.setConcurrency(0)
 	await tuned.setFileIoMemoryBudget(64n * 1024n * 1024n)
+	await tuned.setMaxConcurrentFiles(1)
+	await tuned.setMaxConcurrentFiles(0)
+	await tuned.setBandwidthLimits(1024, 2048)
+	await tuned.setBandwidthLimits(0, 0)
 	await tuned.setRequestRateLimit(64)
 	const error = await tuned.setFileIoMemoryBudget(1n).catch((e: unknown) => e)
 	expect(error).toBeInstanceOf(FilenSdkError)
@@ -550,6 +554,29 @@ test("an upload of an empty file from a stream with knownSize 0 makes an empty f
 	expect(progress).toBeUndefined()
 	const downloaded = await collectBytes((writer: WritableStream<Uint8Array>) => state.downloadFileToWriter({ file, writer }))
 	expect(downloaded.length).toBe(0)
+})
+
+test("an interactive download goes past a files-at-once limit another file holds", async () => {
+	const data = new TextEncoder().encode("read while a file moves")
+	const file = await state.uploadFileFromReader({
+		parent: testDir,
+		name: "interactive-read.txt",
+		reader: new Blob([data]).stream(),
+		knownSize: data.length
+	})
+	const limited = UnauthClient.from_config({ maxConcurrentFiles: 1 }).fromStringified(await state.toStringified())
+	// a bulk download whose writer takes nothing until released holds the only slot
+	let release!: () => void
+	const released = new Promise<void>(resolve => {
+		release = resolve
+	})
+	const held = limited.downloadFileToWriter({ file, writer: new WritableStream<Uint8Array>({ write: () => released }) })
+	const read = await collectBytes((writer: WritableStream<Uint8Array>) =>
+		limited.downloadFileToWriter({ file, writer, managedFuture: { interactive: true } })
+	)
+	expect(new TextDecoder().decode(read)).toBe("read while a file moves")
+	release()
+	await held
 })
 
 test("File Streams", async () => {

@@ -13,6 +13,7 @@ use futures::{
 };
 
 use super::*;
+use crate::schedule::Priority;
 use crate::{
 	auth::http::{ClientConfig, SharedClientState},
 	consts::FILE_CHUNK_SIZE_EXTRA,
@@ -55,7 +56,7 @@ async fn read_chunk<'s>(
 ) -> io::Result<Chunk<'s>> {
 	let plaintext = chunk_plaintext_len(size, index);
 	let reserved = u32::try_from(plaintext).unwrap() + FILE_CHUNK_SIZE_EXTRA.get();
-	let mut chunk = Chunk::acquire(NonZeroU32::new(reserved).unwrap(), state).await;
+	let mut chunk = Chunk::acquire(NonZeroU32::new(reserved).unwrap(), state, Priority::LAST).await;
 	// arrives on a later poll, as a download does
 	tokio::task::yield_now().await;
 	chunk.write_all(&chunk_data(uuid, index, size))?;
@@ -138,7 +139,7 @@ impl<'a> FakeReader<'a> {
 			acquiring: None,
 		};
 		while reader.within_read_ahead() {
-			let Some(chunk) = Chunk::try_acquire(full_chunk(), state) else {
+			let Some(chunk) = Chunk::try_acquire(full_chunk(), state, Priority::LAST) else {
 				break;
 			};
 			reader.reserved.push(chunk);
@@ -158,7 +159,11 @@ impl<'a> FakeReader<'a> {
 	fn arm(&mut self) {
 		let starved = self.reserved.is_empty() && self.current.is_none() && self.next < self.chunks;
 		if self.acquiring.is_none() && (starved || self.within_read_ahead()) {
-			self.acquiring = Some(Box::pin(Chunk::acquire(full_chunk(), self.state)));
+			self.acquiring = Some(Box::pin(Chunk::acquire(
+				full_chunk(),
+				self.state,
+				Priority::LAST,
+			)));
 		}
 	}
 }

@@ -14,6 +14,7 @@
 
 use std::{
 	fmt,
+	num::NonZeroU32,
 	ops::Deref,
 	path::{Path, PathBuf},
 };
@@ -40,12 +41,13 @@ use crate::{
 /// it holds a root, the hold persisting across the helper's restarts; and but for `abandon`, a
 /// request only a parent that knows it sends, whose reply alone carries `abandoned` and the error
 /// code `notHeld`, and whose kept reason `incomplete` is reported again only in later reports of
-/// what that abandon kept; and but for `network`, a request only a parent that knows it sends. A
-/// parent of this version tells a helper that predates `hold`, `abandon` and `network` by its
-/// replies, as `hello` carries the same version: `abandon` and `network` are answered
-/// `unknownMessage`, and `unregister` with `hold` `invalidMessage` (its fields refused), each
-/// having changed nothing. A helper that predates `hold` refuses a roots index naming a held root
-/// (`stateDirInvalid`), as it refuses any field it does not know.
+/// what that abandon kept; and but for `network` and `maxConcurrentFiles`, each a request only a
+/// parent that knows it sends. A parent of this version tells a helper that predates `hold`,
+/// `abandon`, `network` and `maxConcurrentFiles` by its replies, as `hello` carries the same
+/// version: `abandon`, `network` and `maxConcurrentFiles` are answered `unknownMessage`, and
+/// `unregister` with `hold` `invalidMessage` (its fields refused), each having changed nothing. A
+/// helper that predates `hold` refuses a roots index naming a held root (`stateDirInvalid`), as it
+/// refuses any field it does not know.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The longest input line taken, in bytes, its newline excluded: a pushed session of 1 MiB
@@ -317,6 +319,15 @@ pub enum Request {
 		/// Whether the device is online.
 		online: bool,
 	},
+	/// How many files the helper uploads or downloads at once from now on. Nothing in flight is
+	/// stopped: raised, the files waiting start at once; lowered, the files moving finish first.
+	/// Answered by the reader as it reads it, as `network` is; a helper that predates it answers
+	/// `unknownMessage`. The helper starts with no limit and keeps none across its runs: the
+	/// parent sends it again after every `hello`.
+	MaxConcurrentFiles {
+		/// The limit, `None` for none (0 on the wire).
+		max: Option<NonZeroU32>,
+	},
 }
 
 /// A request and the id its reply carries.
@@ -443,8 +454,9 @@ pub struct ParseError {
 	pub code: ErrorCode,
 	/// What was wrong, for logs.
 	pub message: String,
-	/// Whether the line is a `network` request, which the reader answers itself.
-	pub network: bool,
+	/// Whether the line is a `network` or `maxConcurrentFiles` request, which the reader answers
+	/// itself.
+	pub immediate: bool,
 }
 
 impl ParseError {
@@ -453,7 +465,7 @@ impl ParseError {
 			id,
 			code,
 			message: message.into(),
-			network: false,
+			immediate: false,
 		}
 	}
 }
@@ -575,6 +587,16 @@ struct NetworkWire {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct MaxConcurrentFilesWire {
+	#[serde(rename = "t")]
+	_t: IgnoredAny,
+	#[serde(rename = "id")]
+	_id: IgnoredAny,
+	max: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BareWire {
 	#[serde(rename = "t")]
 	_t: IgnoredAny,
@@ -631,6 +653,10 @@ pub fn parse_line(line: &str) -> Result<InMessage, ParseError> {
 		));
 	};
 	let schema = |e: serde_json::Error| schema_error(Some(id), &e);
+	let immediate = |e: serde_json::Error| ParseError {
+		immediate: true,
+		..schema(e)
+	};
 	let request = match t.as_str() {
 		"register" => {
 			let wire: RegisterWire = serde_json::from_str(line).map_err(schema)?;
@@ -678,12 +704,15 @@ pub fn parse_line(line: &str) -> Result<InMessage, ParseError> {
 			}
 		}
 		"network" => {
-			let wire: NetworkWire = serde_json::from_str(line).map_err(|e| ParseError {
-				network: true,
-				..schema(e)
-			})?;
+			let wire: NetworkWire = serde_json::from_str(line).map_err(immediate)?;
 			Request::Network {
 				online: wire.online,
+			}
+		}
+		"maxConcurrentFiles" => {
+			let wire: MaxConcurrentFilesWire = serde_json::from_str(line).map_err(immediate)?;
+			Request::MaxConcurrentFiles {
+				max: NonZeroU32::new(wire.max),
 			}
 		}
 		"listRoots" | "getState" | "shutdown" => {

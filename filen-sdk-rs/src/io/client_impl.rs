@@ -16,13 +16,14 @@ use crate::{
 	auth::{Client, shared_client::SharedClient},
 	fs::file::{
 		BaseFile, FileBuilder, RemoteFile,
-		client_impl::{FileReaderSharedClientExt, build_exif_tee_from_builder},
+		client_impl::build_exif_tee_from_builder,
 		exif::ExifTeeState,
-		read::FileReader,
+		read::{FileReader, FileReaderBuilder},
 		traits::File,
 		write::{DummyFuture, FileWriter},
 	},
 	progress::ThrottledProgress,
+	schedule::FileSlot,
 	util::{MaybeArc, MaybeSend, MaybeSendCallback},
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -42,6 +43,7 @@ use crate::{
 			UploadJournalStore, upload_resuming,
 		},
 	},
+	network::TransferNet,
 	util::AtomicDropCanceller,
 };
 
@@ -322,6 +324,23 @@ impl Client {
 		path: PathBuf,
 		callback: Option<MaybeSendCallback<'_, u64>>,
 	) -> Result<(RemoteFile, std::fs::File), Error> {
+		// The file is opened, and its keys made, only once it may move.
+		let net = TransferNet::current_or_new();
+		let slot = net.take_turn(self.client().state().file_slots()).await;
+		net.scope(self.upload_from_path_in_turn(builder, path, callback, slot))
+			.await
+	}
+
+	/// [`upload_file_from_path_with_builder`](Self::upload_file_from_path_with_builder) once the
+	/// file has its `slot`, which its writer moves in.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	async fn upload_from_path_in_turn(
+		&self,
+		builder: FileBuilderOptionalName,
+		path: PathBuf,
+		callback: Option<MaybeSendCallback<'_, u64>>,
+		slot: Option<FileSlot>,
+	) -> Result<(RemoteFile, std::fs::File), Error> {
 		let (meta, file, path) = open_source(path).await?;
 		let file_builder = self.resolve_path_builder(builder, &path, &meta)?;
 		let original_size = FilenMetaExt::size(&meta);
@@ -362,6 +381,7 @@ impl Client {
 			}),
 			exif_tee,
 		);
+		writer.move_in(slot);
 		let file = read_file_into_chunks(&mut writer, file, original_size).await?;
 		writer.close().await?;
 		let uploaded = writer
@@ -425,19 +445,26 @@ impl Client {
 		callbacks: ResumeCallbacks<'_>,
 		lock: impl RegisterLock,
 	) -> Result<(RemoteFile, std::fs::File), Error> {
-		let (meta, file, path) = open_source(path).await?;
-		let builder = self.resolve_path_builder(builder, &path, &meta)?;
-		upload_resuming(
-			&ClientResumeBackend { client: self, lock },
-			ResumeSource {
-				builder,
-				file,
-				meta,
-				path,
-			},
-			journal,
-			callbacks,
-		)
+		// The file is opened only once it may move.
+		let net = TransferNet::current_or_new();
+		let slot = net.take_turn(self.client().state().file_slots()).await;
+		net.scope(async {
+			let (meta, file, path) = open_source(path).await?;
+			let builder = self.resolve_path_builder(builder, &path, &meta)?;
+			upload_resuming(
+				&ClientResumeBackend { client: self, lock },
+				ResumeSource {
+					builder,
+					file,
+					meta,
+					path,
+					slot,
+				},
+				journal,
+				callbacks,
+			)
+			.await
+		})
 		.await
 	}
 
@@ -593,12 +620,19 @@ async fn download_into_file<SC>(
 	mut file: std::fs::File,
 	start: u64,
 	callback: Option<MaybeSendCallback<'_, u64>>,
+	slot: Option<FileSlot>,
 ) -> Result<std::fs::File, Error>
 where
 	SC: SharedClient,
 {
-	let (mut reader, progress) =
-		reader_with_progress(client, remote_file, start, remote_file.size(), callback);
+	let (mut reader, progress) = reader_with_progress(
+		client,
+		remote_file,
+		start,
+		remote_file.size(),
+		callback,
+		slot,
+	);
 	while let Some(chunk) = poll_fn(|cx| reader.poll_next_chunk(cx)).await? {
 		let (data, permit) = chunk.into_parts();
 		let (returned, data) =
@@ -812,6 +846,37 @@ async fn inner_download_file_to_path<SC>(
 where
 	SC: SharedClient,
 {
+	// Nothing is opened, and no reader made, before the file may move.
+	let net = TransferNet::current_or_new();
+	let slot = net
+		.take_turn(unauth_client.get_unauth_client().state().file_slots())
+		.await;
+	net.scope(download_to_path_in_turn(
+		unauth_client,
+		remote_file,
+		path,
+		callback,
+		partial,
+		on_resumed,
+		slot,
+	))
+	.await
+}
+
+/// [`inner_download_file_to_path`] once the file has its `slot`, which its reader moves in.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+async fn download_to_path_in_turn<SC>(
+	unauth_client: &SC,
+	remote_file: &dyn File,
+	path: &CanonicalPath,
+	callback: Option<MaybeSendCallback<'_, u64>>,
+	partial: PartialDownload,
+	on_resumed: Option<MaybeSendCallback<'_, u64>>,
+	slot: Option<FileSlot>,
+) -> Result<(), Error>
+where
+	SC: SharedClient,
+{
 	let mod_time = match tokio::fs::metadata(path).await {
 		Ok(m) => Some(FilenMetaExt::modified(&m)),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -842,17 +907,25 @@ where
 		on_resumed(not_downloaded);
 	}
 
-	let tmp_file =
-		match download_into_file(unauth_client, remote_file, tmp_file, held, callback).await {
-			Ok(tmp_file) => tmp_file,
-			// Nothing a later call could continue from: the bytes are what fails the check, so a
-			// resume would only find the same mismatch, under another error.
-			Err(error) if error.kind() == ErrorKind::ContentHashMismatch => {
-				tmp_guard.discard();
-				return Err(error);
-			}
-			Err(error) => return Err(error),
-		};
+	let tmp_file = match download_into_file(
+		unauth_client,
+		remote_file,
+		tmp_file,
+		held,
+		callback,
+		slot,
+	)
+	.await
+	{
+		Ok(tmp_file) => tmp_file,
+		// Nothing a later call could continue from: the bytes are what fails the check, so a
+		// resume would only find the same mismatch, under another error.
+		Err(error) if error.kind() == ErrorKind::ContentHashMismatch => {
+			tmp_guard.discard();
+			return Err(error);
+		}
+		Err(error) => return Err(error),
+	};
 
 	// What an earlier download left could have been changed since; the declared hash vouches for
 	// the whole file. Without one, the bytes are taken as they are.
@@ -1082,6 +1155,7 @@ fn reader_with_progress<'a, SC>(
 	start: u64,
 	end: u64,
 	callback: Option<MaybeSendCallback<'a, u64>>,
+	slot: Option<FileSlot>,
 ) -> (FileReader<'a>, Option<MaybeArc<ThrottledProgress<'a>>>)
 where
 	SC: SharedClient,
@@ -1090,7 +1164,15 @@ where
 	let reader_callback = progress
 		.clone()
 		.map(|p| MaybeArc::new(move |bytes| p.report(bytes)) as MaybeSendCallback<u64>);
-	let reader = client.get_file_reader_for_range_with_callback(file, start, end, reader_callback);
+	let builder = FileReaderBuilder::new(client.get_unauth_client(), file)
+		.with_start(start)
+		.with_end(end)
+		.with_progress_callback(reader_callback);
+	let reader = match slot {
+		Some(slot) => builder.with_slot(slot),
+		None => builder,
+	}
+	.build();
 	(reader, progress)
 }
 
@@ -1199,7 +1281,7 @@ where
 	where
 		T: 'b + AsyncWrite + Unpin,
 	{
-		let (mut reader, progress) = reader_with_progress(self, file, start, end, callback);
+		let (mut reader, progress) = reader_with_progress(self, file, start, end, callback, None);
 		// change to BorrowedBuf when `core_io_borrowed_buf` is stabilized
 		// https://github.com/rust-lang/rust/issues/117693
 		// At least one byte: a read into an empty buffer returns 0 at once, without the reader
@@ -1515,7 +1597,6 @@ mod path_transfer_tests {
 	use filen_types::fs::Uuid;
 	use futures::AsyncWriteExt;
 	use tempfile::TempDir;
-	use tokio::sync::Semaphore;
 
 	use super::{IoSharedClientExt, fill_from, read_file_into_chunks};
 	use crate::{
@@ -1527,6 +1608,7 @@ mod path_transfer_tests {
 			drive_job::test_support::stored_file,
 			file::{FileBuilderOptionalName, write::FileWriterDefault},
 		},
+		schedule::{Priority, PrioritySemaphore},
 	};
 
 	/// Yields `bytes` at most `step` at a time; past them, fails once with `end` if set.
@@ -1742,11 +1824,11 @@ mod path_transfer_tests {
 	/// is held, so the chunk is never granted. The paused clock only runs out once the transfer is
 	/// parked on the budget with no disk I/O in flight; everything polled on this thread is metered.
 	pub(super) fn peak_bytes_parked_on_the_budget<T>(
-		budget: &Semaphore,
+		budget: &PrioritySemaphore,
 		transfer: impl Future<Output = T>,
 	) -> u64 {
 		let _held = budget
-			.try_acquire_many(u32::try_from(budget.available_permits()).unwrap())
+			.try_acquire(budget.available_permits(), Priority::LAST)
 			.unwrap();
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_time()

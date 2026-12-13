@@ -20,6 +20,7 @@ use filen_types::fs::Uuid;
 use futures::AsyncWrite;
 use tokio::sync::Semaphore;
 
+use crate::schedule::{Budget, Lane, next_seq};
 use crate::{
 	Error, ErrorKind,
 	auth::{Client, unauth::UnauthClient},
@@ -122,7 +123,10 @@ impl UnauthClient {
 		let state = self.state();
 		let name = archive.name().unwrap_or_default().to_owned();
 		let reader = Reader::of(
-			Arc::clone(state.memory_semaphore()),
+			Budget::new(
+				Arc::clone(state.memory_semaphore()),
+				Lane::Interactive.priority(next_seq()),
+			),
 			UnauthFile::new(self.clone(), archive),
 			name,
 			state.archives().clone(),
@@ -189,6 +193,7 @@ impl ArchiveReader {
 		control: JobControl,
 	) -> Result<EntryByteAccess, Arc<Error>> {
 		TransferNet::current_or_new()
+			.in_lane(Lane::Interactive)
 			.scope(self.reader.entry_byte_access(entry, &control))
 			.await
 	}
@@ -223,6 +228,7 @@ impl ArchiveReader {
 		W: AsyncWrite + Unpin + MaybeSend,
 	{
 		TransferNet::current_or_new()
+			.in_lane(Lane::Interactive)
 			.scope(
 				self.reader
 					.read_entry_range(entry, start, end, writer, &control),
@@ -287,6 +293,7 @@ impl ArchiveReader {
 		control: JobControl,
 	) -> Result<ArchiveReader, ListFailed> {
 		let (bytes, name) = TransferNet::current_or_new()
+			.in_lane(Lane::Interactive)
 			.scope(self.reader.entry_bytes(entry, &control))
 			.await
 			.map_err(|error| JobFailed {
@@ -316,6 +323,7 @@ impl ArchiveReader {
 		W: AsyncWrite + Unpin + MaybeSend,
 	{
 		TransferNet::current_or_new()
+			.in_lane(Lane::Interactive)
 			.scope(
 				self.reader
 					.write_entry_embedded_preview(entry, writer, &control),
@@ -376,7 +384,7 @@ impl ListCallback for Unreported {
 /// What a reader holds and how it reads, over any drive backend.
 pub(crate) struct Reader {
 	/// The client's file-IO budget, which chunks in flight are drawn from.
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	/// The archive's bytes.
 	source: Arc<dyn ArchiveBytes>,
 	/// Its name, which tells some formats.
@@ -424,7 +432,8 @@ impl Reader {
 	) -> Self {
 		let name = archive.name().unwrap_or_default().to_owned();
 		Self::of(
-			backend.memory(),
+			// what an archive's reads take is waited on: a listing, an entry, a browse
+			Budget::new(backend.memory(), Lane::Interactive.priority(next_seq())),
 			DriveFile::new(backend, archive),
 			name,
 			config,
@@ -435,7 +444,7 @@ impl Reader {
 	/// A reader for one call of `source`, named `name`, under the client's `memory` and
 	/// `config` and the reader's `settings`.
 	fn of(
-		memory: Arc<Semaphore>,
+		memory: Budget,
 		source: Arc<dyn ArchiveBytes>,
 		name: String,
 		config: ArchiveConfig,
@@ -747,7 +756,7 @@ impl Reader {
 	/// What a job of this reader reads, and how.
 	pub(crate) fn read_job(&self, control: JobControl) -> ReadJob {
 		ReadJob {
-			memory: Arc::clone(&self.memory),
+			memory: self.memory.clone(),
 			source: Arc::clone(&self.source),
 			name: self.name.clone(),
 			expansion_base: self.expansion_base,

@@ -28,6 +28,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use filen_types::traits::CowHelpers;
 
+use crate::schedule::Lane;
 use crate::{
 	Error,
 	auth::unauth::UnauthClient,
@@ -765,8 +766,9 @@ async fn file_handler(
 	};
 
 	let read_ahead = effective_read_ahead(params.buffer, state.client.state().memory_budget());
-	// One transfer for the response, which the connection's idle timer looks at.
-	let net = TransferNet::new(None);
+	// One transfer for the response, which the connection's idle timer looks at: a stream the
+	// user waits on.
+	let net = TransferNet::new(None).in_lane(Lane::Interactive);
 	if let Some(Extension(ConnectInfo(connection))) = connection {
 		connection.streams(net.clone());
 	}

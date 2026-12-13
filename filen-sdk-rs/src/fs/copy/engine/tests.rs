@@ -16,7 +16,8 @@ use crate::{
 		drive_job::{
 			name_retry::TOP_LEVEL_NAME_ATTEMPTS,
 			test_support::{
-				FakeBackend, Quirk, Request, source_dir, source_hash, stored_file, wait_until,
+				FakeBackend, Quirk, Request, job_budget, source_dir, source_hash, stored_file,
+				wait_until,
 			},
 		},
 		file::{enums::RemoteFileType, meta::FileMeta},
@@ -463,8 +464,8 @@ async fn a_paused_job_holds_no_memory_while_a_chunk_waited_for_it() {
 	let destination = Uuid::new_v4();
 	let backend = Arc::new(FakeBackend::new(destination).with_memory(1));
 	let free = 1024;
-	let elsewhere = Arc::clone(&backend.memory)
-		.try_acquire_many_owned(u32::try_from(backend.budget - free).unwrap())
+	let elsewhere = job_budget(&backend)
+		.try_acquire(backend.budget - free)
 		.unwrap();
 	let (pause, _cancel, control) = controls();
 	let (running, _recorder, reporter) = start(

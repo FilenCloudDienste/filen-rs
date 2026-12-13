@@ -27,6 +27,7 @@ pub(crate) fn delivered_in_order<T: Send + 'static>(
 	let managed = ManagedFuture {
 		abort_signal: None,
 		pause_signal: None,
+		interactive: None,
 	};
 	let job = managed.into_ordered_job(
 		{

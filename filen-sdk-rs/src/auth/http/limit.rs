@@ -54,10 +54,25 @@ impl Limiter {
 			origin: Instant::now(),
 			interval,
 			burst: per_second,
-			// Start empty, as though a full burst was taken at `origin`, so a limiter cannot admit
+			// Start drained, as though a full burst was taken at `origin`, so a limiter cannot admit
 			// a full burst on top of the traffic already sent this second.
 			tat: AtomicU64::new(interval.saturating_mul(u64::from(per_second.get()))),
 		}
+	}
+
+	/// A limiter of `per_second` taking over from `old`, which only paced waits took from: what
+	/// `old` is owed past being empty is owed to it too, at its rate.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn following(old: &Self, per_second: NonZeroU32) -> Self {
+		let new = Self::new(per_second);
+		let empty_at = old
+			.tat
+			.load(Ordering::Relaxed)
+			.saturating_sub(old.now())
+			.saturating_sub(old.interval.saturating_mul(u64::from(old.burst.get())));
+		let owed = (empty_at / old.interval).saturating_mul(new.interval);
+		new.tat.fetch_add(owed, Ordering::Relaxed);
+		new
 	}
 
 	fn now(&self) -> u64 {
@@ -94,6 +109,47 @@ impl Limiter {
 				Err(current) => tat = current,
 			}
 		}
+	}
+
+	/// Takes `cells`, as many as they are, if the limiter has room for a burst now; else, taking
+	/// nothing, when it will have, in nanoseconds since `origin`. A body taken whole may leave the
+	/// arrival time far ahead (a mebibyte at 1 KB/s, about 17 minutes); the bank stays a second's.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn take_when_room(&self, cells: NonZeroU32) -> Option<u64> {
+		let now = self.now();
+		let weight = self.interval.saturating_mul(u64::from(cells.get()));
+		let bank = self.interval.saturating_mul(u64::from(self.burst.get()));
+		let mut tat = self.tat.load(Ordering::Relaxed);
+		loop {
+			let room_at = tat.saturating_sub(bank);
+			if room_at > now {
+				return Some(room_at);
+			}
+			let next = tat.max(now).saturating_add(weight);
+			match self
+				.tat
+				.compare_exchange_weak(tat, next, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => return None,
+				Err(current) => tat = current,
+			}
+		}
+	}
+
+	/// Gives `cells` taken for a body that turned out smaller, or went unused, back: the arrival
+	/// time is moved back by them, atomically. Below now that changes nothing, as the next take
+	/// starts from now (`tat.max(now)`), so a limiter with nothing owed and its bank full is left
+	/// as it is; one still within its bank, a fresh one started drained among them (see
+	/// [`Limiter::new`]), gains that much room, at most a burst. Waits already asleep are not
+	/// woken, and go at their own instant.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn give_back(&self, cells: u32) {
+		let weight = self.interval.saturating_mul(u64::from(cells));
+		let _ = self
+			.tat
+			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tat| {
+				Some(tat.saturating_sub(weight))
+			});
 	}
 
 	/// Waits until the limiter admits `cells` (at most `burst`).
@@ -149,27 +205,49 @@ impl Drop for Reservation<'_> {
 	}
 }
 
+/// Kilobytes a [`RateLimiter::pace`] took ahead for a body, which its
+/// [`RateLimiter::settle`] counts.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+pub(crate) type Paid = u32;
+
+/// `bytes` as the kilobytes a paced limiter counts, rounded up; `None` for none.
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+fn kilobytes(bytes: u64) -> Option<NonZeroU32> {
+	NonZeroU32::new(u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX))
+}
+
 #[derive(Clone)]
-pub struct RateLimiter(Arc<RwLock<Option<Arc<Limiter>>>>);
+pub struct RateLimiter {
+	limiter: Arc<RwLock<Option<Arc<Limiter>>>>,
+	/// Woken when the rate changes, so a paced wait measured on the old rate takes the new one.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	changed: Arc<tokio::sync::Notify>,
+}
 
 impl Default for RateLimiter {
 	fn default() -> Self {
-		Self(Arc::new(RwLock::new(None)))
+		Self::with(None)
 	}
 }
 
 impl RateLimiter {
 	pub(crate) fn new(per_second: NonZeroU32) -> Self {
-		Self(Arc::new(RwLock::new(Some(Arc::new(Limiter::new(
-			per_second,
-		))))))
+		Self::with(Some(Arc::new(Limiter::new(per_second))))
+	}
+
+	fn with(limiter: Option<Arc<Limiter>>) -> Self {
+		Self {
+			limiter: Arc::new(RwLock::new(limiter)),
+			#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+			changed: Arc::default(),
+		}
 	}
 
 	pub(crate) async fn acquire(&self) {
 		// Clone the Arc'd limiter and drop the read guard before awaiting, so a concurrent set_*
 		// (which queues a writer on the fair RwLock) is not blocked behind in-flight acquires that
 		// are still waiting out the old rate.
-		let limiter = self.0.read().await.clone();
+		let limiter = self.limiter.read().await.clone();
 		if let Some(limiter) = limiter {
 			limiter.wait_turn(NonZeroU32::MIN).await;
 		}
@@ -180,7 +258,7 @@ impl RateLimiter {
 		&self,
 		amount: NonZeroU32,
 	) -> Result<(), InsufficientCapacity> {
-		let limiter = self.0.read().await.clone();
+		let limiter = self.limiter.read().await.clone();
 		if let Some(limiter) = limiter {
 			// An amount the limiter can never hold fails at once, as governor's `check_n` refuses
 			// it, and reserves nothing.
@@ -192,11 +270,103 @@ impl RateLimiter {
 		Ok(())
 	}
 
-	/// Replaces the rate. Requests already waiting finish on the old rate and its reservations;
-	/// requests from here on reserve on the new one.
+	/// Whether no rate is set, as far as can be told without waiting: a body that goes whole then
+	/// needs no wait at all.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) fn is_unlimited(&self) -> bool {
+		self.limiter
+			.try_read()
+			.is_ok_and(|limiter| limiter.is_none())
+	}
+
+	/// Waits until the limiter lets `bytes` through, counted in kilobytes (1024 bytes) and as many
+	/// as they are: for a body that goes out, or comes in, whole. The bytes are taken only once the
+	/// limiter has room for a burst, more than a burst included, which leaves it owing the rest:
+	/// the rate holds on average, a wait that is dropped took nothing, and one under way follows a
+	/// change of the rate at once. What was taken, 0 without a limit.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) async fn pace(&self, bytes: u64) -> Paid {
+		let Some(kilobytes) = kilobytes(bytes) else {
+			return 0;
+		};
+		loop {
+			let changed = self.changed.notified();
+			let mut changed = std::pin::pin!(changed);
+			changed.as_mut().enable();
+			let Some(limiter) = self.limiter.read().await.clone() else {
+				return 0;
+			};
+			let Some(due) = limiter.take_when_room(kilobytes) else {
+				return kilobytes.get();
+			};
+			let Some(due) = limiter.origin.checked_add(Duration::from_nanos(due)) else {
+				return 0;
+			};
+			tokio::select! {
+				() = sleep_until(due) => {}
+				() = changed => {}
+			}
+		}
+	}
+
+	/// Settles a body of `bytes` with what was `paid` for it ahead (see [`pace`](Self::pace)), on
+	/// the limiter in force: a shortfall is paced, a surplus given back (see [`Limiter::give_back`]).
+	/// A limiter that took over in between carried what was paid over as owed (see
+	/// [`change_paced_rate_per_sec`]), so the body is charged once. One set afresh after the limit
+	/// was lifted carries nothing over and starts drained: a surplus given back to it frees that
+	/// much room, at most a burst.
+	///
+	/// [`change_paced_rate_per_sec`]: Self::change_paced_rate_per_sec
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) async fn settle(&self, paid: Paid, bytes: u64) {
+		let owed = kilobytes(bytes).map_or(0, NonZeroU32::get);
+		if owed == paid {
+			return;
+		}
+		if let Some(shortfall) = NonZeroU32::new(owed.saturating_sub(paid)) {
+			self.pace(u64::from(shortfall.get()) * 1024).await;
+		} else {
+			self.give_back(paid - owed);
+		}
+	}
+
+	/// Gives `kilobytes` paid ahead for a body that goes unused back to the limiter in force, as
+	/// [`settle`](Self::settle) gives back a surplus; skipped while the rate is being changed.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) fn give_back(&self, kilobytes: Paid) {
+		if kilobytes > 0
+			&& let Ok(limiter) = self.limiter.try_read()
+			&& let Some(limiter) = limiter.as_ref()
+		{
+			limiter.give_back(kilobytes);
+		}
+	}
+
+	/// Replaces the rate. Requests already waiting finish on the old rate and its reservations,
+	/// which they pay; requests from here on reserve on the new one.
 	pub(crate) async fn change_rate_per_sec(&self, per_second: Option<NonZeroU32>) {
-		let mut lock = self.0.write().await;
+		let mut lock = self.limiter.write().await;
 		*lock = per_second.map(|per_second| Arc::new(Limiter::new(per_second)));
+		drop(lock);
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		self.changed.notify_waiters();
+	}
+
+	/// [`change_rate_per_sec`](Self::change_rate_per_sec) for a limiter only [`pace`](Self::pace)
+	/// waits on, which takes bytes as they go and leaves no reservation behind: what the old rate
+	/// is still owed is carried over, at the new rate, so a change lets no bytes through unpaid,
+	/// and waits under way move to the new rate at once.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) async fn change_paced_rate_per_sec(&self, per_second: Option<NonZeroU32>) {
+		let mut lock = self.limiter.write().await;
+		*lock = per_second.map(|per_second| {
+			Arc::new(match lock.as_deref() {
+				Some(old) => Limiter::following(old, per_second),
+				None => Limiter::new(per_second),
+			})
+		});
+		drop(lock);
+		self.changed.notify_waiters();
 	}
 }
 
@@ -606,5 +776,88 @@ mod tests {
 			"the first acquire after set_rate returned immediately — the initial burst was not \
 			 drained"
 		);
+	}
+
+	/// Whole chunks, larger than the limiter's burst, each go at once and are paid for after: the
+	/// next waits for the bytes before it, so the rate holds over chunks.
+	#[tokio::test(start_paused = true)]
+	async fn whole_chunks_larger_than_a_burst_are_paced_one_after_the_other() {
+		let limiter = RateLimiter::new(NonZeroU32::new(100).unwrap());
+		let mut admitted = Vec::new();
+		for _ in 0..3 {
+			limiter.pace(1024 * 1024).await;
+			admitted.push(clock::Instant::now());
+		}
+		// a mebibyte is 1024 kilobytes, 10.24 s at 100 KB/s
+		assert_eq!(admitted[1] - admitted[0], Duration::from_millis(10_240));
+		assert_eq!(admitted[2] - admitted[1], Duration::from_millis(10_240));
+	}
+
+	/// A wait measured on a slow rate ends as soon as the rate is lifted, not at its old instant.
+	#[tokio::test(start_paused = true)]
+	async fn a_paced_wait_follows_a_change_of_the_rate_at_once() {
+		let limiter = RateLimiter::new(NonZeroU32::new(1).unwrap());
+		limiter.pace(1024 * 1024).await;
+		let start = clock::Instant::now();
+		let mut waiting = Box::pin(limiter.pace(1024 * 1024));
+		assert!(poll!(waiting.as_mut()).is_pending());
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		limiter.change_paced_rate_per_sec(None).await;
+		waiting.await;
+		assert_eq!(start.elapsed(), Duration::from_secs(1));
+	}
+
+	/// A change of the rate keeps what was owed, at the new rate: a chunk paced just before is
+	/// still paid for, not forgiven.
+	#[tokio::test(start_paused = true)]
+	async fn a_change_of_the_rate_carries_over_what_is_owed() {
+		let limiter = RateLimiter::new(NonZeroU32::new(100).unwrap());
+		limiter.pace(1024 * 1024).await;
+		let start = clock::Instant::now();
+		limiter
+			.change_paced_rate_per_sec(NonZeroU32::new(200))
+			.await;
+		limiter.pace(1024 * 1024).await;
+		// 1024 kilobytes owed at 100 KB/s, owed at 200 KB/s: 5.12 s
+		assert_eq!(start.elapsed(), Duration::from_millis(5_120));
+	}
+
+	/// A reservation limiter's change starts the new rate afresh: the waiters already reserved
+	/// pay the old debt on the old limiter, and a request after the change does not pay it again.
+	#[tokio::test(start_paused = true)]
+	async fn a_change_of_a_reserving_rate_charges_nothing_twice() {
+		let limiter = RateLimiter::new(NonZeroU32::new(10).unwrap());
+		// Fewer than tokio's cooperative budget: past it, a waiter's one poll of the RwLock read
+		// is answered Pending by the budget check after tokio's batch semaphore already took the
+		// permit, which that never-polled-again waiter then never gives back.
+		let queued = queued_waiters(&limiter, 40).await;
+		let start = clock::Instant::now();
+		limiter.change_rate_per_sec(NonZeroU32::new(20)).await;
+		limiter.acquire().await;
+		// the new rate starts empty: one cell of it, not the 4 s the queued 40 owe
+		assert_eq!(start.elapsed(), Duration::from_millis(50));
+		drop(queued);
+	}
+
+	/// A paced wait that is dropped took nothing: the next one goes when the bytes before it are
+	/// through, not after the dropped one's too.
+	#[tokio::test(start_paused = true)]
+	async fn a_dropped_paced_wait_takes_nothing() {
+		let limiter = RateLimiter::new(NonZeroU32::new(100).unwrap());
+		limiter.pace(1024 * 1024).await;
+		let start = clock::Instant::now();
+		let mut dropped = Box::pin(limiter.pace(1024 * 1024));
+		assert!(poll!(dropped.as_mut()).is_pending());
+		drop(dropped);
+		limiter.pace(1024 * 1024).await;
+		assert_eq!(start.elapsed(), Duration::from_millis(10_240));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn pacing_without_a_limit_or_without_bytes_waits_for_nothing() {
+		let start = clock::Instant::now();
+		RateLimiter::default().pace(64 * 1024 * 1024).await;
+		RateLimiter::new(NonZeroU32::new(16).unwrap()).pace(0).await;
+		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 }

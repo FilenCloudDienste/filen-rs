@@ -734,7 +734,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// One chunk downloaded the way a driver or a decode downloads it: its memory taken from the
 /// file-io budget while it arrives, given back once its bytes are in hand.
 async fn fetch_chunk(state: &SharedClientState) -> Vec<u8> {
-	let chunk = Chunk::acquire(full_chunk(), state).await;
+	let chunk = Chunk::acquire(full_chunk(), state, Priority::LAST).await;
 	// arrives on a later poll, as a download does
 	tokio::task::yield_now().await;
 	chunk.into_parts().0
@@ -800,7 +800,7 @@ async fn a_dropped_wait_gives_back_its_place_and_the_memory_its_fetch_held() {
 	let decoding = thumbs.decode_permit().await;
 	// a fetch still downloading, its chunk's memory taken, when its caller goes away
 	let abandoned = thumbs.decode_permit_prefetching(async {
-		let _chunk = Chunk::acquire(full_chunk(), &state).await;
+		let _chunk = Chunk::acquire(full_chunk(), &state, Priority::LAST).await;
 		reserved.set(true);
 		std::future::pending::<()>().await;
 	});
@@ -860,8 +860,8 @@ async fn drivers_fetching_ahead_never_starve_the_decodes_they_wait_for() {
 	let transfers = (0..3).map(|_| async move {
 		for _ in 0..4 {
 			// waits for one chunk's memory, and reads ahead into a second only if it is free
-			let chunk = Chunk::acquire(full_chunk(), state).await;
-			let read_ahead = Chunk::try_acquire(full_chunk(), state);
+			let chunk = Chunk::acquire(full_chunk(), state, Priority::LAST).await;
+			let read_ahead = Chunk::try_acquire(full_chunk(), state, Priority::LAST);
 			tokio::task::yield_now().await;
 			drop((chunk, read_ahead));
 		}
@@ -912,6 +912,7 @@ use super::{
 	EmbeddedPreview, MAX_PREVIEW_BYTES, ORIENTATION_APP1_LEN, locate_embedded_preview,
 	write_embedded_preview,
 };
+use crate::schedule::Priority;
 use microthumb::ByteSource;
 
 fn write(container: Vec<u8>) -> (EmbeddedPreview, Vec<u8>) {

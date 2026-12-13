@@ -40,7 +40,7 @@ async fn a_scoped_future_sees_its_transfer_across_awaits() {
 		})
 		.await
 		.expect("the scope reaches past the await");
-	assert!(MaybeArc::ptr_eq(&seen.0, &net.0));
+	assert!(seen.is(&net));
 	assert!(TransferNet::current().is_none());
 }
 
@@ -130,4 +130,40 @@ fn a_retry_goes_to_another_host_of_the_same_kind() {
 	assert_ne!(next, "egest.filen.io");
 	assert!(next.starts_with("egest."));
 	assert_eq!(rotated_host("gateway.filen.io"), None);
+}
+
+/// On the web too, chunk places and memory go to the oldest transfer, interactive reads first.
+#[wasm_bindgen_test]
+async fn free_permits_go_to_the_oldest_transfer_first_on_the_web() {
+	use crate::schedule::{Lane, PrioritySemaphore};
+
+	let semaphore = PrioritySemaphore::new(1);
+	let held = semaphore
+		.try_acquire(1, Lane::File.priority(0))
+		.expect("free");
+	let older = TransferNet::new(None);
+	let newer = TransferNet::new(None);
+	let read = TransferNet::new(None).in_lane(Lane::Interactive);
+	// asked for newest first: served oldest first, the read ahead of both
+	let order = Rc::new(RefCell::new(Vec::new()));
+	let waiter = |net: TransferNet, name: &'static str| {
+		let (semaphore, order) = (&semaphore, Rc::clone(&order));
+		async move {
+			let permit = semaphore.acquire(1, net.priority()).await;
+			order.borrow_mut().push(name);
+			sleep(Duration::from_millis(1)).await;
+			drop(permit);
+		}
+	};
+	let all = futures::future::join3(
+		waiter(older, "older"),
+		waiter(newer, "newer"),
+		waiter(read, "read"),
+	);
+	let release = async {
+		sleep(Duration::from_millis(1)).await;
+		drop(held);
+	};
+	futures::future::join(all, release).await;
+	assert_eq!(*order.borrow(), ["read", "older", "newer"]);
 }

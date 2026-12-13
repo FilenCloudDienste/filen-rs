@@ -24,6 +24,7 @@ use filen_sdk_rs::{
 		file::{FileBuilderOptionalName, RemoteFile, traits::HasFileInfo},
 	},
 	io::{FilenMetaExt, client_impl::IoSharedClientExt, is_safe_descendant},
+	network::interactive,
 };
 use filen_types::{
 	crypto::Blake3Hash,
@@ -241,10 +242,14 @@ impl AuthCacheState {
 			} else {
 				None
 			};
-		self.client
-			.download_file_to_writer(file, &mut os_file, callback)
-			.await
-			.map_err(|e| io::Error::other(DownloadError::from(e)))?;
+		// a file the provider's host opens and waits on: served ahead, never held back by the
+		// files limit
+		interactive(
+			self.client
+				.download_file_to_writer(file, &mut os_file, callback),
+		)
+		.await
+		.map_err(|e| io::Error::other(DownloadError::from(e)))?;
 		let os_file = os_file.into_inner().into_std().await;
 		let created = file.created().map(Into::into);
 		let modified = file.last_modified().map(Into::into);

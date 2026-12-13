@@ -91,6 +91,7 @@ pub(crate) mod progress;
 ))]
 pub mod rclone;
 pub mod runtime;
+pub(crate) mod schedule;
 pub(crate) mod serde;
 #[cfg(any(
 	not(all(target_family = "wasm", target_os = "unknown")),

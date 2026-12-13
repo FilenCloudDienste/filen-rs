@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use filen_macros::js_type;
 use futures::{AsyncWrite, AsyncWriteExt, StreamExt, stream::FuturesOrdered};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
 	Error, ErrorKind,
@@ -38,6 +37,7 @@ use super::{
 	Reader, Unreported,
 	inflate::{CipherSpec, Framing, SeekCodec, SeekStream, StreamKey},
 };
+use crate::schedule::{Budget, OwnedPermit};
 
 /// What a range read is called when it is cancelled.
 pub(super) const RANGE_READ: &str = "range read";
@@ -281,7 +281,7 @@ fn rar_access(table: &RarTable, ordinal: u64) -> Result<Resolved, Error> {
 }
 
 /// A chunk of the archive read for a range, and the memory it holds while it is written.
-type RangeChunk = (Arc<Vec<u8>>, Option<OwnedSemaphorePermit>);
+type RangeChunk = (Arc<Vec<u8>>, Option<OwnedPermit>);
 
 impl Reader {
 	/// How `entry`'s bytes can be read: resolved once, then kept with the index. Reading the
@@ -601,8 +601,8 @@ impl Reader {
 		}
 		let (first, last) = (from / CHUNK_SIZE_U64, (to - 1) / CHUNK_SIZE_U64);
 		// the call's floor of one chunk, outside the client's budget, as a job has
-		let slot = Arc::new(Semaphore::new(1));
-		let memory = Arc::clone(&self.memory);
+		let slot = Budget::own(1);
+		let memory = self.memory.clone();
 		let mut pending: FuturesOrdered<MaybeSendBoxFuture<'_, Result<RangeChunk, Arc<Error>>>> =
 			FuturesOrdered::new();
 		let mut next = first;
@@ -611,12 +611,7 @@ impl Reader {
 				let permit = match take_memory(&slot, &memory) {
 					Some(permit) => Some(permit),
 					// the chunk to write next waits for the floor; one ahead of it waits not at all
-					None if pending.is_empty() => Some(
-						Arc::clone(&slot)
-							.acquire_owned()
-							.await
-							.expect("the call's own semaphore is never closed"),
-					),
+					None if pending.is_empty() => Some(slot.acquire(1).await),
 					None => break,
 				};
 				pending.push_back(self.chunk_for_range(next, permit));
@@ -643,7 +638,7 @@ impl Reader {
 	pub(super) fn chunk_for_range(
 		&self,
 		index: u64,
-		permit: Option<OwnedSemaphorePermit>,
+		permit: Option<OwnedPermit>,
 	) -> MaybeSendBoxFuture<'_, Result<RangeChunk, Arc<Error>>> {
 		Box::pin(async move {
 			if let Some(chunk) = self

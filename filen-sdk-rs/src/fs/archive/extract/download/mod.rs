@@ -3,8 +3,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use tokio::sync::Semaphore;
-
 use filen_macros::js_type;
 use filen_types::fs::Uuid;
 use futures::{AsyncWrite, AsyncWriteExt};
@@ -34,6 +32,7 @@ use super::{
 	engine::CodecResult,
 	report::{ArchiveEntryId, ReadsArchive, RunState},
 };
+use crate::schedule::Budget;
 
 /// Where a download is. The last three are where it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +306,7 @@ pub(crate) fn choose_entry(
 /// What [`run_download`] needs.
 pub(crate) struct DownloadTask {
 	/// The client's file-IO budget.
-	pub(crate) memory: Arc<Semaphore>,
+	pub(crate) memory: Budget,
 	pub(crate) control: JobControl,
 	pub(crate) reporter: MaybeArc<EntryDownloadReporter>,
 	pub(crate) source: Arc<dyn ArchiveBytes>,

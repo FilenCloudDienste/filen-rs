@@ -414,6 +414,7 @@ async fn run(backend: &FakeResumeBackend, store: &RecordingStore, path: &Path, u
 			file,
 			meta,
 			path: path.to_owned(),
+			slot: None,
 		},
 		store,
 		ResumeCallbacks {

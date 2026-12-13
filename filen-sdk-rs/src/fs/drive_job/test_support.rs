@@ -18,7 +18,7 @@ use filen_types::{
 	crypto::Blake3Hash,
 	fs::{ParentUuid, StableUuid, Uuid},
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use crate::{
 	Error, ErrorKind,
@@ -54,10 +54,24 @@ use super::{
 	backend::{CreatedDir, DriveBackend, ListedNames, Propagated, UploadSpec},
 	plan::SourceDir,
 };
+use crate::schedule::{Budget, Lane, PrioritySemaphore};
 
 /// Bytes of memory semaphore that hold `chunks` chunks.
 fn budget(chunks: usize) -> usize {
 	chunks * FULL_CHUNK_BYTES
+}
+
+/// The client's memory of `chunks` chunks, shared out as the client's is.
+fn memory(chunks: usize) -> Arc<PrioritySemaphore> {
+	Arc::new(PrioritySemaphore::with_share(
+		budget(chunks),
+		FULL_CHUNK_BYTES,
+	))
+}
+
+/// `backend`'s memory as a job draws on it.
+pub(crate) fn job_budget(backend: &FakeBackend) -> Budget {
+	Budget::new(Arc::clone(&backend.memory), Lane::Job.priority(0))
 }
 
 /// A chunk's worth of the memory semaphore, as a download reserves it.
@@ -327,7 +341,7 @@ pub(crate) enum Quirk {
 }
 
 pub(crate) struct FakeBackend {
-	pub(crate) memory: Arc<Semaphore>,
+	pub(crate) memory: Arc<PrioritySemaphore>,
 	pub(crate) budget: usize,
 	pub(crate) live_locks: Arc<AtomicUsize>,
 	pub(crate) log: Mutex<FakeLog>,
@@ -412,7 +426,7 @@ impl FakeBackend {
 	/// A backend for a job writing into `destination`, the one directory that exists before it.
 	pub(crate) fn new(destination: Uuid) -> Self {
 		Self {
-			memory: Arc::new(Semaphore::new(budget(DEFAULT_MEMORY_CHUNKS))),
+			memory: memory(DEFAULT_MEMORY_CHUNKS),
 			budget: budget(DEFAULT_MEMORY_CHUNKS),
 			live_locks: Arc::new(AtomicUsize::new(0)),
 			log: Mutex::new(FakeLog::default()),
@@ -459,7 +473,7 @@ impl FakeBackend {
 
 	/// Room for `chunks` chunks in flight instead of [`DEFAULT_MEMORY_CHUNKS`].
 	pub(crate) fn with_memory(mut self, chunks: usize) -> Self {
-		self.memory = Arc::new(Semaphore::new(budget(chunks)));
+		self.memory = memory(chunks);
 		self.budget = budget(chunks);
 		self
 	}
@@ -615,7 +629,7 @@ impl DriveBackend for FakeBackend {
 	type DriveLock = FakeLock;
 	type Upload = FakeUpload;
 
-	fn memory(&self) -> Arc<Semaphore> {
+	fn memory(&self) -> Arc<PrioritySemaphore> {
 		Arc::clone(&self.memory)
 	}
 

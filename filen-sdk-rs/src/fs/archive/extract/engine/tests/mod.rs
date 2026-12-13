@@ -138,7 +138,7 @@ const LZMA2: SevenZMethod = SevenZMethod::Lzma2 { level: 1 };
 
 fn start_with(setup: &Setup, options: Options, start: CodecStart<CodecResult>) -> Job {
 	let probe: Probe = {
-		let memory = Arc::clone(&setup.backend.memory);
+		let memory = setup.backend.memory.clone();
 		let budget = setup.backend.budget;
 		let live_locks = Arc::clone(&setup.backend.live_locks);
 		Box::new(move || HeldWhilePaused {

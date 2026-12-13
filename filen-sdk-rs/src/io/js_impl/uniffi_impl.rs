@@ -15,6 +15,7 @@ use crate::{
 		FileWithPath, LinkedFile, ManagedFuture, NonRootDir, NonRootItem, spawn_ordered_dispatch,
 	},
 	network::{TransferNet, TransferNetListener, TransferNetState},
+	schedule::Lane,
 	util::MaybeSendCallback,
 };
 
@@ -301,6 +302,14 @@ impl Reporting {
 		}
 	}
 
+	/// The call's transfer, as `lane`'s.
+	fn in_lane(self, lane: Lane) -> Self {
+		Self {
+			net: self.net.in_lane(lane),
+			..self
+		}
+	}
+
 	/// Runs `fut` as the call's transfer, and returns once every network state it reported was
 	/// delivered: none comes after the call settles.
 	async fn run<T>(self, fut: impl Future<Output = T>) -> T {
@@ -421,9 +430,11 @@ impl JsClient {
 		managed_future: ManagedFuture,
 	) -> Result<(), Error> {
 		let this = self.inner();
+		let lane = managed_future.download_lane();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
 				download_transfer(callback.as_ref())
+					.in_lane(lane)
 					.run(super::download_file_to_path(
 						this,
 						file,
@@ -446,10 +457,12 @@ impl UnauthJsClient {
 		managed_future: ManagedFuture,
 	) -> Result<(), Error> {
 		let this = self.inner();
+		let lane = managed_future.download_lane();
 		managed_future
 			.into_js_managed_commander_future(move || async move {
 				let file: crate::fs::file::LinkedFile = file.try_into()?;
 				download_transfer(callback.as_ref())
+					.in_lane(lane)
 					.run(this.download_file_to_path(
 						&file,
 						file_path.as_ref(),

@@ -9,8 +9,8 @@ use std::{future::Future, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use filen_types::{api::v3::dir::color::DirColor, fs::Uuid, traits::CowHelpers};
-use tokio::sync::Semaphore;
 
+use crate::schedule::PrioritySemaphore;
 use crate::{
 	Error,
 	auth::Client,
@@ -95,7 +95,7 @@ pub(crate) trait DriveBackend: Send + Sync + 'static {
 	type Upload: MaybeSendSync + 'static;
 
 	/// The client's file-IO memory semaphore, in bytes.
-	fn memory(&self) -> Arc<Semaphore>;
+	fn memory(&self) -> Arc<PrioritySemaphore>;
 	/// Acquires the drive lock, waiting while another client holds it.
 	fn acquire_drive_lock(
 		&self,
@@ -204,7 +204,7 @@ impl DriveBackend for ClientBackend {
 	type DriveLock = Arc<ResourceLock>;
 	type Upload = ClientUpload;
 
-	fn memory(&self) -> Arc<Semaphore> {
+	fn memory(&self) -> Arc<PrioritySemaphore> {
 		Arc::clone(self.client.client().state().memory_semaphore())
 	}
 

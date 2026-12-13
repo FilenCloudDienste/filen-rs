@@ -36,7 +36,6 @@ use std::{collections::BTreeMap, sync::Arc};
 use chrono::{DateTime, Utc};
 use filen_types::fs::Uuid;
 use futures::{StreamExt, stream::FuturesUnordered};
-use tokio::sync::Semaphore;
 
 use crate::{
 	Error, ErrorKind,
@@ -80,6 +79,7 @@ use super::{
 	},
 };
 
+use crate::schedule::Budget;
 use dirs::{DirState, Dirs, Opened};
 use links::Links;
 
@@ -255,9 +255,9 @@ struct Driver<B: DriveBackend> {
 	config: ArchiveConfig,
 	feed: CodecFeed<ArchiveEnd>,
 	/// The floor's output chunk; its input chunk is the feed's.
-	output_slot: Arc<Semaphore>,
+	output_slot: Budget,
 	/// The client's file-IO budget, for what goes beyond the floor.
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	targets: Arc<ConnectedTargets>,
 	dispose: Option<ArchiveDisposal>,
 
@@ -340,7 +340,7 @@ pub(crate) async fn run_extract<B: DisposalBackend>(
 
 	let archive = Arc::new(archive);
 	let started = start_reading(
-		backend.memory(),
+		reporter.ops().budget(backend.memory()),
 		DriveFile::new(Arc::clone(&backend), RemoteFileType::clone(&archive)),
 		ReadingJob {
 			config: &config,
@@ -359,7 +359,7 @@ pub(crate) async fn run_extract<B: DisposalBackend>(
 		Err((phase, error)) => return Err(fail(report, phase, error)),
 	};
 
-	let memory = backend.memory();
+	let memory = reporter.ops().budget(backend.memory());
 	let mut driver = Driver {
 		feed,
 		backend,
@@ -371,7 +371,7 @@ pub(crate) async fn run_extract<B: DisposalBackend>(
 		max_bytes,
 		max_items,
 		config,
-		output_slot: Arc::new(Semaphore::new(1)),
+		output_slot: Budget::own(1),
 		memory,
 		targets: Arc::default(),
 		dispose,

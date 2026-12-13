@@ -293,36 +293,44 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 		// The downloads run on tasks of their own, which the caller's transfer does not reach.
 		let net = TransferNet::current();
 		crate::runtime::spawn_erased(async move {
-			let semaphore = Arc::new(tokio::sync::Semaphore::new(
-				client.get_unauth_client().state().max_concurrency(),
-			));
-
 			let mut join_set = tokio::task::JoinSet::new();
 			while let Some((remote_file, path)) = file_download_request_receiver.recv().await {
-				let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+				// as many under way as chunks transfer at once, as that stands at each start: the
+				// files-at-once limit holds the rest back without memory, and lets them go as soon
+				// as it is raised
+				while join_set.len() >= client.get_unauth_client().state().max_concurrency() {
+					if let Some(Err(error)) = join_set.join_next().await
+						&& error.is_panic()
+					{
+						std::panic::resume_unwind(error.into_panic());
+					}
+				}
 				let client = Arc::clone(&client);
 				let entry_complete_sender = entry_complete_sender.clone();
 				let counts = Arc::clone(&counts);
-				join_set.spawn(TransferNet::within(net.clone(), async move {
-					let (res, _, file) = Self::download_file_to_path_in_dir_download(
-						&client,
-						remote_file,
-						path.clone(),
-						&counts,
-						keep,
-						partial,
-					)
-					.await;
-
-					let _ = entry_complete_sender
-						.send((
-							res,
-							path.into_string(),
-							NonRootItemType::<Self>::File(Cow::Owned(file)),
-						))
+				// each file in line in the order it starts
+				join_set.spawn(TransferNet::within(
+					net.as_ref().map(TransferNet::next_file),
+					async move {
+						let (res, _, file) = Self::download_file_to_path_in_dir_download(
+							&client,
+							remote_file,
+							path.clone(),
+							&counts,
+							keep,
+							partial,
+						)
 						.await;
-					drop(permit);
-				}));
+
+						let _ = entry_complete_sender
+							.send((
+								res,
+								path.into_string(),
+								NonRootItemType::<Self>::File(Cow::Owned(file)),
+							))
+							.await;
+					},
+				));
 			}
 			join_set.join_all().await;
 		})

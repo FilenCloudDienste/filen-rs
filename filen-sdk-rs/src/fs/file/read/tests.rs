@@ -8,6 +8,7 @@ use futures::{
 };
 
 use super::*;
+use crate::schedule::{Lane, Priority};
 use crate::{
 	auth::http::ClientConfig,
 	consts::CHUNK_SIZE,
@@ -246,6 +247,7 @@ fn ranged_reader_does_not_cascade_fetches_after_limit_reached() {
 	let chunk = Chunk::try_acquire(
 		FILE_CHUNK_SIZE.saturating_add(FILE_CHUNK_SIZE_EXTRA.get()),
 		client.state(),
+		Priority::LAST,
 	)
 	.unwrap();
 	reader.curr_chunk = Some(Cursor::new(chunk));
@@ -295,6 +297,7 @@ fn buffered_read_hands_out_the_chunk_up_to_the_range_limit_then_recycles_it() {
 	let mut chunk = Chunk::try_acquire(
 		FILE_CHUNK_SIZE.saturating_add(FILE_CHUNK_SIZE_EXTRA.get()),
 		client.state(),
+		Priority::LAST,
 	)
 	.unwrap();
 	chunk.write_all(&vec![7u8; CHUNK_SIZE]).unwrap();
@@ -322,6 +325,7 @@ fn an_added_reservation_fetches_the_next_chunk() {
 	let chunk = Chunk::try_acquire(
 		FILE_CHUNK_SIZE.saturating_add(FILE_CHUNK_SIZE_EXTRA.get()),
 		client.state(),
+		Priority::LAST,
 	)
 	.unwrap();
 
@@ -342,6 +346,7 @@ fn a_reservation_past_the_last_chunk_is_released() {
 	let chunk = Chunk::try_acquire(
 		FILE_CHUNK_SIZE.saturating_add(FILE_CHUNK_SIZE_EXTRA.get()),
 		client.state(),
+		Priority::LAST,
 	)
 	.unwrap();
 
@@ -349,6 +354,30 @@ fn a_reservation_past_the_last_chunk_is_released() {
 
 	assert!(reader.futures.is_empty());
 	assert_eq!(client.state().memory_semaphore().available_permits(), free);
+}
+
+/// Under a bandwidth limit paced whole, as on the web, the eager fill steps aside and each chunk
+/// of a download waits for the limit before its memory is taken, one after the other.
+#[tokio::test(start_paused = true)]
+async fn under_a_whole_chunk_limit_a_downloads_chunks_wait_for_it_before_their_memory() {
+	let mut client =
+		UnauthClient::from_config(ClientConfig::default().with_download(NonZeroU32::new(100)))
+			.unwrap();
+	client.state.paces_whole_chunks = true;
+	let file = FakeFile::new(3 * CHUNK_SIZE_U64, 3);
+	let mut reader = FileReaderBuilder::new(&client, &file).build();
+	assert!(reader.futures.is_empty());
+	let mut cx = Context::from_waker(std::task::Waker::noop());
+
+	// the first goes at once, the limiter's bank paying for it; the second waits its pace
+	assert!(reader.poll_read_ahead(&mut cx));
+	assert_eq!(reader.futures.len(), 1);
+	tokio::time::sleep(std::time::Duration::from_millis(10_240)).await;
+	assert!(reader.poll_read_ahead(&mut cx));
+	assert_eq!(reader.futures.len(), 1);
+	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	reader.poll_read_ahead(&mut cx);
+	assert_eq!(reader.futures.len(), 2);
 }
 
 #[test]
@@ -394,7 +423,7 @@ fn single_chunk_reader_primes_a_fetch_within_a_sub_chunk_budget() {
 mod chunk_by_chunk {
 	use std::task::{Context, Poll, Waker};
 
-	use tokio::sync::SemaphorePermit;
+	use crate::fs::file::chunk::MemoryPermit;
 
 	use super::*;
 
@@ -406,12 +435,13 @@ mod chunk_by_chunk {
 		file: &'a FakeFile,
 		start: u64,
 		end: u64,
-	) -> (FileReader<'a>, SemaphorePermit<'a>) {
-		let mut chunk = Chunk::try_acquire(NonZeroU32::MIN, client.state()).unwrap();
+	) -> (FileReader<'a>, MemoryPermit<'a>) {
+		let mut chunk =
+			Chunk::try_acquire(NonZeroU32::MIN, client.state(), Priority::LAST).unwrap();
 		AsMut::<Vec<u8>>::as_mut(&mut chunk).extend(0..20);
 		let budget = client.state().memory_semaphore();
 		let held = budget
-			.try_acquire_many(u32::try_from(budget.available_permits()).unwrap())
+			.try_acquire(budget.available_permits(), Lane::Job.priority(0))
 			.unwrap();
 		let mut reader = FileReaderBuilder::new(client, file)
 			.with_start(start)
@@ -485,7 +515,7 @@ fn chunk_consistency_boundaries() {
 mod content_hash {
 	use std::task::{Context, Poll, Waker};
 
-	use tokio::sync::SemaphorePermit;
+	use crate::fs::file::chunk::MemoryPermit;
 
 	use super::*;
 
@@ -515,18 +545,19 @@ mod content_hash {
 		start: u64,
 		end: u64,
 		chunks: Vec<Vec<u8>>,
-	) -> (FileReader<'a>, SemaphorePermit<'a>) {
+	) -> (FileReader<'a>, MemoryPermit<'a>) {
 		let chunks: Vec<Chunk<'a>> = chunks
 			.into_iter()
 			.map(|data| {
-				let mut chunk = Chunk::try_acquire(NonZeroU32::MIN, client.state()).unwrap();
+				let mut chunk =
+					Chunk::try_acquire(NonZeroU32::MIN, client.state(), Priority::LAST).unwrap();
 				AsMut::<Vec<u8>>::as_mut(&mut chunk).extend(data);
 				chunk
 			})
 			.collect();
 		let budget = client.state().memory_semaphore();
 		let held = budget
-			.try_acquire_many(u32::try_from(budget.available_permits()).unwrap())
+			.try_acquire(budget.available_permits(), Lane::Job.priority(0))
 			.unwrap();
 		let mut reader = FileReaderBuilder::new(client, file)
 			.with_start(start)
@@ -631,6 +662,43 @@ mod content_hash {
 			};
 			assert_eq!(kind_of(&error), Some(ErrorKind::ContentHashMismatch));
 		}
+	}
+
+	/// A read that failed fetches nothing more, even polled again with memory free, gives its
+	/// file slot back, and fails every later poll.
+	#[test]
+	fn a_failed_read_fetches_nothing_more_and_gives_its_slot_back() {
+		let client = test_client();
+		client
+			.state()
+			.set_max_concurrent_files(std::num::NonZeroUsize::new(1));
+		let file = FakeFile::new(3 * CHUNK_SIZE_U64, 3);
+		let (mut reader, held) =
+			reader_with_queued_chunks(&client, &file, 0, file.size, Vec::new());
+		reader
+			.futures
+			.push_back(Box::pin(std::future::ready(Err(Error::custom(
+				ErrorKind::IO,
+				"the chunk failed",
+			)))));
+		assert_eq!(client.state().file_slots().running(), 1);
+		let mut cx = Context::from_waker(Waker::noop());
+
+		assert!(matches!(
+			reader.poll_next_chunk(&mut cx),
+			Poll::Ready(Err(_))
+		));
+		assert_eq!(client.state().file_slots().running(), 0);
+		drop(held);
+		let free = client.state().memory_semaphore().available_permits();
+		// it fails again, never ending as if it had succeeded
+		let Poll::Ready(Err(again)) = reader.poll_next_chunk(&mut cx) else {
+			panic!("a failed read fails every later poll");
+		};
+		assert_eq!(kind_of(&again), Some(ErrorKind::IO));
+		assert!(reader.futures.is_empty());
+		assert!(reader.allocate_chunk_future.is_none());
+		assert_eq!(client.state().memory_semaphore().available_permits(), free);
 	}
 
 	#[test]

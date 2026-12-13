@@ -4,6 +4,7 @@
 //! job, behind [`JobState`].
 
 use crate::network::{TransferNet, TransferNetListener, TransferNetState};
+use crate::schedule::{Budget, Lane, Priority, PrioritySemaphore};
 use std::{
 	fmt,
 	sync::{
@@ -274,11 +275,21 @@ impl Ops {
 		self.0.wind_down(control);
 	}
 
+	/// The client's `memory` as the job draws on it: at its transfer's priority, as its chunk
+	/// transfers are sent.
+	pub(crate) fn budget(&self, memory: std::sync::Arc<PrioritySemaphore>) -> Budget {
+		let priority = self
+			.0
+			.transfer()
+			.map_or(Priority::LAST, |net| net.priority());
+		Budget::new(memory, priority)
+	}
+
 	/// Runs `fut`, chunk transfers of the job, as part of the job's transfer.
 	pub(crate) fn in_transfer<F: Future>(&self, fut: F) -> crate::network::Scoped<F> {
 		self.0
 			.transfer()
-			.unwrap_or_else(|| TransferNet::new(None))
+			.unwrap_or_else(|| TransferNet::new(None).in_lane(Lane::Job))
 			.scope(fut)
 	}
 
@@ -341,7 +352,7 @@ impl<S: JobState> Reporter<S> {
 				callback,
 				start: Instant::now(),
 				ops_in_flight: AtomicU64::new(0),
-				net: TransferNet::new(Some(listener)),
+				net: TransferNet::new(Some(listener)).in_lane(Lane::Job),
 			}
 		})
 	}

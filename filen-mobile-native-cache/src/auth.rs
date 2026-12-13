@@ -582,7 +582,10 @@ fn thumbnail_client_config(settings: &AuthFile) -> ClientConfig {
 	config
 }
 
-fn client_from_config(config: FilenSDKConfig, settings: &AuthFile) -> Result<Client, CacheError> {
+pub(crate) fn client_from_config(
+	config: FilenSDKConfig,
+	settings: &AuthFile,
+) -> Result<Client, CacheError> {
 	Ok(
 		UnauthClient::from_config(thumbnail_client_config(settings))?
 			.from_stringified(config.into())?,
@@ -838,7 +841,7 @@ fn adopt_session(state: &mut CacheState, session: RefreshedSession, settings: &A
 			if auth.user_id == user_id && auth.client.root().uuid() == client.root().uuid() =>
 		{
 			info!("Auth file changed for the same account; adopting the new session");
-			auth.client = Arc::new(client);
+			auth.client = crate::env::following_files_at_once(client);
 			auth.live = crate::live::LiveState::default();
 			*auth.search.get_mut() = None;
 		}
@@ -1132,7 +1135,7 @@ impl AuthCacheState {
 			tmp_dir,
 			cache_dir,
 			thumbnail_dir,
-			client: Arc::new(client),
+			client: crate::env::following_files_at_once(client),
 			user_id,
 			last_recents_update: RwLock::new(None),
 			last_trash_update: RwLock::new(None),
@@ -1204,7 +1207,7 @@ impl AuthCacheState {
 		let sdk_cache_path =
 			std::convert::AsRef::<Path>::as_ref(files_dir).join(crate::search::SDK_CACHE_DB_NAME);
 		let new = Self {
-			client: Arc::new(client),
+			client: crate::env::following_files_at_once(client),
 			user_id,
 			conn: Mutex::new(db),
 			cache_state_file,

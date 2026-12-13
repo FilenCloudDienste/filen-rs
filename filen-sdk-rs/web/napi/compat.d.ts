@@ -54,7 +54,8 @@
  * is how to stop it gracefully.
  *
  * napi has no ManagedFuture.create: a managed call takes a plain object, whose abortSignal and
- * pauseSignal are a ManagedAbortSignal and a PauseSignal or undefined.
+ * pauseSignal are a ManagedAbortSignal and a PauseSignal or undefined, and whose interactive is a
+ * boolean or undefined.
  *
  * Bytes cross as a Uint8Array where ubrn has an ArrayBuffer: napi has no owned ArrayBuffer. A
  * Buffer is one. uploadFileFromBytes copies its data once, when the call is made, so changing the
@@ -120,6 +121,12 @@ export type RsaPublicKey = string
 export type ManagedFuture = {
 	abortSignal: ManagedAbortSignalInterface | undefined
 	pauseSignal: PauseSignalInterface | undefined
+	/**
+	 * For a download: one the user waits on (a file opened in an app, a preview), served
+	 * ahead of the other transfers and never held back by the files-at-once limit. A bulk
+	 * download when left out.
+	 */
+	interactive: boolean | undefined
 }
 
 /**

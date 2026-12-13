@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 use super::{ClientConfig, JsClientConfig, SharedClientState};
 
@@ -17,6 +17,7 @@ fn base() -> JsClientConfig {
 		archive_job_concurrency: None,
 		archive_retained_budget: None,
 		batch_window_ms: None,
+		max_concurrent_files: None,
 	}
 }
 
@@ -112,4 +113,19 @@ fn a_batch_window_above_one_second_counts_as_one_second() {
 	}))
 	.expect("the defaults are valid");
 	assert_eq!(state.batch_window(), Duration::from_secs(1));
+}
+
+#[test]
+fn a_files_at_once_limit_reaches_the_client_config_and_zero_means_none() {
+	let config = ClientConfig::from(JsClientConfig {
+		max_concurrent_files: Some(3),
+		..base()
+	});
+	assert_eq!(config.max_concurrent_files, NonZeroUsize::new(3));
+	let config = ClientConfig::from(JsClientConfig {
+		max_concurrent_files: Some(0),
+		..base()
+	});
+	assert_eq!(config.max_concurrent_files, None);
+	assert_eq!(ClientConfig::from(base()).max_concurrent_files, None);
 }

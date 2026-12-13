@@ -24,7 +24,9 @@ use crate::{
 	js::{
 		AnyFile, AnyNormalDir, File, FileMetaChanges, FileVersion, ManagedFuture, UploadFileParams,
 	},
+	network::TransferNet,
 	runtime::do_on_commander,
+	schedule::Lane,
 };
 
 #[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
@@ -319,7 +321,16 @@ async fn download_file_generic<T>(
 where
 	T: SharedClient + Send + Sync + 'static,
 {
-	let fut = move || async move { client.download_file(&RemoteFileType::try_from(file)?).await };
+	let lane = managed_future
+		.as_ref()
+		.map_or(Lane::File, ManagedFuture::download_lane);
+	let fut = move || async move {
+		let file = RemoteFileType::try_from(file)?;
+		TransferNet::current_or_new()
+			.in_lane(lane)
+			.scope(client.download_file(&file))
+			.await
+	};
 
 	if let Some(managed_future) = managed_future {
 		let res = managed_future.into_js_managed_commander_future(fut);
@@ -359,12 +370,14 @@ where
 	)?;
 	// The download reports on the commander, where the JS function cannot go.
 	let (network_sender, network_delivered) = network_dispatch(params.on_network_state);
+	let lane = params.managed_future.download_lane();
 
 	let downloaded = params
 		.managed_future
 		.into_js_managed_commander_future(move || async move {
 			let file = RemoteFileType::try_from(params.file)?;
 			network_transfer(network_sender)
+				.in_lane(lane)
 				.scope(client.download_file_to_writer_for_range(
 					&file,
 					&mut writer,

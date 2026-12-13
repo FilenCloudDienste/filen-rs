@@ -698,7 +698,13 @@ describe("UnauthJsClient", () => {
 		assert.equal(typeof client.health, "function")
 		assert.equal(typeof JsClient.prototype.health, "function")
 		assert.equal(typeof JsClient.prototype.reconnectSocket, "function")
-		for (const setter of ["setRequestRateLimit", "setBandwidthLimits", "setConcurrency", "setFileIoMemoryBudget"]) {
+		for (const setter of [
+			"setRequestRateLimit",
+			"setBandwidthLimits",
+			"setConcurrency",
+			"setFileIoMemoryBudget",
+			"setMaxConcurrentFiles"
+		]) {
 			assert.equal(typeof JsClient.prototype[setter], "function", setter)
 		}
 	})
@@ -1344,6 +1350,19 @@ describe("transfers, offline", () => {
 			}
 		)
 		assert.equal(await cancelled, true)
+	})
+
+	test("a managed call whose interactive is no boolean rejects as a conversion error", async () => {
+		const { stream } = streamOf([new Uint8Array([1])], "open")
+		await assert.rejects(
+			synthClient(randomUUID()).uploadFileFromReader(
+				streamParams(stream, { managedFuture: { abortSignal: undefined, pauseSignal: undefined, interactive: "yes" } })
+			),
+			e => {
+				assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion)
+				return true
+			}
+		)
 	})
 
 	test("uploadFileFromReader of a stream that errors midway rejects with an IO error after its progress", async () => {

@@ -3,8 +3,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use tokio::sync::Semaphore;
-
 use chrono::{DateTime, Utc};
 use filen_macros::js_type;
 
@@ -30,6 +28,7 @@ use super::{
 	engine::CodecResult,
 	report::{ArchiveEntryId, CALLBACK_BATCH, ReadsArchive, RunState},
 };
+use crate::schedule::Budget;
 
 /// What kind of item an archive entry is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,7 +596,7 @@ impl ArchiveEntry {
 /// What [`run_list`] needs.
 pub(crate) struct ListTask {
 	/// The client's file-IO budget.
-	pub(crate) memory: Arc<Semaphore>,
+	pub(crate) memory: Budget,
 	pub(crate) control: JobControl,
 	pub(crate) reporter: MaybeArc<ListReporter>,
 	pub(crate) source: Arc<dyn ArchiveBytes>,

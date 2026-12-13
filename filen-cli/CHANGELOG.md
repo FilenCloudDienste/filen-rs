@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- `--files-at-once <N>` sets how many files upload or download at once, 3 by default, 0 for no limit
 - `search` waits for the sync of its directory as long as the sync makes progress, instead of at most 30 seconds, and `--timeout <SECONDS>` bounds that wait
 - `search` shows on stderr, in a terminal, what it waits for: the server, the download of the directory's listing, its decryption or indexing
 - `search --no-recursive` searches only the items directly in the working directory, with a query or interactively

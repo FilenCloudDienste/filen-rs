@@ -118,3 +118,11 @@
 {"case":"network online not a boolean","dir":"in","line":{"t":"network","id":97,"online":"yes"},"expect":{"code":"invalidMessage","id":97}}
 {"case":"network unknown field","dir":"in","line":{"t":"network","id":98,"online":true,"metered":false},"expect":{"code":"invalidMessage","id":98}}
 {"case":"reply network","dir":"out","line":{"t":"reply","id":94,"ok":true,"value":{}}}
+{"case":"maxConcurrentFiles","dir":"in","line":{"t":"maxConcurrentFiles","id":99,"max":3},"expect":{"t":"maxConcurrentFiles"}}
+{"case":"maxConcurrentFiles no limit","dir":"in","line":{"t":"maxConcurrentFiles","id":100,"max":0},"expect":{"t":"maxConcurrentFiles"}}
+{"case":"maxConcurrentFiles without max","dir":"in","line":{"t":"maxConcurrentFiles","id":101},"expect":{"code":"invalidMessage","id":101}}
+{"case":"maxConcurrentFiles max not a number","dir":"in","line":{"t":"maxConcurrentFiles","id":102,"max":"3"},"expect":{"code":"invalidMessage","id":102}}
+{"case":"maxConcurrentFiles max negative","dir":"in","line":{"t":"maxConcurrentFiles","id":103,"max":-1},"expect":{"code":"invalidMessage","id":103}}
+{"case":"maxConcurrentFiles max above 2^32 - 1","dir":"in","line":{"t":"maxConcurrentFiles","id":104,"max":4294967296},"expect":{"code":"invalidMessage","id":104}}
+{"case":"maxConcurrentFiles unknown field","dir":"in","line":{"t":"maxConcurrentFiles","id":105,"max":3,"perRoot":true},"expect":{"code":"invalidMessage","id":105}}
+{"case":"reply maxConcurrentFiles","dir":"out","line":{"t":"reply","id":99,"ok":true,"value":{}}}

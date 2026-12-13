@@ -139,6 +139,7 @@ mod tests {
 		let managed = ManagedFuture {
 			abort_signal: None,
 			pause_signal: None,
+			interactive: None,
 		};
 		let job = managed.into_ordered_job(
 			move |i: u64| {

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use futures::AsyncWrite;
-use tokio::sync::Semaphore;
 
 use crate::{
 	Error,
@@ -30,11 +29,12 @@ use super::{
 	engine::CodecResult,
 	list::{ListPhase, ListReporter, ListTask, Listed, run_list},
 };
+use crate::schedule::Budget;
 
 /// What one job of a reader reads, and how.
 pub(crate) struct ReadJob {
 	/// The client's file-IO budget.
-	pub(crate) memory: Arc<Semaphore>,
+	pub(crate) memory: Budget,
 	pub(crate) source: Arc<dyn ArchiveBytes>,
 	/// The archive's name, which tells some formats.
 	pub(crate) name: String,

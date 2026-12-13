@@ -564,6 +564,7 @@ mod service_worker_client_tests {
 			#[cfg(feature = "archive")]
 			archive_retained_budget: None,
 			batch_window_ms: None,
+			max_concurrent_files: None,
 		}
 	}
 

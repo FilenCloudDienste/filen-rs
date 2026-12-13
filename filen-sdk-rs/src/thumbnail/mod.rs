@@ -587,6 +587,7 @@ mod remote_chunks {
 		let mut reader = crate::fs::file::read::FileReaderBuilder::new(client, file)
 			.with_start(start)
 			.with_end(end)
+			.in_transfer(interactive())
 			.build();
 		let mut data = Vec::with_capacity(usize::try_from(end - start).unwrap_or(0));
 		reader.read_to_end(&mut data).await?;
@@ -623,7 +624,14 @@ mod remote_chunks {
 	) -> crate::fs::file::read::FileReader<'a> {
 		crate::fs::file::read::FileReaderBuilder::new(client, file)
 			.with_start(first * crate::consts::CHUNK_SIZE_U64)
+			.in_transfer(interactive())
 			.build()
+	}
+
+	/// The transfer a thumbnail's reads belong to: the caller's, served as reads the user waits
+	/// on.
+	fn interactive() -> crate::network::TransferNet {
+		crate::network::TransferNet::current_or_new().in_lane(crate::schedule::Lane::Interactive)
 	}
 
 	/// Serves one ask on the async side of either bridge: a range request, or
@@ -1049,7 +1057,9 @@ mod remote_chunks {
 	/// ([`REMOTE_SOURCE_RESIDENT_BYTES`](super::REMOTE_SOURCE_RESIDENT_BYTES)).
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	async fn first_chunk(client: &UnauthClient, file: &dyn File) -> Result<Option<Vec<u8>>, Error> {
-		let chunk = crate::fs::file::read::fetch_first_chunk(client, file).await?;
+		let chunk = interactive()
+			.scope(crate::fs::file::read::fetch_first_chunk(client, file))
+			.await?;
 		Ok(chunk.map(|chunk| chunk.into_parts().0))
 	}
 
@@ -1394,6 +1404,7 @@ mod remote_chunks {
 				crate::fs::file::read::FileReaderBuilder::new(client.get_unauth_client(), &file)
 					.with_start(start)
 					.with_end(start + preview.located.len)
+					.in_transfer(interactive())
 					.build();
 			for segment in preview.segments() {
 				match segment {

@@ -25,12 +25,6 @@ use super::{Reader, Resolved, slice::RANGE_READ};
 /// Most chunks of an entry a walk may read: a real container takes two to four.
 const MAX_WALK_CHUNKS: usize = 16;
 
-/// The client's file-IO budget a chunk the walk holds is charged.
-fn chunk_permits() -> u32 {
-	u32::try_from(FULL_CHUNK_BYTES)
-		.expect("a full chunk is about 1 MiB, far below u32::MAX (should be impossible)")
-}
-
 /// An entry's chunks read so far, as the walk reads them; one it reaches unread is noted, and the
 /// read fails.
 struct Walked<'c> {
@@ -99,17 +93,9 @@ impl Reader {
 					let start = index * CHUNK_SIZE_U64;
 					let end = (start + CHUNK_SIZE_U64).min(len);
 					let permit = control
-						.until_stopping(
-							Arc::clone(&self.memory).acquire_many_owned(chunk_permits()),
-						)
+						.until_stopping(self.memory.acquire(FULL_CHUNK_BYTES))
 						.await
-						.map_err(|Stopped| cancelled(RANGE_READ))?
-						.map_err(|_| {
-							Arc::new(Error::custom(
-								ErrorKind::Internal,
-								"the client's file-IO budget was closed",
-							))
-						})?;
+						.map_err(|Stopped| cancelled(RANGE_READ))?;
 					held.push(permit);
 					let mut chunk = futures::io::Cursor::new(Vec::new());
 					self.write_entry_range(entry, start, end, &mut chunk, control)

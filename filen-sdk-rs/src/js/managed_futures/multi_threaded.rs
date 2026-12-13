@@ -395,6 +395,7 @@ mod managed {
 			cancel_grace::{CANCEL_GRACE, CancelOnAbort, cancel_on_request},
 		},
 		runtime::{self, CommanderFutHandle},
+		schedule::Lane,
 	};
 
 	use super::{abortable::*, pausable::*};
@@ -407,9 +408,23 @@ mod managed {
 		abort_signal: AbortSignal,
 		#[serde(default)]
 		pause_signal: PauseSignal,
+		/// For a download: one the user waits on (a preview, a file opened to edit), served ahead
+		/// of the other transfers and never held back by the files-at-once limit. A bulk download
+		/// when left out.
+		#[serde(default)]
+		interactive: Option<bool>,
 	}
 
 	impl ManagedFuture {
+		/// The lane a download made under it runs in (see [`interactive`](Self::interactive)).
+		pub(crate) fn download_lane(&self) -> Lane {
+			if self.interactive == Some(true) {
+				Lane::Interactive
+			} else {
+				Lane::File
+			}
+		}
+
 		/// Runs the future `f` builds on the commander, unless the abort signal has already
 		/// aborted: then `f` is never handed to the commander, and the returned future resolves
 		/// to the abort's [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) error on its

@@ -120,7 +120,7 @@ impl Reader {
 			// the chain counts against what the drive stores of its outermost archive
 			expansion_base: Some(parent.expansion_base.unwrap_or(parent.source.len())),
 			..Self::of(
-				Arc::clone(&parent.memory),
+				parent.memory.clone(),
 				bytes,
 				name,
 				parent.config.clone(),

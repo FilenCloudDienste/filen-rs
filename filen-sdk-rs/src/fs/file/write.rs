@@ -22,10 +22,14 @@ use crate::{
 		shared::{DataCrypter, MetaCrypter},
 	},
 	error::Error,
-	fs::{categories::NonRootItemType, file::chunk::Chunk},
+	fs::{
+		categories::NonRootItemType,
+		file::chunk::{Chunk, Way},
+	},
 	network::TransferNet,
 	progress::ThrottledProgress,
 	runtime::{blocking_join, do_cpu_intensive},
+	schedule::FileSlot,
 	sync::lock::{ResourceLock, confirm_or_retake, send_through_an_outage},
 	util::{MaybeArc, MaybeParallelHasher, MaybeSend, MaybeSendBoxFuture, MaybeSendCallback},
 };
@@ -287,6 +291,9 @@ where
 	/// The transfer every request of this upload belongs to: the one the writer was made in, or
 	/// one of its own.
 	net: TransferNet,
+	/// The file's place among the files moving at once, taken with its first chunk's memory and
+	/// given back once every chunk is uploaded.
+	slot: Option<FileSlot>,
 	client: &'a Client,
 }
 
@@ -383,6 +390,17 @@ where
 		}
 	}
 
+	/// Memory for the next chunk, of `size` bytes, once the file has its slot.
+	fn reserve_chunk(&self, size: NonZeroU32) -> MaybeSendBoxFuture<'a, Chunk<'a>> {
+		Box::pin(Chunk::reserve(
+			size,
+			self.client.client().state(),
+			self.slot.clone(),
+			self.net.clone(),
+			Way::Up,
+		))
+	}
+
 	fn push_upload_next_chunk(&mut self, out_data: Chunk<'a>) {
 		let chunk_idx = self.next_chunk_idx;
 		self.next_chunk_idx += 1;
@@ -392,9 +410,25 @@ where
 		let progress = self.progress.clone();
 		self.hasher.update_maybe_par(out_data.as_ref());
 		let remote_file_info = self.remote_file_info.clone();
+		// On the web, a file's chunk is settled with the bandwidth limit as it goes: what was taken
+		// ahead for it counted, the whole chunk paced when nothing was (used again).
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		let (settle, out_data) = {
+			let mut out_data = out_data;
+			let paid = out_data.take_paid();
+			(self.net.paced_whole().then_some(paid), out_data)
+		};
 		self.futures
 			.push(Box::pin(self.net.clone().scope(async move {
 				let len = out_data.as_ref().len() as u64;
+				#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+				if let Some(paid) = settle {
+					client
+						.client()
+						.state()
+						.settle_chunk(Way::Up, paid, len + u64::from(FILE_CHUNK_SIZE_EXTRA.get()))
+						.await;
+				}
 				let (chunk, info) =
 					encrypt_and_upload_chunk(client, &file, &upload_key, chunk_idx, out_data)
 						.await?;
@@ -433,9 +467,7 @@ where
 					if let Some(size) = self.next_chunk_size()
 						&& self.alloc_future.is_none()
 					{
-						self.alloc_future =
-							Some(Box::pin(Chunk::acquire(size, self.client.client().state()))
-								as MaybeSendBoxFuture<'a, Chunk<'a>>);
+						self.alloc_future = Some(self.reserve_chunk(size));
 					}
 					return Ok(0);
 				}
@@ -482,10 +514,12 @@ where
 		if let Some(chunk) = self.allocated_chunks.pop() {
 			return std::task::Poll::Ready(Ok(chunk));
 		}
-		let client = self.client;
-		let alloc = self
-			.alloc_future
-			.get_or_insert_with(|| Box::pin(Chunk::acquire(chunk_size, client.client().state())));
+		if self.alloc_future.is_none() {
+			self.alloc_future = Some(self.reserve_chunk(chunk_size));
+		}
+		let Some(alloc) = self.alloc_future.as_mut() else {
+			return std::task::Poll::Pending;
+		};
 		let chunk = std::task::ready!(alloc.poll_unpin(cx));
 		self.alloc_future = None;
 		std::task::Poll::Ready(Ok(chunk))
@@ -637,6 +671,11 @@ where
 				}
 			}
 		}
+		// Nothing is left to upload: the next file may move. What remains (EXIF, the drive lock,
+		// registering) needs no chunk place and no memory.
+		self.alloc_future = None;
+		self.allocated_chunks.clear();
+		self.slot = None;
 
 		// All chunks are uploaded — deliver any bytes the throttle was still holding back so the
 		// final progress update isn't dropped. Idempotent, so a re-poll after this point is safe.
@@ -853,6 +892,7 @@ where
 		confirm_upload_callback: Option<F>,
 		exif_tee: Option<ExifTeeState>,
 	) -> Self {
+		let net = TransferNet::current_or_new();
 		FileWriterState::Uploading(FileWriterUploadingState {
 			file,
 			progress: ThrottledProgress::new(callback),
@@ -869,7 +909,8 @@ where
 			)),
 			final_times: None,
 			exif_tee,
-			net: TransferNet::current_or_new(),
+			slot: net.file_slot(client.client().state().file_slots()),
+			net,
 			client,
 			alloc_future: None,
 			allocated_chunks: Vec::new(),
@@ -962,6 +1003,14 @@ where
 		match self.state.uploading() {
 			Ok(uploading) => uploading.poll_next_chunk(cx),
 			Err(e) => std::task::Poll::Ready(Err(e)),
+		}
+	}
+
+	/// Moves the file into `slot`, taken before anything of it was opened, in place of one of its
+	/// own. Before the first chunk only.
+	pub(crate) fn move_in(&mut self, slot: Option<FileSlot>) {
+		if let (Ok(uploading), Some(slot)) = (self.state.uploading(), slot) {
+			uploading.slot = Some(slot);
 		}
 	}
 

@@ -8,8 +8,9 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use filen_types::{crypto::Blake3Hash, fs::Uuid};
 use futures::{AsyncWrite, AsyncWriteExt, StreamExt, stream::FuturesOrdered};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
+use crate::schedule::{Budget, OwnedPermit};
 use crate::{
 	Error, ErrorKind,
 	auth::unauth::UnauthClient,
@@ -95,31 +96,21 @@ pub(crate) const PREFETCH_CHUNKS: usize = 4;
 
 /// A fetched chunk under the key it was fetched for (by default its index in the file), with
 /// the memory it holds and the operation in flight it counts as.
-pub(crate) type FetchedChunk<K = u64> = (K, Result<Vec<u8>, Error>, OwnedSemaphorePermit, OpGuard);
+pub(crate) type FetchedChunk<K = u64> = (K, Result<Vec<u8>, Error>, OwnedPermit, OpGuard);
 
 /// Memory for one chunk: `slot` (the job's floor of one input or one output chunk) when free,
 /// else the client's `memory` if it has room now, else nothing.
-pub(crate) fn take_memory(
-	slot: &Arc<Semaphore>,
-	memory: &Arc<Semaphore>,
-) -> Option<OwnedSemaphorePermit> {
-	Arc::clone(slot).try_acquire_owned().ok().or_else(|| {
-		Arc::clone(memory)
-			.try_acquire_many_owned(
-				u32::try_from(FULL_CHUNK_BYTES).expect(
-					"a full chunk is about 1 MiB, far below u32::MAX (should be impossible)",
-				),
-			)
-			.ok()
-	})
+pub(crate) fn take_memory(slot: &Budget, memory: &Budget) -> Option<OwnedPermit> {
+	slot.try_acquire(1)
+		.or_else(|| memory.try_acquire(FULL_CHUNK_BYTES))
 }
 
 /// Moves the chunk the codec is reading, `reading`, onto the job's `slot` when it took the
 /// client's memory instead: once a pause dropped everything fetched ahead, nothing else holds
 /// the slot, and so a paused job holds none of the client's budget.
-pub(crate) fn hold_on_slot(reading: &mut Option<OwnedSemaphorePermit>, slot: &Arc<Semaphore>) {
+pub(crate) fn hold_on_slot(reading: &mut Option<OwnedPermit>, slot: &Budget) {
 	if reading.is_some()
-		&& let Ok(permit) = Arc::clone(slot).try_acquire_owned()
+		&& let Some(permit) = slot.try_acquire(1)
 	{
 		*reading = Some(permit);
 	}
@@ -249,9 +240,9 @@ struct ArchiveInput {
 	fetches: FuturesOrdered<MaybeSendBoxFuture<'static, FetchedChunk>>,
 	/// Fetched chunks the codec has not asked for yet; held only while the feed counts as
 	/// running, which counts them in flight.
-	ready: VecDeque<(u64, Vec<u8>, OwnedSemaphorePermit)>,
+	ready: VecDeque<(u64, Vec<u8>, OwnedPermit)>,
 	/// The chunk the codec is reading, released when it asks for the next.
-	reading: Option<OwnedSemaphorePermit>,
+	reading: Option<OwnedPermit>,
 	/// The chunk the codec reads next.
 	served: u64,
 	/// Chunks served one after another since the codec last jumped.
@@ -263,9 +254,9 @@ struct ArchiveInput {
 	ask: Option<(u64, oneshot::Sender<Arc<Vec<u8>>>)>,
 	/// The job's floor of input: one chunk it can always take, outside the client's budget, so
 	/// it never waits on memory a transfer or another job holds.
-	slot: Arc<Semaphore>,
+	slot: Budget,
 	/// The client's file-IO budget, for what goes beyond the floor.
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	/// Where the reader whose job this is keeps the chunks read last, for its later jobs: one
 	/// asked for that is kept is served from there.
 	kept: Option<Arc<Retained>>,
@@ -273,7 +264,7 @@ struct ArchiveInput {
 
 impl ArchiveInput {
 	fn new(
-		memory: Arc<Semaphore>,
+		memory: Budget,
 		source: Arc<dyn ArchiveBytes>,
 		kept: Option<Arc<Retained>>,
 		read_end: Option<u64>,
@@ -293,7 +284,7 @@ impl ArchiveInput {
 			hasher: blake3::Hasher::new(),
 			sequential: true,
 			ask: None,
-			slot: Arc::new(Semaphore::new(1)),
+			slot: Budget::own(1),
 			kept,
 		}
 	}
@@ -495,7 +486,7 @@ impl<T> CodecFeed<T> {
 	/// fetched ahead; what goes beyond the job's floor of one chunk draws on the client's
 	/// `memory`.
 	pub(crate) fn new(
-		memory: Arc<Semaphore>,
+		memory: Budget,
 		source: Arc<dyn ArchiveBytes>,
 		link: WorkerLink<Result<T, Error>>,
 		running: OpGuard,
@@ -648,7 +639,7 @@ pub(crate) struct ReadingJob<'a, S: JobState> {
 /// and starts the codec. The slot, held until dropped, and the codec's feed; `Err` with the
 /// phase the job ends in and why.
 pub(crate) async fn start_reading<S: JobState, T>(
-	memory: Arc<Semaphore>,
+	memory: Budget,
 	source: Arc<dyn ArchiveBytes>,
 	job: ReadingJob<'_, S>,
 	start: impl FnOnce() -> Result<WorkerLink<Result<T, Error>>, Error>,
@@ -822,7 +813,7 @@ mod tests {
 				},
 				test_support::pattern,
 			},
-			drive_job::test_support::{FakeBackend, remote_file},
+			drive_job::test_support::{FakeBackend, job_budget, remote_file},
 		},
 	};
 
@@ -863,7 +854,7 @@ mod tests {
 		);
 		let mut backend = FakeBackend::new(Uuid::from_u128(3)).with_memory(8);
 		backend.contents.insert(archive.uuid(), bytes);
-		let memory = backend.memory();
+		let memory = job_budget(&backend);
 		let source = DriveFile::new(Arc::new(backend), archive);
 		let mut input = ArchiveInput::new(memory, source, None, None);
 		let reporter = ExtractReporter::new(Ignore, 0);
@@ -889,7 +880,7 @@ mod tests {
 		);
 		let mut backend = FakeBackend::new(Uuid::from_u128(3)).with_memory(8);
 		backend.contents.insert(archive.uuid(), bytes);
-		let memory = backend.memory();
+		let memory = job_budget(&backend);
 		let source = DriveFile::new(Arc::new(backend), archive);
 		// the data ends one byte into chunk 6
 		let mut input = ArchiveInput::new(memory, source, None, Some(6 * CHUNK_SIZE_U64 + 1));

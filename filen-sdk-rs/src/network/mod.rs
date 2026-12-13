@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use crate::{
 	ErrorKind,
 	clock::{Instant, sleep},
+	schedule::{FileSlot, FileSlots, Lane, Priority, SlotHandle, next_seq},
 	util::{MaybeArc, MaybeSendCallback},
 };
 
@@ -71,7 +72,7 @@ const ABANDON_AFTER_OFFLINE: Duration = Duration::from_secs(5);
 /// How long a wait for a retry lasts before its transfer counts as waiting in its group (see
 /// [`TransferNet::in_group`]): the first retries' pauses are over before anyone could use what the
 /// group would let go of.
-const LONG_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const LONG_WAIT: Duration = Duration::from_secs(3);
 
 /// From which retry of a request on its transfer's observer hears of the wait: a blip the first
 /// retry rides out goes unreported.
@@ -189,6 +190,15 @@ fn change_online(online: bool, from_host: bool) {
 	});
 }
 
+/// Runs `fut` as a read the user waits on, a file opened or shown: its chunks and memory are
+/// served ahead of every other transfer, and it takes no place among the files moving at once
+/// (see [`Client::set_max_concurrent_files`](crate::auth::Client::set_max_concurrent_files)).
+pub fn interactive<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+	TransferNet::current_or_new()
+		.in_lane(Lane::Interactive)
+		.scope(fut)
+}
+
 /// Whether the host last said the device is online.
 pub(crate) fn is_online() -> bool {
 	network(|network| network.borrow().online)
@@ -233,6 +243,22 @@ thread_local! {
 	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
 	#[allow(clippy::missing_const_for_thread_local)]
 	static PAUSES: RefCell<Vec<(Instant, Instant)>> = const { RefCell::new(Vec::new()) };
+
+	/// The file slots of the future being polled, which its host's pause sets aside (see
+	/// [`polled_with_pause`]); `None` for a future no host can pause.
+	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
+	#[allow(clippy::missing_const_for_thread_local)]
+	static PAUSE_SLOTS: RefCell<Option<Vec<SlotHandle>>> = const { RefCell::new(None) };
+}
+
+/// Puts `slot`, taken by the future being polled, under its host's pause, if a host can pause it.
+pub(crate) fn join_host_pause(slot: SlotHandle) {
+	PAUSE_SLOTS.with(|slots| {
+		if let Some(slots) = slots.borrow_mut().as_mut() {
+			slots.retain(SlotHandle::is_live);
+			slots.push(slot);
+		}
+	});
 }
 
 /// Runs `f` on the stretches the host paused the future being polled so far.
@@ -260,14 +286,24 @@ fn paused_between(from: Instant, to: Instant) -> Duration {
 	test
 ))]
 pub(crate) fn polled_with_pause<R>(clock: &mut PauseClock, poll: impl FnOnce() -> R) -> R {
-	struct Restore<'a>(&'a mut Vec<(Instant, Instant)>);
+	/// Puts back what the poll swapped in: the clock's own, and the outer poll's slots.
+	struct Restore<'a> {
+		clock: &'a mut PauseClock,
+		outer_slots: Option<Vec<SlotHandle>>,
+	}
 	impl Drop for Restore<'_> {
 		fn drop(&mut self) {
-			PAUSES.with(|pauses| std::mem::swap(&mut *pauses.borrow_mut(), self.0));
+			PAUSES.with(|pauses| {
+				std::mem::swap(&mut *pauses.borrow_mut(), &mut self.clock.stretches);
+			});
+			let slots = PAUSE_SLOTS.with(|slots| slots.replace(self.outer_slots.take()));
+			self.clock.slots = slots.unwrap_or_default();
 		}
 	}
 	PAUSES.with(|pauses| std::mem::swap(&mut *pauses.borrow_mut(), &mut clock.stretches));
-	let _restore = Restore(&mut clock.stretches);
+	let outer_slots =
+		PAUSE_SLOTS.with(|slots| slots.replace(Some(std::mem::take(&mut clock.slots))));
+	let _restore = Restore { clock, outer_slots };
 	poll()
 }
 
@@ -283,6 +319,8 @@ pub(crate) fn polled_with_pause<R>(clock: &mut PauseClock, poll: impl FnOnce() -
 pub(crate) struct PauseClock {
 	since: Option<Instant>,
 	stretches: Vec<(Instant, Instant)>,
+	/// The file slots the future took, set aside while it is paused.
+	slots: Vec<SlotHandle>,
 }
 
 #[cfg(any(
@@ -304,7 +342,11 @@ impl PauseClock {
 					self.stretches.push((since, now));
 				}
 			}
-			_ => {}
+			_ => return,
+		}
+		self.slots.retain(SlotHandle::is_live);
+		for slot in &self.slots {
+			slot.set_paused(paused);
 		}
 	}
 }
@@ -366,7 +408,14 @@ pub(crate) fn call_js_listener(listener: &web_sys::js_sys::Function, state: &Tra
 /// The transfer a request belongs to: shared by all of its requests, which reset each other's
 /// budget when one is answered, and count how many of them wait.
 #[derive(Clone)]
-pub(crate) struct TransferNet(MaybeArc<TransferNetInner>);
+pub(crate) struct TransferNet {
+	inner: MaybeArc<TransferNetInner>,
+	/// What kind of transfer it is, which its requests and memory are served by.
+	lane: Lane,
+	/// Its place in line among the transfers (see [`crate::schedule`]); a directory's files each
+	/// get their own (see [`TransferNet::next_file`]).
+	seq: u64,
+}
 
 pub(crate) struct TransferNetInner {
 	/// Bumped each time a request of the transfer is answered.
@@ -377,6 +426,13 @@ pub(crate) struct TransferNetInner {
 	waiting: watch::Sender<usize>,
 	/// How many of its waits have lasted (see [`LONG_WAIT`]), which its group counts.
 	long_waits: AtomicUsize,
+	/// How many of its files wait for their turn: a file slot, or memory.
+	turn_waits: AtomicUsize,
+	/// How many of those waits have lasted (see [`LONG_WAIT`]), which its group counts while none
+	/// of its requests is in flight.
+	lasting_turns: AtomicUsize,
+	/// Whether its group counts it now (see [`TransferNet::regroup`]).
+	grouped: Mutex<bool>,
 	/// Whether one of its requests waiting offline probes for the others.
 	probing: watch::Sender<bool>,
 	/// When a wait of one of its requests last ended.
@@ -455,8 +511,8 @@ impl Stops {
 impl std::fmt::Debug for TransferNet {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("TransferNet")
-			.field("progress", &self.0.progress.load(Ordering::Relaxed))
-			.field("waiting", &*self.0.waiting.borrow())
+			.field("progress", &self.inner.progress.load(Ordering::Relaxed))
+			.field("waiting", &*self.inner.waiting.borrow())
 			.finish_non_exhaustive()
 	}
 }
@@ -520,11 +576,14 @@ impl TransferNet {
 		listener: Option<TransferNetListener>,
 		group: Option<std::sync::Arc<watch::Sender<usize>>>,
 	) -> Self {
-		Self(MaybeArc::new(TransferNetInner {
+		let inner = MaybeArc::new(TransferNetInner {
 			progress: AtomicU64::new(0),
 			requests: AtomicUsize::new(0),
 			waiting: watch::Sender::new(0),
 			long_waits: AtomicUsize::new(0),
+			turn_waits: AtomicUsize::new(0),
+			lasting_turns: AtomicUsize::new(0),
+			grouped: Mutex::new(false),
 			probing: watch::Sender::new(false),
 			last_wait_end: Mutex::new(None),
 			stops: Mutex::new(Stops::default()),
@@ -532,7 +591,141 @@ impl TransferNet {
 			reported: Mutex::new(None),
 			listener,
 			group,
-		}))
+		});
+		Self {
+			inner,
+			lane: Lane::File,
+			seq: next_seq(),
+		}
+	}
+
+	/// The same transfer, as `lane`'s.
+	pub(crate) fn in_lane(self, lane: Lane) -> Self {
+		Self { lane, ..self }
+	}
+
+	/// The transfer of a file a directory transfer moves: one with it on the network, in line
+	/// after the files it started before.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) fn next_file(&self) -> Self {
+		Self {
+			inner: MaybeArc::clone(&self.inner),
+			lane: self.lane,
+			seq: next_seq(),
+		}
+	}
+
+	/// Where its requests and its memory stand in line.
+	pub(crate) fn priority(&self) -> Priority {
+		self.lane.priority(self.seq)
+	}
+
+	/// A slot of `slots` for one of its files to move in, unless it is no file's transfer.
+	pub(crate) fn file_slot(&self, slots: &std::sync::Arc<FileSlots>) -> Option<FileSlot> {
+		(self.lane == Lane::File).then(|| slots.slot(self.seq))
+	}
+
+	/// A slot of `slots` for a file of the transfer, once it has it: for a transfer that opens the
+	/// file, or builds its keys, only once it may move. `None` for no file's transfer.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) async fn take_turn(&self, slots: &std::sync::Arc<FileSlots>) -> Option<FileSlot> {
+		let slot = self.file_slot(slots)?;
+		slot.admitted(self).await;
+		Some(slot)
+	}
+
+	/// Runs `turn`, a wait of a file of the transfer for its turn (a file slot, memory), counted
+	/// as one from its first `Pending` on. While none of the transfer's requests is in flight the
+	/// transfer moves nothing: it then counts as waiting at once, and in its group once the wait
+	/// has lasted [`LONG_WAIT`], as a request's wait for a retry does.
+	pub(crate) async fn wait_turn<F: Future>(&self, turn: F) -> F::Output {
+		let mut turn = std::pin::pin!(turn);
+		if let Poll::Ready(output) = futures::poll!(turn.as_mut()) {
+			return output;
+		}
+		let mut guard = self.waiting_for_turn();
+		// only a group counts a wait as lasting: none, no timer
+		if self.inner.group.is_none() {
+			return turn.await;
+		}
+		let lasted = async {
+			sleep(LONG_WAIT).await;
+			guard.lasted();
+			std::future::pending::<()>().await;
+		};
+		tokio::select! {
+			biased;
+			output = turn => output,
+			() = lasted => unreachable!("a lasting wait never ends on its own (should be impossible)"),
+		}
+	}
+
+	/// Counts a wait of a file of the transfer for its turn until the guard is dropped (see
+	/// [`wait_turn`](Self::wait_turn)).
+	pub(crate) fn waiting_for_turn(&self) -> TurnWaitGuard {
+		self.inner.turn_waits.fetch_add(1, Ordering::SeqCst);
+		self.inner.waiting.send_modify(|_| {});
+		TurnWaitGuard {
+			net: self.clone(),
+			lasting: false,
+		}
+	}
+
+	/// Counts a request of the transfer as waiting while it waits for a place to be sent in,
+	/// until the guard is dropped: a transfer whose requests all wait so moves nothing.
+	pub(crate) fn waiting_for_place(&self) -> WaitGuard {
+		self.enter_wait()
+	}
+
+	/// Puts the transfer in its group, or takes it out, as its waits now say: counted while a
+	/// request of it is in a lasting wait, or a file of it waits its turn with none of its
+	/// requests in flight. Called after any of those counts changed.
+	fn regroup(&self) {
+		let Some(group) = &self.inner.group else {
+			return;
+		};
+		let mut grouped = self
+			.inner
+			.grouped
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		// SeqCst with the counters' changes: a request starting as a wait lasts sees the wait, or
+		// the wait's regroup sees the request.
+		let lasting = self.inner.long_waits.load(Ordering::SeqCst) > 0
+			|| (self.inner.lasting_turns.load(Ordering::SeqCst) > 0
+				&& self.inner.requests.load(Ordering::SeqCst) == 0);
+		if lasting != *grouped {
+			*grouped = lasting;
+			group.send_modify(|waiting| {
+				if lasting {
+					*waiting += 1;
+				} else {
+					*waiting -= 1;
+				}
+			});
+		}
+	}
+
+	/// A request of it started or ended: while a lasting wait of a file of it for its turn goes on,
+	/// that may move it in or out of its group.
+	fn requests_changed(&self) {
+		if self.inner.group.is_some() && self.inner.lasting_turns.load(Ordering::SeqCst) > 0 {
+			self.regroup();
+		}
+	}
+
+	/// On the web, whether its chunks wait for the bandwidth limit before their memory is taken:
+	/// a file's.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) fn paced_whole(&self) -> bool {
+		self.lane == Lane::File
+	}
+
+	/// On the web, whether its requests wait for the bandwidth limit as they go out: a job's. A
+	/// file's waited before its memory was taken, and a read the user waits on never waits.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub(crate) fn paced_per_request(&self) -> bool {
+		self.lane == Lane::Job
 	}
 
 	/// The transfer of the future being polled, if one was scoped around it.
@@ -563,23 +756,26 @@ impl TransferNet {
 	/// How many of its requests wait now, as it changes.
 	#[cfg(any(feature = "sync-engine", test))]
 	pub(crate) fn waiting(&self) -> watch::Receiver<usize> {
-		self.0.waiting.subscribe()
+		self.inner.waiting.subscribe()
 	}
 
-	/// Whether every request of the transfer in flight waits, and one does: none of them moves.
+	/// Whether every request of the transfer in flight waits, and one does, or none is in flight
+	/// and a file of it waits its turn: it moves nothing.
 	#[cfg(any(feature = "sync-engine", test))]
 	pub(crate) fn all_waiting(&self) -> bool {
-		let waiting = *self.0.waiting.borrow();
-		waiting > 0 && waiting >= self.0.requests.load(Ordering::Acquire)
+		let waiting = *self.inner.waiting.borrow();
+		let requests = self.inner.requests.load(Ordering::SeqCst);
+		(waiting > 0 && waiting >= requests)
+			|| (requests == 0 && self.inner.turn_waits.load(Ordering::SeqCst) > 0)
 	}
 
 	/// Whether any of its requests waits now, or one did within `within`: a request that waited
 	/// may still queue for its place, and start again.
 	#[cfg(any(feature = "http-provider", test))]
 	pub(crate) fn waited_within(&self, within: Duration) -> bool {
-		*self.0.waiting.borrow() > 0
+		*self.inner.waiting.borrow() > 0
 			|| self
-				.0
+				.inner
 				.last_wait_end
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
@@ -589,29 +785,37 @@ impl TransferNet {
 	/// Whether `other` is a handle of this same transfer.
 	#[cfg(test)]
 	pub(crate) fn is(&self, other: &Self) -> bool {
-		MaybeArc::ptr_eq(&self.0, &other.0)
+		MaybeArc::ptr_eq(&self.inner, &other.inner)
+	}
+
+	/// Its place in line, for a test that follows the order transfers are served in.
+	#[cfg(test)]
+	pub(crate) fn seq_for_test(&self) -> u64 {
+		self.seq
 	}
 
 	/// Which transfer this is, for a test that cannot keep a handle to it.
 	#[cfg(test)]
 	pub(crate) fn id(&self) -> usize {
-		MaybeArc::as_ptr(&self.0).cast::<()>() as usize
+		MaybeArc::as_ptr(&self.inner).cast::<()>() as usize
 	}
 
 	/// Whether this handle is the only one left: the transfer has ended.
 	#[cfg(feature = "http-provider")]
 	pub(crate) fn is_held_here_alone(&self) -> bool {
-		MaybeArc::strong_count(&self.0) == 1
+		MaybeArc::strong_count(&self.inner) == 1
 	}
 
 	/// Counts a request of the transfer as in flight until the guard is dropped.
 	pub(crate) fn request(&self) -> RequestGuard {
-		self.0.requests.fetch_add(1, Ordering::AcqRel);
+		if self.inner.requests.fetch_add(1, Ordering::SeqCst) == 0 {
+			self.requests_changed();
+		}
 		RequestGuard(self.clone())
 	}
 
 	fn progress(&self) -> u64 {
-		self.0.progress.load(Ordering::Acquire)
+		self.inner.progress.load(Ordering::Acquire)
 	}
 
 	/// An attempt of one of its requests starts now.
@@ -626,7 +830,7 @@ impl TransferNet {
 	/// The time it waited offline so far.
 	fn offline(&self) -> Duration {
 		*self
-			.0
+			.inner
 			.offline
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
@@ -634,7 +838,7 @@ impl TransferNet {
 
 	fn charge_offline(&self, waited: Duration) {
 		let mut offline = self
-			.0
+			.inner
 			.offline
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
@@ -643,7 +847,7 @@ impl TransferNet {
 
 	/// The time its requests were stopped so far.
 	fn stopped(&self) -> Duration {
-		self.0
+		self.inner
 			.stops
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
@@ -653,7 +857,7 @@ impl TransferNet {
 	/// A timer of one of its requests due at `due` fired only `now`: the request was not polled
 	/// in between, its transfer paused by the host. That time is charged to no budget.
 	pub(crate) fn note_stopped(&self, due: Instant, now: Instant) {
-		self.0
+		self.inner
 			.stops
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
@@ -663,17 +867,17 @@ impl TransferNet {
 	/// A request of the transfer was answered: every other starts its budget over, and an
 	/// observer that heard of a wait hears it is over once no request waits any more.
 	pub(crate) fn note_answered(&self) {
-		self.0.progress.fetch_add(1, Ordering::AcqRel);
-		if *self.0.waiting.borrow() > 0 {
+		self.inner.progress.fetch_add(1, Ordering::AcqRel);
+		if *self.inner.waiting.borrow() > 0 {
 			return;
 		}
 		let mut reported = self
-			.0
+			.inner
 			.reported
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		if reported.take().is_some()
-			&& let Some(listener) = &self.0.listener
+			&& let Some(listener) = &self.inner.listener
 		{
 			listener(TransferNetState::Resumed);
 		}
@@ -683,14 +887,14 @@ impl TransferNet {
 	/// so that two requests' reports reach it in the order they were made.
 	fn report(&self, state: TransferNetState) {
 		let mut reported = self
-			.0
+			.inner
 			.reported
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		if reported.as_ref().is_some_and(|last| last.same_kind(&state)) {
 			return;
 		}
-		if let Some(listener) = &self.0.listener {
+		if let Some(listener) = &self.inner.listener {
 			listener(state.clone());
 		}
 		*reported = Some(state);
@@ -698,17 +902,15 @@ impl TransferNet {
 
 	/// Counts a request as waiting until the guard is dropped.
 	fn enter_wait(&self) -> WaitGuard {
-		self.0.waiting.send_modify(|waiting| *waiting += 1);
+		self.inner.waiting.send_modify(|waiting| *waiting += 1);
 		WaitGuard(self.clone())
 	}
 
 	/// Counts a wait as lasting, which the transfer's group hears of with its first, until the
 	/// guard is dropped.
 	fn enter_long_wait(&self) -> LongWaitGuard {
-		if self.0.long_waits.fetch_add(1, Ordering::AcqRel) == 0
-			&& let Some(group) = &self.0.group
-		{
-			group.send_modify(|waiting| *waiting += 1);
+		if self.inner.long_waits.fetch_add(1, Ordering::AcqRel) == 0 {
+			self.regroup();
 		}
 		LongWaitGuard(self.clone())
 	}
@@ -716,7 +918,7 @@ impl TransferNet {
 	/// Makes the caller the transfer's prober while offline, unless another request is: the
 	/// guard gives the role back.
 	fn claim_probe(&self) -> Option<ProbeGuard> {
-		self.0
+		self.inner
 			.probing
 			.send_if_modified(|probing| !std::mem::replace(probing, true))
 			.then(|| ProbeGuard(self.clone()))
@@ -728,21 +930,53 @@ pub(crate) struct RequestGuard(TransferNet);
 
 impl Drop for RequestGuard {
 	fn drop(&mut self) {
-		self.0.0.requests.fetch_sub(1, Ordering::AcqRel);
+		if self.0.inner.requests.fetch_sub(1, Ordering::SeqCst) == 1 {
+			self.0.requests_changed();
+		}
 	}
 }
 
-struct WaitGuard(TransferNet);
+/// A request of a transfer counted as waiting (see [`TransferNet::waiting_for_place`]).
+pub(crate) struct WaitGuard(TransferNet);
+
+/// See [`TransferNet::waiting_for_turn`].
+pub(crate) struct TurnWaitGuard {
+	net: TransferNet,
+	/// Whether the wait has lasted, which its transfer's group counts.
+	lasting: bool,
+}
+
+impl TurnWaitGuard {
+	/// The wait has lasted [`LONG_WAIT`].
+	fn lasted(&mut self) {
+		if !self.lasting {
+			self.lasting = true;
+			self.net.inner.lasting_turns.fetch_add(1, Ordering::SeqCst);
+			self.net.regroup();
+		}
+	}
+}
+
+impl Drop for TurnWaitGuard {
+	fn drop(&mut self) {
+		self.net.inner.turn_waits.fetch_sub(1, Ordering::SeqCst);
+		self.net.inner.waiting.send_modify(|_| {});
+		if self.lasting {
+			self.net.inner.lasting_turns.fetch_sub(1, Ordering::SeqCst);
+			self.net.regroup();
+		}
+	}
+}
 
 impl Drop for WaitGuard {
 	fn drop(&mut self) {
 		*self
 			.0
-			.0
+			.inner
 			.last_wait_end
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-		self.0.0.waiting.send_modify(|waiting| *waiting -= 1);
+		self.0.inner.waiting.send_modify(|waiting| *waiting -= 1);
 	}
 }
 
@@ -750,10 +984,8 @@ struct LongWaitGuard(TransferNet);
 
 impl Drop for LongWaitGuard {
 	fn drop(&mut self) {
-		if self.0.0.long_waits.fetch_sub(1, Ordering::AcqRel) == 1
-			&& let Some(group) = &self.0.0.group
-		{
-			group.send_modify(|waiting| *waiting -= 1);
+		if self.0.inner.long_waits.fetch_sub(1, Ordering::AcqRel) == 1 {
+			self.0.regroup();
 		}
 	}
 }
@@ -762,7 +994,7 @@ struct ProbeGuard(TransferNet);
 
 impl Drop for ProbeGuard {
 	fn drop(&mut self) {
-		self.0.0.probing.send_replace(false);
+		self.0.inner.probing.send_replace(false);
 	}
 }
 
@@ -984,7 +1216,7 @@ pub(crate) async fn wait_out(net: TransferNet, pause: Pause) {
 			net.charge_offline(waited);
 			break;
 		}
-		let mut probing = net.0.probing.subscribe();
+		let mut probing = net.inner.probing.subscribe();
 		tokio::select! {
 			() = online() => {},
 			// the prober is gone: another takes its place

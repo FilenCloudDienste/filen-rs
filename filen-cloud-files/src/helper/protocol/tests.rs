@@ -45,6 +45,7 @@ fn request_type(request: &Request) -> &'static str {
 		Request::GetState => "getState",
 		Request::Shutdown => "shutdown",
 		Request::Network { .. } => "network",
+		Request::MaxConcurrentFiles { .. } => "maxConcurrentFiles",
 	}
 }
 
@@ -488,6 +489,7 @@ fn out_message(case: &str) -> OutMessage {
 			}),
 		),
 		"reply network" => reply(94, ReplyValue::Empty {}),
+		"reply maxConcurrentFiles" => reply(99, ReplyValue::Empty {}),
 		"reply error notHeld" => OutMessage::Reply {
 			id: id(10),
 			outcome: Err(ReplyError::new(ErrorCode::NotHeld, NOT_HELD)),
@@ -521,7 +523,7 @@ fn every_output_fixture_is_byte_for_byte_what_the_helper_writes() {
 		assert_eq!(line, expected, "{}", case.case);
 		checked += 1;
 	}
-	assert_eq!(checked, 44);
+	assert_eq!(checked, 45);
 }
 
 /// `identify`'s refusal of `code`, as the command loop words it.
@@ -715,12 +717,45 @@ fn a_network_carries_whether_the_device_is_online() {
 	assert!(online(r#"{"t":"network","id":4,"online":true}"#));
 	assert!(!online(r#"{"t":"network","id":4,"online":false}"#));
 	let refused = parse_line(r#"{"t":"network","id":4}"#).unwrap_err();
-	assert_eq!((refused.id, refused.network), (Some(id(4)), true));
+	assert_eq!((refused.id, refused.immediate), (Some(id(4)), true));
 	assert!(
 		!parse_line(r#"{"t":"getState","id":4,"x":1}"#)
 			.unwrap_err()
-			.network
+			.immediate
 	);
+}
+
+#[test]
+fn a_max_concurrent_files_carries_its_limit_and_zero_is_none() {
+	let max = |line: &str| match parse_line(line).unwrap().request {
+		Request::MaxConcurrentFiles { max } => max.map(NonZeroU32::get),
+		other => panic!("not a maxConcurrentFiles: {other:?}"),
+	};
+	assert_eq!(max(r#"{"t":"maxConcurrentFiles","id":4,"max":3}"#), Some(3));
+	assert_eq!(max(r#"{"t":"maxConcurrentFiles","id":4,"max":0}"#), None);
+	assert_eq!(
+		max(r#"{"t":"maxConcurrentFiles","id":4,"max":4294967295}"#),
+		Some(u32::MAX)
+	);
+}
+
+#[test]
+fn a_malformed_max_concurrent_files_is_answered_by_the_reader() {
+	for line in [
+		r#"{"t":"maxConcurrentFiles","id":4}"#,
+		r#"{"t":"maxConcurrentFiles","id":4,"max":"3"}"#,
+		r#"{"t":"maxConcurrentFiles","id":4,"max":-1}"#,
+		r#"{"t":"maxConcurrentFiles","id":4,"max":4294967296}"#,
+		r#"{"t":"maxConcurrentFiles","id":4,"max":1.5}"#,
+		r#"{"t":"maxConcurrentFiles","id":4,"max":3,"perRoot":true}"#,
+	] {
+		let refused = parse_line(line).unwrap_err();
+		assert_eq!(
+			(refused.id, refused.code, refused.immediate),
+			(Some(id(4)), ErrorCode::InvalidMessage, true),
+			"{line}"
+		);
+	}
 }
 
 #[test]

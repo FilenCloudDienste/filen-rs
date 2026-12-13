@@ -18,6 +18,7 @@ use super::*;
 use crate::{
 	consts::CHUNK_SIZE,
 	error::ContentHashMismatchError,
+	fs::archive::input::DriveFile,
 	fs::{
 		HasUUID,
 		archive::{
@@ -38,10 +39,9 @@ use crate::{
 			worker,
 			zip::write::{ZipMethod, ZipWriter},
 		},
-		drive_job::test_support::{Request, wait_until},
+		drive_job::test_support::{Request, job_budget, wait_until},
 		file::traits::HasFileInfo,
 	},
-	fs::{archive::input::DriveFile, drive_job::backend::DriveBackend},
 	job::test_support::controls,
 };
 
@@ -177,7 +177,7 @@ fn download_with(
 				..stream_job(setup, &options)
 			};
 			let task = DownloadTask {
-				memory: DriveBackend::memory(&*setup.backend),
+				memory: job_budget(&setup.backend),
 				control,
 				reporter: MaybeArc::clone(&reporter),
 				source: DriveFile::new(Arc::clone(&setup.backend), setup.archive.clone()),

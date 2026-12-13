@@ -214,9 +214,30 @@ impl JsClient {
 		do_on_commander(move || async move { this.set_file_io_memory_budget(budget) }).await
 	}
 
-	/// Upload limits below 16 KB/s are clamped up to 16 KB/s, the upload chunking granularity.
-	/// Note the asymmetry with construction: `upload_bandwidth_kilobytes_per_sec` values in
-	/// 1..16 are rejected as an error there, while this runtime setter silently clamps them.
+	/// How many files upload or download at once from now on, 0 for no limit, as
+	/// `maxConcurrentFiles` in the client's config. Nothing in flight is stopped: raised, the files
+	/// waiting start at once; lowered, the files moving finish and none starts until fewer than
+	/// the new limit move. Clients sharing this client's state (from one unauthed client) change
+	/// with it.
+	#[cfg_attr(
+		all(target_family = "wasm", target_os = "unknown"),
+		wasm_bindgen(js_name = "setMaxConcurrentFiles")
+	)]
+	#[napi_export]
+	pub async fn set_max_concurrent_files(&self, max: u32) -> Result<(), Error> {
+		let max = crate::auth::http::max_concurrent_files(max);
+		let this = self.inner();
+		do_on_commander(move || async move {
+			this.set_max_concurrent_files(max);
+			Ok(())
+		})
+		.await
+	}
+
+	/// The bandwidth limits from now on, in kilobytes per second, 0 for none. Upload limits below
+	/// 16 KB/s are clamped up to 16 KB/s, the upload chunking granularity. Note the asymmetry with
+	/// construction: `upload_bandwidth_kilobytes_per_sec` values in 1..16 are rejected as an error
+	/// there, while this runtime setter silently clamps them.
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	#[napi_export]
 	pub async fn set_bandwidth_limits(&self, upload_kbps: u32, download_kbps: u32) {
@@ -224,8 +245,10 @@ impl JsClient {
 		let download_kbps = NonZeroU32::new(download_kbps);
 
 		let this = self.inner();
-		do_on_commander(move || async move {
-			this.set_bandwidth_limits(upload_kbps, download_kbps).await
+		// Only a commander worker that never started fails this, and then no transfer runs to limit.
+		let _ = do_on_commander(move || async move {
+			this.set_bandwidth_limits(upload_kbps, download_kbps).await;
+			Ok::<_, Error>(())
 		})
 		.await;
 	}
@@ -474,5 +497,32 @@ impl UnauthJsClient {
 		let this = self.inner();
 		do_on_commander(move || async move { this.resend_registration_confirmation(&email).await })
 			.await
+	}
+}
+
+// The web's own, as its exported async calls that take arguments settle with a `Result`; the
+// bindings above keep their shipped signature.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[filen_macros::js_exports]
+#[wasm_bindgen(js_class = "Client")]
+impl JsClient {
+	/// The bandwidth limits from now on, in kilobytes per second, 0 for none. A chunk goes out, or
+	/// comes in, whole, at the link's speed, and the next waits its turn: the limits hold on
+	/// average over chunks.
+	#[wasm_bindgen(js_name = "setBandwidthLimits")]
+	pub async fn set_bandwidth_limits(
+		&self,
+		upload_kbps: u32,
+		download_kbps: u32,
+	) -> Result<(), Error> {
+		let upload_kbps = NonZeroU32::new(upload_kbps);
+		let download_kbps = NonZeroU32::new(download_kbps);
+
+		let this = self.inner();
+		do_on_commander(move || async move {
+			this.set_bandwidth_limits(upload_kbps, download_kbps).await;
+			Ok(())
+		})
+		.await
 	}
 }

@@ -1,13 +1,35 @@
 use std::{io::Write, mem::ManuallyDrop, num::NonZeroU32};
 
-use tokio::sync::SemaphorePermit;
 use tracing::trace;
 
-use crate::{auth::http::SharedClientState, consts::FILE_CHUNK_SIZE_EXTRA_USIZE};
+#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+use crate::auth::http::PaidAhead;
+use crate::{
+	auth::http::SharedClientState,
+	consts::FILE_CHUNK_SIZE_EXTRA_USIZE,
+	network::TransferNet,
+	schedule::{FileSlot, Permit, Priority, PrioritySemaphore},
+};
+
+/// Which way a chunk goes: what the bandwidth limit it is paced by is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Way {
+	Up,
+	Down,
+}
+
+/// Bytes of the client's file-IO memory budget.
+pub(crate) type MemoryPermit<'a> = Permit<&'a PrioritySemaphore>;
 
 pub(crate) struct Chunk<'a> {
 	data: Vec<u8>,
-	permits: SemaphorePermit<'a>,
+	permits: MemoryPermit<'a>,
+	/// What the bandwidth limit took ahead for the chunk's next use: by [`Chunk::reserve`], before
+	/// its memory was taken, and settled by that use (see [`Chunk::take_paid`]); given back if the
+	/// chunk is dropped unused. A chunk taken otherwise, or used again, is paced whole as it is
+	/// used.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	paid: Option<PaidAhead<'a>>,
 }
 
 impl AsRef<[u8]> for Chunk<'_> {
@@ -32,11 +54,15 @@ impl AsMut<Vec<u8>> for Chunk<'_> {
 // check that cannot fail on any supported target.
 #[allow(unsafe_code)]
 impl<'a> Chunk<'a> {
-	pub fn try_acquire(chunk_size: NonZeroU32, state: &'a SharedClientState) -> Option<Chunk<'a>> {
+	/// Memory for a chunk of `chunk_size` bytes, if it can be had now at `priority`.
+	pub fn try_acquire(
+		chunk_size: NonZeroU32,
+		state: &'a SharedClientState,
+		priority: Priority,
+	) -> Option<Chunk<'a>> {
 		state
 			.memory_semaphore()
-			.try_acquire_many(chunk_size.get())
-			.ok()
+			.try_acquire(chunk_bytes(chunk_size), priority)
 			.map(|permits| {
 				trace!(
 					"try_acquire: Acquired chunk with {} permits",
@@ -48,16 +74,24 @@ impl<'a> Chunk<'a> {
 						chunk_size.get().try_into().unwrap_unchecked()
 					}),
 					permits,
+					#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+					paid: None,
 				}
 			})
 	}
 
-	pub async fn acquire(chunk_size: NonZeroU32, state: &'a SharedClientState) -> Chunk<'a> {
+	/// Waits for memory for a chunk of `chunk_size` bytes at `priority`, for a test that takes it
+	/// outside any transfer (see [`Chunk::reserve`]).
+	#[cfg(test)]
+	pub async fn acquire(
+		chunk_size: NonZeroU32,
+		state: &'a SharedClientState,
+		priority: Priority,
+	) -> Chunk<'a> {
 		let permits = state
 			.memory_semaphore()
-			.acquire_many(chunk_size.get())
-			.await
-			.unwrap();
+			.acquire(chunk_bytes(chunk_size), priority)
+			.await;
 		trace!(
 			"acquire: Acquired chunk with {} permits",
 			permits.num_permits()
@@ -66,7 +100,63 @@ impl<'a> Chunk<'a> {
 			// SAFETY: this can only fail if usize < u32, which is not the case in any of our targets.
 			data: Vec::with_capacity(unsafe { chunk_size.get().try_into().unwrap_unchecked() }),
 			permits,
+			#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+			paid: None,
 		}
+	}
+
+	/// Memory for a chunk of `chunk_size` bytes going `way` of a file of `net`, at its priority,
+	/// once the file has its `slot` when it takes one. On the web a file's chunk waits for the
+	/// bandwidth limit first, holding no memory while it is paced. The waits count as the
+	/// transfer's (see [`TransferNet::wait_turn`]).
+	pub(crate) async fn reserve(
+		chunk_size: NonZeroU32,
+		state: &'a SharedClientState,
+		slot: Option<FileSlot>,
+		net: TransferNet,
+		way: Way,
+	) -> Chunk<'a> {
+		if let Some(slot) = &slot {
+			slot.admitted(&net).await;
+		}
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		// given back if the reservation is dropped before its chunk is used
+		let paid = if net.paced_whole() {
+			state.pace_chunk(way, u64::from(chunk_size.get())).await
+		} else {
+			None
+		};
+		#[cfg(not(any(all(target_family = "wasm", target_os = "unknown"), test)))]
+		let _ = way;
+		let bytes = chunk_bytes(chunk_size);
+		let permits = net
+			.wait_turn(state.memory_semaphore().acquire(bytes, net.priority()))
+			.await;
+		let chunk = Chunk::from_parts(Vec::with_capacity(bytes), permits);
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		let chunk = chunk.with_paid(paid);
+		chunk
+	}
+
+	/// The chunk, with `paid` taken ahead for its next use.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn with_paid(mut self, paid: Option<PaidAhead<'a>>) -> Self {
+		self.paid = paid;
+		self
+	}
+
+	/// The chunk, what was paid ahead for it and not settled given back.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	fn without_paid(mut self) -> Self {
+		drop(self.take_paid());
+		self
+	}
+
+	/// What the bandwidth limit took ahead for the chunk's use now, to settle with what the use
+	/// costs (see [`SharedClientState::settle_chunk`]). Once per use: it is taken.
+	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+	pub(crate) fn take_paid(&mut self) -> Option<PaidAhead<'a>> {
+		self.paid.take()
 	}
 
 	pub fn capacity(&self) -> usize {
@@ -77,15 +167,24 @@ impl<'a> Chunk<'a> {
 		self.data.len()
 	}
 
-	pub fn from_parts(data: Vec<u8>, permit: SemaphorePermit<'a>) -> Chunk<'a> {
+	pub fn from_parts(data: Vec<u8>, permit: MemoryPermit<'a>) -> Chunk<'a> {
 		Chunk {
 			data,
 			permits: permit,
+			#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+			paid: None,
 		}
 	}
 
-	pub fn into_parts(self) -> (Vec<u8>, SemaphorePermit<'a>) {
-		let manual = ManuallyDrop::new(self);
+	/// The chunk's buffer and memory, which start their next use owing its pace in full. What was
+	/// paid ahead and not yet settled by a use (see [`Chunk::take_paid`]) is given back, so a
+	/// chunk taken apart and put together again is charged once.
+	pub fn into_parts(self) -> (Vec<u8>, MemoryPermit<'a>) {
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		let this = self.without_paid();
+		#[cfg(not(any(all(target_family = "wasm", target_os = "unknown"), test)))]
+		let this = self;
+		let manual = ManuallyDrop::new(this);
 
 		unsafe {
 			let data = std::ptr::read(&manual.data);
@@ -93,6 +192,12 @@ impl<'a> Chunk<'a> {
 			(data, permits)
 		}
 	}
+}
+
+/// A chunk's bytes as permits of the memory budget: a `u32` always fits a `usize` on the
+/// supported targets.
+fn chunk_bytes(chunk_size: NonZeroU32) -> usize {
+	usize::try_from(chunk_size.get()).unwrap_or(usize::MAX)
 }
 
 impl Write for Chunk<'_> {

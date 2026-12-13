@@ -750,10 +750,10 @@ async fn timeout_listener_closes_abandoned_stream() {
 
 /// The reclaim guarantee at the heart of the fix: closing an abandoned stream must DROP the
 /// response body — and with it whatever budget the streaming reader was holding. A
-/// [`FileReader`](crate::fs::file::read::FileReader) serving a range holds `Chunk::acquire`
-/// permits from the shared `memory_semaphore` for its whole lifetime; the original bug was that
-/// an abandoned connection never dropped that reader, so the permits (the ~96 MiB budget) were
-/// never returned and every later download blocked forever on `Chunk::acquire`. Here the budget
+/// [`FileReader`](crate::fs::file::read::FileReader) serving a range holds chunk reservations
+/// (`Chunk::reserve`) from the shared `memory_semaphore` for its whole lifetime; the original bug
+/// was that an abandoned connection never dropped that reader, so the permits (the ~96 MiB
+/// budget) were never returned and every later download blocked forever on a reservation. Here the budget
 /// is modelled by a [`tokio::sync::Semaphore`] (the same primitive) whose permit the response
 /// body holds; the test asserts the write-idle timeout reclaims it. Without the timeout firing
 /// the permit would stay pinned forever — which is exactly the leak this fix closes.

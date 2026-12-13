@@ -340,19 +340,23 @@ impl Client {
 							let file_sender = file_upload_sender.clone();
 							let bytes = Arc::clone(&bytes);
 							let journal = journal.clone();
-							join_set.spawn(TransferNet::within(net.clone(), async move {
-								let result = client
-									.upload_child_file_unless_kept(
-										&path,
-										&entry_info.parent,
-										remote.as_deref().map(|remote| (remote, existing)),
-										journal.as_deref(),
-										bytes,
-									)
-									.await;
-								let _ = file_sender.send(FileUploadResult(result, path)).await;
-								std::mem::drop(permit);
-							}));
+							// each file in line in the order it starts
+							join_set.spawn(TransferNet::within(
+								net.as_ref().map(TransferNet::next_file),
+								async move {
+									let result = client
+										.upload_child_file_unless_kept(
+											&path,
+											&entry_info.parent,
+											remote.as_deref().map(|remote| (remote, existing)),
+											journal.as_deref(),
+											bytes,
+										)
+										.await;
+									let _ = file_sender.send(FileUploadResult(result, path)).await;
+									std::mem::drop(permit);
+								},
+							));
 						}
 						EntryToUpload::Dir(path, children_info) => {
 							let dir_sender = dir_upload_sender.clone();

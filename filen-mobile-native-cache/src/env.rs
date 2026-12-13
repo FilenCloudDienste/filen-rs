@@ -1,9 +1,10 @@
 use std::{
 	future::Future,
-	sync::{Arc, Mutex, MutexGuard, OnceLock},
+	num::NonZeroUsize,
+	sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
 
-use filen_sdk_rs::auth::http::LogLevel;
+use filen_sdk_rs::auth::{Client, http::LogLevel};
 use tokio::{
 	runtime::{Builder, Runtime},
 	task::{AbortHandle, JoinSet},
@@ -77,6 +78,54 @@ pub extern "system" fn provider_tls_native_init<'local>(
 #[uniffi::export]
 pub fn set_network_online(online: bool) {
 	filen_sdk_rs::network::set_network_online(online);
+}
+
+/// How many files this library's copies of the SDK's clients move at once, as the host last set it,
+/// and the clients it reaches.
+static FILES_AT_ONCE: Mutex<FilesAtOnce> = Mutex::new(FilesAtOnce {
+	max: None,
+	clients: Vec::new(),
+});
+
+struct FilesAtOnce {
+	/// `None` for no limit.
+	max: Option<NonZeroUsize>,
+	clients: Vec<Weak<Client>>,
+}
+
+/// How many files the cache's transfers upload or download at once from now on, 0 for no limit
+/// (see [`filen_sdk_rs::auth::Client::set_max_concurrent_files`]): its clients now and the ones it
+/// builds later, for another session too. No limit until told otherwise. Nothing in flight is
+/// stopped: raised, the files waiting start at once; lowered, the files moving finish first.
+#[uniffi::export]
+pub fn set_max_concurrent_files(max: u32) {
+	set_in(&FILES_AT_ONCE, max);
+}
+
+/// `client`, under the files-at-once limit the host sets.
+pub(crate) fn following_files_at_once(client: Client) -> Arc<Client> {
+	follow_in(&FILES_AT_ONCE, client)
+}
+
+fn set_in(files: &Mutex<FilesAtOnce>, max: u32) {
+	let max = NonZeroUsize::new(usize::try_from(max).unwrap_or(usize::MAX));
+	let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+	files.max = max;
+	files.clients.retain(|client| {
+		client
+			.upgrade()
+			.inspect(|client| client.set_max_concurrent_files(max))
+			.is_some()
+	});
+}
+
+fn follow_in(files: &Mutex<FilesAtOnce>, client: Client) -> Arc<Client> {
+	let client = Arc::new(client);
+	let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+	client.set_max_concurrent_files(files.max);
+	files.clients.retain(|client| client.strong_count() > 0);
+	files.clients.push(Arc::downgrade(&client));
+	client
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -251,5 +300,43 @@ mod background_tasks_tests {
 		tasks.spawn(std::future::pending());
 		assert_eq!(tasks.lock().len(), 1);
 		tasks.shutdown().await;
+	}
+}
+
+#[cfg(test)]
+mod files_at_once_tests {
+	use std::{num::NonZeroUsize, sync::Mutex};
+
+	use super::{FilesAtOnce, follow_in, set_in};
+	use crate::auth::{
+		AuthFile, client_from_config,
+		test_support::{ROOT_A, ROOT_B, sdk_config},
+	};
+
+	/// The limit the host sets reaches the clients built before it and after it. On a registry
+	/// of its own, so no other test's clients see it.
+	#[test]
+	fn the_limit_reaches_the_clients_built_before_and_after_it() {
+		let files = Mutex::new(FilesAtOnce {
+			max: None,
+			clients: Vec::new(),
+		});
+		let client = |user_id, root| {
+			follow_in(
+				&files,
+				client_from_config(sdk_config(user_id, root, "key"), &AuthFile::default())
+					.expect("a test config builds"),
+			)
+		};
+		let before = client(1, ROOT_A);
+		set_in(&files, 2);
+		let after = client(2, ROOT_B);
+		assert_eq!(before.max_concurrent_files(), NonZeroUsize::new(2));
+		assert_eq!(after.max_concurrent_files(), NonZeroUsize::new(2));
+
+		drop(after);
+		set_in(&files, 0);
+		assert_eq!(before.max_concurrent_files(), None);
+		assert_eq!(files.lock().unwrap().clients.len(), 1);
 	}
 }

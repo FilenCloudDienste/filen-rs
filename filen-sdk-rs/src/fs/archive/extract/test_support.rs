@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
 	auth::http::ClientConfig,
+	fs::archive::input::DriveFile,
 	fs::{
 		HasName, HasUUID,
 		archive::{
@@ -15,10 +16,9 @@ use crate::{
 			password::ArchivePassword,
 			worker,
 		},
-		drive_job::test_support::{FakeBackend, remote_file},
+		drive_job::test_support::{FakeBackend, job_budget, remote_file},
 		file::{enums::RemoteFileType, traits::HasFileInfo},
 	},
-	fs::{archive::input::DriveFile, drive_job::backend::DriveBackend},
 	job::JobControl,
 	util::MaybeArc,
 };
@@ -173,7 +173,7 @@ pub(super) fn list(setup: &Setup, control: JobControl, config: ArchiveConfig) ->
 		)
 	};
 	let task = ListTask {
-		memory: DriveBackend::memory(&*setup.backend),
+		memory: job_budget(&setup.backend),
 		control,
 		reporter: MaybeArc::clone(&reporter),
 		source: DriveFile::new(Arc::clone(&setup.backend), setup.archive.clone()),

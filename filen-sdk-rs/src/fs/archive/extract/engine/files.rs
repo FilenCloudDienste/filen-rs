@@ -5,7 +5,6 @@ use std::{borrow::Cow, sync::Arc};
 
 use chrono::Utc;
 use filen_types::{crypto::Blake3Hash, fs::Uuid};
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
 	Error, ErrorKind,
@@ -43,6 +42,7 @@ use crate::{
 use super::{
 	Driver, FilePhase, FileSlot, FileSource, LinkPhase, NewFile, SlotSource, dirs::DirState, record,
 };
+use crate::schedule::OwnedPermit;
 
 impl<B: DisposalBackend> Driver<B> {
 	pub(super) fn open_file(&mut self, new: NewFile) {
@@ -157,7 +157,7 @@ impl<B: DisposalBackend> Driver<B> {
 	}
 
 	/// Uploads `data` as the next chunk of file `ordinal`, in the memory `permit` holds.
-	pub(super) fn upload(&mut self, ordinal: u64, data: Vec<u8>, permit: OwnedSemaphorePermit) {
+	pub(super) fn upload(&mut self, ordinal: u64, data: Vec<u8>, permit: OwnedPermit) {
 		let len = data.len() as u64;
 		if let Some(error) = storage_exceeded(self.max_bytes, self.committed + len) {
 			self.stop_with(error);

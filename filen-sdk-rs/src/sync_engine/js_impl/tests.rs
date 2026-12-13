@@ -1452,6 +1452,7 @@ async fn every_control_verb_is_refused_once_the_engine_is_closed() {
 				ManagedFuture {
 					abort_signal: None,
 					pause_signal: None,
+					interactive: None,
 				},
 			)
 			.await,
@@ -1663,6 +1664,7 @@ async fn a_close_cancels_a_paused_prepare() {
 		let managed = ManagedFuture {
 			abort_signal: None,
 			pause_signal: Some(Arc::clone(&pause)),
+			interactive: None,
 		};
 		let params = remote_params(&scene);
 		async move { engine.prepare_pair_managed(params, |_| {}, managed).await }
