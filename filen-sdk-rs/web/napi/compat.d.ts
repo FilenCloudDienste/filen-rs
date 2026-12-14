@@ -69,6 +69,15 @@
  * Conversion error. progress is called on the JS thread, every call before the promise settles
  * unless the upload was aborted.
  *
+ * takeFileTurn is napi only: a turn among the files-at-once slots (setMaxConcurrentFiles) for a
+ * file another client moves, as the desktop app's page's client does, in line with this client's
+ * own transfers from when the call is made. It resolves once the turn is had, and the FileTurn holds
+ * it until its release is called, the managedFuture aborts (which drops a waiting turn from the line
+ * too), or it is garbage-collected; the slot is given back once. A pause of the managedFuture frees
+ * the slot for the oldest waiting and a resume takes it back at once, past the limit if need be, as
+ * a transfer's; a turn aborted while paused ends as it is resumed or released. The host releases or aborts the turns of a page that went away: collection is only
+ * a backstop.
+ *
  * A socket listener (addEventListener) is read once, when the call is made: its onEvent is called
  * bound to it, on the JS thread, in the order the socket received the events, and one that throws
  * is logged and loses only that event. The socket hands each event over without waiting on JS.

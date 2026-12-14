@@ -11,10 +11,11 @@
 mod error;
 mod events;
 mod managed;
+mod turn;
 mod types;
 // Plain Rust, so back under the workspace's `unsafe_code` deny, which `js` lifts for this module
 // because of the glue napi-derive generates for the `#[napi]` items here, in `error`, `events`,
-// `managed` and `types`. The hand-written impls and helpers beside those items carry the deny one
+// `managed`, `turn` and `types`. The hand-written impls and helpers beside those items carry the deny one
 // by one.
 #[deny(unsafe_code)]
 pub(crate) mod bytes;

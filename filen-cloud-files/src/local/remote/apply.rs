@@ -103,16 +103,7 @@ pub(in crate::local) async fn apply<D: Drive, L: LocalFs>(
 	if path.is_root() {
 		return Step::Ended(Outcome::Done);
 	}
-	if lock(&inner.state).rename_records.iter().any(|record| {
-		!record.confirmed
-			&& (record.from.case_key() == path.case_key()
-				|| record.to.case_key() == path.case_key())
-	}) {
-		// A rename from here is not settled: the drive may hold it renamed while the user was
-		// refused, until it is put back. Nor one to here, whose job the drive's change queued at the
-		// old path and the rename moved here: the path may hold a file made only to be replaced,
-		// as `ReplaceFileW` reserves its backup name, and reading it opens a handle the rename
-		// over it fails on (see `children`).
+	if renamed_unsettled(inner, path) {
 		return Step::Ended(Outcome::Wait(WAIT_AGAIN));
 	}
 	let entry = match inner.inspect(path).await {
@@ -211,6 +202,41 @@ pub(in crate::local) async fn apply<D: Drive, L: LocalFs>(
 	Step::Ended(Outcome::Done)
 }
 
+/// Whether a rename from or to `path` is not settled, which holds back every remote job there. A
+/// rename from it: the drive may hold it renamed while the user was refused, until it is put back.
+/// One to it, whose job the drive's change queued at the old path and the rename moved here: the
+/// path may hold a file made only to be replaced, as `ReplaceFileW` reserves its backup name, and
+/// reading it opens a handle the rename over it fails on (see `children`).
+fn renamed_unsettled<D: Drive, L: LocalFs>(inner: &Inner<D, L>, path: &RootPath) -> bool {
+	lock(&inner.state).rename_records.iter().any(|record| {
+		!record.confirmed
+			&& (record.from.case_key() == path.case_key()
+				|| record.to.case_key() == path.case_key())
+	})
+}
+
+/// Whether a move of the item `uuid` to `target` waits for a local change to settle: a rename
+/// onto `target` not done yet ([`Inner::renaming_onto`]), a delete of another placeholder of the
+/// item waiting for its trash, or a rename of it waiting to be settled. Meanwhile the drive's
+/// place may be one the user just left, as a save's backup name is.
+fn move_unsettled<D: Drive, L: LocalFs>(
+	inner: &Inner<D, L>,
+	target: &RootPath,
+	uuid: Uuid,
+) -> bool {
+	inner.renaming_onto(target) || {
+		let state = lock(&inner.state);
+		state
+			.deletes
+			.values()
+			.any(|pending| populated_uuid(pending.identity) == Some(uuid))
+			|| state
+				.rename_records
+				.iter()
+				.any(|record| !record.confirmed && record.concerns(uuid))
+	}
+}
+
 /// Where the remote item `head` gets its placeholder, with the placeholder it gets: `Ok(None)` when
 /// it gets none in the populated directories, which only a complete index can say.
 async fn drive_place<D: Drive, L: LocalFs>(
@@ -240,18 +266,7 @@ async fn before_moving<D: Drive, L: LocalFs>(
 	target: &RootPath,
 	clean: Clean,
 ) -> Option<Step> {
-	let unsettled = inner.renaming_onto(target) || {
-		let state = lock(&inner.state);
-		state
-			.deletes
-			.values()
-			.any(|pending| populated_uuid(pending.identity) == Some(clean.uuid))
-			|| state
-				.rename_records
-				.iter()
-				.any(|record| !record.confirmed && record.concerns(clean.uuid))
-	};
-	if unsettled {
+	if move_unsettled(inner, target, clean.uuid) {
 		return Some(Step::Ended(Outcome::Wait(WAIT_AGAIN)));
 	}
 	if let PlaceholderIdentity::File { stable, .. } = clean.identity
@@ -575,18 +590,30 @@ async fn rename<D: Drive, L: LocalFs>(
 	match rename_clean(inner, path, target, clean.identity).await {
 		Ok(()) => {}
 		Err(LocalError::Exists) => {
-			clear_target(inner, target, clean).await?;
+			clear_target(inner, path, target, clean).await?;
 			rename_clean(inner, path, target, clean.identity)
 				.await
 				.map_err(rename_failed)?;
 		}
 		Err(error) => return Err(rename_failed(error)),
 	}
+	moved(inner, path, target, clean.is_dir);
+	Ok(())
+}
+
+/// Has the index, the lineage and the queue follow the clean placeholder renamed from `path` to
+/// `target`, and reports the move.
+fn moved<D: Drive, L: LocalFs>(
+	inner: &Arc<Inner<D, L>>,
+	path: &RootPath,
+	target: &RootPath,
+	is_dir: bool,
+) {
 	let now = Instant::now();
 	let admit = {
 		let mut state = lock(&inner.state);
 		state.index.rebase(path, target);
-		if clean.is_dir {
+		if is_dir {
 			state.lineage.rebase(path, target);
 		} else {
 			state.lineage.relocated(path, target, now);
@@ -600,7 +627,6 @@ async fn rename<D: Drive, L: LocalFs>(
 		from: path.clone(),
 		to: target.clone(),
 	}));
-	Ok(())
 }
 
 /// How a remote job ends after a clean rename failed.
@@ -625,10 +651,12 @@ async fn rename_clean<D: Drive, L: LocalFs>(
 
 /// Frees `target` for a renamed placeholder: an ordinary item moves aside to a free `.old` name
 /// and is taken in from there; another clean placeholder, dehydrated, is removed (its directory's
-/// reconcile places it again where it belongs), and otherwise moves aside for its own remote job;
-/// anything else waits for the local side.
+/// reconcile places it again where it belongs), and otherwise moves on first, as [`occupant_first`]
+/// says, or aside for its own remote job; anything else waits for the local side. `from` is the
+/// renamed placeholder's path.
 async fn clear_target<D: Drive, L: LocalFs>(
 	inner: &Arc<Inner<D, L>>,
+	from: &RootPath,
 	target: &RootPath,
 	clean: Clean,
 ) -> Result<(), Step> {
@@ -670,6 +698,18 @@ async fn clear_target<D: Drive, L: LocalFs>(
 				replace_later(inner, identity).await;
 				return Ok(());
 			}
+			if let Some(uuid) = populated_uuid(identity) {
+				let occupant = Clean {
+					identity,
+					uuid,
+					is_dir: !is_file,
+				};
+				match occupant_first(inner, from, target, occupant).await? {
+					Occupant::Moved => return Ok(()),
+					Occupant::Wait(wait) => return Err(Step::Ended(Outcome::Wait(wait))),
+					Occupant::SetAside => {}
+				}
+			}
 			let aside = aside_for(inner, &parent, target).await?;
 			rename_clean(inner, target, &aside, identity)
 				.await
@@ -682,6 +722,87 @@ async fn clear_target<D: Drive, L: LocalFs>(
 			inner.push(target, Delay::Now);
 			Err(Step::Ended(Outcome::Wait(WAIT_AGAIN)))
 		}
+	}
+}
+
+/// What a rename onto a clean placeholder does with it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occupant {
+	/// Moved on to where the drive has its item: the name is free.
+	Moved,
+	/// Left where it is for now: the rename's job looks again after this long.
+	Wait(Duration),
+	/// Moved aside, for its own remote job to take on from there.
+	SetAside,
+}
+
+/// Moves the clean placeholder `occupant` at `path`, whose name the placeholder at `from` is
+/// renamed to, on to where the drive has its item when that name is free, as its own remote job
+/// would. Set aside instead, it would leave that name empty while its job moves it on from the
+/// aside one, and a reconcile reading the directory meanwhile places the item there anew, its
+/// bytes fetched again, and has the one set aside removed as an extra placeholder.
+///
+/// What holds back its own job's move holds back this one: the rename waits, never driving that
+/// job, and looks again at the queue's pace for a wait, which slows once it lasts. While that job
+/// runs, it waits for it. A name taken, or an item out of reach or of no known place, has it set
+/// aside as before.
+async fn occupant_first<D: Drive, L: LocalFs>(
+	inner: &Arc<Inner<D, L>>,
+	from: &RootPath,
+	path: &RootPath,
+	occupant: Clean,
+) -> Result<Occupant, Step> {
+	if lock(&inner.state).queue.busy_at_or_under(path, from) {
+		return Ok(Occupant::Wait(BUSY_AGAIN));
+	}
+	let Ok(Some(head)) = head_of(inner, occupant.identity).await else {
+		return Ok(Occupant::SetAside);
+	};
+	if is_trashed(&head) || matches!(head, FfiObject::Dir(_)) != occupant.is_dir {
+		return Ok(Occupant::SetAside);
+	}
+	let pending = upload_pending(&head);
+	let Ok(Some((place, _))) = drive_place(inner, head).await else {
+		return Ok(Occupant::SetAside);
+	};
+	if place.case_key() == path.case_key() {
+		return Ok(Occupant::SetAside);
+	}
+	// Before `place` is read, which a rename onto it forbids.
+	if move_unsettled(inner, &place, occupant.uuid) {
+		return Ok(Occupant::Wait(WAIT_AGAIN));
+	}
+	match inner.inspect(&place).await {
+		Ok(LocalEntry::Missing) => {}
+		Ok(_) => return Ok(Occupant::SetAside),
+		Err(error) => return Err(Step::Ended(local_failed(error))),
+	}
+	let claimed = match occupant.identity {
+		PlaceholderIdentity::File { stable, .. } => claimed_by_save(inner, stable, path).await,
+		_ => false,
+	};
+	// Its own job hands an upload not done yet to the local side, and waits for the rest.
+	if pending || claimed || renamed_unsettled(inner, path) {
+		return Ok(Occupant::Wait(WAIT_AGAIN));
+	}
+	{
+		// Its own job may have started since the first look.
+		let state = lock(&inner.state);
+		if state.queue.busy_at_or_under(path, from) || state.queue.busy_at_or_under(&place, path) {
+			return Ok(Occupant::Wait(BUSY_AGAIN));
+		}
+	}
+	match rename_clean(inner, path, &place, occupant.identity).await {
+		Ok(()) => {
+			moved(inner, path, &place, occupant.is_dir);
+			Ok(Occupant::Moved)
+		}
+		// Nothing left to move: its own job moved it on, or it was deleted, renamed or replaced
+		// meanwhile. This job's own rename then takes the name if it is free and refuses it if
+		// not (a missing parent of `place` also lands here, and that rename refuses it too).
+		Err(LocalError::NotFound) => Ok(Occupant::Moved),
+		Err(LocalError::Exists) => Ok(Occupant::SetAside),
+		Err(error) => Err(Step::Ended(local_failed(error))),
 	}
 }
 

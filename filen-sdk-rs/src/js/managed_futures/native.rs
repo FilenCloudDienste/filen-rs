@@ -1,3 +1,6 @@
+// The napi file turn waits on an abort as it holds its slot.
+#[cfg(feature = "napi")]
+pub(crate) use abortable::abort_future;
 pub use abortable::{ManagedAbortController, ManagedAbortSignal};
 pub use managed::ManagedFuture;
 pub use pausable::PauseSignal;
@@ -158,7 +161,7 @@ mod abortable {
 	}
 
 	/// Resolves once `signal` aborts; never, without a signal.
-	pub(super) fn abort_future(
+	pub(crate) fn abort_future(
 		signal: Option<Arc<ManagedAbortSignal>>,
 	) -> AbortSignalFuture<impl Future<Output = AbortedError>> {
 		match signal {
@@ -169,7 +172,7 @@ mod abortable {
 
 	pin_project! {
 		#[project = AbortSignalFutureProj]
-		pub(super) enum AbortSignalFuture<F> {
+		pub(crate) enum AbortSignalFuture<F> {
 			None,
 			Some{#[pin] fut: F},
 		}

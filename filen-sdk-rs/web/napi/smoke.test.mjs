@@ -32,6 +32,7 @@ const {
 	ErrorKind,
 	FileEncryptionVersion,
 	FileMeta_Tags,
+	FileTurn,
 	FilenSdkError,
 	FuseProvider,
 	FuseStatus_Tags,
@@ -164,6 +165,7 @@ describe("exports", () => {
 			"FileEncryptionVersionNapi",
 			"FileMetaTags",
 			"FileMeta_Tags",
+			"FileTurn",
 			"FilenSdkError",
 			"FilenSdkErrorNapi",
 			"FuseProvider",
@@ -1527,6 +1529,65 @@ describe("transfers, offline", () => {
 				return true
 			}
 		)
+	})
+})
+
+describe("file turns, offline", () => {
+	test("takeFileTurn holds one of the client's files-at-once slots until it is released, once", async () => {
+		const client = synthClient(randomUUID())
+		await client.setMaxConcurrentFiles(1)
+		const first = await client.takeFileTurn(noSignals)
+		assert.ok(first instanceof FileTurn)
+		const second = client.takeFileTurn(noSignals)
+		first.release()
+		first.release()
+		const turn = await second
+		assert.ok(turn instanceof FileTurn)
+		turn.release()
+	})
+
+	test("an abort of a waiting turn's managed future rejects it as Cancelled, and the line moves on", async () => {
+		const client = synthClient(randomUUID())
+		await client.setMaxConcurrentFiles(1)
+		const first = await client.takeFileTurn(noSignals)
+		const controller = new ManagedAbortController()
+		const aborted = client.takeFileTurn({ abortSignal: controller.signal(), pauseSignal: undefined })
+		const next = client.takeFileTurn(noSignals)
+		controller.abort()
+		await assert.rejects(aborted, e => {
+			assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Cancelled)
+			return true
+		})
+		first.release()
+		;(await next).release()
+	})
+
+	test("a pause of a held turn's managed future gives its slot to the next", async () => {
+		const client = synthClient(randomUUID())
+		await client.setMaxConcurrentFiles(1)
+		const pauseSignal = new PauseSignal()
+		const paused = await client.takeFileTurn({ abortSignal: undefined, pauseSignal })
+		const next = client.takeFileTurn(noSignals)
+		pauseSignal.pause()
+		const turn = await next
+		pauseSignal.resume()
+		turn.release()
+		paused.release()
+	})
+
+	test("takeFileTurn with an aborted asyncOpts signal rejects with an AbortError", async () => {
+		await assert.rejects(synthClient(randomUUID()).takeFileTurn(noSignals, { signal: AbortSignal.abort() }), e => {
+			assert.equal(e.name, "AbortError")
+			assert.equal(FilenSdkError.hasInner(e), false)
+			return true
+		})
+	})
+
+	test("takeFileTurn with a null abortSignal rejects with a conversion error", async () => {
+		await assert.rejects(synthClient(randomUUID()).takeFileTurn({ abortSignal: null, pauseSignal: undefined }), e => {
+			assert.equal(assertThrownLikeUbrn(e).kind(), ErrorKind.Conversion)
+			return true
+		})
 	})
 })
 

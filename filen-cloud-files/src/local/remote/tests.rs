@@ -1947,6 +1947,11 @@ async fn a_remote_rename_onto_an_edited_placeholder_waits_for_its_upload() {
 	let world = unstarted();
 	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
 	let (b, _) = world.placed(&root_dir(), "b.txt", b"b", true);
+	// Whatever placeholder of b ends at c.txt holds what the drive has, fetched or not.
+	let drive = Arc::clone(&world.drive);
+	world
+		.local
+		.hydrate_from(move |stable| drive.content(stable));
 	let world = world.started().await;
 	world
 		.local
@@ -1956,12 +1961,177 @@ async fn a_remote_rename_onto_an_edited_placeholder_waits_for_its_upload() {
 	world.drive.remote_rename(stable_of(&a), "b.txt");
 	world.run(Duration::from_secs(10 * 60)).await;
 	assert_eq!(world.identity("b.txt"), Some(a_identity));
-	assert_eq!(
-		world.local.entry(&root_path("c.txt")).unwrap().bytes,
-		b"mine"
+	assert!(
+		matches!(
+			world.identity("c.txt"),
+			Some(PlaceholderIdentity::File { stable, .. }) if stable == stable_of(&b)
+		),
+		"{:?}",
+		world.local.entries()
 	);
 	assert_eq!(world.drive.content(stable_of(&b)), b"mine");
 	assert_eq!(world.local.entries().len(), 2);
+}
+
+/// The renames of `a.txt` onto `b.txt` and of `b.txt` onto the free `c.txt`, as the drive has them,
+/// done: in that order, with no placeholder set aside or created and nothing fetched.
+fn assert_moved_on_first(world: &World, a: PlaceholderIdentity, b: PlaceholderIdentity) {
+	assert_eq!(world.identity("b.txt"), Some(a));
+	assert_eq!(world.identity("c.txt"), Some(b));
+	assert_eq!(world.local.entry(&root_path("c.txt")).unwrap().bytes, b"bb");
+	assert_eq!(world.state("c.txt").unwrap().on_disk(), 2);
+	assert_eq!(world.local.entries().len(), 2);
+	assert_eq!(
+		world.local_ops(|op| matches!(op, LocalOp::RenamedClean { .. })),
+		vec![
+			LocalOp::RenamedClean {
+				from: root_path("b.txt"),
+				to: root_path("c.txt"),
+			},
+			LocalOp::RenamedClean {
+				from: root_path("a.txt"),
+				to: root_path("b.txt"),
+			},
+		]
+	);
+	assert_eq!(
+		world.local_ops(|op| matches!(op, LocalOp::PlaceholderCreated { .. })),
+		Vec::new()
+	);
+	assert!(!hydrated_any(world), "{:?}", world.local.ops());
+	assert!(world.drive.reads().is_empty());
+	assert_eq!(world.drive.writes(), Vec::new());
+}
+
+/// The rename onto a clean placeholder whose own rename to a free name waits (the cache's row of b
+/// holds its upload still, which b's own job leaves to the local side) waits too, at the queue's
+/// pace for a wait and without driving b's job, then moves b on itself: set aside, b would leave
+/// c.txt empty for a reconcile to place b there anew, dehydrated, and remove the one set aside.
+#[tokio::test(start_paused = true)]
+async fn a_remote_rename_onto_a_clean_placeholder_waits_for_its_upload_then_moves_it_on_first() {
+	let world = unstarted();
+	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
+	let (b, b_identity) = world.placed(&root_dir(), "b.txt", b"bb", true);
+	let world = world.started().await;
+	world.drive.set_upload_pending(stable_of(&b), true);
+	world.drive.remote_rename(stable_of(&b), "c.txt");
+	world.drive.remote_rename(stable_of(&a), "b.txt");
+	let before = world.local.inspections(&root_path("b.txt"));
+	world.run(Duration::from_secs(20)).await;
+	assert_eq!(world.identity("a.txt"), Some(a_identity));
+	assert_eq!(world.identity("b.txt"), Some(b_identity));
+	assert_eq!(world.local.entries().len(), 2);
+	// No spin: a's job looks about once a second, b's runs only when something queues it.
+	let looks = world.local.inspections(&root_path("b.txt")) - before;
+	assert!(looks <= 60, "b.txt was read {looks} times in 20 s");
+
+	world.drive.set_upload_pending(stable_of(&b), false);
+	world.settle().await;
+	assert_moved_on_first(&world, a_identity, b_identity);
+}
+
+/// b's own job parked (a pinned file's rename is refused until the user unpins it): b ends where the
+/// drive has it all the same, moved on first or by its own job, and nothing parks again and again.
+#[tokio::test(start_paused = true)]
+async fn a_remote_rename_onto_a_clean_placeholder_whose_own_job_parked_moves_it_on_first() {
+	let world = unstarted();
+	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
+	let (b, b_identity) = world.placed(&root_dir(), "b.txt", b"bb", true);
+	let world = world.started().await;
+	world.local.fail_rename(LocalError::Pinned);
+	world.drive.remote_rename(stable_of(&b), "c.txt");
+	// Parked, b's job may still be run again by a reconcile of the root, whichever comes first.
+	world.run(Duration::from_secs(5)).await;
+	world.drive.remote_rename(stable_of(&a), "b.txt");
+	world.settle().await;
+	assert_moved_on_first(&world, a_identity, b_identity);
+	let parked = world
+		.reports()
+		.into_iter()
+		.filter(|report| matches!(report, LocalReport::Parked { .. }))
+		.count();
+	assert_eq!(parked, 1, "{:?}", world.reports());
+}
+
+/// b's own job failed and backs off: the rename onto it moves b on first, without waiting out b's
+/// backoff, and b's job, once due, finds it where the drive has it.
+#[tokio::test(start_paused = true)]
+async fn a_remote_rename_onto_a_clean_placeholder_whose_own_job_failed_moves_it_on_first() {
+	let world = unstarted();
+	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
+	let (b, b_identity) = world.placed(&root_dir(), "b.txt", b"bb", true);
+	let world = world.started().await;
+	world
+		.local
+		.fail_rename(LocalError::Os(crate::os::OsError::Rejected { code: -1 }));
+	world.drive.remote_rename(stable_of(&b), "c.txt");
+	world.drive.remote_rename(stable_of(&a), "b.txt");
+	world.settle().await;
+	assert_eq!(world.identity("b.txt"), Some(a_identity));
+	assert_eq!(world.identity("c.txt"), Some(b_identity));
+	assert_eq!(world.local.entry(&root_path("c.txt")).unwrap().bytes, b"bb");
+	assert_eq!(world.local.entries().len(), 2);
+	assert_eq!(
+		world.local_ops(|op| matches!(op, LocalOp::PlaceholderCreated { .. })),
+		Vec::new()
+	);
+	assert!(!hydrated_any(&world), "{:?}", world.local.ops());
+	assert!(world.drive.reads().is_empty());
+}
+
+/// b's own job moves b on between the look of a's job and its rename of b: a's rename finds b's
+/// name free and goes on, never ending with a left where it was.
+#[tokio::test(start_paused = true)]
+async fn a_rename_onto_a_placeholder_its_own_job_moved_on_meanwhile_goes_on() {
+	let world = unstarted();
+	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
+	let (b, b_identity) = world.placed(&root_dir(), "b.txt", b"bb", true);
+	let world = world.started().await;
+	// Nothing runs a job on its own: a's job is run here, alone.
+	world.drive.quiet_signals(true);
+	world.drive.remote_rename(stable_of(&b), "c.txt");
+	world.drive.remote_rename(stable_of(&a), "b.txt");
+	// a's job first renames a onto b's name, which fails; its second rename is of b.
+	let local = world.local.clone();
+	world.local.before_next_rename_clean(move || {
+		let moving = local.clone();
+		local.before_next_rename_clean(move || {
+			moving
+				.rename_clean(&root_path("b.txt"), &root_path("c.txt"), b_identity)
+				.expect("b's own job moves it on");
+		});
+	});
+	let step = super::apply::apply(&world.engine.inner, &root_path("a.txt")).await;
+	assert_eq!(step, super::apply::Step::Ended(Outcome::Done));
+	assert_eq!(world.identity("b.txt"), Some(a_identity));
+	assert_eq!(world.identity("c.txt"), Some(b_identity));
+	assert_eq!(world.local.entries().len(), 2);
+}
+
+/// Three names rotated on the drive (a to b's, b to c's, c to a's): each rename's target is taken
+/// by a placeholder whose own name is taken too, so one is set aside and they all end where the drive
+/// has them, with their bytes.
+#[tokio::test(start_paused = true)]
+async fn a_remote_rotation_of_three_hydrated_names_keeps_their_bytes() {
+	let world = unstarted();
+	let (a, a_identity) = world.placed(&root_dir(), "a.txt", b"a", true);
+	let (b, b_identity) = world.placed(&root_dir(), "b.txt", b"bb", true);
+	let (c, c_identity) = world.placed(&root_dir(), "c.txt", b"ccc", true);
+	let world = world.started().await;
+	world.drive.remote_rename(stable_of(&c), "tmp");
+	world.drive.remote_rename(stable_of(&b), "c.txt");
+	world.drive.remote_rename(stable_of(&a), "b.txt");
+	world.drive.remote_rename(stable_of(&c), "a.txt");
+	world.settle().await;
+	assert_eq!(world.identity("a.txt"), Some(c_identity));
+	assert_eq!(world.identity("b.txt"), Some(a_identity));
+	assert_eq!(world.identity("c.txt"), Some(b_identity));
+	assert_eq!(world.state("a.txt").unwrap().on_disk(), 3);
+	assert_eq!(world.state("b.txt").unwrap().on_disk(), 1);
+	assert_eq!(world.state("c.txt").unwrap().on_disk(), 2);
+	assert_eq!(world.local.entries().len(), 3);
+	assert!(!hydrated_any(&world), "{:?}", world.local.ops());
+	assert_eq!(world.drive.writes(), Vec::new());
 }
 
 #[tokio::test(start_paused = true)]

@@ -275,6 +275,8 @@ struct LocalState {
 	after_copy: Option<Hook>,
 	/// What a test runs once the provider's next read of a file's ranges on disk returns.
 	after_ranges: Option<Hook>,
+	/// What a test runs as the provider's next clean rename starts.
+	before_rename_clean: Option<Hook>,
 	/// Paths every read of a range not on disk of which waits out the platform's limit and fails
 	/// with `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, as a file left with a fetch nobody serves does
 	/// (measured on Windows); any other file's such read is refused.
@@ -795,6 +797,7 @@ impl FakeLocal {
 			connection: FakeConnection::Serving,
 			after_copy: None,
 			after_ranges: None,
+			before_rename_clean: None,
 			stuck_reads: HashSet::new(),
 			short_reads: HashSet::new(),
 			stalled_reads: HashSet::new(),
@@ -816,6 +819,12 @@ impl FakeLocal {
 	/// before the read returns, the state not locked meanwhile.
 	pub fn after_next_ranges(&self, hook: impl FnOnce() + Send + 'static) {
 		self.state().after_ranges = Some(Hook(Box::new(hook)));
+	}
+
+	/// Runs `hook` as the provider's next clean rename starts, before it does anything, the state
+	/// not locked meanwhile: what another job did in between the provider's look and its rename.
+	pub fn before_next_rename_clean(&self, hook: impl FnOnce() + Send + 'static) {
+		self.state().before_rename_clean = Some(Hook(Box::new(hook)));
 	}
 
 	/// Makes every read of a range of `path` not on disk wait out the platform's limit and fail,
@@ -3228,6 +3237,10 @@ impl LocalFs for FakeLocal {
 		to: &RootPath,
 		expect: PlaceholderIdentity,
 	) -> Result<(), LocalError> {
+		let before = self.state().before_rename_clean.take();
+		if let Some(Hook(hook)) = before {
+			hook();
+		}
 		let mut state = self.state();
 		if let Some(error) = state.fail_rename.take() {
 			return Err(error);
