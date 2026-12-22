@@ -18710,18 +18710,40 @@ async fn a_pass_that_ran_is_not_over_until_its_problems_are_kept() {
 	assert!(!problems.unsaved());
 	let control = engine.control_channel(pair).await;
 
-	let mut pass = Box::pin(engine.sync_once(pair));
-	let mut saved_late = false;
+	// Whoever holds the store from the pass's last event on keeps it from saving.
+	let (held, is_held) = std::sync::mpsc::channel();
+	let (release, released) = std::sync::mpsc::channel::<()>();
+	let mut holder = Some(move || {
+		let _busy = locked(&store);
+		held.send(()).unwrap();
+		released.recv().unwrap();
+	});
+	let completed = Arc::new(AtomicBool::new(false));
+	let now_completed = Arc::clone(&completed);
+	let mut observer = move |event| {
+		if matches!(event, SyncEvent::PassCompleted { .. }) {
+			std::thread::spawn(holder.take().unwrap());
+			is_held.recv().unwrap();
+			now_completed.store(true, Ordering::Relaxed);
+		}
+	};
+	let mut pass = Box::pin(engine.sync_once_observed(pair, &mut observer));
 	std::future::poll_fn(|cx| {
-		let polled = pass.as_mut().poll(cx);
-		saved_late |= problems.unsaved();
-		assert!(!problems.unsaved() || !control.is_closed());
-		polled
+		assert!(pass.as_mut().poll(cx).is_pending());
+		if completed.load(Ordering::Relaxed) {
+			std::task::Poll::Ready(())
+		} else {
+			std::task::Poll::Pending
+		}
 	})
-	.await
-	.unwrap();
+	.await;
+	assert!(problems.unsaved());
+	assert!(!control.is_closed());
+
+	release.send(()).unwrap();
+	pass.await.unwrap();
 	unlock(&local);
-	assert!(saved_late);
+	assert!(control.is_closed());
 	assert!(!problems.unsaved());
 }
 
