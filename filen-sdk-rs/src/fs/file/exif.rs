@@ -62,7 +62,7 @@ mod imp {
 	use std::task::{Context, Poll, ready};
 
 	use bytes::{Buf, Bytes};
-	use chrono::{DateTime, Utc};
+	use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeDelta, TimeZone, Utc};
 	use futures::FutureExt;
 	use nom_exif::{AsyncMediaSource, EntryValue, Exif, ExifTag, MediaParser, TrackInfoTag};
 	use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
@@ -157,12 +157,34 @@ mod imp {
 		}
 	}
 
-	fn entry_value_to_utc(v: &EntryValue) -> Option<chrono::DateTime<chrono::Utc>> {
+	/// EXIF dates are wall-clock times whose UTC offset is a tag of its own, which many cameras and
+	/// editors leave out. Without it the best guess is that the photo was taken in this device's
+	/// time zone. Track dates always carry an offset.
+	fn entry_value_to_utc(v: &EntryValue) -> Option<DateTime<Utc>> {
 		match v {
-			EntryValue::DateTime(dt) => Some(dt.with_timezone(&chrono::Utc).round_subsecs(3)),
-			EntryValue::NaiveDateTime(ndt) => Some(ndt.and_utc().round_subsecs(3)),
+			EntryValue::DateTime(dt) => Some(dt.with_timezone(&Utc)),
+			EntryValue::NaiveDateTime(ndt) => {
+				wall_clock_to_utc(*ndt, |time| Local.from_local_datetime(time))
+			}
 			_ => None,
 		}
+		.map(|time| time.round_subsecs(3))
+	}
+
+	/// The instant a clock in the zone `resolve` stands for showed `time`: the first of the two when
+	/// the clocks were set back over it, and the one a clock not yet set forward showed when they
+	/// skipped it.
+	pub(super) fn wall_clock_to_utc<Tz: TimeZone>(
+		time: NaiveDateTime,
+		resolve: impl Fn(&NaiveDateTime) -> LocalResult<DateTime<Tz>>,
+	) -> Option<DateTime<Utc>> {
+		const SKIPPED: TimeDelta = TimeDelta::hours(3);
+
+		let instant = resolve(&time).earliest().or_else(|| {
+			let before = resolve(&time.checked_sub_signed(SKIPPED)?).latest()?;
+			before.checked_add_signed(SKIPPED)
+		})?;
+		Some(instant.with_timezone(&Utc))
 	}
 
 	/// EXIF teeing state owned by `FileWriter` when EXIF parsing is enabled.
@@ -409,7 +431,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use chrono::TimeZone;
+	use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	use {
 		std::io::{ErrorKind, SeekFrom},
@@ -518,6 +540,141 @@ mod tests {
 		imp::parse_exif_stream(rx, ExifMediaKind::Image)
 			.await
 			.unwrap_err();
+	}
+
+	/// A JPEG whose EXIF holds only its dates: `DateTimeOriginal`, the same `ModifyDate`, and
+	/// `OffsetTimeOriginal` when `offset` is given.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	fn jpeg_taken_at(time: &str, offset: Option<&str>) -> Vec<u8> {
+		const ASCII: u16 = 2;
+		const LONG: u16 = 4;
+
+		// One IFD at `start`, its strings right behind it.
+		fn ifd(start: usize, entries: &[(u16, Result<&str, u32>)]) -> Vec<u8> {
+			let mut strings = start + 2 + entries.len() * 12 + 4;
+			let mut head = u16::try_from(entries.len()).unwrap().to_be_bytes().to_vec();
+			let mut tail = Vec::new();
+			for (tag, value) in entries {
+				head.extend(tag.to_be_bytes());
+				let (kind, count, value) = match value {
+					Ok(text) => {
+						let at = strings;
+						tail.extend(text.as_bytes());
+						tail.push(0);
+						strings += text.len() + 1;
+						(ASCII, text.len() + 1, u32::try_from(at).unwrap())
+					}
+					Err(long) => (LONG, 1, *long),
+				};
+				head.extend(kind.to_be_bytes());
+				head.extend(u32::try_from(count).unwrap().to_be_bytes());
+				head.extend(value.to_be_bytes());
+			}
+			head.extend([0; 4]);
+			head.extend(tail);
+			head
+		}
+
+		let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec();
+		let first = |exif_at| ifd(8, &[(0x0132, Ok(time)), (0x8769, Err(exif_at))]);
+		let exif_at = 8 + first(0).len();
+		tiff.extend(first(u32::try_from(exif_at).unwrap()));
+		let mut exif = vec![(0x9003, Ok(time))];
+		exif.extend(offset.map(|offset| (0x9011, Ok(offset))));
+		tiff.extend(ifd(exif_at, &exif));
+
+		let mut jpeg = b"\xff\xd8\xff\xe1".to_vec();
+		jpeg.extend(u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+		jpeg.extend(b"Exif\0\0");
+		jpeg.extend(tiff);
+		// Image data: the parser refuses a file too short to tell its format.
+		jpeg.extend(b"\xff\xda\0\x02");
+		jpeg.extend([0; 256]);
+		jpeg.extend(b"\xff\xd9");
+		jpeg
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	async fn image_times(jpeg: Vec<u8>) -> ExifTimes {
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		tx.try_send(bytes::Bytes::from(jpeg)).unwrap();
+		drop(tx);
+		imp::parse_exif_stream(rx, ExifMediaKind::Image)
+			.await
+			.unwrap()
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	#[tokio::test]
+	async fn a_photo_without_an_offset_was_taken_in_the_devices_time_zone() {
+		let taken = chrono::Local
+			.with_ymd_and_hms(2026, 12, 22, 17, 56, 51)
+			.unwrap()
+			.with_timezone(&Utc);
+
+		let times = image_times(jpeg_taken_at("2026:12:22 17:56:51", None)).await;
+		assert_eq!(times.created, Some(taken));
+		assert_eq!(times.modified, Some(taken));
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	#[tokio::test]
+	async fn a_photo_with_an_offset_keeps_it() {
+		let times = image_times(jpeg_taken_at("2026:12:22 17:56:51", Some("+09:00"))).await;
+		assert_eq!(
+			times.created,
+			Some(Utc.with_ymd_and_hms(2026, 12, 22, 8, 56, 51).unwrap())
+		);
+	}
+
+	/// Central European time around the two clock changes of 2026.
+	fn berlin(time: &NaiveDateTime) -> LocalResult<DateTime<FixedOffset>> {
+		let at = |month, day, hour| {
+			NaiveDate::from_ymd_opt(2026, month, day)
+				.unwrap()
+				.and_hms_opt(hour, 0, 0)
+				.unwrap()
+		};
+		let with = |hours| {
+			FixedOffset::east_opt(hours * 3600)
+				.unwrap()
+				.from_local_datetime(time)
+				.unwrap()
+		};
+		let (winter, summer) = (with(1), with(2));
+		if (at(3, 29, 2)..at(3, 29, 3)).contains(time) {
+			LocalResult::None
+		} else if (at(10, 25, 2)..at(10, 25, 3)).contains(time) {
+			LocalResult::Ambiguous(summer, winter)
+		} else if (at(3, 29, 3)..at(10, 25, 2)).contains(time) {
+			LocalResult::Single(summer)
+		} else {
+			LocalResult::Single(winter)
+		}
+	}
+
+	#[test]
+	fn a_wall_clock_time_is_read_with_the_offset_of_its_own_date() {
+		let utc = |month, day, hour, minute| {
+			let time = NaiveDate::from_ymd_opt(2026, month, day)
+				.unwrap()
+				.and_hms_opt(hour, minute, 0)
+				.unwrap();
+			imp::wall_clock_to_utc(time, berlin)
+		};
+		let instant = |month, day, hour, minute| {
+			Some(
+				Utc.with_ymd_and_hms(2026, month, day, hour, minute, 0)
+					.unwrap(),
+			)
+		};
+
+		assert_eq!(utc(12, 22, 17, 56), instant(12, 22, 16, 56));
+		assert_eq!(utc(7, 1, 17, 56), instant(7, 1, 15, 56));
+		// Shown twice: the first one.
+		assert_eq!(utc(10, 25, 2, 30), instant(10, 25, 0, 30));
+		// Never shown: a clock still on winter time.
+		assert_eq!(utc(3, 29, 2, 30), instant(3, 29, 1, 30));
 	}
 
 	/// An ISO-BMFF box: its 32-bit size, its type, then `body`.

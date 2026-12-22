@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use filen_macros::shared_test_runtime;
 use filen_sdk_rs::fs::{HasName, HasUUID, file::FileBuilderOptionalName};
 
@@ -6,9 +6,13 @@ use filen_sdk_rs::fs::{HasName, HasUUID, file::FileBuilderOptionalName};
 /// (`CreateDate` and `ModifyDate` also set to the same value).
 const EXIF_SAMPLE_JPEG: &[u8] = include_bytes!("fixtures/exif_sample.jpg");
 
-/// `DateTimeOriginal` value baked into `EXIF_SAMPLE_JPEG`.
+/// `DateTimeOriginal` value baked into `EXIF_SAMPLE_JPEG`. The fixture has no offset tag, so it is
+/// read in the time zone these tests run in.
 fn known_exif_time() -> DateTime<Utc> {
-	Utc.with_ymd_and_hms(2020, 6, 15, 10, 30, 0).unwrap()
+	Local
+		.with_ymd_and_hms(2020, 6, 15, 10, 30, 0)
+		.unwrap()
+		.with_timezone(&Utc)
 }
 
 /// Returns the `created` time from a `RemoteFile` after re-fetching it
@@ -49,7 +53,11 @@ async fn fixture_produces_parseable_exif() {
 			assert_eq!(dt.with_timezone(&Utc), known, "fixture date mismatch");
 		}
 		EntryValue::NaiveDateTime(ndt) => {
-			assert_eq!(ndt.and_utc(), known, "fixture date mismatch");
+			assert_eq!(
+				ndt.and_local_timezone(Local).unwrap(),
+				known,
+				"fixture date mismatch"
+			);
 		}
 		other => panic!("unexpected EntryValue variant: {:?}", other),
 	}
