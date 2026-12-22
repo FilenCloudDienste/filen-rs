@@ -17,7 +17,10 @@ const GATEWAY_URLS: [&str; 8] = [
 	"https://gateway.filen-6.net",
 ];
 
-const EGEST_URLS: [&str; 8] = [
+/// How many hosts serve each kind of transfer.
+pub(crate) const TRANSFER_HOSTS: usize = 8;
+
+const EGEST_URLS: [&str; TRANSFER_HOSTS] = [
 	"https://egest.filen.io",
 	"https://egest.filen.net",
 	"https://egest.filen-1.net",
@@ -28,7 +31,7 @@ const EGEST_URLS: [&str; 8] = [
 	"https://egest.filen-6.net",
 ];
 
-const INGEST_URLS: [&str; 8] = [
+const INGEST_URLS: [&str; TRANSFER_HOSTS] = [
 	"https://ingest.filen.io",
 	"https://ingest.filen.net",
 	"https://ingest.filen-1.net",
@@ -76,7 +79,7 @@ pub fn random_ingest_url() -> &'static str {
 /// The hosts that serve the same kind of transfer as `host` (a host name, no scheme), when it is
 /// one of them: the egest hosts for an egest host, the ingest hosts for an ingest one. A transfer's
 /// request that failed is sent to another of them.
-pub(crate) fn transfer_hosts(host: &str) -> Option<[&'static str; 8]> {
+pub(crate) fn transfer_hosts(host: &str) -> Option<[&'static str; TRANSFER_HOSTS]> {
 	let host_of = |url: &'static str| url.strip_prefix("https://").unwrap_or(url);
 	[INGEST_URLS, EGEST_URLS]
 		.into_iter()

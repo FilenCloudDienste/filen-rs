@@ -893,6 +893,9 @@ pub(crate) struct SharedClientState {
 	/// The servers this client heard back from (see [`ServerAnswers`]), shared by every client
 	/// cloned from it.
 	answers: Arc<ServerAnswers>,
+	/// What this client's chunk uploads took to be answered of late, shared by every client cloned
+	/// from it: what cuts the wait of one that gets no response (see [`transfer::UploadPace`]).
+	upload_pace: Arc<transfer::UploadPace>,
 	/// How many times this client's socket has connected, shared by every client cloned from it:
 	/// counted before any listener hears of the connection (see
 	/// `ConnectedListenerManager::into_connected`).
@@ -991,6 +994,11 @@ impl SharedClientState {
 			archives,
 			batch_window: config.batch_window.min(MAX_BATCH_WINDOW),
 			answers: Arc::default(),
+			// over fetch a host's uploads share one HTTP/2 connection
+			upload_pace: Arc::new(transfer::UploadPace::new(cfg!(all(
+				target_family = "wasm",
+				target_os = "unknown"
+			)))),
 			socket_connections: Arc::default(),
 		})
 	}
@@ -1241,7 +1249,6 @@ async fn execute_request(
 		.body()
 		.and_then(reqwest::Body::as_bytes)
 		.map_or(0, |body| u64::try_from(body.len()).unwrap_or(u64::MAX));
-	let response = client.execute(request);
 	// A timeout ends a chunk of a transfer for another attempt, any other request for good. So
 	// does the network's return while a chunk still waits for its response.
 	let returned = |returned: transfer::NetworkReturned| {
@@ -1252,41 +1259,59 @@ async fn execute_request(
 		))
 	};
 	let timed_out = |timeout| retry::RetryError::RetryIfTransfer(Error::from(timeout));
+	// A chunk's wait, started as it is sent, and where an upload's answer waits for its envelope
+	// (see `transfer::PendingAnswer`).
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	let (response, timer) = match timing {
-		transfer::Timing::Standard => {
-			let deadline = fetch_timeout::response_deadline(body_len);
-			fetch_timeout::FetchTimer::await_response(deadline, None, response)
+	let ((response, timer), answered) =
+		match timing {
+			transfer::Timing::Standard => {
+				let mut wait =
+					transfer::ResponseDeadline::fixed(fetch_timeout::response_deadline(body_len))
+						.start(request.url());
+				let response = client.execute(request);
+				let response = fetch_timeout::FetchTimer::await_response(&mut wait, None, response)
+					.await
+					.map_err(timed_out)?;
+				(response, None)
+			}
+			transfer::Timing::Transfer {
+				response: deadline,
+				net,
+				answer,
+			} => {
+				let mut wait = deadline.start(request.url());
+				let response = client.execute(request);
+				let response = transfer::unless_returned(
+					fetch_timeout::FetchTimer::await_response(&mut wait, Some(net), response),
+				)
 				.await
-				.map_err(timed_out)?
-		}
-		transfer::Timing::Transfer {
-			response: deadline,
-			net,
-		} => transfer::unless_returned(fetch_timeout::FetchTimer::await_response(
-			deadline,
-			Some(net),
-			response,
-		))
-		.await
-		.map_err(returned)?
-		.map_err(timed_out)?,
-	};
+				.map_err(returned)?
+				.map_err(timed_out)?;
+				(response, answer.map(|answer| (wait, answer)))
+			}
+		};
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-	let response = match timing {
-		transfer::Timing::Standard => response.await,
+	let (response, answered) = match timing {
+		transfer::Timing::Standard => (client.execute(request).await, None),
 		transfer::Timing::Transfer {
 			response: deadline,
 			net,
+			answer,
 			body_idle,
-		} => transfer::unless_returned(transfer::await_response(deadline, &net, response))
-			.await
-			.map_err(returned)?
-			.map_err(timed_out)?
-			.map(|response| match body_idle {
-				Some(idle) => transfer::bound_body(response, idle, net),
-				None => response,
-			}),
+		} => {
+			let mut wait = deadline.start(request.url());
+			let response = client.execute(request);
+			let response =
+				transfer::unless_returned(transfer::await_response(&mut wait, &net, response))
+					.await
+					.map_err(returned)?
+					.map_err(timed_out)?
+					.map(|response| match body_idle {
+						Some(idle) => transfer::bound_body(response, idle, net),
+						None => response,
+					});
+			(response, answer.map(|answer| (wait, answer)))
+		}
 	};
 	let response = response
 		.inspect(|resp| answers.note(resp.url(), resp.status()))
@@ -1344,6 +1369,9 @@ async fn execute_request(
 				}
 			}
 		})?;
+	if let Some((wait, answer)) = answered {
+		wait.answered(&answer);
+	}
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	let response = fetch_timeout::TimedResponse::new(response, timer);
 	Ok(response)
@@ -1729,7 +1757,7 @@ impl AuthClient {
 	) {
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		{
-			self.unauthed.state.upload_kbps.store(
+			let before = self.unauthed.state.upload_kbps.swap(
 				upload_kbps.map_or(0, NonZeroU32::get),
 				std::sync::atomic::Ordering::Relaxed,
 			);
@@ -1741,8 +1769,15 @@ impl AuthClient {
 					.limiter
 					.change_rate_per_sec(download_kbps)
 			);
+			// An upload's body goes out under the limit, so what the uploads took says nothing of
+			// the link under another one. Forgotten once the new rate holds: an attempt started
+			// before that is not paced.
+			if before != upload_kbps.map_or(0, NonZeroU32::get) {
+				self.unauthed.state.upload_pace.forget();
+			}
 		}
-		// whole chunks at a time, so no rate needs clamping
+		// Whole chunks at a time, so no rate needs clamping. A chunk waits for the limit before it
+		// is sent, so the time its response takes, the pace, is the link's under any limit.
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		futures::join!(
 			self.unauthed
@@ -2112,7 +2147,7 @@ impl UnauthClient {
 				builder
 			}
 		};
-		let timing = self.transfer_timing(0, net.clone());
+		let timing = self.transfer_timing(0, net.clone(), None);
 		builder
 			.service_fn(move |request| {
 				execute_request(request, Arc::clone(&self.state.answers), timing.clone())
@@ -2125,11 +2160,12 @@ impl UnauthClient {
 	}
 
 	/// How a chunk of a transfer whose request body is `body_len` bytes waits for its answer (see
-	/// [`transfer::response_deadline`]), with as many transfers sharing the link as may run.
+	/// [`transfer::ResponseDeadline`]), with as many transfers sharing the link as may run.
 	fn transfer_timing(
 		&self,
 		body_len: usize,
 		net: crate::network::TransferNet,
+		answer: Option<Arc<transfer::PendingAnswer>>,
 	) -> transfer::Timing {
 		#[cfg(test)]
 		if self.state.untimed_transfers {
@@ -2148,12 +2184,14 @@ impl UnauthClient {
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		let upload_limit = None;
 		transfer::Timing::Transfer {
-			response: transfer::response_deadline(
+			response: transfer::ResponseDeadline::transfer(
 				u64::try_from(body_len).unwrap_or(u64::MAX),
 				self.state.limits.transfer_concurrency(),
 				transfer::body_rate(upload_limit),
+				&self.state.upload_pace,
 			),
 			net,
+			answer,
 			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 			body_idle: self.state.read_timeout,
 		}
@@ -2534,7 +2572,10 @@ impl AuthClient {
 		Res: DeserializeOwned + Debug + MaybeSend,
 	{
 		let slot = ResponseSlot::new();
-		let timing = self.unauthed.transfer_timing(request.len(), net.clone());
+		let answer = Arc::new(transfer::PendingAnswer::default());
+		let timing =
+			self.unauthed
+				.transfer_timing(request.len(), net.clone(), Some(Arc::clone(&answer)));
 		let accepted = self
 			.post_chunk_stack(
 				Request::new(
@@ -2548,7 +2589,10 @@ impl AuthClient {
 				DeserializeLayer::<Json>::new(&slot),
 			)
 			.await?;
-		slot.into_response(accepted)
+		let response = slot.into_response(accepted)?;
+		// its envelope says it succeeded: the link's pace hears of it
+		answer.succeeded();
+		Ok(response)
 	}
 
 	/// The stack of [`Self::post_raw_bytes_auth`].

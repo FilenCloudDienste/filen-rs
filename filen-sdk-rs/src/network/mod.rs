@@ -266,6 +266,18 @@ fn with_pauses<R>(f: impl FnOnce(&[(Instant, Instant)]) -> R) -> R {
 	PAUSES.with(|pauses| f(&pauses.borrow()))
 }
 
+/// When the host last resumed the future being polled, if it paused it and resumed it after
+/// `from`.
+pub(crate) fn resumed_after(from: Instant) -> Option<Instant> {
+	with_pauses(|pauses| {
+		pauses
+			.iter()
+			.map(|&(_, end)| end)
+			.filter(|&end| end > from)
+			.max()
+	})
+}
+
 /// The time between `from` and `to` the host paused the future being polled.
 fn paused_between(from: Instant, to: Instant) -> Duration {
 	with_pauses(|pauses| {
