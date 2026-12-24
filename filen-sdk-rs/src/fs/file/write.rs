@@ -983,6 +983,50 @@ where
 	}
 }
 
+// For a caller whose source reads ahead of what is written: the wasm build's JS streams.
+#[cfg(any(
+	all(target_family = "wasm", target_os = "unknown", feature = "wasm-full"),
+	all(test, feature = "uniffi")
+))]
+impl<'a, F, Fut> FileWriter<'a, F, Fut>
+where
+	F: FnOnce(Blake3Hash, u64) -> Fut + MaybeSend + 'a,
+{
+	/// Waits until the file may move: it has its slot and, unless it is known to be empty, its
+	/// first chunk's memory, which the first bytes written then go into. The slot alone would not
+	/// do, as without a files-at-once limit every file has one. Before anything is written.
+	pub(crate) async fn admitted(&mut self) {
+		// a writer past its uploading phase has nothing to wait for
+		let Ok(uploading) = self.state.uploading() else {
+			return;
+		};
+		let chunk_size = uploading.next_chunk_size();
+		if let (Some(chunk_size), Some(_)) = (chunk_size, uploading.size) {
+			let chunk = uploading.reserve_chunk(chunk_size).await;
+			uploading.allocated_chunks.push(chunk);
+			return;
+		}
+		if let Some(slot) = &uploading.slot {
+			slot.admitted(&uploading.net).await;
+		}
+		if let Some(chunk_size) = chunk_size {
+			// Not paced ahead: a file of an unknown size may be empty, and would wait for a full
+			// chunk's bandwidth, and keep it from others until its end is read, to send nothing.
+			let state = uploading.client.client().state();
+			let chunk = Chunk::wait_for_memory(chunk_size, state, &uploading.net).await;
+			uploading.allocated_chunks.push(chunk);
+		}
+	}
+
+	/// Tees what is written to `exif_tee`, for a writer made without a tee because its file had to
+	/// wait. Before anything is written.
+	pub(crate) fn tee_exif(&mut self, exif_tee: Option<ExifTeeState>) {
+		if let Ok(uploading) = self.state.uploading() {
+			uploading.exif_tee = exif_tee;
+		}
+	}
+}
+
 // Chunk by chunk, for a caller that reads the file's bytes into its chunks itself instead of
 // writing them through `AsyncWrite`. A file is written one way or the other, not both.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]

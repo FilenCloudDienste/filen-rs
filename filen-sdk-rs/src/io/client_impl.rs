@@ -11,6 +11,11 @@ use std::{
 use filen_types::crypto::Blake3Hash;
 use futures::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(any(
+	all(target_family = "wasm", target_os = "unknown", feature = "wasm-full"),
+	all(test, feature = "uniffi")
+))]
+use crate::fs::file::client_impl::defer_exif_tee_from_builder;
 use crate::{
 	Error,
 	auth::{Client, shared_client::SharedClient},
@@ -56,6 +61,32 @@ const IO_BUFFER_SIZE: usize = 1024 * 64; // 64 KiB
 fn copy_buffer_len(len: Option<u64>) -> usize {
 	len.and_then(|len| usize::try_from(len).ok())
 		.map_or(IO_BUFFER_SIZE, |len| len.min(IO_BUFFER_SIZE))
+}
+
+/// Uploads everything `reader` gives through `writer` and finishes the file.
+async fn upload_to_end<'a, F, Fut>(
+	mut writer: FileWriter<'a, F, Fut>,
+	reader: &mut (impl AsyncReadExt + Unpin),
+	known_size: Option<u64>,
+) -> Result<RemoteFile, Error>
+where
+	F: 'a + FnOnce(Blake3Hash, u64) -> Fut + MaybeSend,
+	Fut: 'a + Future<Output = Result<(), Error>> + MaybeSend,
+	FileWriter<'a, F, Fut>: Unpin,
+{
+	// change to BorrowedBuf when `core_io_borrowed_buf` is stabilized
+	// https://github.com/rust-lang/rust/issues/117693
+	let mut buffer = vec![0u8; copy_buffer_len(known_size)];
+	loop {
+		let bytes_read = reader.read(&mut buffer).await?;
+		if bytes_read == 0 {
+			break;
+		}
+		writer.write_all(&buffer[..bytes_read]).await?;
+	}
+	writer.close().await?;
+	// SAFETY: conversion will always succeed because we called close on the writer
+	Ok(writer.into_remote_file().unwrap())
 }
 
 impl Client {
@@ -107,26 +138,46 @@ impl Client {
 		Fut: 'a + Future<Output = Result<(), Error>> + MaybeSend,
 		FileWriter<'a, F, Fut>: Unpin,
 	{
-		let mut writer = self.inner_get_file_writer(
+		let writer = self.inner_get_file_writer(
 			base_file,
 			callback,
 			known_size,
 			confirm_completion_callback,
 			exif_tee,
 		);
-		// change to BorrowedBuf when `core_io_borrowed_buf` is stabilized
-		// https://github.com/rust-lang/rust/issues/117693
-		let mut buffer = vec![0u8; copy_buffer_len(known_size)];
-		loop {
-			let bytes_read = reader.read(&mut buffer).await?;
-			if bytes_read == 0 {
-				break;
-			}
-			writer.write_all(&buffer[..bytes_read]).await?;
-		}
-		writer.close().await?;
-		// SAFETY: conversion will always succeed because we called close on the writer
-		Ok(writer.into_remote_file().unwrap())
+		upload_to_end(writer, reader, known_size).await
+	}
+
+	/// [`upload_file_from_reader`](Self::upload_file_from_reader) for a reader that reads ahead of
+	/// the upload: `open` starts it only once the file may move (see [`FileWriter::admitted`]), so
+	/// a waiting file reads nothing. Nor does it have its EXIF parser yet. An upload dropped before
+	/// then drops `open` uncalled.
+	#[cfg(any(
+		all(target_family = "wasm", target_os = "unknown", feature = "wasm-full"),
+		all(test, feature = "uniffi")
+	))]
+	#[tracing::instrument(level = "debug", name = "upload_file", skip_all)]
+	pub(crate) async fn upload_file_in_turn<'a, T>(
+		&'a self,
+		builder: FileBuilder,
+		open: impl FnOnce() -> T,
+		callback: Option<MaybeSendCallback<'a, u64>>,
+		known_size: Option<u64>,
+	) -> Result<RemoteFile, Error>
+	where
+		T: AsyncReadExt + Unpin,
+	{
+		let (start_exif_tee, base_file) = defer_exif_tee_from_builder(builder);
+		let mut writer = self.inner_get_file_writer::<fn(Blake3Hash, u64) -> DummyFuture, _>(
+			Arc::new(base_file),
+			callback,
+			known_size,
+			None,
+			None,
+		);
+		writer.admitted().await;
+		writer.tee_exif(start_exif_tee.map(|start| start()));
+		upload_to_end(writer, &mut open(), known_size).await
 	}
 
 	#[tracing::instrument(level = "debug", name = "upload_file", skip_all)]

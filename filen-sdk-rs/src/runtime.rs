@@ -1112,14 +1112,6 @@ mod commander_thread {
 		pub(crate) fn new(value: T) -> Self {
 			Self(Some(value))
 		}
-
-		/// Takes the value back, on the commander, to drop it where it is: dropping this on the
-		/// commander would hand it to the commander again, which a worker may not do (see above).
-		pub(crate) fn into_inner(mut self) -> T {
-			self.0
-				.take()
-				.expect("only Drop and this take the value (should be impossible)")
-		}
 	}
 
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -1129,7 +1121,7 @@ mod commander_thread {
 		fn deref(&self) -> &T {
 			self.0
 				.as_ref()
-				.expect("only Drop and `into_inner` take the value (should be impossible)")
+				.expect("only Drop takes the value (should be impossible)")
 		}
 	}
 
@@ -1392,7 +1384,8 @@ mod wasm_threading {
 		worker.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 		// The handler must outlive the worker; one small leaked closure per spawn is acceptable.
 		onerror.forget();
-		// The worker's own `postMessage` calls, which only ever send a port this thread asked for.
+		// The worker's own `postMessage` calls, which only ever answer a request of this thread's
+		// for a port: with the port, or that none comes.
 		let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
 			super::worker_ports::on_worker_message,
 		);
@@ -1446,7 +1439,7 @@ mod worker_ports {
 	};
 
 	/// What a thread does with the port it asked for, given `None` instead when its request was
-	/// dropped unsent on that thread.
+	/// dropped unsent.
 	type OnPort = Box<dyn FnOnce(Option<MessagePort>)>;
 
 	thread_local! {
@@ -1465,12 +1458,11 @@ mod worker_ports {
 	}
 
 	/// Asks for a port: a worker this thread spawned sends it with the returned request, and
-	/// `on_port` gets it here, or gets `None` should the request be dropped unsent on this thread.
-	/// A request dropped unsent on another thread is lost, and `on_port` never called, as it is
-	/// when a worker this thread did not spawn sends the port: the port goes to that worker's
-	/// parent, which closes it. Either way `on_port`, and all it owns, stays waiting here for good:
-	/// a thread asks only a worker it spawned, as the stream bridges ask the commander only on the
-	/// thread that spawned it.
+	/// `on_port` gets it here, or gets `None` should the request be dropped unsent, on this thread
+	/// or by that worker. A request a worker this thread did not spawn sends or drops is lost: the
+	/// port goes to that worker's parent, which closes it, and `on_port`, and all it owns, stays
+	/// waiting here for good. So a thread asks only a worker it spawned, as the stream bridges ask
+	/// the commander only on the thread that spawned it.
 	pub(crate) fn port_from_worker(
 		on_port: impl FnOnce(Option<MessagePort>) + 'static,
 	) -> PortRequest {
@@ -1486,8 +1478,7 @@ mod worker_ports {
 			let id = self.id.take().expect(
 				"only `send` and `drop` take the id, and both consume the request (should be impossible)",
 			);
-			let scope = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>()?;
-			scope.post_message_with_transfer(
+			worker_scope()?.post_message_with_transfer(
 				&Array::of2(&JsValue::from(id), &port),
 				&Array::of1(&port),
 			)
@@ -1496,21 +1487,41 @@ mod worker_ports {
 
 	impl Drop for PortRequest {
 		fn drop(&mut self) {
-			if let Some(on_port) = self.id.take().and_then(take_waiting) {
+			let Some(id) = self.id.take() else {
+				return;
+			};
+			if let Some(on_port) = take_waiting(id) {
 				on_port(None);
+				return;
+			}
+			// asked for by the parent, which a request without its port tells that none comes
+			let told = worker_scope()
+				.and_then(|scope| scope.post_message(&Array::of1(&JsValue::from(id))));
+			if let Err(e) = told {
+				tracing::error!("failed to tell a thread that no port comes: {e:?}");
 			}
 		}
+	}
+
+	fn worker_scope() -> Result<DedicatedWorkerGlobalScope, JsValue> {
+		js_sys::global()
+			.dyn_into::<DedicatedWorkerGlobalScope>()
+			.map_err(JsValue::from)
 	}
 
 	fn take_waiting(id: u64) -> Option<OnPort> {
 		WAITING.with_borrow_mut(|waiting| waiting.remove(&id))
 	}
 
-	/// Takes a message a worker this thread spawned posted to it: the port of a [`PortRequest`].
+	/// Takes a message a worker this thread spawned posted to it: the port of a [`PortRequest`], or
+	/// that none comes.
 	pub(super) fn on_worker_message(event: MessageEvent) {
 		let sent = event.data().dyn_into::<Array>().ok().and_then(|sent| {
 			let id = u64::try_from(sent.get(0)).ok()?;
-			let port = sent.get(1).dyn_into::<MessagePort>().ok()?;
+			let port = match sent.length() {
+				1 => None,
+				_ => Some(sent.get(1).dyn_into::<MessagePort>().ok()?),
+			};
 			Some((id, port))
 		});
 		let Some((id, port)) = sent else {
@@ -1518,11 +1529,15 @@ mod worker_ports {
 			return;
 		};
 		match take_waiting(id) {
-			Some(on_port) => on_port(Some(port)),
+			Some(on_port) => on_port(port),
 			// asked for by another thread, which the worker is no child of
 			None => {
-				tracing::error!("a worker sent a port no request on this thread waits for; closed");
-				port.close();
+				tracing::error!(
+					"a worker answered a request for a port that this thread did not make"
+				);
+				if let Some(port) = port {
+					port.close();
+				}
 			}
 		}
 	}

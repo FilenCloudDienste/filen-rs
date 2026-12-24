@@ -57,8 +57,8 @@ impl Drop for PortMessages {
 /// Opens a `MessageChannel` and sends one of its ports to the thread that made `request`, for the
 /// messages that thread posts to arrive here, on the other port.
 ///
-/// Fails only when the browser refuses a new channel, or the transfer of a port it just made, and
-/// the thread that made `request` is then never told.
+/// Fails only when the browser refuses a new channel, or the transfer of a port it just made, of
+/// which the thread that made `request` is never told.
 pub(crate) fn open(request: PortRequest) -> Result<PortMessages, Error> {
 	let channel = MessageChannel::new()
 		.map_err(|e| broken(format!("failed to open the stream's channel: {e:?}")))?;

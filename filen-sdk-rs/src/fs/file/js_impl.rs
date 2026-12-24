@@ -7,9 +7,7 @@ use std::rc::Rc;
 use crate::{
 	ErrorKind,
 	fs::file::traits::HasFileInfo,
-	js::{
-		network_dispatch, network_transfer, spawn_local_dispatch, stream_pump::spawn_stream_pump,
-	},
+	js::{network_dispatch, network_transfer, spawn_local_dispatch, stream_pump::stream_pump},
 	util::MaybeSendCallback,
 };
 
@@ -37,7 +35,7 @@ use futures::AsyncRead;
 use wasm_bindgen::prelude::JsValue;
 
 /// The bytes of a JS `ReadableStream`, which a task on the calling thread reads because the stream
-/// cannot be moved to the commander, and the commander puts into `receiver` (`spawn_stream_pump`).
+/// cannot be moved to the commander, and the commander puts into `receiver` (`StreamPump::start`).
 /// A read error arrives in-band as the last item and is returned as one, so the upload fails rather
 /// than taking the closed channel for the end of the stream and finishing a truncated file.
 #[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
@@ -107,7 +105,7 @@ impl JsClient {
 		&self,
 		params: crate::js::UploadFileStreamParams,
 	) -> Result<File, JsValue> {
-		let data_receiver = spawn_stream_pump(params.reader, params.known_size)?;
+		let (pump, broken) = stream_pump(params.reader, params.known_size)?;
 
 		// `progress` gets the bytes uploaded so far, as the writer counts them once each chunk is
 		// uploaded, not once it is read from the stream: the reads run ahead of the uploads by as
@@ -125,34 +123,30 @@ impl JsClient {
 
 		let this = self.inner();
 
-		let file = params
-			.managed_future
-			.into_js_managed_commander_future(move || {
-				let mut reader = StreamReader {
-					// on the commander, which drops it
-					receiver: data_receiver.into_inner(),
-					leftover: Bytes::new(),
-				};
-				async move {
-					let builder = params.file_builder_params.into_file_builder(&this)?;
-					let progress =
-						progress_sender.map(|sender| -> MaybeSendCallback<'static, u64> {
-							Rc::new(move |uploaded| {
-								// the dispatch ends only once every sender is gone
-								let _ = sender.send(uploaded);
-							})
-						});
-					network_transfer(network_sender)
-						.scope(this.upload_file_from_reader(
-							builder,
-							&mut reader,
-							progress,
-							params.known_size,
-						))
-						.await
-				}
-			})?
-			.await;
+		let managed_future = params.managed_future;
+		let upload = managed_future.into_js_managed_commander_future(move || async move {
+			let builder = params.file_builder_params.into_file_builder(&this)?;
+			let progress = progress_sender.map(|sender| -> MaybeSendCallback<'static, u64> {
+				Rc::new(move |uploaded| {
+					// the dispatch ends only once every sender is gone
+					let _ = sender.send(uploaded);
+				})
+			});
+			let open = || StreamReader {
+				receiver: pump.start(),
+				leftover: Bytes::new(),
+			};
+			network_transfer(network_sender)
+				.scope(this.upload_file_in_turn(builder, open, progress, params.known_size))
+				.await
+		})?;
+		let file = tokio::select! {
+			biased;
+			file = upload => file,
+			// A stream that breaks while the file waits for its turn fails the upload at once, which
+			// is dropped, ending it on the commander.
+			error = broken => Err(error),
+		};
 
 		// The upload has ended and dropped its senders. Its network states, the last that it
 		// ended, are delivered before the call settles, whatever its outcome; an abort that drops
@@ -468,21 +462,38 @@ impl UnauthJsClient {
 
 #[cfg(all(test, feature = "uniffi"))]
 mod tests {
-	use std::cell::RefCell;
+	use std::{
+		cell::RefCell,
+		num::{NonZeroU32, NonZeroUsize},
+		pin::pin,
+		sync::atomic::{AtomicUsize, Ordering},
+		time::Duration,
+	};
 
 	use filen_types::fs::Uuid;
 	use futures::{AsyncReadExt, TryStreamExt, stream};
 
 	use super::*;
 	use crate::{
-		ErrorKind, auth::test_support::offline_client, consts::CHUNK_SIZE_U64,
+		ErrorKind,
+		auth::{
+			Client,
+			http::ClientConfig,
+			test_support::offline_client,
+			unauth::{self, test_support::is_lock_request_failure},
+		},
+		consts::CHUNK_SIZE_U64,
+		fs::file::RemoteFile,
 		js::stream_pump::pump_stream,
+		network::{PauseClock, TransferNet, polled_with_pause},
+		schedule::Priority,
 	};
 
 	/// A reader over `items`, its channel closed after the last one as the pump closes it at the
 	/// end of the stream.
 	fn stream_reader(items: Vec<Result<Vec<u8>, Error>>) -> StreamReader {
-		let (sender, receiver) = tokio::sync::mpsc::channel(items.len());
+		// a channel has room for one item at least
+		let (sender, receiver) = tokio::sync::mpsc::channel(items.len().max(1));
 		for item in items {
 			sender
 				.try_send(item)
@@ -598,5 +609,240 @@ mod tests {
 			error.to_string(),
 			"Error of kind IO: context: error reading from stream: Custom { kind: Other, error: \"broken\" }"
 		);
+	}
+
+	/// Uploads a stream of 64 KiB chunks that breaks after `chunks` of them, pumped as the web
+	/// build pumps one, counting in `reads` how often the stream was read.
+	async fn upload_counting_reads(
+		client: &Client,
+		chunks: usize,
+		known_size: Option<u64>,
+		reads: &Arc<AtomicUsize>,
+	) -> Result<RemoteFile, Error> {
+		let builder = client.make_file_builder("payload.bin", Uuid::from_u128(1))?;
+		let reads = Arc::clone(reads);
+		let open = move || {
+			let source = stream::iter((0..=chunks).map(move |chunk| {
+				reads.fetch_add(1, Ordering::Relaxed);
+				if chunk < chunks {
+					Ok(vec![7u8; 64 * 1024])
+				} else {
+					Err(std::io::Error::other("broken"))
+				}
+			}));
+			let (sender, receiver) = tokio::sync::mpsc::channel(10);
+			tokio::spawn(pump_stream(source.into_async_read(), known_size, sender));
+			StreamReader {
+				receiver,
+				leftover: Bytes::new(),
+			}
+		};
+		client
+			.upload_file_in_turn(builder, open, None, known_size)
+			.await
+	}
+
+	/// Runs `upload` until nothing more happens, which must leave it waiting.
+	async fn left_waiting(upload: impl Future<Output = Result<RemoteFile, Error>>) {
+		let waited = tokio::time::timeout(Duration::from_secs(60), upload).await;
+		assert!(waited.is_err(), "the upload did not wait: {waited:?}");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn uploads_waiting_for_a_slot_read_nothing_of_their_streams() {
+		let client = offline_client();
+		let slots = client.client().state().file_slots();
+		slots.set_cap(NonZeroUsize::new(1));
+		let moving = TransferNet::new(None).take_turn(slots).await;
+		let reads = Arc::new(AtomicUsize::new(0));
+		let mut waiting =
+			pin!(futures::future::join_all((0..50).map(|_| {
+				upload_counting_reads(&client, 4, Some(CHUNK_SIZE_U64), &reads)
+			})));
+
+		let waited = tokio::time::timeout(Duration::from_secs(60), waiting.as_mut()).await;
+		assert!(waited.is_err());
+		assert_eq!(slots.queued(), 50);
+		assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+		// each reads its stream, to the break after its 4 chunks, once it has the slot
+		drop(moving);
+		for uploaded in waiting.await {
+			assert_eq!(uploaded.unwrap_err().kind(), ErrorKind::IO);
+		}
+		assert_eq!(reads.load(Ordering::Relaxed), 50 * 5);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn uploads_waiting_for_memory_read_nothing_of_their_streams() {
+		let client = offline_client();
+		let state = client.client().state();
+		assert_eq!(state.file_slots().cap(), None);
+		let memory = state.memory_semaphore();
+		let held = memory.try_acquire(memory.available_permits(), Priority::LAST);
+		let reads = Arc::new(AtomicUsize::new(0));
+		// of a known size, and of one only its end tells
+		for known_size in [Some(CHUNK_SIZE_U64), None] {
+			left_waiting(upload_counting_reads(&client, 4, known_size, &reads)).await;
+		}
+		assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+		drop(held);
+		let uploaded = upload_counting_reads(&client, 4, None, &reads).await;
+		assert_eq!(uploaded.unwrap_err().kind(), ErrorKind::IO);
+		assert_eq!(reads.load(Ordering::Relaxed), 5);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_upload_dropped_while_it_waits_leaves_the_line_with_its_stream_unread() {
+		let client = offline_client();
+		let state = client.client().state();
+		let slots = state.file_slots();
+		slots.set_cap(NonZeroUsize::new(1));
+		let free = state.memory_semaphore().available_permits();
+		let moving = TransferNet::new(None).take_turn(slots).await;
+		let reads = Arc::new(AtomicUsize::new(0));
+
+		// dropped as its wait times out
+		left_waiting(upload_counting_reads(&client, 4, None, &reads)).await;
+
+		assert_eq!(slots.queued(), 0);
+		drop(moving);
+		assert_eq!(slots.running(), 0);
+		assert_eq!(state.memory_semaphore().available_permits(), free);
+		assert_eq!(reads.load(Ordering::Relaxed), 0);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_upload_paused_while_it_waits_reads_its_stream_only_once_resumed() {
+		let client = offline_client();
+		let slots = client.client().state().file_slots();
+		slots.set_cap(NonZeroUsize::new(1));
+		let moving = TransferNet::new(None).take_turn(slots).await;
+		let reads = Arc::new(AtomicUsize::new(0));
+		let mut clock = PauseClock::default();
+		let mut upload = pin!(upload_counting_reads(&client, 4, None, &reads));
+		let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+		assert!(polled_with_pause(&mut clock, || upload.as_mut().poll(&mut cx)).is_pending());
+
+		clock.set(true);
+		drop(moving);
+		// a pump started by then would read
+		tokio::task::yield_now().await;
+		// the slot is free, and the paused upload has not taken it
+		assert_eq!(slots.running(), 0);
+		assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+		clock.set(false);
+		let uploaded =
+			std::future::poll_fn(|cx| polled_with_pause(&mut clock, || upload.as_mut().poll(cx)))
+				.await;
+		assert_eq!(uploaded.unwrap_err().kind(), ErrorKind::IO);
+		assert_eq!(reads.load(Ordering::Relaxed), 5);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_stream_uploads_whether_its_size_is_known_or_not() {
+		// whose requests are refused on this machine: finishing the file asks for the drive lock
+		let client = unauth::test_support::offline_client();
+		for known_size in [Some(0), None] {
+			let builder = client
+				.make_file_builder("empty.bin", Uuid::from_u128(1))
+				.unwrap();
+			let error = client
+				.upload_file_in_turn(builder, || stream_reader(Vec::new()), None, known_size)
+				.await
+				.unwrap_err();
+			assert!(is_lock_request_failure(&error), "{error}");
+		}
+	}
+
+	/// A chunk of a stream that may be empty is paced by what it holds, not ahead as a full one.
+	#[tokio::test(start_paused = true)]
+	async fn empty_uploads_of_an_unknown_size_wait_for_no_bandwidth() {
+		let mut unauthed = unauth::test_support::offline_unauthed_with(
+			ClientConfig::default().with_upload(NonZeroU32::new(100)),
+		);
+		unauthed.state.paces_whole_chunks = true;
+		let client = unauth::test_support::logged_in(unauthed);
+		let start = tokio::time::Instant::now();
+		let opened = RefCell::new(Vec::new());
+		let uploads = futures::future::join_all((0..3).map(|_| async {
+			let builder = client.make_file_builder("empty.bin", Uuid::from_u128(1))?;
+			let open = || {
+				opened.borrow_mut().push(start.elapsed());
+				let (sender, receiver) = tokio::sync::mpsc::channel(1);
+				// a stream's end comes from its own thread, once every upload has asked to move
+				tokio::spawn(async move { drop(sender) });
+				StreamReader {
+					receiver,
+					leftover: Bytes::new(),
+				}
+			};
+			client.upload_file_in_turn(builder, open, None, None).await
+		}))
+		.await;
+
+		assert_eq!(*opened.borrow(), [Duration::ZERO; 3]);
+		for uploaded in uploads {
+			let error = uploaded.unwrap_err();
+			assert!(is_lock_request_failure(&error), "{error}");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_upload_waits_for_its_slot_but_for_no_memory() {
+		let client = unauth::test_support::offline_client();
+		let state = client.client().state();
+		let slots = state.file_slots();
+		slots.set_cap(NonZeroUsize::new(1));
+		let memory = state.memory_semaphore();
+		let _held = memory.try_acquire(memory.available_permits(), Priority::LAST);
+		let moving = TransferNet::new(None).take_turn(slots).await;
+		let opened = RefCell::new(false);
+		let builder = client
+			.make_file_builder("empty.bin", Uuid::from_u128(1))
+			.unwrap();
+		let open = || {
+			*opened.borrow_mut() = true;
+			stream_reader(Vec::new())
+		};
+		let mut upload = pin!(client.upload_file_in_turn(builder, open, None, Some(0)));
+
+		let waited = tokio::time::timeout(Duration::from_secs(60), upload.as_mut()).await;
+		assert!(waited.is_err());
+		assert!(!*opened.borrow());
+
+		drop(moving);
+		let error = upload.await.unwrap_err();
+		assert!(is_lock_request_failure(&error), "{error}");
+		assert!(*opened.borrow());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_photo_waiting_to_upload_starts_its_exif_parser_only_with_its_turn() {
+		let client = offline_client();
+		let slots = client.client().state().file_slots();
+		slots.set_cap(NonZeroUsize::new(1));
+		let moving = TransferNet::new(None).take_turn(slots).await;
+		let tasks = tokio::runtime::Handle::current().metrics();
+		let tasks_at_open = RefCell::new(None);
+		let builder = client
+			.make_file_builder("photo.jpg", Uuid::from_u128(1))
+			.unwrap()
+			.mime("image/jpeg".to_string());
+		let open = || {
+			*tasks_at_open.borrow_mut() = Some(tasks.num_alive_tasks());
+			stream_reader(vec![Err(read_error())])
+		};
+		let mut upload = pin!(client.upload_file_in_turn(builder, open, None, Some(4)));
+
+		let waited = tokio::time::timeout(Duration::from_secs(60), upload.as_mut()).await;
+		assert!(waited.is_err());
+		assert_eq!(tasks.num_alive_tasks(), 0);
+
+		drop(moving);
+		assert_eq!(upload.await.unwrap_err().kind(), ErrorKind::IO);
+		assert_eq!(*tasks_at_open.borrow(), Some(1));
 	}
 }

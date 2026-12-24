@@ -128,14 +128,24 @@ impl<'a> Chunk<'a> {
 		};
 		#[cfg(not(any(all(target_family = "wasm", target_os = "unknown"), test)))]
 		let _ = way;
+		let chunk = Self::wait_for_memory(chunk_size, state, &net).await;
+		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
+		let chunk = chunk.with_paid(paid);
+		chunk
+	}
+
+	/// [`Chunk::reserve`] for a file that has its slot, waiting for no bandwidth limit: nothing is
+	/// paid ahead, and the chunk is paced as it is used, by what it then holds.
+	pub(crate) async fn wait_for_memory(
+		chunk_size: NonZeroU32,
+		state: &'a SharedClientState,
+		net: &TransferNet,
+	) -> Chunk<'a> {
 		let bytes = chunk_bytes(chunk_size);
 		let permits = net
 			.wait_turn(state.memory_semaphore().acquire(bytes, net.priority()))
 			.await;
-		let chunk = Chunk::from_parts(Vec::with_capacity(bytes), permits);
-		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
-		let chunk = chunk.with_paid(paid);
-		chunk
+		Chunk::from_parts(Vec::with_capacity(bytes), permits)
 	}
 
 	/// The chunk, with `paid` taken ahead for its next use.

@@ -174,8 +174,9 @@ pub(crate) fn stream_writer<P: Fn(u64) + 'static>(
 	{
 		let request = port_from_worker(move |port| match port {
 			Some(port) => spawn_local(stream.write_orders(port)),
-			// The commander was given up on before it started the hand-over: nothing takes the
-			// writer's frames any more, and the stream ends as for a writer dropped unclosed.
+			// The commander was given up on before it started the hand-over, or could not open the
+			// channel: nothing takes the writer's frames any more, and the stream ends as for a
+			// writer dropped unclosed.
 			None => spawn_local(stream.abort()),
 		});
 		spawn_on_commander(move || async move {
@@ -429,7 +430,8 @@ mod cross_thread {
 		/// goes there, gathering the next once that thread answered it wrote the one before.
 		/// Answers how the stream ended.
 		pub(super) async fn hand_over(mut self, request: PortRequest) -> Result<(), Error> {
-			// Should it fail, the stream's thread is never told: its stream stays open.
+			// Should it fail to open the channel, the stream's thread is told, and aborts its
+			// stream. Of a port that fails to transfer it is never told: its stream stays open.
 			let mut answers = port_channel::open(request)?;
 			let result = loop {
 				let (order, expected) = match self.next().await {

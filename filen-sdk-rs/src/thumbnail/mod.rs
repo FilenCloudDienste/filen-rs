@@ -1466,7 +1466,7 @@ mod js_impls {
 	#[cfg(any(all(target_family = "wasm", target_os = "unknown"), feature = "uniffi"))]
 	use super::{ThumbnailFit, locate_embedded_preview, make_thumbnail_from_source};
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	use crate::js::stream_pump::{PumpedChunks, spawn_stream_pump};
+	use crate::js::stream_pump::{StreamPump, stream_pump};
 	use crate::{
 		Error,
 		auth::{JsClient, js_impls::UnauthJsClient, shared_client::SharedClient},
@@ -1765,13 +1765,14 @@ mod js_impls {
 	// is a `ReadableStream`, and both calls below start by draining one.
 	// -----------------------------------------------------------------------
 
-	/// Pumps a JS `ReadableStream` into a channel the commander takes out
-	/// of the result ([`spawn_stream_pump`], as `uploadFileFromReader` does).
-	/// A consumer that settled its verdict early drops the receiver, and the
-	/// pump ends with it.
+	/// Takes a JS `ReadableStream` for the commander to pump into a channel
+	/// ([`stream_pump`], as `uploadFileFromReader` does). The call starts the
+	/// pump at once, so a stream that breaks before is a failed read like any
+	/// other. A consumer that settled its verdict early drops the receiver,
+	/// and the pump ends with it.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	fn stream_chunks(reader: web_sys::ReadableStream) -> Result<PumpedChunks, Error> {
-		spawn_stream_pump(reader, None)
+	fn stream_chunks(reader: web_sys::ReadableStream) -> Result<StreamPump, Error> {
+		stream_pump(reader, None).map(|(pump, _broken)| pump)
 	}
 
 	/// Collects the whole stream into one buffer, or fails with
@@ -1857,7 +1858,7 @@ mod js_impls {
 	where
 		C: SharedClient + Send + Sync + 'static,
 	{
-		let chunks = stream_chunks(params.reader)?;
+		let pump = stream_chunks(params.reader)?;
 		let (max_width, max_height, known_size, lossy_quality) = (
 			params.max_width,
 			params.max_height,
@@ -1868,8 +1869,7 @@ mod js_impls {
 		params
 			.managed_future
 			.into_js_managed_commander_future(move || {
-				// on the commander, which drops it
-				let mut chunks = chunks.into_inner();
+				let mut chunks = pump.start();
 				async move {
 					let thumbnails = client.get_unauth_client().thumbnails();
 					// Held from BEFORE the buffering to after the decode. On wasm the
@@ -1938,7 +1938,7 @@ mod js_impls {
 		use crate::fs::file::service_worker::MAX_BUFFER_SIZE_BEFORE_FLUSH;
 		use futures::AsyncWriteExt;
 
-		let chunks = stream_chunks(params.reader)?;
+		let pump = stream_chunks(params.reader)?;
 		// The same bridge `writeEmbeddedPreview` uses: frames cross to a local
 		// task that owns the JS stream, so the copy never holds more than one
 		// flush buffer on top of the source buffer.
@@ -1952,8 +1952,7 @@ mod js_impls {
 		params
 			.managed_future
 			.into_js_managed_commander_future(move || {
-				// on the commander, which drops it
-				let mut chunks = chunks.into_inner();
+				let mut chunks = pump.start();
 				async move {
 					let thumbnails = client.get_unauth_client().thumbnails();
 					// Held from BEFORE the buffering to after the copy, for the same

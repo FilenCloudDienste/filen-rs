@@ -43,6 +43,15 @@ use super::{
 pub(crate) fn build_exif_tee_from_builder(
 	builder: FileBuilder,
 ) -> (Option<ExifTeeState>, BaseFile) {
+	let (start_exif_tee, base_file) = defer_exif_tee_from_builder(builder);
+	(start_exif_tee.map(|start| start()), base_file)
+}
+
+/// [`build_exif_tee_from_builder`] for a file that waits before it moves: its parser, a task of
+/// its own, is spawned only as the returned closure is called.
+pub(crate) fn defer_exif_tee_from_builder(
+	builder: FileBuilder,
+) -> (Option<impl FnOnce() -> ExifTeeState>, BaseFile) {
 	if !builder.get_parse_exif() {
 		return (None, builder.build());
 	}
@@ -60,13 +69,15 @@ pub(crate) fn build_exif_tee_from_builder(
 	};
 
 	(
-		Some(ExifTeeState::new(
-			kind,
-			override_with_exif,
-			user_created,
-			user_modified,
-			fallback_time,
-		)),
+		Some(move || {
+			ExifTeeState::new(
+				kind,
+				override_with_exif,
+				user_created,
+				user_modified,
+				fallback_time,
+			)
+		}),
 		base_file,
 	)
 }

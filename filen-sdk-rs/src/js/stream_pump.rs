@@ -1,7 +1,9 @@
+use std::io;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use std::{
-	io,
+	cell::Cell,
 	pin::Pin,
+	rc::Rc,
 	task::{Context, Poll, ready},
 };
 
@@ -13,9 +15,11 @@ use tokio::sync::mpsc;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen::{JsCast, JsValue};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasm_streams::readable::IntoStream;
+use wasm_bindgen_futures::JsFuture;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use web_sys::js_sys::Uint8Array;
+use wasm_streams::readable::{IntoStream, sys::ReadableStreamDefaultReader};
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use web_sys::js_sys::{self, Uint8Array};
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use self::cross_thread::{ToCommander, feed_channel};
@@ -23,93 +27,125 @@ use self::cross_thread::{ToCommander, feed_channel};
 use crate::{
 	Error, ErrorKind,
 	js::js_error_message,
-	runtime::{DropOnCommander, port_from_worker, spawn_local, spawn_on_commander},
+	runtime::{PortRequest, port_from_worker, spawn_local},
 };
 
 /// The most a pump reads from its stream at a time.
 const MAX_READ_LEN: usize = 64 * 1024;
 
-/// The chunks [`spawn_stream_pump`] reads, in a channel whose closing only ever means the end of
-/// the stream: a read error arrives in-band as the last item.
-///
-/// Only the commander may receive from the channel or drop it, both of which lock a mutex the
-/// commander also locks as it sends. A consumer takes the receiver out on the commander with
-/// [`DropOnCommander::into_inner`] before it builds its future; dropped anywhere else, the
-/// receiver is dropped on the commander.
+/// A JS `ReadableStream` for a call on the commander, of which nothing is read until the commander
+/// starts the pump. Dropped unstarted, there or on the stream's own thread, it cancels the stream.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) type PumpedChunks = DropOnCommander<mpsc::Receiver<Result<Vec<u8>, Error>>>;
+pub(crate) struct StreamPump(PortRequest);
 
-/// Pumps a JS `ReadableStream` into a channel: a task on the CALLING thread, which is where the
-/// stream's JS object lives (a `ReadableStream` cannot be moved to the commander), reads it, and
-/// the commander puts what it reads into the channel.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+impl StreamPump {
+	/// Pumps the stream into a channel, whose closing only ever means the end of the stream: a
+	/// read error arrives in-band as the last item. Called on the commander, the only thread that
+	/// may receive from the channel or drop it: both lock a mutex the commander also locks as it
+	/// sends.
+	///
+	/// A task on the stream's own thread, where its JS object lives (a `ReadableStream` cannot be
+	/// moved to the commander), reads it, and the commander puts what it reads into the channel.
+	/// Reads at most 64 KiB at a time, and no more than the size hint when there is one, and reads
+	/// the next only once the last is in the channel.
+	///
+	/// A consumer that stops reading drops the receiver; the pump notices when its next read is
+	/// done, and ends, cancelling the stream.
+	///
+	/// Each read crosses to the commander over a `MessageChannel`, its buffer transferred, and the
+	/// commander answers once it is in the channel. The stream's thread, the page's main thread as
+	/// a rule, then only takes messages, never a lock: sending into the channel locks a mutex its
+	/// receiver locks on every receive, and the page may not wait for one the commander holds
+	/// (Chromium throws "Atomics.wait cannot be called in this context", WebKit traps).
+	pub(crate) fn start(self) -> mpsc::Receiver<Result<Vec<u8>, Error>> {
+		let (sender, receiver) = mpsc::channel(10);
+		spawn_local(feed_channel(self.0, sender));
+		receiver
+	}
+}
+
+/// Takes `stream` for the commander to pump (see [`StreamPump::start`]), locking it. `size_hint`
+/// is how much there is to read, when the caller knows.
 ///
-/// Reads at most 64 KiB at a time, and no more than `size_hint` when the caller knows how much
-/// there is, and reads the next only once the last is in the channel.
+/// The returned future resolves once the stream breaks before the pump is started, to the error
+/// the read would have failed with, and never otherwise: a started pump hands the error over
+/// itself. A source that fails only when it is pulled breaks its stream only once it is read, so
+/// after the pump is started.
 ///
-/// A consumer that stops reading drops the receiver; the pump notices when its next read is done,
-/// and ends, cancelling the stream.
-///
-/// Each read crosses to the commander over a `MessageChannel`, its buffer transferred, and the
-/// commander answers once it is in the channel. This thread, the page's main thread as a rule, then
-/// only takes messages, never a lock: sending into the channel locks a mutex its receiver locks on
-/// every receive, and the page may not wait for one the commander holds (Chromium throws
-/// "Atomics.wait cannot be called in this context", WebKit traps). The commander posts the
-/// channel's port to its parent, so this is called on the thread that spawned the commander: the
-/// one JS calls the SDK on.
+/// The commander posts the pump's port to its parent, so this is called on the thread that spawned
+/// the commander: the one JS calls the SDK on.
 ///
 /// Fails with `Conversion` only when the stream cannot be read at all, because it is already
 /// locked to a reader.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) fn spawn_stream_pump(
+pub(crate) fn stream_pump(
 	stream: web_sys::ReadableStream,
 	size_hint: Option<u64>,
-) -> Result<PumpedChunks, Error> {
-	let reader = stream_reader(stream)?;
-	// Making the channel locks nothing; from here on only the commander touches it, but for an
-	// `UnfedSender` dropped where the commander was given up on.
-	let (sender, receiver) = mpsc::channel(10);
-	let sender = UnfedSender(Some(sender));
-	let request = port_from_worker(move |port| match port {
-		Some(port) => spawn_local(pump_stream(reader, size_hint, ToCommander::new(port))),
-		// The commander was given up on before it opened the channel: nothing takes the reads any
-		// more, and the stream is cancelled as for a consumer that is gone.
-		None => drop(reader),
-	});
-	spawn_on_commander(move || feed_channel(request, sender.into_inner()));
-	Ok(DropOnCommander::new(receiver))
-}
-
-/// The pump's sender until the commander starts feeding it. Dropped before that, when the commander
-/// it was sent to is given up on, it sends an error first: the consumer's call may still run, on the
-/// commander spawned next, and would otherwise take the closed channel for an empty stream.
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-struct UnfedSender(
-	// `None` only once taken
-	Option<mpsc::Sender<Result<Vec<u8>, Error>>>,
-);
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-impl UnfedSender {
-	fn into_inner(mut self) -> mpsc::Sender<Result<Vec<u8>, Error>> {
-		self.0
-			.take()
-			.expect("only Drop and this take the sender (should be impossible)")
-	}
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-impl Drop for UnfedSender {
-	fn drop(&mut self) {
-		if let Some(sender) = self.0.take() {
-			// On the page, as a rule. Nothing was sent yet, so there is room, and a `try_send` with
-			// room takes no lock: it takes a permit with a compare-and-swap. It fails only once the
-			// receiver is gone too, when nobody is left to tell.
-			let _ = sender.try_send(Err(Error::custom(
-				ErrorKind::Internal,
-				"the commander worker was given up on before it took the stream",
-			)));
+) -> Result<(StreamPump, impl Future<Output = Error>), Error> {
+	let held = HeldStream::new(stream)?;
+	let closed = JsFuture::from(held.lock.closed());
+	let unstarted = Rc::new(Cell::new(true));
+	let broken = {
+		let unstarted = Rc::clone(&unstarted);
+		async move {
+			match closed.await {
+				Err(e) if unstarted.get() => Error::custom(
+					ErrorKind::IO,
+					read_failure(&io::Error::other(js_error_message(&e))),
+				),
+				_ => std::future::pending().await,
+			}
 		}
+	};
+	let request = port_from_worker(move |port| {
+		// before the lock is let go of, which settles its `closed` as a broken stream does
+		unstarted.set(false);
+		let reader = held.into_reader();
+		match (port.map(ToCommander::new), reader) {
+			(Some(sink), Ok(reader)) => spawn_local(pump_stream(reader, size_hint, sink)),
+			(Some(sink), Err(e)) => spawn_local(sink.fail(e.to_string())),
+			// Dropped unstarted: the reader, when dropped, cancels the stream.
+			(None, reader) => drop(reader),
+		}
+	});
+	Ok((StreamPump(request), broken))
+}
+
+/// A stream locked to a reader that never reads, until it may be read.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+struct HeldStream {
+	stream: web_sys::ReadableStream,
+	lock: ReadableStreamDefaultReader,
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+impl HeldStream {
+	fn new(stream: web_sys::ReadableStream) -> Result<Self, Error> {
+		let lock = ReadableStreamDefaultReader::new(&stream)
+			.map_err(|e| unreadable(e.unchecked_into()))?;
+		Ok(Self { stream, lock })
 	}
+
+	fn into_reader(self) -> Result<impl AsyncRead + Unpin + 'static, Error> {
+		self.lock.release_lock();
+		stream_reader(self.stream)
+	}
+}
+
+/// The error for a stream that gives out no reader.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn unreadable(error: js_sys::Error) -> Error {
+	// as text, since a `JsValue` is not `Send`; the thumbnail calls' existing message
+	Error::custom(
+		ErrorKind::Conversion,
+		format!("got error when converting to ReadableStream: {error:?}"),
+	)
+}
+
+/// The message the consumer gets for a read that failed.
+fn read_failure(error: &io::Error) -> String {
+	format!("error reading from stream: {error:?}")
 }
 
 /// Reads a byte stream (`Blob.stream()`, a `fetch` body) through a BYOB reader, straight into the
@@ -125,13 +161,7 @@ fn stream_reader(
 		// Not a byte stream, or locked: `getReader({ mode: "byob" })` threw without locking it,
 		// and the default reader below fails in turn if it is locked.
 		Err((_, stream)) => {
-			let chunks = stream.try_into_stream().map_err(|(e, _)| {
-				// as text, since a `JsValue` is not `Send`; the thumbnail calls' existing message
-				Error::custom(
-					ErrorKind::Conversion,
-					format!("got error when converting to ReadableStream: {e:?}"),
-				)
-			})?;
+			let chunks = stream.try_into_stream().map_err(|(e, _)| unreadable(e))?;
 			Ok(Either::Right(ChunkReader {
 				chunks,
 				current: None,
@@ -213,7 +243,7 @@ pub(crate) trait PumpSink: Sized {
 	async fn fail(self, message: String);
 }
 
-/// The body of [`spawn_stream_pump`]'s task.
+/// The body of the task [`StreamPump::start`] has the stream's thread run.
 pub(crate) async fn pump_stream(
 	mut reader: impl AsyncRead + Unpin,
 	size_hint: Option<u64>,
@@ -240,7 +270,7 @@ pub(crate) async fn pump_stream(
 				}
 			}
 			Err(e) => {
-				sink.fail(format!("error reading from stream: {e:?}")).await;
+				sink.fail(read_failure(&e)).await;
 				return;
 			}
 		}

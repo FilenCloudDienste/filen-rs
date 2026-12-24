@@ -828,7 +828,7 @@ pub(crate) mod test_support {
 	}
 
 	/// `unauthed`, logged in to an account that does not exist.
-	fn logged_in(unauthed: UnauthClient) -> Client {
+	pub(crate) fn logged_in(unauthed: UnauthClient) -> Client {
 		// tiny key: never used for real crypto, only to make a client that parses
 		let key = PrivateKey::new(&mut rand::rng(), 1024).expect("a test key");
 		let client = unauthed

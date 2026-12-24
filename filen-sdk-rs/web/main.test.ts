@@ -755,6 +755,68 @@ test("an upload from a locked stream rejects with a conversion error", async () 
 	lock.releaseLock()
 })
 
+test("an upload waiting for its slot reads nothing of its stream", async () => {
+	const limited = UnauthClient.from_config({ maxConcurrentFiles: 1 }).fromStringified(await state.toStringified())
+	const upload = (name: string) => {
+		const abortController = new AbortController()
+		const source = { pulls: 0, cancels: 0 }
+		let controller!: ReadableByteStreamController
+		// a byte stream is pulled only when it is read
+		const reader = new ReadableStream({
+			type: "bytes",
+			start(started) {
+				controller = started
+			},
+			pull() {
+				source.pulls++
+			},
+			cancel() {
+				source.cancels++
+			}
+		})
+		const file = limited.uploadFileFromReader({
+			parent: testDir,
+			name,
+			reader,
+			knownSize: undefined,
+			managedFuture: { abortSignal: abortController.signal }
+		})
+		const end = () => {
+			controller.close()
+			controller.byobRequest?.respond(0)
+		}
+		return { file, source, end, abort: () => abortController.abort(), fail: (error: Error) => controller.error(error) }
+	}
+
+	// read from, so it holds the only slot until its stream ends
+	const moving = upload("slot-moving.txt")
+	await vi.waitFor(() => expect(moving.source.pulls).toBe(1))
+
+	const aborted = upload("slot-aborted.txt")
+	const broken = upload("slot-broken.txt")
+	const next = upload("slot-next.txt")
+
+	aborted.abort()
+	await expect(aborted.file).rejects.toMatchObject({ kind: "Cancelled" })
+	await vi.waitFor(() => expect(aborted.source).toEqual({ pulls: 0, cancels: 1 }))
+
+	broken.fail(new Error("the source failed"))
+	await expect(broken.file).rejects.toMatchObject({
+		kind: "IO",
+		message: expect.stringContaining("Error: the source failed")
+	})
+	expect(broken.source.pulls).toBe(0)
+
+	expect(next.source.pulls).toBe(0)
+	moving.end()
+	await vi.waitFor(() => expect(next.source.pulls).toBe(1))
+	next.end()
+	expect((await moving.file).size).toBe(0n)
+	expect((await next.file).size).toBe(0n)
+	await expectNoFileNamed("slot-aborted.txt")
+	await expectNoFileNamed("slot-broken.txt")
+})
+
 /// The sources a picked file reaches the SDK through: `Blob.stream()`, as the web app's
 /// `file.stream()` is, and both kinds of stream built by hand, 64 KiB a pull as a disk-backed
 /// stream hands out about.

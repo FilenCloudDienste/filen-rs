@@ -428,8 +428,7 @@ mod managed {
 		/// Runs the future `f` builds on the commander, unless the abort signal has already
 		/// aborted: then `f` is never handed to the commander, and the returned future resolves
 		/// to the abort's [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) error on its
-		/// first poll. A pause signal that is no `PauseSignal` is still rejected. Only the call
-		/// is skipped: a stream the caller already pumps into it is not stopped by this.
+		/// first poll. A pause signal that is no `PauseSignal` is still rejected.
 		pub(crate) fn into_js_managed_commander_future<F, Fut, T>(
 			self,
 			f: F,
