@@ -1008,7 +1008,8 @@ where
 	Ok(LinkedDirsAndFiles { dirs, files })
 }
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+// The linked listings' bindings, which napi does not export.
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
 async fn list_linked_dir_recursive_inner_generic<F, T>(
 	client: Arc<T>,
 	dir: AnyLinkedDir,
@@ -1075,7 +1076,7 @@ async fn list_linked_dir_recursive_uniffi<T>(
 where
 	T: SharedClient + Send + Sync + 'static,
 {
-	list_linked_dir_inner_generic(
+	list_linked_dir_recursive_inner_generic(
 		client,
 		dir,
 		link,
@@ -1365,5 +1366,63 @@ impl UnauthJsClient {
 		link_password: Option<String>,
 	) -> Result<LinkedFile, Error> {
 		get_linked_file(self.inner(), link_uuid.into(), file_key, link_password).await
+	}
+}
+
+#[cfg(all(test, feature = "uniffi"))]
+mod tests {
+	use filen_types::{api::v3::dir::color::DirColor, auth::MetaEncryptionVersion, fs::Uuid};
+
+	use super::*;
+	use crate::{
+		auth::{MetaKey, unauth::test_support::offline_client},
+		connect::{LinkPasswordSalt, PasswordState},
+		fs::dir::{RootDirectoryWithMeta, meta::DirectoryMeta},
+	};
+
+	/// The error of a call names the request that failed, and only the recursive listing asks for
+	/// the whole tree.
+	#[tokio::test(start_paused = true)]
+	async fn a_linked_directory_is_listed_with_all_below_it_when_asked_for() {
+		let client = JsClient::new(offline_client());
+		let dir = || {
+			AnyLinkedDir::Root(
+				RootDirectoryWithMeta::from_meta(
+					Uuid::from_u128(6),
+					DirColor::Default,
+					DateTime::<Utc>::UNIX_EPOCH,
+					DirectoryMeta::DecryptedRaw(Cow::Owned(vec![9])),
+				)
+				.into(),
+			)
+		};
+		let link = || {
+			DirPublicLink::from(crate::connect::DirPublicLink {
+				link_uuid: Uuid::from_u128(7),
+				link_key: MetaKey::from_str_and_version(
+					"0123456789abcdefghijklmnopqrstuv",
+					MetaEncryptionVersion::V2,
+				)
+				.unwrap(),
+				password: PasswordState::None,
+				enable_download: true,
+				salt: LinkPasswordSalt::None,
+			})
+		};
+
+		let recursive = client
+			.list_linked_dir_recursive(dir(), link(), None)
+			.await
+			.unwrap_err();
+		assert!(
+			recursive.to_string().contains("v3/dir/download/link"),
+			"{recursive}"
+		);
+
+		let level = client
+			.list_linked_dir(dir(), link(), None)
+			.await
+			.unwrap_err();
+		assert!(level.to_string().contains("v3/dir/link/content"), "{level}");
 	}
 }
