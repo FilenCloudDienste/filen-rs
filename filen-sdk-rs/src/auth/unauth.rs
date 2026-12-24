@@ -792,15 +792,27 @@ pub(crate) mod test_support {
 	use super::*;
 	use crate::auth::http::test_support::unauthed_via_proxy;
 
-	/// A client whose every request fails without leaving the machine: each one goes to a proxy
-	/// on a local port nothing listens on, which refuses the connection.
+	/// A client whose every request fails without leaving the machine: each one goes to a local
+	/// proxy that hangs up.
 	pub(crate) fn offline_unauthed() -> UnauthClient {
 		offline_unauthed_with(ClientConfig::default())
 	}
 
 	/// An [`offline_unauthed`] client built from `config`.
 	pub(crate) fn offline_unauthed_with(config: ClientConfig) -> UnauthClient {
-		unauthed_via_proxy(config, "http://127.0.0.1:1")
+		unauthed_via_proxy(config, hanging_up_proxy())
+	}
+
+	/// The URL of a local proxy that ends every connection as it is made. A port nothing listens on
+	/// would do as well, but Windows tries a refused connection again for two seconds.
+	fn hanging_up_proxy() -> &'static str {
+		static PROXY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+		PROXY.get_or_init(|| {
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let proxy = format!("http://{}", listener.local_addr().unwrap());
+			std::thread::spawn(move || listener.incoming().for_each(drop));
+			proxy
+		})
 	}
 
 	/// A logged-in [`offline_unauthed`] client. The error a call fails with names the URL of the

@@ -20,13 +20,36 @@ mod clock;
 #[path = "../src/consts.rs"]
 mod consts;
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/network/mod.rs"]
 mod network;
 
 #[allow(dead_code, unused_imports)]
 #[path = "../src/schedule/mod.rs"]
 mod schedule;
+
+/// The control of a job, which only a native build's transfers are paused by: the web build makes
+/// none. The module itself spawns on the crate's runtime.
+mod job {
+	#[derive(Debug, Clone)]
+	pub(crate) enum JobControl {}
+
+	pub(crate) struct Stopped;
+
+	impl JobControl {
+		pub(crate) fn is_pause_requested(&self) -> bool {
+			match *self {}
+		}
+
+		pub(crate) async fn checkpoint(&self) -> Result<(), Stopped> {
+			match *self {}
+		}
+
+		pub(crate) async fn pause_changed(&self, _paused: bool) {
+			match *self {}
+		}
+	}
+}
 
 /// The crate's own aliases, as the web build has them.
 mod util {
