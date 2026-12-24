@@ -194,7 +194,7 @@ What already exists on main:
 | Listing and creating items from a job | the `fs::dir` / `fs::file` `client_impl` helpers |
 | Catching a panic in async work | `AssertUnwindSafe(fut).catch_unwind()` as in `catch_parse_panic` (`fs/file/exif.rs`); native and uniffi only — wasm32 traps before unwinding |
 | `Debug` for a type holding a secret | the hashed `Debug` on `FileKey` (`crypto/v1.rs`) |
-| Ordered callback delivery on uniffi | `crate::js::spawn_ordered_dispatch` (`js/uniffi.rs`, uniffi-only) |
+| Ordered callback delivery on uniffi | `crate::js::spawn_ordered_dispatch` (`js/uniffi.rs`, uniffi-only), `with_ordered_dispatch` for a call that returns once every callback was delivered |
 | Live-test accounts, directories and cleanup | `test-utils` |
 | Opening an SQLite connection, tests included | `cache::{open_sqlite, open_sqlite_with_flags, open_sqlite_in_memory}` (`cache/sqlite.rs`), never `rusqlite::Connection::open*` |
 

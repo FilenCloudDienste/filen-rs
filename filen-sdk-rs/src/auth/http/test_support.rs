@@ -83,9 +83,16 @@ pub(crate) fn client(config: ClientConfig) -> AuthClient {
 /// A [`client`] that sends every request once: for a test of how a failed attempt reads, which
 /// a chunk of a transfer would otherwise send again for its whole budget.
 pub(crate) fn single_attempt_client(config: ClientConfig) -> AuthClient {
-	let mut unauthed = UnauthClient::from_config(config).expect("a test config is valid");
+	AuthClient::from_unauthed(
+		single_attempt(UnauthClient::from_config(config).expect("a test config is valid")),
+		test_key(),
+	)
+}
+
+/// `unauthed`, sending every request once.
+pub(crate) fn single_attempt(mut unauthed: UnauthClient) -> UnauthClient {
 	unauthed.state.retry = unauthed.state.retry.single_attempt();
-	AuthClient::from_unauthed(unauthed, test_key())
+	unauthed
 }
 
 /// A [`client`] whose every request goes through the scripted HTTP proxy at `proxy`: an `https`
@@ -105,6 +112,8 @@ pub(crate) fn client_via_proxy(config: ClientConfig, proxy: SocketAddr) -> AuthC
 pub(crate) fn unauthed_via_proxy(config: ClientConfig, proxy_url: &str) -> UnauthClient {
 	let mut unauthed = UnauthClient::from_config(config).expect("a test config is valid");
 	unauthed.reqwest_client = reqwest::Client::builder()
+		// the proxy may stand in for a request's host itself
+		.danger_accept_invalid_certs(true)
 		.proxy(reqwest::Proxy::all(proxy_url).expect("a valid proxy URL"))
 		.build()
 		.expect("a client with a proxy builds");

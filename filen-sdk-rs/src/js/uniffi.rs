@@ -1,4 +1,8 @@
-use std::{borrow::Cow, str::FromStr};
+use std::{
+	borrow::Cow,
+	panic::{AssertUnwindSafe, catch_unwind},
+	str::FromStr,
+};
 
 use filen_types::serde::rsa::RsaDerPublicKey;
 use rsa::PublicKey;
@@ -39,7 +43,8 @@ uniffi::custom_type!(RsaPublicKey, String, {
 /// while keeping the foreign call off the runtime. A plain thread (not a runtime task) hosts the
 /// consumer, so `blocking_recv` is valid and no ambient Tokio runtime is required at the call
 /// site. Dropping every returned sender ends the consumer, which then resolves the returned
-/// receiver: every item sent by then has been handled.
+/// receiver: every item sent by then has been handled. A foreign callback that throws panics here
+/// (UniFFI makes it so) and loses its own item, none of those after it.
 pub(crate) fn spawn_ordered_dispatch<T, F>(
 	mut handler: F,
 ) -> (UnboundedSender<T>, oneshot::Receiver<()>)
@@ -51,11 +56,31 @@ where
 	let (done, handled) = oneshot::channel();
 	crate::runtime::spawn(move || {
 		while let Some(item) = receiver.blocking_recv() {
-			handler(item);
+			if catch_unwind(AssertUnwindSafe(|| handler(item))).is_err() {
+				tracing::error!("a foreign callback threw; what it was called with was lost");
+			}
 		}
 		let _ = done.send(());
 	});
 	(sender, handled)
+}
+
+/// Runs the future `call` builds around the sender of a [`spawn_ordered_dispatch`] of `deliver`,
+/// and returns its output once everything it sent was delivered: no callback comes after the call
+/// it belongs to settled. `call` ends the wait by dropping the sender, clones included, as its
+/// future ends.
+pub(crate) async fn with_ordered_dispatch<D, Fut>(
+	deliver: impl FnMut(D) + Send + 'static,
+	call: impl FnOnce(UnboundedSender<D>) -> Fut,
+) -> Fut::Output
+where
+	D: Send + 'static,
+	Fut: Future,
+{
+	let (sender, delivered) = spawn_ordered_dispatch(deliver);
+	let output = call(sender).await;
+	let _ = delivered.await;
+	output
 }
 
 impl ManagedFuture {
@@ -75,14 +100,10 @@ impl ManagedFuture {
 		Fut: Future<Output = Result<T, Error>> + Send + 'static,
 		T: Send + 'static,
 	{
-		let (sender, delivered) = spawn_ordered_dispatch(deliver);
-		let result = self
-			.into_js_managed_commander_job(move |control| job(sender, control))
-			.await;
-		// the job has ended and dropped its sender: this returns once everything it sent was
-		// delivered
-		let _ = delivered.await;
-		result
+		with_ordered_dispatch(deliver, |sender| {
+			self.into_js_managed_commander_job(move |control| job(sender, control))
+		})
+		.await
 	}
 }
 
@@ -127,6 +148,22 @@ mod tests {
 		futures::executor::block_on(handled).expect("the consumer signals once drained");
 		let received: Vec<u64> = out_rx.try_iter().collect();
 		assert_eq!(received, (0..1000).collect::<Vec<u64>>());
+	}
+
+	/// A callback that throws once must not cost the app the errors reported after it.
+	#[test]
+	fn a_handler_that_panics_loses_that_item_only() {
+		let (out_tx, out_rx) = std::sync::mpsc::channel::<u64>();
+		let (sender, handled) = spawn_ordered_dispatch(move |i: u64| {
+			assert_ne!(i, 1, "the callback throws");
+			out_tx.send(i).expect("test receiver still alive");
+		});
+		for i in 0..4 {
+			sender.send(i).expect("dispatch consumer alive");
+		}
+		drop(sender);
+		futures::executor::block_on(handled).expect("the consumer signals once drained");
+		assert_eq!(out_rx.try_iter().collect::<Vec<u64>>(), [0, 2, 3]);
 	}
 
 	/// A job's result waits for every callback it sent, however slow the foreign side is: an

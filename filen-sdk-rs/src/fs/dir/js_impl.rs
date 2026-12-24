@@ -1,5 +1,14 @@
 use std::{borrow::Cow, sync::Arc};
 
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
+use tokio::sync::mpsc::UnboundedSender;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use wasm_bindgen::JsValue;
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use crate::js::spawn_local_dispatch;
+#[cfg(feature = "uniffi")]
+use crate::js::with_ordered_dispatch;
 use crate::{
 	Error,
 	auth::{Client, JsClient, js_impls::UnauthJsClient},
@@ -62,53 +71,93 @@ pub trait DirContentDownloadProgressCallback: Send + Sync {
 #[cfg(feature = "uniffi")]
 #[uniffi::export(with_foreign)]
 pub trait DirContentDownloadErrorCallback: Send + Sync {
-	fn on_errors(&self, errors: Vec<std::sync::Arc<Error>>);
+	fn on_errors(&self, errors: Vec<Arc<Error>>);
+}
+
+/// One callback call of a recursive listing that reports its scan errors. The two callbacks share a
+/// channel, which keeps the order of their calls.
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
+enum ListCall {
+	/// The bytes of the listing downloaded so far, and its total, if known.
+	Progress(u64, Option<u64>),
+	/// Errors the scan met.
+	Errors(Vec<Error>),
+}
+
+#[cfg(any(feature = "uniffi", all(target_family = "wasm", target_os = "unknown")))]
+impl JsClient {
+	/// [`inner_list_dir_recursive_with_paths`](Self::inner_list_dir_recursive_with_paths), its
+	/// callback calls going to `calls`, which it drops as it ends.
+	async fn list_dir_recursive_with_paths_into(
+		&self,
+		dir: AnyDirWithContext,
+		reports_progress: bool,
+		calls: UnboundedSender<ListCall>,
+	) -> Result<DirsAndFilesWithPaths, Error> {
+		// the dispatch runs until its last sender is dropped
+		let on_progress = reports_progress.then(|| {
+			let calls = calls.clone();
+			move |downloaded, total| {
+				let _ = calls.send(ListCall::Progress(downloaded, total));
+			}
+		});
+		self.inner_list_dir_recursive_with_paths(dir, on_progress, move |errors| {
+			let _ = calls.send(ListCall::Errors(errors));
+		})
+		.await
+	}
 }
 
 #[cfg(feature = "uniffi")]
 #[uniffi::export]
 impl JsClient {
+	/// Every progress report is delivered before the call returns, in order.
 	pub async fn list_dir_recursive(
 		&self,
 		dir: AnyDirWithContext,
-		callback: Option<std::sync::Arc<dyn DirContentDownloadProgressCallback>>,
+		callback: Option<Arc<dyn DirContentDownloadProgressCallback>>,
 	) -> Result<DirsAndFiles, Error> {
-		let callback = callback.map(|cb| {
-			move |downloaded, total| {
-				let callback = std::sync::Arc::clone(&cb);
-				tokio::task::spawn_blocking(move || {
-					callback.on_progress(downloaded, total);
-				});
-			}
-		});
-		self.inner_list_dir_recursive(dir, callback).await
+		let Some(callback) = callback else {
+			return self
+				.inner_list_dir_recursive(dir, None::<fn(u64, Option<u64>)>)
+				.await;
+		};
+		with_ordered_dispatch(
+			move |(downloaded, total)| callback.on_progress(downloaded, total),
+			|sender| {
+				self.inner_list_dir_recursive(
+					dir,
+					Some(move |downloaded, total| {
+						let _ = sender.send((downloaded, total));
+					}),
+				)
+			},
+		)
+		.await
 	}
 
+	/// Every call of either callback is delivered before the call returns, in order: the listing
+	/// is complete when `scan_error_callback` heard of no error by then.
 	pub async fn list_dir_recursive_with_paths(
 		&self,
 		dir: AnyDirWithContext,
-		list_dir_progress_callback: Option<std::sync::Arc<dyn DirContentDownloadProgressCallback>>,
-		scan_error_callback: std::sync::Arc<dyn DirContentDownloadErrorCallback>,
+		list_dir_progress_callback: Option<Arc<dyn DirContentDownloadProgressCallback>>,
+		scan_error_callback: Arc<dyn DirContentDownloadErrorCallback>,
 	) -> Result<DirsAndFilesWithPaths, Error> {
-		let list_dir_progress_callback = list_dir_progress_callback.map(|cb| {
-			move |downloaded, total| {
-				let callback = std::sync::Arc::clone(&cb);
-				tokio::task::spawn_blocking(move || {
-					callback.on_progress(downloaded, total);
-				});
-			}
-		});
-
-		self.inner_list_dir_recursive_with_paths(dir, list_dir_progress_callback, move |errors| {
-			let callback = std::sync::Arc::clone(&scan_error_callback);
-			let errors = errors
-				.into_iter()
-				.map(std::sync::Arc::new)
-				.collect::<Vec<_>>();
-			tokio::task::spawn_blocking(move || {
-				callback.on_errors(errors);
-			});
-		})
+		let reports_progress = list_dir_progress_callback.is_some();
+		with_ordered_dispatch(
+			move |call| match call {
+				ListCall::Progress(downloaded, total) => {
+					if let Some(callback) = &list_dir_progress_callback {
+						callback.on_progress(downloaded, total);
+					}
+				}
+				ListCall::Errors(errors) => {
+					scan_error_callback.on_errors(errors.into_iter().map(Arc::new).collect());
+				}
+			},
+			|sender| self.list_dir_recursive_with_paths_into(dir, reports_progress, sender),
+		)
 		.await
 	}
 }
@@ -313,6 +362,7 @@ mod napi_impl {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_class = "Client")]
 impl JsClient {
+	/// Every progress report is delivered before the promise settles, in order.
 	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "listDirRecursive")]
 	pub async fn list_dir_recursive(
 		&self,
@@ -322,33 +372,29 @@ impl JsClient {
 		)]
 		callback: web_sys::js_sys::Function,
 	) -> Result<DirsAndFiles, Error> {
-		use crate::runtime;
-		use wasm_bindgen::JsValue;
-
-		let callback = if !callback.is_undefined() {
-			let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-			runtime::spawn_local(async move {
-				while let Some((downloaded, total)) = receiver.recv().await {
-					let _ = callback.call2(
-						&JsValue::UNDEFINED,
-						&JsValue::from_f64(downloaded as f64),
-						&match total {
-							Some(v) => JsValue::from_f64(v as f64),
-							None => JsValue::UNDEFINED,
-						},
-					);
-				}
-			});
-			Some(move |downloaded, total| {
-				let _ = sender.send((downloaded, total));
-			})
-		} else {
-			None
-		};
-
-		self.inner_list_dir_recursive(dir, callback).await
+		if callback.is_undefined() {
+			return self
+				.inner_list_dir_recursive(dir, None::<fn(u64, Option<u64>)>)
+				.await;
+		}
+		let (sender, delivered) = spawn_local_dispatch(move |(downloaded, total)| {
+			call_list_progress(&callback, downloaded, total);
+		});
+		let listed = self
+			.inner_list_dir_recursive(
+				dir,
+				Some(move |downloaded, total| {
+					let _ = sender.send((downloaded, total));
+				}),
+			)
+			.await;
+		// the listing dropped its sender: this returns once every report was delivered
+		let _ = delivered.await;
+		listed
 	}
 
+	/// Every call of either callback is delivered before the promise settles, in order: the
+	/// listing is complete when `scanErrorCallback` heard of no error by then.
 	#[wasm_bindgen::prelude::wasm_bindgen(js_name = "listDirRecursiveWithPaths")]
 	pub async fn list_dir_recursive_with_paths(
 		&self,
@@ -360,33 +406,12 @@ impl JsClient {
 		#[wasm_bindgen(unchecked_param_type = "(errors: [FilenSdkError]) => void")]
 		scan_error_callback: web_sys::js_sys::Function,
 	) -> Result<DirsAndFilesWithPaths, Error> {
-		use crate::runtime;
-		use wasm_bindgen::JsValue;
-		let (ls_sender, mut ls_receiver) = tokio::sync::mpsc::unbounded_channel();
-
-		let list_dir_progress_callback = if !list_dir_progress_callback.is_undefined() {
-			runtime::spawn_local(async move {
-				while let Some((downloaded, total)) = ls_receiver.recv().await {
-					let _ = list_dir_progress_callback.call2(
-						&JsValue::UNDEFINED,
-						&JsValue::from_f64(downloaded as f64),
-						&match total {
-							Some(v) => JsValue::from_f64(v as f64),
-							None => JsValue::UNDEFINED,
-						},
-					);
-				}
-			});
-			Some(move |downloaded, total| {
-				let _ = ls_sender.send((downloaded, total));
-			})
-		} else {
-			None
-		};
-
-		let (err_sender, mut err_receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<Error>>();
-		runtime::spawn_local(async move {
-			while let Some(errors) = err_receiver.recv().await {
+		let reports_progress = !list_dir_progress_callback.is_undefined();
+		let (sender, delivered) = spawn_local_dispatch(move |call| match call {
+			ListCall::Progress(downloaded, total) => {
+				call_list_progress(&list_dir_progress_callback, downloaded, total);
+			}
+			ListCall::Errors(errors) => {
 				let js_errors = web_sys::js_sys::Array::new();
 				for error in errors {
 					js_errors.push(&JsValue::from(error));
@@ -394,12 +419,26 @@ impl JsClient {
 				let _ = scan_error_callback.call1(&JsValue::UNDEFINED, &js_errors);
 			}
 		});
-
-		self.inner_list_dir_recursive_with_paths(dir, list_dir_progress_callback, move |errors| {
-			let _ = err_sender.send(errors);
-		})
-		.await
+		let listed = self
+			.list_dir_recursive_with_paths_into(dir, reports_progress, sender)
+			.await;
+		// the listing dropped its senders: this returns once every call was delivered
+		let _ = delivered.await;
+		listed
 	}
+}
+
+/// Calls the progress `callback` of a listing on wasm.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn call_list_progress(callback: &web_sys::js_sys::Function, downloaded: u64, total: Option<u64>) {
+	let _ = callback.call2(
+		&JsValue::UNDEFINED,
+		&JsValue::from_f64(downloaded as f64),
+		&match total {
+			Some(v) => JsValue::from_f64(v as f64),
+			None => JsValue::UNDEFINED,
+		},
+	);
 }
 
 // Only the uniffi and wasm bindings list a tree without paths.
@@ -883,5 +922,90 @@ impl UnauthJsClient {
 				})
 		})
 		.await
+	}
+}
+
+#[cfg(all(test, feature = "uniffi", platform_net))]
+mod tests {
+	use std::{sync::Mutex, time::Duration};
+
+	use super::*;
+	use crate::{
+		auth::{
+			http::{
+				ClientConfig,
+				test_support::{single_attempt, unauthed_via_proxy},
+			},
+			unauth::test_support::logged_in,
+		},
+		platform_net::test_support::answering_https_proxy,
+	};
+
+	/// A listing's callbacks, slow as foreign ones may be, that record their calls.
+	#[derive(Default)]
+	struct SlowCallbacks(Mutex<Vec<String>>);
+
+	impl SlowCallbacks {
+		fn record(&self, call: String) {
+			std::thread::sleep(Duration::from_millis(20));
+			self.0.lock().unwrap().push(call);
+		}
+	}
+
+	impl DirContentDownloadProgressCallback for SlowCallbacks {
+		fn on_progress(&self, downloaded: u64, total: Option<u64>) {
+			self.record(format!("{downloaded} of {total:?}"));
+		}
+	}
+
+	impl DirContentDownloadErrorCallback for SlowCallbacks {
+		fn on_errors(&self, errors: Vec<Arc<Error>>) {
+			self.record(format!("{} errors", errors.len()));
+		}
+	}
+
+	/// The scan of a listing with a directory whose parent is not in it reports an error, the
+	/// last call before the listing is handed over.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_listing_returns_once_its_scan_errors_were_delivered_after_its_progress() {
+		let listing = rmp_serde::to_vec(&serde_json::json!({
+			"status": true,
+			"data": {
+				"folders": [{
+					"uuid": "00000000-0000-0000-0000-000000000002",
+					"name": "no metadata the account's key opens",
+					"parent": "00000000-0000-0000-0000-000000000003",
+					"color": "default",
+					"timestamp": 0,
+					"favorited": 0,
+				}],
+				"files": [],
+			},
+		}))
+		.unwrap();
+		let size = listing.len();
+		let proxy = format!("http://{}", answering_https_proxy(listing));
+		let client = JsClient::new(logged_in(single_attempt(unauthed_via_proxy(
+			ClientConfig::default(),
+			&proxy,
+		))));
+		let callbacks = Arc::new(SlowCallbacks::default());
+
+		let listed = client
+			.list_dir_recursive_with_paths(
+				AnyDirWithContext::Normal(AnyNormalDir::Root(client.root())),
+				Some(Arc::clone(&callbacks) as Arc<dyn DirContentDownloadProgressCallback>),
+				Arc::clone(&callbacks) as Arc<dyn DirContentDownloadErrorCallback>,
+			)
+			.await
+			.unwrap();
+
+		// a slow machine may get a progress call for the bytes that had arrived before
+		let heard = callbacks.0.lock().unwrap();
+		assert!(
+			heard.ends_with(&[format!("{size} of None"), "1 errors".to_owned()]),
+			"{heard:?}"
+		);
+		assert!(listed.dirs.is_empty());
 	}
 }

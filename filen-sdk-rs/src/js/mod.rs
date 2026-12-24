@@ -71,7 +71,7 @@ pub(crate) use categories::common::enums::{NonRootItemTagged, dir::NonRootDirTag
 pub(crate) use categories::normal::NonRootNormalItemTagged;
 
 #[cfg(feature = "uniffi")]
-pub(crate) use self::uniffi::spawn_ordered_dispatch;
+pub(crate) use self::uniffi::{spawn_ordered_dispatch, with_ordered_dispatch};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub use js_param::{JsParam, parse_tsify};
 #[cfg(any(

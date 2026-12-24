@@ -636,7 +636,7 @@ mod unauth_js_client_impl {
 		js::{network_dispatch, network_transfer, stream_writer},
 	};
 	#[cfg(feature = "uniffi")]
-	use crate::{js::spawn_ordered_dispatch, runtime::do_on_commander};
+	use crate::{js::with_ordered_dispatch, runtime::do_on_commander};
 
 	/// The requested items of a linked zip: the directory, with everything below it.
 	fn linked_dir_items(
@@ -693,22 +693,19 @@ mod unauth_js_client_impl {
 					.inner_download_linked_items_to_zip(items, link, None::<fn(u64, u64, u64, u64)>)
 					.await;
 			};
-			let (sender, delivered) =
-				spawn_ordered_dispatch(move |(bw, tb, ip, ti): (u64, u64, u64, u64)| {
-					callback.on_progress(bw, tb, ip, ti);
-				});
-			let result = self
-				.inner_download_linked_items_to_zip(
-					items,
-					link,
-					Some(move |bw: u64, tb: u64, ip: u64, ti: u64| {
-						let _ = sender.send((bw, tb, ip, ti));
-					}),
-				)
-				.await;
-			// the download dropped its sender: this returns once every report was delivered
-			let _ = delivered.await;
-			result
+			with_ordered_dispatch(
+				move |(bw, tb, ip, ti)| callback.on_progress(bw, tb, ip, ti),
+				|sender| {
+					self.inner_download_linked_items_to_zip(
+						items,
+						link,
+						Some(move |bw, tb, ip, ti| {
+							let _ = sender.send((bw, tb, ip, ti));
+						}),
+					)
+				},
+			)
+			.await
 		}
 	}
 
