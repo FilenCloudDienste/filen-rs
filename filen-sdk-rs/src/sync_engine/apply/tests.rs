@@ -2778,7 +2778,7 @@ impl Borrowed {
 /// space, which the validator refuses too.
 #[tokio::test]
 async fn an_edit_uploads_under_a_rejected_name_only_the_remote_holds() {
-	let borrowed = Borrowed::new();
+	let borrowed = Borrowed::with_client(unauth::test_support::offline_client());
 	let root = Uuid::from_u128(1);
 	let ctx = borrowed.ctx(root, None);
 	let names: &[&str] = if cfg!(windows) {
