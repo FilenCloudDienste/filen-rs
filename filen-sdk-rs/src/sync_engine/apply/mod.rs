@@ -786,10 +786,7 @@ async fn respell_remote(
 	mut existing: RemoteFile,
 ) -> Result<(), crate::Error> {
 	let name = leaf(rel_path);
-	if !existing
-		.name()
-		.is_some_and(|spelled| hashes_apart(spelled, name))
-	{
+	if !respells(&existing, name) {
 		return Ok(());
 	}
 	tracing::debug!(
@@ -801,6 +798,14 @@ async fn respell_remote(
 	ctx.client
 		.update_file_metadata(&mut existing, changes)
 		.await
+}
+
+/// Whether an upload under `name` renames `existing`, the remote file it versions, first (see
+/// [`respell_remote`]).
+fn respells(existing: &RemoteFile, name: &str) -> bool {
+	existing
+		.name()
+		.is_some_and(|spelled| hashes_apart(spelled, name))
 }
 
 /// Whether the remote name `spelled` is the NFC `name` in another Unicode form that the server's
@@ -998,8 +1003,8 @@ fn millis_to_dt(millis: i64) -> DateTime<Utc> {
 /// doing an acquire+release server round-trip — the dominant per-file cost at scale — while no other
 /// device of the account waits on it for longer than about [`PASS_LOCK_MAX_HOLD`](super::engine::PASS_LOCK_MAX_HOLD). It is let go
 /// only between actions that do not depend on one another (see [`Staged::releasable`]), once no
-/// remote write is in flight, and taken again before the next remote write; a pure pull never takes
-/// it.
+/// remote write is in flight or every one in flight waits or is parked (see [`PassWaits`]), and
+/// taken again before the next remote write; a pure pull never takes it.
 ///
 /// File transfers (uploads/downloads) — the bulk of the work and independent of one another — run
 /// CONCURRENTLY, bounded by the client's configured concurrency ([`ClientConfig::with_concurrency`],
@@ -1014,11 +1019,12 @@ fn millis_to_dt(millis: i64) -> DateTime<Utc> {
 /// concurrent transfers as each completes.
 ///
 /// Pausing the pair reaches into this loop through [`ApplyContext::gate`]: a SUSPENDED pass parks
-/// before its next action — and before taking the drive lock — while a transfer already running
-/// finishes, since the transfer paths poll no pause signal of their own; a CANCELLED one drops the
-/// transfers in flight and skips everything left, counting them in [`SyncReport::interrupted`]. A
-/// transfer that got as far as FINISHING is never dropped between its network op and the row that
-/// records it (see [`apply_transfer`]), so the two always agree.
+/// before its next action — and before taking the drive lock, letting go of one it holds where a
+/// release splits nothing — while a transfer already running finishes, since the transfer paths
+/// poll no pause signal of their own; a CANCELLED one drops the transfers in flight and skips
+/// everything left, counting them in [`SyncReport::interrupted`]. A transfer that got as far as
+/// FINISHING is never dropped between its network op and the row that records it (see
+/// [`apply_transfer`]), so the two always agree.
 ///
 /// Returns whether the pass found the local disk full — a download the disk refused, or one the
 /// volume was measured too short for ([`LocalRoom`]) — which is what makes the next pass measure
@@ -1061,6 +1067,7 @@ async fn apply_plan(
 	let total = plan.len();
 	let mut applied = 0usize;
 	let mut lease = Lease::Unheld;
+	let waits = PassWaits::new();
 
 	let mut failed = FailedDirMoves::default();
 	// Whether the servers answered while each action that failed on them ran.
@@ -1078,6 +1085,7 @@ async fn apply_plan(
 	{
 		let serial = SerialRun {
 			ctx: &ctx,
+			waits: &waits,
 			findings,
 			run: Run::Before,
 			total,
@@ -1123,7 +1131,6 @@ async fn apply_plan(
 		// observer this loop holds: they queue it here and the loop delivers it — between
 		// completions, and all of a transfer's progress ahead of that transfer's own event.
 		let (progress, mut progress_events) = tokio::sync::mpsc::unbounded_channel();
-		let waits = PassWaits::new();
 		let mut writes_waiting = waits.writes.subscribe();
 		let mut in_flight = FuturesUnordered::new();
 		// Uploads in flight use the lock, so it is let go only once none is; downloads do not.
@@ -1156,12 +1163,15 @@ async fn apply_plan(
 				}
 				let now = Instant::now();
 				if remote_in_flight == 0 {
-					lease.release_if_spent(&ctx, releasable, now);
+					lease.release_if_spent(&ctx, &waits, releasable, now);
 				}
 				if !lease.admits(&ctx.lock_budget, action, releasable, now) {
 					// A lease let go while every upload waited would hold the next upload back
-					// for as long as they wait: it is taken again beside them, once rested.
+					// for as long as they wait: it is taken again beside them, once rested. Not
+					// for a cancelled pass, whose relock would end at once, over and over, ahead
+					// of the transfers it waits for.
 					if relock.is_none()
+						&& ctx.gate.not_cancelled()
 						&& mutates_remote(action)
 						&& !in_flight.is_empty()
 						&& crate::network::is_online()
@@ -1231,14 +1241,22 @@ async fn apply_plan(
 					observer(event);
 					continue;
 				}
-				// Every upload in flight waits for a retry or for the network: none uses the lock,
-				// which the account's other devices then get while they wait.
+				// Every upload in flight waits for a retry or for the network, or is parked by a
+				// pause: none uses the lock, which the account's other devices then get meanwhile.
 				Ok(()) = writes_waiting.changed(), if remote_in_flight > 0 && lease.held().is_some() => {
 					if *writes_waiting.borrow_and_update() >= remote_in_flight
 						&& unreleasable_in_flight == 0
 					{
 						lease.release_while_waiting(&ctx, &waits);
 					}
+					continue;
+				}
+				// Paused with no upload in flight: nothing uses the lock until the resume.
+				() = ctx.gate.halted(), if remote_in_flight == 0
+					&& lease.held().is_some()
+					&& plan.pager.releasable_next() =>
+				{
+					lease.release_while_waiting(&ctx, &waits);
 					continue;
 				}
 				Some(taken) = async { Some(relock.as_mut()?.await) }, if relock.is_some() => {
@@ -1258,6 +1276,14 @@ async fn apply_plan(
 				}
 				if unless_unread(next_transfer(&mut plan, &ctx, &failed).await, report).is_none() {
 					break;
+				}
+				// The lock already being taken for it is waited for: dropped it would be asked for
+				// anew, and left unpolled it would keep the client's lock from whoever asks next.
+				if let Some(relock) = relock.take() {
+					if let Some(Ok(lock)) = relock.await {
+						lease.retaken(lock);
+					}
+					continue;
 				}
 				let Some(Staged {
 					entry, releasable, ..
@@ -1289,8 +1315,8 @@ async fn apply_plan(
 				if lease
 					.prepare_or_stop(
 						&ctx,
-						&entry.action,
-						releasable,
+						&waits,
+						(&entry.action, releasable),
 						report,
 						total - applied,
 						observer,
@@ -1395,6 +1421,7 @@ async fn apply_plan(
 	{
 		let serial = SerialRun {
 			ctx: &ctx,
+			waits: &waits,
 			findings,
 			run: Run::After,
 			total,
@@ -1422,6 +1449,7 @@ async fn apply_plan(
 /// count of actions carried out that it advances (see [`apply_serial_run`]).
 struct SerialRun<'r, 'a> {
 	ctx: &'r ApplyContext<'a>,
+	waits: &'r PassWaits,
 	findings: Findings<'r, 'a>,
 	/// The run the action was handed out from, which its chunk is taken from too.
 	run: Run,
@@ -1438,6 +1466,7 @@ struct SerialRun<'r, 'a> {
 async fn apply_serial_run(
 	SerialRun {
 		ctx,
+		waits,
 		findings,
 		run,
 		total,
@@ -1453,7 +1482,13 @@ async fn apply_serial_run(
 	observer: &mut (dyn FnMut(SyncEvent) + Send),
 ) -> ControlFlow<()> {
 	let action = &entry.action;
-	if !ctx.gate.wait_to_start().await {
+	// The account's other devices get the lock while the pass is parked.
+	let let_go = || {
+		if releasable {
+			lease.release_while_waiting(ctx, waits);
+		}
+	};
+	if !ctx.gate.wait_to_start_with(let_go).await {
 		note_interrupted(report, total - *applied, observer);
 		return ControlFlow::Break(());
 	}
@@ -1462,7 +1497,14 @@ async fn apply_serial_run(
 		return ControlFlow::Continue(());
 	}
 	lease
-		.prepare_or_stop(ctx, action, releasable, report, total - *applied, observer)
+		.prepare_or_stop(
+			ctx,
+			waits,
+			(action, releasable),
+			report,
+			total - *applied,
+			observer,
+		)
 		.await?;
 	if is_trash(action) {
 		let chunk = match take_chunk(ctx, plan, run, entry, is_trash).await {
@@ -1789,37 +1831,44 @@ impl Lease {
 		matches!(self, Self::Held { since, .. } if hold_spent(budget, *since, now))
 	}
 
-	/// Let a spent hold go, when the next action sits where a release splits nothing, and with it
-	/// the links and shares looked up during it, unless another holder in the process shares it.
-	fn release_if_spent(&mut self, ctx: &ApplyContext<'_>, releasable: bool, now: Instant) {
-		if releasable
-			&& self.spent(&ctx.lock_budget, now)
-			&& let Self::Held { lock, .. } = std::mem::replace(self, Self::Unheld)
-		{
+	/// Let the hold go, if there is one, and with it the links and shares looked up during it,
+	/// unless another holder in the process shares it, and count it in [`PassWaits::released`]. For
+	/// where a release splits nothing.
+	fn release(&mut self, ctx: &ApplyContext<'_>, waits: &PassWaits) {
+		if let Self::Held { lock, .. } = self {
 			// watched from before the drop, which may send the release
 			let release = lock.release_watch();
-			drop(lock);
-			*self = Self::Released { at: now, release };
+			let at = Instant::now();
+			*self = Self::Released { at, release };
+			waits.released.fetch_add(1, Ordering::AcqRel);
 			ctx.client.forget_ended_hold_targets();
 		}
 	}
 
-	/// Let the hold go because every upload in flight waits for a retry or for the network (see
-	/// [`PassWaits`]): the account's other devices get the lock meanwhile, and each upload takes it
-	/// again before it registers.
+	/// Let a spent hold go, when the next action sits where a release splits nothing.
+	fn release_if_spent(
+		&mut self,
+		ctx: &ApplyContext<'_>,
+		waits: &PassWaits,
+		releasable: bool,
+		now: Instant,
+	) {
+		if releasable && self.spent(&ctx.lock_budget, now) {
+			self.release(ctx, waits);
+		}
+	}
+
+	/// Let the hold go because every upload in flight, if any is, waits for a retry or for the
+	/// network, or is parked (see [`PassWaits`]): the account's other devices get the lock
+	/// meanwhile, and each upload takes it again before it registers.
 	fn release_while_waiting(&mut self, ctx: &ApplyContext<'_>, waits: &PassWaits) {
-		if let Self::Held { lock, .. } = std::mem::replace(self, Self::Unheld) {
-			tracing::info!("apply: every upload in flight waits; letting the drive lock go");
-			waits.released.fetch_add(1, Ordering::AcqRel);
-			let release = lock.release_watch();
-			drop(lock);
-			let at = Instant::now();
+		if self.held().is_some() {
+			tracing::info!("apply: no upload in flight moves; letting the drive lock go");
+			self.release(ctx, waits);
 			*waits
 				.last_release
 				.lock()
-				.unwrap_or_else(PoisonError::into_inner) = Some((at, release.clone()));
-			*self = Self::Released { at, release };
-			ctx.client.forget_ended_hold_targets();
+				.unwrap_or_else(PoisonError::into_inner) = self.released();
 		}
 	}
 
@@ -1884,11 +1933,12 @@ impl Lease {
 	async fn prepare(
 		&mut self,
 		ctx: &ApplyContext<'_>,
+		waits: &PassWaits,
 		action: &SyncAction,
 		releasable: bool,
 	) -> Option<Result<(), crate::Error>> {
 		let now = Instant::now();
-		self.release_if_spent(ctx, releasable, now);
+		self.release_if_spent(ctx, waits, releasable, now);
 		if !self.admits(&ctx.lock_budget, action, releasable, now) {
 			if let Self::Released { at, release } = self {
 				ctx.gate
@@ -1923,13 +1973,13 @@ impl Lease {
 	async fn prepare_or_stop(
 		&mut self,
 		ctx: &ApplyContext<'_>,
-		action: &SyncAction,
-		releasable: bool,
+		waits: &PassWaits,
+		(action, releasable): (&SyncAction, bool),
 		report: &mut SyncReport,
 		remaining: usize,
 		observer: &mut (dyn FnMut(SyncEvent) + Send),
 	) -> ControlFlow<()> {
-		match self.prepare(ctx, action, releasable).await {
+		match self.prepare(ctx, waits, action, releasable).await {
 			Some(Ok(())) => ControlFlow::Continue(()),
 			Some(Err(error)) => {
 				note_lock_failure(report, remaining, &Arc::new(error), observer);
@@ -3809,9 +3859,11 @@ enum Transfer {
 		unrecorded: Option<crate::Error>,
 	},
 	/// The upload was not registered: the remote target changed since the pass read it, while
-	/// the pass had let the lock go for the upload's waits. The path is held as a conflict.
+	/// the pass had let the lock go for the upload's waits or while it was parked. The path is
+	/// held as a conflict.
 	Conflicted(Box<PlannedConflict>),
-	/// The pass was cancelled: it never started, or a cancel dropped it mid-flight. Either way it
+	/// The pass was cancelled: it never started, or a cancel dropped it mid-flight. Or the pass let
+	/// the lock go while the upload was parked, and its target cannot be checked. Either way it
 	/// recorded nothing, and the next pass re-plans it.
 	Interrupted,
 }
@@ -3864,7 +3916,10 @@ async fn apply_transfer(
 	(waits, started_under): (&PassWaits, Option<std::sync::Weak<ResourceLock>>),
 	quarantined: &mut Option<(String, PathBuf)>,
 ) -> Result<Transfer, crate::Error> {
-	if !ctx.gate.wait_to_start().await {
+	// Read before the gate: a release while the upload is parked there counts.
+	let since = waits.released.load(Ordering::Acquire);
+	let park = || mutates_remote(&planned.action).then(|| ParkedWrite::new(&waits.writes));
+	if !ctx.gate.wait_to_start_with(park).await {
 		return Ok(Transfer::Interrupted);
 	}
 	match (&planned.action, &planned.start) {
@@ -4031,11 +4086,23 @@ async fn apply_transfer(
 			// write the name anew, so its spelling is kept instead. A new file under such a name
 			// is never planned, and would fail on the validator here.
 			let name = leaf(rel_path);
-			if remote
+			let refused = remote
 				.as_deref()
 				.is_some_and(|node| node.kind == NodeKind::File)
-				&& ValidatedName::try_from(name).is_err()
+				&& ValidatedName::try_from(name).is_err();
+			// The check before the upload registers finds its target by this name, which answers
+			// for neither a refused one nor one still spelled otherwise: with the lock let go
+			// since the pass read them, the next pass reads them anew.
+			if waits.released.load(Ordering::Acquire) != since
+				&& (refused
+					|| target
+						.file
+						.as_ref()
+						.is_some_and(|file| respells(file, name)))
 			{
+				return Ok(Transfer::Interrupted);
+			}
+			if refused {
 				let held = target.file.as_ref().and_then(|existing| existing.name());
 				builder.name_held_by_remote(held.unwrap_or(name));
 			} else if let Some(existing) = target.file {
@@ -4066,7 +4133,7 @@ async fn apply_transfer(
 			let register = PassRegisterLock {
 				ctx,
 				waits,
-				since: waits.released.load(Ordering::Acquire),
+				since,
 				started_under,
 				parent: parent.uuid(),
 				name: leaf(rel_path).to_owned(),
@@ -4141,8 +4208,9 @@ async fn apply_transfer(
 			// ... and the version chain says whether we landed on the version we meant to.
 			if let Some(buried) = buried_version(
 				ctx,
+				waits,
+				rel_path,
 				&uploaded,
-				new_uuid,
 				replaced,
 				local.and_then(|n| n.content_hash),
 			)
@@ -4209,13 +4277,17 @@ async fn apply_transfer(
 type Relock<'a> =
 	crate::util::MaybeSendBoxFuture<'a, Option<Result<Arc<ResourceLock>, crate::Error>>>;
 
-/// What the transfers of a pass share about their waits for a retry or for the network.
+/// What the transfers of a pass share about their waits for a retry or for the network, and for the
+/// resume of a suspended pass.
 struct PassWaits {
 	/// How many of the pass's uploads have a request in a lasting wait now (see
-	/// `TransferNet::in_group`): once it reaches the uploads in flight, none of them uses the lock.
+	/// `TransferNet::in_group`), or are parked before they start (see [`ParkedWrite`]): once it
+	/// reaches the uploads in flight, none of them uses the lock.
 	writes: Arc<watch::Sender<usize>>,
-	/// Bumped each time the pass lets the lock go for those waits: an upload that saw it change
-	/// checks its target before it registers.
+	/// Bumped each time the pass lets the lock go: an upload in flight that saw it change, when the
+	/// lock went for those waits, checks its target before it registers. One started after it sends
+	/// no request for that, and learns from the server's answer what it went on top of (see
+	/// [`buried_version`]).
 	released: std::sync::atomic::AtomicU64,
 	/// When the pass last let the lock go for those waits, and where its release stands: an
 	/// upload taking the lock again rests as the pass would.
@@ -4232,16 +4304,34 @@ impl PassWaits {
 	}
 }
 
+/// An upload a suspension parked before it started, counted in [`PassWaits::writes`] until it goes
+/// on.
+struct ParkedWrite<'p>(&'p watch::Sender<usize>);
+
+impl<'p> ParkedWrite<'p> {
+	fn new(writes: &'p watch::Sender<usize>) -> Self {
+		writes.send_modify(|waiting| *waiting += 1);
+		Self(writes)
+	}
+}
+
+impl Drop for ParkedWrite<'_> {
+	fn drop(&mut self) {
+		self.0.send_modify(|waiting| *waiting -= 1);
+	}
+}
+
 /// How an upload of the pass takes the drive lock to register under: as the pass takes it, under
 /// the pass's gate and on its schedule, rested after the pass let it go. When the pass let the lock
-/// go during the upload, a two-way pass checks, each time it takes the lock, that the target is
-/// still what the pass read: the file it replaces or none, in a directory that is still there. Any
-/// other is a conflict the upload must not bury. A one-way pass's local side is the authority: its
-/// upload lands as the newest version whatever the remote holds.
+/// go since it handed the upload out, a two-way pass checks, each time it takes the lock, that the
+/// target is still what the pass read: the file it replaces, or none or one the pair synced under
+/// another case, in a directory that is still there. Any other is a conflict the upload must not
+/// bury. A one-way pass's local side is the authority: its upload lands as the newest version
+/// whatever the remote holds.
 struct PassRegisterLock<'p, 'a> {
 	ctx: &'p ApplyContext<'a>,
 	waits: &'p PassWaits,
-	/// [`PassWaits::released`] when the upload started.
+	/// [`PassWaits::released`] when the pass handed the upload out, before any pause parked it.
 	since: u64,
 	/// The pass's lock when the upload started: taken again after a lease lapsed, or let go and
 	/// taken again, it is another.
@@ -4271,6 +4361,19 @@ impl PassRegisterLock<'_, '_> {
 			ErrorKind::FileChangedDuringSync,
 			"the remote target changed while the upload waited for the network",
 		)
+	}
+
+	/// Whether the upload `own` may register over `found`, the file at its target: what the pass
+	/// read there (see [`still_the_target`]) or, where it read none, a version the pair synced at
+	/// that path under another case (see [`synced_at`]).
+	async fn may_go_over(&self, found: Option<Uuid>, own: Uuid) -> Result<bool, crate::Error> {
+		if still_the_target(found, self.replaces, own) {
+			return Ok(true);
+		}
+		match (found, self.replaces) {
+			(Some(found), None) => synced_at(self.ctx, self.rel_path, found).await,
+			_ => Ok(false),
+		}
 	}
 
 	/// What a conflict found at the target, if the upload ended in one.
@@ -4368,7 +4471,7 @@ impl RegisterLock for &PassRegisterLock<'_, '_> {
 			})));
 		}
 		let found = client.inner_file_exists(&name, self.parent).await?;
-		if still_the_target(found, self.replaces, own) {
+		if self.may_go_over(found, own).await? {
 			return Ok(());
 		}
 		let Some(found) = found else {
@@ -4914,23 +5017,24 @@ fn adopt_outcome(
 /// A same-name upload is versioned rather than refused, so an edit another client made between
 /// this pass reading the remote and our upload landing ends up UNDER our bytes, invisible to
 /// everything the pass can see. The server's version chain is the only place it shows, so the
-/// upload arm asks — once per upload, and only for an upload that replaced a version this pass
-/// actually saw. A brand-new file has no chain to read (nothing was there to interleave with), and
-/// a one-way mode has an authoritative side and no divergence to surface.
+/// upload arm asks — once per upload, and only for one that can have buried a version (see
+/// [`may_have_buried`]). A one-way mode has an authoritative side and no divergence to surface.
 ///
 /// A lookup that fails leaves the push looking ordinary: the pass records the row it always did,
 /// and the other client's own conflict is what surfaces the divergence.
 async fn buried_version(
 	ctx: &ApplyContext<'_>,
+	waits: &PassWaits,
+	rel_path: &str,
 	uploaded: &RemoteFile,
-	ours: Uuid,
 	replaced: Option<Uuid>,
 	ours_hash: Option<filen_types::crypto::Blake3Hash>,
 ) -> Option<crate::fs::file::FileVersion> {
-	if ctx.mode != super::SyncMode::TwoWay {
+	let let_go = waits.released.load(Ordering::Acquire) != 0;
+	if ctx.mode != super::SyncMode::TwoWay || !may_have_buried(uploaded, replaced, let_go) {
 		return None;
 	}
-	let replaced = replaced?;
+	let ours: Uuid = uploaded.uuid();
 	let versions = match ctx.client.list_file_versions(uploaded).await {
 		Ok(versions) => versions,
 		Err(error) => {
@@ -4940,15 +5044,21 @@ async fn buried_version(
 			return None;
 		}
 	};
-	// Versions this engine minted itself are not candidates, whatever the chain's order says: the
-	// server stamps to the second, so our own previous upload and a stranger's concurrent edit can
-	// share a second with the version we replaced and be told apart by nothing else.
-	let chain: Vec<(Uuid, chrono::DateTime<Utc>)> = versions
+	let mut chain: Vec<(Uuid, chrono::DateTime<Utc>)> = versions
 		.iter()
-		.filter(|version| version.uuid() == replaced || !ctx.observed.minted(version.uuid()))
 		.map(|version| (version.uuid(), version.timestamp()))
 		.collect();
-	let buried = crate::sync_engine::plan::interleaved_version(&chain, ours, replaced)?;
+	let buried = match replaced {
+		Some(replaced) => {
+			// Versions this engine minted itself are not candidates, whatever the chain's order
+			// says: the server stamps to the second, so our own previous upload and a stranger's
+			// concurrent edit can share a second with the version we replaced and be told apart by
+			// nothing else.
+			chain.retain(|(uuid, _)| *uuid == replaced || !ctx.observed.minted(*uuid));
+			crate::sync_engine::plan::interleaved_version(&chain, ours, replaced)?
+		}
+		None => stranger_under_new_file(ctx, rel_path, &chain, ours).await?,
+	};
 	let buried = versions
 		.into_iter()
 		.find(|version| version.uuid() == buried)?;
@@ -4960,6 +5070,64 @@ async fn buried_version(
 		(Some(ours), Some(theirs)) if ours != theirs => Some(buried),
 		_ => None,
 	}
+}
+
+/// The version that `ours`, an upload to `rel_path` of a file the pass read as new, went on top of,
+/// when it is news to the pair: neither one this engine minted nor one the pair synced at that path
+/// under another case (see [`synced_at`]). `chain` is the whole lineage as the server lists it:
+/// with our own versions left out, the history under one of them would read as what the path held.
+async fn stranger_under_new_file(
+	ctx: &ApplyContext<'_>,
+	rel_path: &str,
+	chain: &[(Uuid, DateTime<Utc>)],
+	ours: Uuid,
+) -> Option<Uuid> {
+	let under = crate::sync_engine::plan::version_under_new_file(chain, ours)?;
+	if ctx.observed.minted(under) {
+		return None;
+	}
+	match synced_at(ctx, rel_path, under).await {
+		Ok(synced) => (!synced).then_some(under),
+		Err(error) => {
+			tracing::debug!(
+				"apply: could not read whether the pair knew version {under} under {rel_path:?} — {error}"
+			);
+			None
+		}
+	}
+}
+
+/// Whether the pair synced `version` at `rel_path`, spelled in any case. The server's names ignore
+/// case, so the upload of a file renamed by case alone and edited, which the pass reads as a new
+/// one, lands on the version the pair last synced under the old spelling.
+async fn synced_at(
+	ctx: &ApplyContext<'_>,
+	rel_path: &str,
+	version: Uuid,
+) -> Result<bool, crate::Error> {
+	let (pair, key) = (ctx.pair, collision_key(rel_path));
+	off_store(ctx.store, move |store| {
+		let paths = store.synced_paths(pair, &[version], &[])?;
+		let Some(path) = paths
+			.path_by_uuid(version)
+			.filter(|path| collision_key(path) == key)
+		else {
+			return Ok(false);
+		};
+		Ok(store
+			.entry(pair, &path)?
+			.is_some_and(|row| row.state == BaselineState::Synced))
+	})
+	.await?
+	.map_err(db_err)
+}
+
+/// Whether the file `uploaded` can have gone on top of a version this pass never saw: it replaced a
+/// version the pass read (`replaced`), or the pass read none, let the drive lock go before
+/// (`let_go`), and the server's answer names the lineage of a file that was there. That answer
+/// comes with every upload, so a file that is new costs no request.
+fn may_have_buried(uploaded: &RemoteFile, replaced: Option<Uuid>, let_go: bool) -> bool {
+	replaced.is_some() || (let_go && uploaded.stable_uuid() != uploaded.uuid())
 }
 
 /// The row that holds a buried concurrent edit for the caller to resolve.

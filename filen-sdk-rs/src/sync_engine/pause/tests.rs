@@ -1,4 +1,4 @@
-use std::{cell::RefCell, task::Poll};
+use std::{cell::RefCell, sync::Arc, task::Poll};
 
 use super::*;
 
@@ -57,6 +57,29 @@ async fn a_suspended_pass_parks_between_actions_and_resumes() {
 		Poll::Ready(true),
 		"the resume must let the parked action start"
 	);
+}
+
+/// What an action does while it is parked, it does once, from when it parks until it goes on; an
+/// action that never parks does nothing.
+#[tokio::test(start_paused = true)]
+async fn a_parked_action_keeps_what_it_took_until_it_goes_on() {
+	let (tx, gate) = gate(PassControl::Run);
+	let took = Arc::new(());
+	assert!(gate.wait_to_start_with(|| panic!("it parked")).await);
+
+	tx.send_replace(PassControl::Suspended { escalate_at: None });
+	let mut next = std::pin::pin!(gate.wait_to_start_with(|| Arc::clone(&took)));
+	assert_eq!(Arc::strong_count(&took), 1);
+	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert_eq!(Arc::strong_count(&took), 2);
+	// a pause issued again parks the same action on
+	tx.send_replace(suspended(Duration::from_secs(10)));
+	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert_eq!(Arc::strong_count(&took), 2);
+
+	tx.send_replace(PassControl::Run);
+	assert_eq!(futures::poll!(next.as_mut()), Poll::Ready(true));
+	assert_eq!(Arc::strong_count(&took), 1);
 }
 
 /// CANCEL drops the action in flight, and the action leaves NOTHING behind: its baseline row is

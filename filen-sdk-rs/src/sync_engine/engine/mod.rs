@@ -6737,10 +6737,12 @@ impl SyncEngine {
 	/// [`pause_pair`](Self::pause_pair), choosing what happens to the pass already in flight.
 	///
 	/// * [`PauseMode::Suspend`](super::PauseMode::Suspend) parks that pass between actions and
-	///   keeps it alive: a resume continues the same pass, with the same plan, the same drive lock
-	///   and everything it had already done. A transfer already running finishes — the native
-	///   upload/download paths poll no pause signal of their own, so there is no mid-transfer park
-	///   to take, and the parking happens at the next action boundary.
+	///   keeps it alive: a resume continues the same pass, with the same plan and everything it had
+	///   already done. A transfer already running finishes — the native upload/download paths poll
+	///   no pause signal of their own, so there is no mid-transfer park to take, and the parking
+	///   happens at the next action boundary. The parked pass lets the drive lock go once none of
+	///   its uploads runs, unless that would split actions that depend on one another, and takes it
+	///   again when it goes on.
 	/// * [`PauseMode::Cancel`](super::PauseMode::Cancel) drops the transfers in flight, skips the
 	///   rest of the plan, and lets the pass return a report whose
 	///   [`interrupted`](SyncReport::interrupted) counts what it did not do. An interrupted action
@@ -6753,13 +6755,13 @@ impl SyncEngine {
 	///
 	/// [`cancel_after`](PauseOptions::cancel_after) is what converts the first into the second, so a
 	/// UI can offer one button: a short pause resumes its transfers where they were, a long one
-	/// gives them up rather than sit on the drive-write lock. It is counted FROM THIS CALL — the
+	/// gives them up rather than sit on a plan that goes stale. It is counted FROM THIS CALL — the
 	/// deadline is stamped here and shared by every action of the pass, so a countdown shown next to
 	/// the button is the one the pass keeps, whether it parks at once or is still finishing a 500 MB
 	/// upload when the window runs out. Re-issuing the pause with new options restarts it. `None`
 	/// never escalates — the pass then parks until [`resume_pair`](Self::resume_pair) or
-	/// [`cancel_paused_actions`](Self::cancel_paused_actions), holding the drive lock throughout,
-	/// and a [`sync_once`](Self::sync_once) call waiting on that pass waits with it.
+	/// [`cancel_paused_actions`](Self::cancel_paused_actions), and a [`sync_once`](Self::sync_once)
+	/// call waiting on that pass waits with it.
 	pub async fn pause_pair_with(&self, pair: PairId, options: PauseOptions) -> Result<(), Error> {
 		self.set_control(pair, PassControl::pausing(options)).await
 	}

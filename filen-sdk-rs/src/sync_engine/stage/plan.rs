@@ -814,6 +814,15 @@ impl Pager {
 		Ok(self.page.pop_front())
 	}
 
+	/// Whether the drive lock may be let go before the next action, whatever its run (see
+	/// [`Staged::releasable`]), or at the end of the plan. Reads nothing.
+	pub(in super::super) fn releasable_next(&self) -> bool {
+		self.page.front().map_or_else(
+			|| self.reach.is_none_or(|reach| reach < self.next),
+			|staged| staged.releasable,
+		)
+	}
+
 	/// Every action of `run` — of the whole plan for `None` — in apply order, a page at a time,
 	/// without moving the pager, stopping at a page that fails to read.
 	pub(in super::super) fn sweep(

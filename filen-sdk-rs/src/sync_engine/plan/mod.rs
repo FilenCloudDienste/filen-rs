@@ -1815,6 +1815,20 @@ pub(super) fn interleaved_version(
 		.map(|(uuid, _)| *uuid)
 }
 
+/// The version that `ours`, the version an upload of a file the pass read as new minted, went on
+/// top of: the latest other one of `versions`, the whole lineage as the server lists it, which is
+/// what the path held. `None` when it lists no other.
+pub(super) fn version_under_new_file(
+	versions: &[(Uuid, chrono::DateTime<chrono::Utc>)],
+	ours: Uuid,
+) -> Option<Uuid> {
+	versions
+		.iter()
+		.filter(|(uuid, _)| *uuid != ours)
+		.max_by_key(|(_, at)| *at)
+		.map(|(uuid, _)| *uuid)
+}
+
 /// The baseline rows a [`Backlog::AdoptDestination`](super::mode::Backlog::AdoptDestination) mode
 /// switch writes: one per path the NEW mode's source side has nothing at while the destination
 /// holds a copy — the pair's standing backlog, plus whatever else the destination has accumulated.

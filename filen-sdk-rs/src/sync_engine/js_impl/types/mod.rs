@@ -270,7 +270,8 @@ pub struct SyncPauseOptions {
 	/// What happens to the pass in flight.
 	pub mode: PauseMode,
 	/// Milliseconds after the pause call a `Suspend` becomes a `Cancel`. `None` never escalates:
-	/// the parked pass then holds the account-wide drive-write lock until the pair is resumed.
+	/// the pass then parks until the pair is resumed. A parked pass lets the account-wide
+	/// drive-write lock go, except between actions that depend on one another.
 	pub cancel_after_ms: Option<u64>,
 }
 

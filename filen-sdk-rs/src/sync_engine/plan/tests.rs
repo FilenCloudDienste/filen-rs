@@ -2465,6 +2465,26 @@ fn an_upload_that_landed_on_a_version_this_pass_never_saw_reports_it() {
 	);
 }
 
+/// A file the pass read as new went on top of the version the path held by then, not on the
+/// history under that one.
+#[test]
+fn a_new_file_went_on_top_of_the_latest_other_version() {
+	let (ours, theirs, older) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	assert_eq!(
+		version_under_new_file(
+			&[
+				(older, ms(30_000)),
+				(ours, ms(60_000)),
+				(theirs, ms(45_000)),
+			],
+			ours
+		),
+		Some(theirs)
+	);
+	// a versioning-disabled account keeps only the head
+	assert_eq!(version_under_new_file(&[(ours, ms(60_000))], ours), None);
+}
+
 #[test]
 fn a_local_rename_becomes_a_remote_move_not_a_re_upload() {
 	let uuid = Uuid::new_v4();

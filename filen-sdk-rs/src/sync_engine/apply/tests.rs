@@ -20,7 +20,7 @@ use crate::io::client_impl::TmpFileGuard;
 use crate::{
 	ErrorKind, alloc_meter,
 	auth::{
-		http::{ClientConfig, ServerAnswers},
+		http::{ClientConfig, ServerAnswers, test_support::seen_in_time},
 		test_support::offline_client,
 		unauth,
 	},
@@ -35,6 +35,7 @@ use crate::{
 		bin::test_support::{bucket, day},
 		changes::tests::{cacheable_dir, cacheable_file},
 		ignore::IgnoreRules,
+		pause::PassControl,
 		plan,
 		scan::{PairRoot, QUARANTINE_DIR, RuleFiles, ScanRoot, scan_local},
 		side::NodesAt,
@@ -317,6 +318,314 @@ async fn a_hold_is_let_go_while_every_upload_waits() {
 	assert_eq!(waits.released.load(Ordering::Acquire), 1);
 }
 
+/// A hold let go because it is spent is counted as well: whoever takes the lock meanwhile, as long
+/// as a pause keeps the pass from taking it back, can write where the uploads after it land.
+#[tokio::test(start_paused = true)]
+async fn a_spent_hold_is_counted_when_it_is_let_go() {
+	let borrowed = Borrowed::new();
+	let ctx = borrowed.ctx(ROOT, None);
+	let waits = PassWaits::new();
+	let mut lease = Lease::Unheld;
+	lease.retaken(a_lock());
+	for (held_for, let_go) in [(Duration::from_secs(89), 0), (Duration::from_secs(1), 1)] {
+		tokio::time::advance(held_for).await;
+		lease.release_if_spent(&ctx, &waits, true, Instant::now());
+		assert_eq!(waits.released.load(Ordering::Acquire), let_go);
+	}
+	assert!(matches!(lease, Lease::Released { .. }));
+}
+
+/// What a pass whose plan is `entries` left of its drive lock when it was suspended as its first
+/// action failed, and what it reported once `then` was the pair's state. It runs two transfers at a
+/// time, on a client whose servers cannot be reached and that finds the drive lock held already
+/// when it first takes it, and the one `retaken` makes when it takes it again after it let it go.
+async fn lock_let_go_by_a_suspended_pass(
+	borrowed: &mut Borrowed,
+	entries: &[PlannedEntry],
+	retaken: Option<fn() -> Arc<ResourceLock>>,
+	then: PassControl,
+) -> (bool, SyncReport) {
+	let control = watch::Sender::new(PassControl::Run);
+	borrowed.gate = PassGate::new(control.clone());
+	// the pass can ask for the lock itself, once the test's lapsed: that must not leave the machine
+	borrowed.client = unauth::test_support::offline_client();
+	borrowed.client.set_concurrency(2);
+	let lock = a_lock();
+	let held = Arc::downgrade(&lock);
+	*borrowed.client.drive_lock.write().await = Some(held.clone());
+	// the test's own hold, which the pass's replaces: the pass took it before its action failed
+	let mut lock = Some(lock);
+	let (_dir, stage) = Stage::in_temp_dir();
+	let mut writer = PlanWriter::new(stage).unwrap();
+	for entry in entries {
+		writer.push(entry).unwrap();
+	}
+	let mut report = SyncReport::default();
+	let mut on_event = |event: SyncEvent| {
+		if matches!(event, SyncEvent::ActionFailed(_)) && lock.take().is_some() {
+			control.send_replace(PassControl::Suspended { escalate_at: None });
+		}
+	};
+	let mut pass = Box::pin(apply(
+		borrowed.ctx(ROOT, None),
+		writer.finish().unwrap(),
+		&mut report,
+		&mut on_event,
+	));
+	tokio::select! {
+		_ = &mut pass => panic!("a suspended pass ended"),
+		// past what a release the server never answers is waited for
+		() = tokio::time::sleep(Duration::from_mins(2)) => {}
+	}
+	let let_go = held.upgrade().is_none();
+	let retaken = retaken.map(|lock| lock());
+	if let_go && let Some(retaken) = &retaken {
+		*borrowed.client.drive_lock.write().await = Some(Arc::downgrade(retaken));
+	}
+	control.send_replace(then);
+	// another caller reads the client's lock until the transfers in flight have ended, so that a
+	// lock taken anew is taken after them
+	let mut read = Some(borrowed.client.drive_lock.read().await);
+	let mut looks = 0;
+	let never_ended = seen_in_time(|| {
+		looks += 1;
+		if looks == 1_000 {
+			read = None;
+		}
+		None::<()>
+	});
+	tokio::select! {
+		_ = pass => {}
+		_ = never_ended => panic!("the pass went on and never ended"),
+	}
+	(let_go, report)
+}
+
+/// An upload of a file that is not there, which fails once it opens it.
+fn upload_of_nothing(rel_path: &str) -> PlannedEntry {
+	PlannedEntry {
+		action: upload(rel_path),
+		start: PassStart::Upload {
+			local: None,
+			remote: None,
+			base: None,
+			parent_uuid: Some(ROOT),
+		},
+	}
+}
+
+/// A pass suspended with uploads left to start lets the drive lock go once those running have
+/// finished, and takes it again for the rest when it is resumed.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_pass_lets_the_lock_go_while_its_uploads_are_parked() {
+	let mut borrowed = Borrowed::new();
+	let uploads = ["a", "b", "c", "d", "e"].map(upload_of_nothing);
+	let (let_go, report) =
+		lock_let_go_by_a_suspended_pass(&mut borrowed, &uploads, Some(a_lock), PassControl::Run)
+			.await;
+	assert!(let_go, "the parked uploads kept the drive lock");
+	assert_eq!(report.failures.len(), 5, "{:?}", report.failures);
+	assert_eq!(report.interrupted, 0);
+}
+
+/// A resumed pass whose last transfer in flight ends while it still takes the lock again, for the
+/// upload after it, waits for that lock and ends, and gives the client's lock back.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_pass_whose_transfers_end_before_it_has_the_lock_again_ends() {
+	let mut borrowed = Borrowed::new();
+	let uploads = ["a", "b", "c", "d", "e"].map(upload_of_nothing);
+	let (let_go, report) =
+		lock_let_go_by_a_suspended_pass(&mut borrowed, &uploads, None, PassControl::Run).await;
+	assert!(let_go, "the parked uploads kept the drive lock");
+	// no server gives it the lock: it owes the uploads it had not handed out by the pause, one or
+	// two of them
+	let (lock_failure, uploads) = report.failures.split_last().expect("the lock's failure");
+	assert_eq!(lock_failure.step, SyncFailureStep::DriveLock);
+	assert!((1..=2).contains(&report.interrupted), "{report:?}");
+	assert_eq!(uploads.len() + report.interrupted, 5, "{report:?}");
+	assert!(borrowed.client.drive_lock.try_write().is_ok());
+}
+
+/// The uploads under a directory the pass moved depend on that move: a pass suspended among them
+/// keeps the lock.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_pass_keeps_the_lock_where_a_release_would_split_its_actions() {
+	let mut borrowed = Borrowed::new();
+	std::fs::create_dir(borrowed.local.path().join("old")).unwrap();
+	let mut plan = vec![PlannedEntry::bare(SyncAction::MoveLocal {
+		from_path: "old".to_string(),
+		to_path: "new".to_string(),
+		kind: NodeKind::Dir,
+	})];
+	plan.extend(["new/a", "new/b", "new/c", "new/d", "new/e"].map(upload_of_nothing));
+	let (let_go, report) =
+		lock_let_go_by_a_suspended_pass(&mut borrowed, &plan, None, PassControl::Cancelled).await;
+	assert!(
+		!let_go,
+		"the lock went between a move and what depends on it"
+	);
+	assert_eq!(report.failures.len() + report.interrupted, 5, "{report:?}");
+}
+
+/// A create that fails before anything is sent, once the pass took the lock for it.
+fn refused_create() -> PlannedEntry {
+	create_at("nowhere/x", None)
+}
+
+/// A pass suspended with no remote write in flight, only downloads, lets the lock it took for an
+/// earlier action go; cancelled then, it ends and owes everything it did not start.
+#[tokio::test(start_paused = true)]
+async fn a_pass_suspended_with_no_remote_write_in_flight_lets_the_lock_go() {
+	let mut borrowed = Borrowed::new();
+	let plan = [
+		refused_create(),
+		PlannedEntry::bare(download("a")),
+		PlannedEntry::bare(download("b")),
+		upload_of_nothing("c"),
+		upload_of_nothing("d"),
+	];
+	let (let_go, report) =
+		lock_let_go_by_a_suspended_pass(&mut borrowed, &plan, None, PassControl::Cancelled).await;
+	assert!(let_go, "the parked downloads kept the drive lock");
+	assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+	assert_eq!(report.interrupted, 4);
+}
+
+/// So does one suspended among the actions it runs one at a time.
+#[tokio::test(start_paused = true)]
+async fn a_pass_suspended_between_serial_actions_lets_the_lock_go() {
+	let mut borrowed = Borrowed::new();
+	let gone = borrowed.local.path().join("gone.txt");
+	std::fs::write(&gone, b"x").unwrap();
+	let plan = [
+		refused_create(),
+		PlannedEntry::bare(delete_local("gone.txt", NodeKind::File)),
+	];
+	let (let_go, report) =
+		lock_let_go_by_a_suspended_pass(&mut borrowed, &plan, Some(a_lock), PassControl::Run).await;
+	assert!(let_go, "the parked deletion kept the drive lock");
+	assert_eq!(report.locally_deleted, 1);
+	assert!(!gone.exists());
+}
+
+/// What the upload of `entry` to `target` ended in, on a pass that was suspended before it started
+/// and let the lock go `releases` times until it was resumed.
+async fn parked_upload(
+	borrowed: &mut Borrowed,
+	entry: &PlannedEntry,
+	target: TransferTarget,
+	releases: u64,
+) -> Result<Transfer, crate::Error> {
+	let control = watch::Sender::new(PassControl::Suspended { escalate_at: None });
+	borrowed.gate = PassGate::new(control.clone());
+	let ctx = borrowed.ctx(ROOT, None);
+	let waits = PassWaits::new();
+	let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
+	let lock = a_lock();
+	*borrowed.client.drive_lock.write().await = Some(Arc::downgrade(&lock));
+	let started_under = Some(Arc::downgrade(&lock));
+	let mut quarantined = None;
+	let mut transfer = Box::pin(apply_transfer(
+		&ctx,
+		entry,
+		target,
+		&progress,
+		(&waits, started_under),
+		&mut quarantined,
+	));
+	assert!(futures::poll!(transfer.as_mut()).is_pending());
+	assert_eq!(
+		*waits.writes.borrow(),
+		1,
+		"a parked upload counts as waiting"
+	);
+	waits.released.store(releases, Ordering::Release);
+	control.send_replace(PassControl::Run);
+	let transfer = transfer.await;
+	assert_eq!(*waits.writes.borrow(), 0);
+	transfer
+}
+
+/// An upload parked while the pass let the lock go asks for its target before it registers, though
+/// another holder in the process kept that very lock; one whose lock was kept registers at once.
+#[tokio::test(start_paused = true)]
+async fn an_upload_parked_while_the_lock_was_let_go_checks_its_target_first() {
+	for releases in [0, 1] {
+		let mut borrowed = Borrowed::with_client(unauth::test_support::offline_client());
+		std::fs::write(borrowed.local.path().join("empty.txt"), b"").unwrap();
+		let target = TransferTarget {
+			file: None,
+			parent: Some(ROOT),
+		};
+		let entry = upload_of_nothing("empty.txt");
+		let Err(error) = parked_upload(&mut borrowed, &entry, target, releases).await else {
+			panic!("the offline client registered an upload");
+		};
+		assert_eq!(
+			error.to_string().contains("v3/dir/exists"),
+			releases == 1,
+			"{error}"
+		);
+	}
+}
+
+/// The check finds the target by its name, which answers for no file the upload has to respell
+/// first, nor for one under a name the validator refuses: once the lock was let go, both are left
+/// to the next pass, with nothing sent.
+#[tokio::test(start_paused = true)]
+async fn a_parked_upload_whose_target_no_name_finds_is_left_to_the_next_pass() {
+	let respelled = "caf\u{e9}.txt";
+	for (name, spelled) in [(respelled, Some("cafe\u{301}.txt")), (" leading", None)] {
+		for releases in [0, 1] {
+			let mut borrowed = Borrowed::with_client(unauth::test_support::offline_client());
+			std::fs::write(borrowed.local.path().join(name), b"").unwrap();
+			let entry = PlannedEntry {
+				action: upload(name),
+				start: PassStart::Upload {
+					local: None,
+					remote: Some(Box::new(remote_node(name, None))),
+					base: None,
+					parent_uuid: Some(ROOT),
+				},
+			};
+			let target = TransferTarget {
+				file: spelled
+					.map(|spelled| cacheable_file(Uuid::from_u128(5), ROOT, spelled).into()),
+				parent: Some(ROOT),
+			};
+			let ended = parked_upload(&mut borrowed, &entry, target, releases).await;
+			assert_eq!(
+				matches!(ended, Ok(Transfer::Interrupted)),
+				releases == 1,
+				"{name:?}: {ended:?}"
+			);
+		}
+	}
+}
+
+/// An upload the pass handed out after it let the lock go is not checked before it registers: that
+/// it went into a file that was already there is in the server's answer. One of a new file has
+/// nothing to look up, and a pass that kept the lock looks up only what it replaced.
+#[test]
+fn only_an_upload_that_can_have_buried_a_version_is_looked_up() {
+	let uploaded = |stable: u128| {
+		RemoteFile::from(CacheableFile {
+			stable_uuid: StableUuid::new_for_test(Uuid::from_u128(stable)),
+			..cacheable_file(Uuid::from_u128(5), ROOT, "a.txt")
+		})
+	};
+	let (new, landed_on_another) = (uploaded(5), uploaded(4));
+	for let_go in [false, true] {
+		assert!(!may_have_buried(&new, None, let_go));
+		assert_eq!(may_have_buried(&landed_on_another, None, let_go), let_go);
+		assert!(may_have_buried(
+			&landed_on_another,
+			Some(Uuid::from_u128(4)),
+			let_go
+		));
+	}
+}
+
 /// The register lock of an upload of `ctx` to `name` that replaces `replaces`, started when the
 /// pass had let the lock go `since` times.
 fn register_lock<'p, 'a>(
@@ -435,6 +744,79 @@ fn an_upload_registers_only_over_what_the_pass_read_or_itself() {
 	assert!(!still_the_target(Some(other), Some(read), own));
 	assert!(!still_the_target(None, Some(read), own));
 	assert!(!still_the_target(Some(other), None, own));
+}
+
+/// A pass over a pair that synced `docs/report.txt`, a file since renamed by case alone and edited:
+/// the pass reads `docs/Report.txt` as new, and its upload lands on the synced version, `SYNCED`.
+fn renamed_by_case_and_edited() -> Borrowed {
+	let borrowed = borrowed_with_pair();
+	let row = BaselineEntry {
+		remote_uuid: Some(SYNCED),
+		..baseline_file("docs/report.txt", None)
+	};
+	locked(&borrowed.store).upsert_entry(1, &row).unwrap();
+	borrowed
+}
+
+const SYNCED: Uuid = Uuid::from_u128(5);
+
+/// Where the pass read no file, an upload whose target turns out to hold one goes over the version
+/// the pair synced there under another case, which the pass knew. Another version, that version at
+/// another path, and one a conflict holds are no such file.
+#[tokio::test]
+async fn an_upload_of_a_file_renamed_by_case_goes_over_the_version_it_had() {
+	let (own, theirs) = (Uuid::from_u128(9), Uuid::from_u128(7));
+	let borrowed = renamed_by_case_and_edited();
+	let ctx = borrowed.ctx(ROOT, None);
+	let waits = PassWaits::new();
+	let mut register = register_lock(&ctx, &waits, 0, None);
+	for (rel_path, found, goes_over) in [
+		("docs/Report.txt", SYNCED, true),
+		("docs/Report.txt", theirs, false),
+		("docs/other.txt", SYNCED, false),
+	] {
+		register.rel_path = rel_path;
+		assert_eq!(
+			register.may_go_over(Some(found), own).await.unwrap(),
+			goes_over,
+			"{rel_path} over {found}"
+		);
+	}
+
+	register.rel_path = "docs/Report.txt";
+	let held = BaselineEntry {
+		remote_uuid: Some(SYNCED),
+		state: BaselineState::Conflicted,
+		..baseline_file("docs/report.txt", None)
+	};
+	locked(&borrowed.store).upsert_entry(1, &held).unwrap();
+	assert!(!register.may_go_over(Some(SYNCED), own).await.unwrap());
+}
+
+/// The version under the upload of such a file is no concurrent edit, nor is the history under it.
+/// Neither is a version this engine minted. One another client put on top of either is.
+#[tokio::test]
+async fn an_upload_of_a_file_renamed_by_case_buries_nobodys_edit() {
+	let (ours, theirs, older) = (Uuid::from_u128(9), Uuid::from_u128(7), Uuid::from_u128(3));
+	let at = |uuid, seconds| (uuid, DateTime::from_timestamp(seconds, 0).unwrap());
+	let borrowed = renamed_by_case_and_edited();
+	let ctx = borrowed.ctx(ROOT, None);
+	let history = [at(ours, 60), at(SYNCED, 30), at(older, 10)];
+	let interleaved = [at(ours, 60), at(theirs, 45), at(SYNCED, 30), at(older, 10)];
+	let buried = async |rel_path, chain| stranger_under_new_file(&ctx, rel_path, chain, ours).await;
+	assert_eq!(buried("docs/Report.txt", &history[..]).await, None);
+	assert_eq!(
+		buried("docs/Report.txt", &interleaved[..]).await,
+		Some(theirs)
+	);
+	assert_eq!(buried("docs/other.txt", &history[..]).await, Some(SYNCED));
+
+	borrowed.observed.watch_push(SYNCED, None, None);
+	assert_eq!(buried("docs/other.txt", &history[..]).await, None);
+	assert_eq!(
+		buried("docs/other.txt", &interleaved[..]).await,
+		Some(theirs)
+	);
 }
 
 /// A transfer's network states reach the apply loop as events of its path and direction, in

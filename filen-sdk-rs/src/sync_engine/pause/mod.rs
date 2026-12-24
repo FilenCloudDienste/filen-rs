@@ -9,8 +9,10 @@
 //!   starting the next action, so nothing new begins; a transfer already running finishes (the
 //!   native upload/download paths poll no pause signal of their own, so there is no mid-transfer
 //!   park to take). Resuming continues the same pass exactly where it stopped — a Rust future that
-//!   nobody polls simply waits, so the pass keeps its plan, its drive lock and everything it has
-//!   already done.
+//!   nobody polls simply waits, so the pass keeps its plan and everything it has already done. It
+//!   lets its drive lock go meanwhile, once no upload of it still runs, and takes it again for its
+//!   next remote write; an upload parked across that checks its target before it registers. Only
+//!   where a release would split actions that depend on one another does it keep the lock.
 //! * [`Cancel`](PauseMode::Cancel) — the transfer in flight is DROPPED, every remaining action is
 //!   skipped, and the pass returns a report whose [`interrupted`](super::SyncReport::interrupted)
 //!   says how many actions it did not carry out. Nothing an interrupted action did is recorded
@@ -27,12 +29,13 @@
 //! A [`Suspend`](PauseMode::Suspend) ESCALATES into a [`Cancel`](PauseMode::Cancel) after
 //! [`PauseOptions::cancel_after`], counted from the PAUSE CALL, which is what makes the default safe
 //! to leave in a UI: a short pause resumes its transfers where they were, a pause nobody comes back
-//! to gives them up rather than sitting on the drive-write lock for as long as the app is open. The
-//! deadline is stamped once, on the pause itself, so "transfers will be dropped in five minutes"
-//! means five minutes from the button press — not from whenever an action next happens to park on
-//! it, which for a big transfer can be minutes later still.
+//! to gives them up rather than sitting on a plan that goes stale, its connections and, where the
+//! pass keeps it, the drive-write lock for as long as the app is open. The deadline is stamped
+//! once, on the pause itself, so "transfers will be dropped in five minutes" means five minutes from
+//! the button press — not from whenever an action next happens to park on it, which for a big
+//! transfer can be minutes later still.
 
-use std::{future::Future, time::Duration};
+use std::{cell::LazyCell, future::Future, time::Duration};
 
 use filen_macros::js_type;
 use tokio::{sync::watch, time::Instant};
@@ -42,7 +45,8 @@ use crate::network::TransferNet;
 /// How long a [`Suspend`](PauseMode::Suspend) pause parks before it converts itself into a
 /// [`Cancel`](PauseMode::Cancel) — the default [`PauseOptions::cancel_after`]. Long enough that a
 /// pause a user reverses within a few minutes keeps its transfers, short enough that a forgotten
-/// pause does not hold the drive-write lock (and its open connections) indefinitely.
+/// pause does not hold its open connections (or a drive-write lock the pass could not let go)
+/// indefinitely.
 pub const DEFAULT_CANCEL_AFTER: Duration = Duration::from_secs(300);
 
 /// What pausing a pair does to the pass that is already running (see the [module
@@ -67,7 +71,8 @@ pub struct PauseOptions {
 	/// How long AFTER THE PAUSE CALL a [`Suspend`](PauseMode::Suspend) becomes a
 	/// [`Cancel`](PauseMode::Cancel) — not how long an action must sit parked, so the countdown a UI
 	/// shows is the one the pass keeps. `None` never escalates: the pass then parks until the pair
-	/// is resumed or its actions are cancelled, holding the drive-write lock throughout. Ignored by
+	/// is resumed or its actions are cancelled, holding the drive-write lock throughout if it parks
+	/// where letting it go would split actions that depend on one another. Ignored by
 	/// [`Cancel`](PauseMode::Cancel), which has nothing left to escalate.
 	pub cancel_after: Option<Duration>,
 }
@@ -165,9 +170,16 @@ impl PassGate {
 	/// action that ran on for most of it gives up on the pause's schedule, not on its own. A pause
 	/// re-issued with new options carries a new deadline and so restarts it.
 	pub(super) async fn wait_to_start(&self) -> bool {
+		self.wait_to_start_with(|| ()).await
+	}
+
+	/// [`wait_to_start`](Self::wait_to_start), running `park` once the pass is found suspended and
+	/// keeping what it gives for as long as the pass parks. A pass that does not park never runs it.
+	pub(super) async fn wait_to_start_with<G>(&self, park: impl FnOnce() -> G) -> bool {
 		let Some(control) = &self.control else {
 			return true;
 		};
+		let parked = LazyCell::new(park);
 		let mut state = control.subscribe();
 		loop {
 			let current = *state.borrow_and_update();
@@ -175,6 +187,7 @@ impl PassGate {
 				PassControl::Run => return true,
 				PassControl::Cancelled | PassControl::Retired => return false,
 				PassControl::Suspended { escalate_at } => {
+					LazyCell::force(&parked);
 					await_change(control, &mut state, escalate_at).await;
 				}
 			}
@@ -216,7 +229,8 @@ impl PassGate {
 	/// Resolves once the pair is paused in either flavour, cancelled or being removed — any state but
 	/// [`Run`](PassControl::Run) — and never for a pass nothing can pause. For work that has nothing
 	/// in flight for a suspension to keep, which [`guard`](Self::guard) would let run on: the wait
-	/// for the cache to finish listing the pair's remote folder.
+	/// for the cache to finish listing the pair's remote folder, and a hold of the drive lock no
+	/// remote write uses.
 	pub(super) async fn halted(&self) {
 		let Some(control) = &self.control else {
 			return std::future::pending().await;
