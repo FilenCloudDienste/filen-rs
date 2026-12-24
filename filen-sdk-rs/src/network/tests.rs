@@ -1,8 +1,12 @@
-use std::sync::{Arc, Mutex};
+use std::{
+	sync::{Arc, Mutex},
+	task::{Wake, Waker},
+};
 
 use tokio::time::{Duration, Instant};
 
 use super::*;
+use crate::job::test_support::controls;
 
 /// A transfer and the states its observer heard, in order.
 fn observed() -> (TransferNet, Arc<Mutex<Vec<TransferNetState>>>) {
@@ -574,6 +578,138 @@ async fn time_the_host_paused_a_transfer_is_not_charged() {
 	// the attempt's 15 s and the first pause, at most a second
 	assert!(clock.stretch() >= Duration::from_secs(15));
 	assert!(clock.stretch() <= Duration::from_secs(16));
+}
+
+/// Two tasks spawned off a future its host pauses, by the signal that pauses it: one started
+/// before the pause, one not.
+#[tokio::test(start_paused = true)]
+async fn a_task_drained_while_paused_goes_on_only_if_it_started() {
+	let (pause, signal) = watch::channel(false);
+	let (started, waiting) = Pausable::new(
+		async {
+			let wait = || sleep(Duration::from_secs(10));
+			(
+				tokio::spawn(Pausable::draining(wait(), host_pause())),
+				Pausable::draining(wait(), host_pause()),
+			)
+		},
+		Some(signal),
+	)
+	.await;
+	sleep(Duration::from_secs(5)).await;
+	pause.send(true).unwrap();
+	let waiting = tokio::spawn(waiting);
+	sleep(Duration::from_secs(600)).await;
+	assert!(started.is_finished());
+	assert!(!waiting.is_finished());
+	pause.send(false).unwrap();
+	waiting.await.unwrap();
+}
+
+/// The pause wakes what waits for it one after the other: woken by another of them, which hears of
+/// the pause first, the future is polled before the pause wakes it.
+#[test]
+fn a_future_woken_ahead_of_its_pause_is_paused_all_the_same() {
+	struct OnWake(Box<dyn Fn() + Send + Sync>);
+	impl Wake for OnWake {
+		fn wake(self: Arc<Self>) {
+			(self.0)();
+		}
+	}
+	let (pause, signal) = watch::channel(false);
+	let polls = Arc::new(AtomicUsize::new(0));
+	let polled = Arc::clone(&polls);
+	let fut = std::future::poll_fn(move |_| {
+		polled.fetch_add(1, Ordering::SeqCst);
+		Poll::<()>::Pending
+	});
+	let paused = Arc::new(Mutex::new(Box::pin(Pausable::new(
+		fut,
+		Some(signal.clone()),
+	))));
+	let poll = {
+		let paused = Arc::clone(&paused);
+		move || {
+			let mut paused = paused.lock().unwrap();
+			let cx = &mut Context::from_waker(Waker::noop());
+			assert!(paused.as_mut().poll(cx).is_pending());
+		}
+	};
+	let waker = Waker::from(Arc::new(OnWake(Box::new(poll.clone()))));
+	// tokio spreads the waits over a few lists at random: enough of them that some are woken first
+	let mut waits: Vec<_> = std::iter::repeat_n(signal, 64)
+		.map(|mut signal| Box::pin(async move { signal.changed().await }))
+		.collect();
+	for wait in &mut waits {
+		let cx = &mut Context::from_waker(&waker);
+		assert!(wait.as_mut().poll(cx).is_pending());
+	}
+	poll();
+	assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+	pause.send(true).unwrap();
+	assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
+
+/// The requests a paused transfer has in flight may fail for as long as the pause lasts, online
+/// or not, and it still has all of its budget once resumed.
+#[tokio::test(start_paused = true)]
+async fn what_fails_of_a_paused_transfer_is_charged_to_no_budget() {
+	let (pause, _cancel, control) = controls();
+	let net = TransferNet {
+		pause: Some(control),
+		..TransferNet::new(None)
+	};
+	let mut clock = OutageClock::default();
+	pause.send(true).unwrap();
+	for _ in 0..10 {
+		let pause = fail(&mut clock, &net, TRANSFER_RETRY_BUDGET).await;
+		wait_out(net.clone(), pause.expect("a pause never fails it")).await;
+	}
+	{
+		let _offline = offline();
+		let pause = fail(&mut clock, &net, Duration::from_secs(1)).await;
+		wait_out(net.clone(), pause.expect("a pause never fails it")).await;
+	}
+	assert_eq!(clock.total(&net), Duration::ZERO);
+
+	pause.send(false).unwrap();
+	assert!(
+		fail(&mut clock, &net, TRANSFER_RETRY_BUDGET)
+			.await
+			.is_none()
+	);
+}
+
+/// A wait for memory that is granted while the transfer is paused does not hold it.
+#[tokio::test(start_paused = true)]
+async fn a_wait_of_a_paused_transfer_is_dropped_and_made_anew_once_resumed() {
+	let (pause, _cancel, control) = controls();
+	let net = TransferNet {
+		pause: Some(control),
+		..TransferNet::new(None)
+	};
+	let memory = tokio::sync::Semaphore::new(1);
+	let held = memory.acquire().await.unwrap();
+	let mut wait = Box::pin(net.unless_paused(|| memory.acquire()));
+	assert!(futures::poll!(wait.as_mut()).is_pending());
+	pause.send(true).unwrap();
+	drop(held);
+	assert!(futures::poll!(wait.as_mut()).is_pending());
+	assert_eq!(memory.available_permits(), 1);
+
+	pause.send(false).unwrap();
+	let _held = wait.await.unwrap();
+	assert_eq!(memory.available_permits(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_future_moves_on_once_nothing_can_resume_it() {
+	let (pause, signal) = watch::channel(true);
+	let mut paused = Box::pin(Pausable::new(std::future::ready(7), Some(signal)));
+	assert!(futures::poll!(paused.as_mut()).is_pending());
+	drop(pause);
+	assert_eq!(paused.await, 7);
 }
 
 /// A timer that fires late across a host's pause finds a stretch the pause already counts: every

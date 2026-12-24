@@ -814,7 +814,6 @@ pub(crate) mod test_support {
 		))
 	}
 
-	#[cfg(feature = "sync-engine")]
 	/// A logged-in client built from `config` whose every request goes through the HTTP proxy at
 	/// `proxy`: an `https` request arrives there as `CONNECT <host>:443`, and whatever the proxy
 	/// answers it with is what the request fails with.

@@ -28,7 +28,7 @@ use crate::{
 		fs_tree::{DirChildrenInfo, Entry},
 		upload_resume::UploadJournalStore,
 	},
-	network::TransferNet,
+	network::{Pausable, TransferNet, host_pause},
 	util::MaybeSendCallback,
 };
 
@@ -321,8 +321,10 @@ impl Client {
 		journal: Option<Arc<dyn UploadJournalStore>>,
 	) -> crate::runtime::TaskJoin<()> {
 		let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_SMALL_PARALLEL_REQUESTS));
-		// The uploads run on tasks of their own, which the caller's transfer does not reach.
-		let net = TransferNet::current();
+		// The uploads run on tasks of their own, which neither the caller's transfer nor its
+		// host's pause reaches.
+		let net = TransferNet::current_for_tasks();
+		let pause = host_pause();
 		crate::runtime::spawn_erased(async move {
 			// propagate aborts to all spawned tasks
 			let mut join_set = tokio::task::JoinSet::new();
@@ -341,7 +343,7 @@ impl Client {
 							let bytes = Arc::clone(&bytes);
 							let journal = journal.clone();
 							// each file in line in the order it starts
-							join_set.spawn(TransferNet::within(
+							let upload = TransferNet::within(
 								net.as_ref().map(TransferNet::next_file),
 								async move {
 									let result = client
@@ -356,11 +358,12 @@ impl Client {
 									let _ = file_sender.send(FileUploadResult(result, path)).await;
 									std::mem::drop(permit);
 								},
-							));
+							);
+							join_set.spawn(Pausable::draining(upload, pause.clone()));
 						}
 						EntryToUpload::Dir(path, children_info) => {
 							let dir_sender = dir_upload_sender.clone();
-							join_set.spawn(async move {
+							let upload = async move {
 								let result = client
 									.upload_child_dir_listing_files(
 										&path,
@@ -375,7 +378,8 @@ impl Client {
 									))
 									.await;
 								std::mem::drop(permit);
-							});
+							};
+							join_set.spawn(Pausable::draining(upload, pause.clone()));
 						}
 					}
 				}
@@ -616,17 +620,36 @@ enum EntryToUpload {
 mod tests {
 	use std::{
 		path::PathBuf,
-		sync::{Mutex, atomic::Ordering},
+		sync::{Arc, Mutex, atomic::Ordering},
 	};
 
 	use chrono::{DateTime, Duration, Utc};
+	use filen_types::fs::Uuid;
+	use tokio::{
+		io::AsyncWriteExt,
+		net::TcpListener,
+		sync::{
+			mpsc::{self, error::TryRecvError},
+			watch,
+		},
+	};
 
 	use super::{
-		ByteCounters, DirUploadCallback, ExistingRemoteFile, FileStamp, PendingCallbacks, name_key,
+		ByteCounters, DirUploadCallback, EntryToUpload, EntryToUploadInfo, ExistingRemoteFile,
+		FileStamp, PendingCallbacks, name_key,
 	};
 	use crate::{
-		Error,
+		Error, ErrorKind,
+		auth::{
+			http::{
+				ClientConfig,
+				test_support::{read_head, seen_in_time},
+			},
+			unauth::test_support::{client_via_proxy, is_lock_request_failure, offline_client},
+		},
 		fs::{dir::RemoteDirectory, file::RemoteFile},
+		io::{abort_on_drop::AbortOnDropHandle, fs_tree::test_support::tree_of_files},
+		network::Pausable,
 	};
 
 	/// What a [`PendingCallbacks::send`] reported, in order.
@@ -669,6 +692,110 @@ mod tests {
 			*callback.0.lock().unwrap(),
 			[Reported::Resumed(7), Reported::Uploaded(10)]
 		);
+	}
+
+	/// Entries missing locally, which fail without a request once they are uploaded.
+	#[tokio::test(start_paused = true)]
+	async fn a_paused_dir_upload_starts_no_entry_until_it_is_resumed() {
+		let parent = Uuid::from_u128(1);
+		let missing = tempfile::tempdir().unwrap().path().join("missing");
+		let (dir_sender, mut dirs) = mpsc::channel(16);
+		let (file_sender, mut files) = mpsc::channel(16);
+		let (entries, entry_receiver) = mpsc::channel(16);
+		let (pause, signal) = watch::channel(false);
+		let manager = Pausable::new(
+			async {
+				AbortOnDropHandle::new(Arc::new(offline_client()).spawn_upload_task_manager(
+					dir_sender,
+					file_sender,
+					entry_receiver,
+					Arc::default(),
+					ExistingRemoteFile::Replace,
+					None,
+				))
+			},
+			Some(signal),
+		)
+		.await;
+		pause.send_replace(true);
+		let no_children = tree_of_files(parent, Vec::new()).root_children();
+		for entry in [
+			EntryToUpload::File(missing.clone(), None),
+			EntryToUpload::Dir(missing, no_children),
+		] {
+			entries
+				.try_send(EntryToUploadInfo { entry, parent })
+				.unwrap_or_else(|_| panic!("the channel has room for both"));
+		}
+		drop(entries);
+
+		tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+		assert!(matches!(files.try_recv(), Err(TryRecvError::Empty)));
+		assert!(matches!(dirs.try_recv(), Err(TryRecvError::Empty)));
+
+		pause.send_replace(false);
+		manager.join().await.unwrap();
+		let file = files.recv().await.unwrap().0.err().unwrap();
+		let dir = dirs.recv().await.unwrap().0.err().unwrap();
+		assert_eq!((file.kind(), dir.kind()), (ErrorKind::IO, ErrorKind::IO));
+	}
+
+	/// A directory whose first request, for the drive lock it is created under, is on its way.
+	#[tokio::test(start_paused = true)]
+	async fn a_paused_dir_upload_lets_the_requests_of_what_it_started_be_answered() {
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let client = Arc::new(client_via_proxy(
+			ClientConfig::default(),
+			proxy.local_addr().unwrap(),
+		));
+		let (dir_sender, mut dirs) = mpsc::channel(16);
+		let (file_sender, _files) = mpsc::channel(16);
+		let (entries, entry_receiver) = mpsc::channel(16);
+		let (pause, signal) = watch::channel(false);
+		let _manager = Pausable::new(
+			async {
+				AbortOnDropHandle::new(client.spawn_upload_task_manager(
+					dir_sender,
+					file_sender,
+					entry_receiver,
+					Arc::default(),
+					ExistingRemoteFile::Replace,
+					None,
+				))
+			},
+			Some(signal),
+		)
+		.await;
+		let local = tempfile::tempdir().unwrap();
+		let parent = Uuid::from_u128(1);
+		entries
+			.try_send(EntryToUploadInfo {
+				entry: EntryToUpload::Dir(
+					local.path().to_owned(),
+					tree_of_files(parent, Vec::new()).root_children(),
+				),
+				parent,
+			})
+			.unwrap_or_else(|_| panic!("the channel has room"));
+		let (mut request, _) = proxy.accept().await.unwrap();
+		read_head(&mut request).await;
+
+		pause.send_replace(true);
+		tokio::spawn(async move {
+			loop {
+				request
+					.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					.await
+					.unwrap();
+				(request, _) = proxy.accept().await.unwrap();
+				read_head(&mut request).await;
+			}
+		});
+		let error = seen_in_time(|| dirs.try_recv().ok())
+			.await
+			.expect("the directory's requests end while paused")
+			.0;
+		assert!(is_lock_request_failure(&error.err().unwrap()));
 	}
 
 	fn stamp(size: u64, modified: DateTime<Utc>) -> FileStamp {

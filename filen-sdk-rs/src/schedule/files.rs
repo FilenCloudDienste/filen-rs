@@ -11,6 +11,8 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
+use tokio::sync::watch;
+
 use super::Wakers;
 use crate::network::TransferNet;
 
@@ -34,32 +36,32 @@ struct SlotsState {
 	tickets: BTreeMap<SlotKey, Ticket>,
 	/// The tickets waiting for a slot, unpaused.
 	queue: BTreeSet<SlotKey>,
+	/// The paused tickets of files that moved, each with the signal that pauses it, if known: a
+	/// receiver that has seen the pause, so that only what came after counts as a change.
+	aside: BTreeMap<SlotKey, Option<watch::Receiver<bool>>>,
 }
 
 enum Ticket {
 	Queued(Option<Waker>),
 	Running,
-	/// Its host paused it: it holds no slot meanwhile. `running` says what it was.
-	// Only the builds whose hosts can pause a transfer set a slot aside.
-	#[cfg_attr(
-		not(any(
-			feature = "uniffi",
-			feature = "wasm-full",
-			feature = "napi",
-			feature = "service-worker",
-			test
-		)),
-		allow(dead_code)
-	)]
-	Paused {
-		running: bool,
-		waker: Option<Waker>,
-	},
+	/// Its host paused it: it holds no slot meanwhile.
+	Paused(Option<Waker>),
 }
 
 impl SlotsState {
+	/// Whether a waiting file may move. A paused one its signal has resumed counts as moving: it
+	/// takes its slot back once it is polled, which the waiting files of the same directory may
+	/// be before it.
 	fn has_room(&self) -> bool {
-		self.cap.is_none_or(|cap| self.running < cap.get())
+		self.cap.is_none_or(|cap| {
+			// Its value is under a lock the page, which may not wait for one, takes to pause and
+			// resume: unchanged, the signal pauses the file still, and the lock is not taken.
+			let resumed = |signal: &&watch::Receiver<bool>| {
+				signal.has_changed().unwrap_or(true) && !*signal.borrow()
+			};
+			let resumed = self.aside.values().flatten().filter(resumed).count();
+			self.running + resumed < cap.get()
+		})
 	}
 
 	/// Hands the free slots to the oldest waiting.
@@ -88,6 +90,7 @@ impl FileSlots {
 				running: 0,
 				tickets: BTreeMap::new(),
 				queue: BTreeSet::new(),
+				aside: BTreeMap::new(),
 			}),
 			next_id: AtomicU64::new(0),
 		}
@@ -205,7 +208,7 @@ impl FileSlot {
 				}
 			}
 			Some(Ticket::Running) => true,
-			Some(Ticket::Queued(waker) | Ticket::Paused { waker, .. }) => {
+			Some(Ticket::Queued(waker) | Ticket::Paused(waker)) => {
 				match waker {
 					Some(waker) => waker.clone_from(cx.waker()),
 					None => *waker = Some(cx.waker().clone()),
@@ -233,7 +236,10 @@ impl Drop for SlotInner {
 				Some(Ticket::Queued(_)) => {
 					state.queue.remove(&self.key);
 				}
-				Some(Ticket::Paused { .. }) | None => {}
+				Some(Ticket::Paused(_)) => {
+					state.aside.remove(&self.key);
+				}
+				None => {}
 			}
 			state.serve(&mut wakers);
 		}
@@ -251,18 +257,13 @@ impl SlotHandle {
 		self.0.strong_count() > 0
 	}
 
-	/// Its host paused its transfer, or resumed it. Paused, it holds no slot: one it had goes to
-	/// the oldest waiting, and a wait for one leaves the line. Resumed, a transfer that had one
-	/// moves on at once, past the limit if others took its place meanwhile, as it may hold memory
-	/// they wait for; one that waited takes its old place in line again.
-	#[cfg(any(
-		feature = "uniffi",
-		feature = "wasm-full",
-		feature = "napi",
-		feature = "service-worker",
-		test
-	))]
-	pub(crate) fn set_paused(&self, paused: bool) {
+	/// Its host paused its transfer, by `signal` if it is known, or resumed it. Paused, it holds no
+	/// slot: one it had goes to the oldest waiting, and a wait for one leaves the line. Resumed, a
+	/// transfer that moved in its slot moves on at once, past the limit if others took its place
+	/// meanwhile, as it may hold memory they wait for; one that waited, or had not moved in the slot
+	/// it was handed, takes its old place in line again. Said again, it only hands on what is free
+	/// (see [`SlotsState::has_room`]).
+	pub(crate) fn set_paused(&self, paused: bool, signal: Option<&watch::Receiver<bool>>) {
 		let Some(inner) = self.0.upgrade() else {
 			return;
 		};
@@ -273,6 +274,7 @@ impl SlotHandle {
 				tickets,
 				queue,
 				running,
+				aside,
 				..
 			} = &mut *state;
 			let Some(ticket) = tickets.get_mut(&inner.key) else {
@@ -281,31 +283,30 @@ impl SlotHandle {
 			*ticket = match (paused, std::mem::replace(ticket, Ticket::Running)) {
 				(true, Ticket::Running) => {
 					*running -= 1;
-					Ticket::Paused {
-						running: true,
-						waker: None,
+					if inner.admitted.load(Ordering::Acquire) {
+						aside.insert(inner.key, signal.cloned());
 					}
+					Ticket::Paused(None)
 				}
 				(true, Ticket::Queued(waker)) => {
 					queue.remove(&inner.key);
-					Ticket::Paused {
-						running: false,
-						waker,
+					Ticket::Paused(waker)
+				}
+				(true, Ticket::Paused(waker)) => {
+					// resumed and paused again before it was polled
+					if let Some(seen) = aside.get_mut(&inner.key) {
+						*seen = signal.cloned();
 					}
+					Ticket::Paused(waker)
 				}
-				(false, Ticket::Paused { running: true, .. }) => {
-					*running += 1;
-					Ticket::Running
-				}
-				(
-					false,
-					Ticket::Paused {
-						running: false,
-						waker,
-					},
-				) => {
-					queue.insert(inner.key);
-					Ticket::Queued(waker)
+				(false, Ticket::Paused(waker)) => {
+					if aside.remove(&inner.key).is_some() {
+						*running += 1;
+						Ticket::Running
+					} else {
+						queue.insert(inner.key);
+						Ticket::Queued(waker)
+					}
 				}
 				(_, unchanged) => unchanged,
 			};

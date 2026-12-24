@@ -185,6 +185,18 @@ pub(crate) async fn read_head(socket: &mut TcpStream) -> String {
 	String::from_utf8_lossy(&head).into_owned()
 }
 
+/// What `look` gives once it gives something, on the paused clock: looked at each virtual
+/// millisecond, for the real I/O to go on in between, and `None` after a virtual minute.
+pub(crate) async fn seen_in_time<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
+	for _ in 0..60_000 {
+		if let Some(seen) = look() {
+			return Some(seen);
+		}
+		tokio::time::sleep(Duration::from_millis(1)).await;
+	}
+	None
+}
+
 /// Answers a scripted server's request with `body`.
 pub(crate) async fn respond_with(socket: &mut TcpStream, body: &str) {
 	let response = format!(

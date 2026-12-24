@@ -505,7 +505,6 @@ mod commander_thread {
 	use std::sync::{Mutex, PoisonError};
 	use std::{mem::ManuallyDrop, pin::Pin};
 
-	use futures::Stream;
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	use futures::{StreamExt, stream::FuturesUnordered};
 
@@ -517,9 +516,9 @@ mod commander_thread {
 		spawn_async_claiming,
 		worker_start::{CommanderOutput, commander_unavailable_error},
 	};
-	use crate::util::MaybeSend;
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	use crate::util::WasmResultExt;
+	use crate::{network::Pausable, util::MaybeSend};
 
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	static COMMANDER_RUNTIME_HANDLE: OnceLock<RuntimeHandle> = OnceLock::new();
@@ -753,16 +752,12 @@ mod commander_thread {
 			F: Future<Output = T>,
 		{
 			#[pin]
-			inner: F,
-			#[pin]
-			pause_stream: Option<tokio_stream::wrappers::WatchStream<bool>>,
+			inner: Pausable<F>,
 			#[pin]
 			cancel_signal: tokio::sync::oneshot::Receiver<()>,
 			result_sender: Option<tokio::sync::oneshot::Sender<T>>,
-			paused: bool,
-			// When the pause stopped the future, which its transfers charge no budget for.
-			pause_clock: crate::network::PauseClock,
-			// Dropped after `pause_stream`, as declared after it (see `CommanderFutBuilder`).
+			// Dropped after `inner`, which watches the channel, as declared after it (see
+			// `CommanderFutBuilder`).
 			_pause_open: tokio::sync::watch::Sender<bool>,
 		}
 	}
@@ -774,12 +769,12 @@ mod commander_thread {
 		T: Send + 'static,
 	{
 		future_builder: F,
-		pause_stream: tokio_stream::wrappers::WatchStream<bool>,
+		pause_signal: tokio::sync::watch::Receiver<bool>,
 		/// Keeps the pause channel open for as long as the commander watches it, so that the
 		/// handle's sender, which the page drops, is never the last one while the commander does.
 		/// Dropping the last sender wakes the receivers under the lock a receiver takes as it
 		/// starts or stops waiting for a change, and the page may not wait for a lock the
-		/// commander holds (see `DropOnCommander`). The future drops its stream before this, so
+		/// commander holds (see `DropOnCommander`). The future drops its receivers before this, so
 		/// when the page's drop is the last, the commander is done with the channel.
 		pause_open: tokio::sync::watch::Sender<bool>,
 		cancel_signal: tokio::sync::oneshot::Receiver<()>,
@@ -794,12 +789,9 @@ mod commander_thread {
 	{
 		fn build(self) -> CommanderFut<Fut, T> {
 			CommanderFut {
-				inner: (self.future_builder)(),
-				pause_stream: Some(self.pause_stream),
+				inner: Pausable::new((self.future_builder)(), Some(self.pause_signal)),
 				cancel_signal: self.cancel_signal,
 				result_sender: Some(self.result_sender),
-				paused: false,
-				pause_clock: crate::network::PauseClock::default(),
 				_pause_open: self.pause_open,
 			}
 		}
@@ -899,52 +891,19 @@ mod commander_thread {
 			self: Pin<&mut Self>,
 			cx: &mut std::task::Context<'_>,
 		) -> std::task::Poll<Self::Output> {
-			let mut this = self.project();
+			let this = self.project();
 
-			// check for cancellation
-			match this.cancel_signal.poll(cx) {
-				std::task::Poll::Ready(_) => {
-					return std::task::Poll::Ready(false);
-				}
-				std::task::Poll::Pending => {}
+			// check for cancellation, paused or not
+			if this.cancel_signal.poll(cx).is_ready() {
+				return std::task::Poll::Ready(false);
 			}
 
-			// check for pause
-			if let Some(mut pause_stream) = this.pause_stream.as_mut().as_pin_mut() {
-				loop {
-					match pause_stream.as_mut().poll_next(cx) {
-						std::task::Poll::Ready(Some(paused)) => {
-							*this.paused = paused;
-							this.pause_clock.set(paused);
-						}
-						std::task::Poll::Ready(None) => {
-							// pause signal closed, treat as unpaused
-							this.pause_stream.set(None);
-							*this.paused = false;
-							this.pause_clock.set(false);
-							break;
-						}
-						std::task::Poll::Pending => {
-							break;
-						}
-					}
+			this.inner.poll(cx).map(|v| {
+				if let Some(sender) = this.result_sender.take() {
+					let _ = sender.send(v);
 				}
-			}
-
-			if *this.paused {
-				std::task::Poll::Pending
-			} else {
-				let inner = this.inner.as_mut();
-				match crate::network::polled_with_pause(this.pause_clock, || inner.poll(cx)) {
-					std::task::Poll::Ready(v) => {
-						if let Some(sender) = this.result_sender.take() {
-							let _ = sender.send(v);
-						}
-						std::task::Poll::Ready(true)
-					}
-					std::task::Poll::Pending => std::task::Poll::Pending,
-				}
-			}
+				true
+			})
 		}
 	}
 
@@ -971,7 +930,7 @@ mod commander_thread {
 
 		let fut_builder = CommanderFutBuilder {
 			future_builder: fut_builder,
-			pause_stream: tokio_stream::wrappers::WatchStream::new(pause_signal_rx),
+			pause_signal: pause_signal_rx,
 			pause_open: pause_signal_tx.clone(),
 			cancel_signal: cancel_signal_rx,
 			result_sender,
@@ -1147,7 +1106,11 @@ mod commander_thread {
 			task::{Context, Poll},
 		};
 
-		use super::{RuntimeHandle, WorkerStart, make_future_builder_with_handle};
+		use super::{
+			RuntimeHandle, WorkerStart, do_with_pause_channel_on_commander,
+			make_future_builder_with_handle,
+		};
+		use crate::network::host_pause;
 
 		/// The stack the only worker of [`run_on_small_stacked_worker`]'s runtime gets, in bytes.
 		const SMALL_WORKER_STACK: usize = 1024 * 1024;
@@ -1232,6 +1195,16 @@ mod commander_thread {
 		#[test]
 		fn a_commander_task_is_polled_in_place_not_on_the_worker_stack() {
 			assert_eq!(run_on_small_stacked_worker(), 7);
+		}
+
+		#[test]
+		fn a_commander_call_hands_what_it_spawns_the_signal_that_pauses_it() {
+			let (sender, signal) = tokio::sync::watch::channel(false);
+			let call = do_with_pause_channel_on_commander((sender, signal.clone()), || async {
+				host_pause()
+			});
+			let handed = futures::executor::block_on(call).expect("a host can pause the call");
+			assert!(handed.same_channel(&signal));
 		}
 	}
 }

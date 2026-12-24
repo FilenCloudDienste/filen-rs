@@ -511,6 +511,10 @@ where
 			self.allocated_chunks
 				.push(uploaded.map_err(std::io::Error::other)?);
 		}
+		// paused, their memory is given back instead, and taken again once the file is resumed
+		if self.net.is_paused() {
+			self.allocated_chunks.clear();
+		}
 		if let Some(chunk) = self.allocated_chunks.pop() {
 			return std::task::Poll::Ready(Ok(chunk));
 		}
@@ -1192,18 +1196,23 @@ where
 
 #[cfg(test)]
 mod tests {
+	use std::future::{poll_fn, ready};
+
 	use chrono::{TimeZone, Utc};
 	use filen_types::{
 		api::v3::upload::empty::Response,
 		crypto::Blake3Hash,
 		fs::{ParentUuid, StableUuid, Uuid},
 	};
+	use tokio::sync::watch;
 
 	use super::{
 		RemoteFileInfo, UploadCompletion, check_known_size_reached, remote_file_from_upload,
 		would_exceed_known_size,
 	};
 	use crate::{
+		auth::test_support::offline_client,
+		consts::FULL_CHUNK_BYTES,
 		crypto::{file::FileKey, shared::CreateRandom, v3::EncryptionKey},
 		fs::{
 			HasUUID,
@@ -1214,6 +1223,7 @@ mod tests {
 			},
 			name::ValidatedName,
 		},
+		network::{Pausable, TransferNet},
 	};
 
 	#[test]
@@ -1270,6 +1280,34 @@ mod tests {
 		assert_eq!(file.key(), Some(&key));
 		assert_eq!(file.mime(), Some("text/plain"));
 		assert!(matches!(file.meta, FileMeta::Decoded(_)));
+	}
+
+	/// The memory of a chunk that was uploaded goes to the next one only once the file is resumed:
+	/// until then the budget has it back.
+	#[tokio::test(start_paused = true)]
+	async fn a_chunk_uploaded_while_the_file_is_paused_gives_its_memory_back() {
+		let client = offline_client();
+		let file = client
+			.make_file_builder("a.bin", Uuid::from_u128(1))
+			.unwrap();
+		let mut writer = client.get_file_writer(file);
+		let (pause, signal) = watch::channel(false);
+		let uploading = writer.state.uploading().unwrap();
+		uploading.net = Pausable::new(async { TransferNet::current_for_tasks() }, Some(signal))
+			.await
+			.expect("a host can pause the upload");
+		let uploaded = poll_fn(|cx| uploading.poll_next_chunk(cx)).await.unwrap();
+		uploading.futures.push(Box::pin(ready(Ok(uploaded))));
+
+		pause.send_replace(true);
+		let mut next = Box::pin(poll_fn(|cx| uploading.poll_next_chunk(cx)));
+		assert!(futures::poll!(next.as_mut()).is_pending());
+		let memory = client.client().state().memory_semaphore();
+		assert_eq!(memory.available_permits(), memory.size());
+
+		pause.send_replace(false);
+		let _next = next.await.unwrap();
+		assert_eq!(memory.available_permits(), memory.size() - FULL_CHUNK_BYTES);
 	}
 
 	#[test]

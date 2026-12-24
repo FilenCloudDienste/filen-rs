@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use crate::{
 	ErrorKind,
 	clock::{Instant, sleep},
+	job::JobControl,
 	schedule::{FileSlot, FileSlots, Lane, Priority, SlotHandle, next_seq},
 	util::{MaybeArc, MaybeSendCallback},
 };
@@ -47,6 +48,18 @@ mod os;
 	not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 pub use os::watch_os_network;
+
+// The service worker's pause signal is its own (`js::managed_futures`).
+#[cfg(any(
+	not(all(target_family = "wasm", target_os = "unknown")),
+	feature = "wasm-full"
+))]
+mod pausable;
+#[cfg(any(
+	not(all(target_family = "wasm", target_os = "unknown")),
+	feature = "wasm-full"
+))]
+pub(crate) use pausable::Pausable;
 
 /// How long a transfer goes on sending its failed requests again while none of them is answered.
 /// Time offline does not count.
@@ -249,6 +262,18 @@ thread_local! {
 	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
 	#[allow(clippy::missing_const_for_thread_local)]
 	static PAUSE_SLOTS: RefCell<Option<Vec<SlotHandle>>> = const { RefCell::new(None) };
+
+	/// What the host pauses the future being polled by (see [`host_pause`]).
+	// Already const: clippy's missing_const_for_thread_local misreports this on Android targets.
+	#[allow(clippy::missing_const_for_thread_local)]
+	static HOST_PAUSE: RefCell<Option<watch::Receiver<bool>>> = const { RefCell::new(None) };
+}
+
+/// What the host pauses the future being polled by, `None` when no host can pause it: for a
+/// future spawned off it, which the pause does not reach on its own (see [`Pausable`]).
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn host_pause() -> Option<watch::Receiver<bool>> {
+	HOST_PAUSE.with_borrow(Option::clone)
 }
 
 /// Puts `slot`, taken by the future being polled, under its host's pause, if a host can pause it.
@@ -290,15 +315,8 @@ fn paused_between(from: Instant, to: Instant) -> Duration {
 
 /// Runs `poll`, the poll of a future its host can pause, with the stretches `clock` holds as the
 /// ones it was paused: what a transfer's requests charge no budget for.
-#[cfg(any(
-	feature = "uniffi",
-	feature = "wasm-full",
-	feature = "napi",
-	feature = "service-worker",
-	test
-))]
 pub(crate) fn polled_with_pause<R>(clock: &mut PauseClock, poll: impl FnOnce() -> R) -> R {
-	/// Puts back what the poll swapped in: the clock's own, and the outer poll's slots.
+	/// Puts back what the poll swapped in: the clock's own, and the outer poll's.
 	struct Restore<'a> {
 		clock: &'a mut PauseClock,
 		outer_slots: Option<Vec<SlotHandle>>,
@@ -308,11 +326,15 @@ pub(crate) fn polled_with_pause<R>(clock: &mut PauseClock, poll: impl FnOnce() -
 			PAUSES.with(|pauses| {
 				std::mem::swap(&mut *pauses.borrow_mut(), &mut self.clock.stretches);
 			});
+			HOST_PAUSE.with(|signal| {
+				std::mem::swap(&mut *signal.borrow_mut(), &mut self.clock.signal);
+			});
 			let slots = PAUSE_SLOTS.with(|slots| slots.replace(self.outer_slots.take()));
 			self.clock.slots = slots.unwrap_or_default();
 		}
 	}
 	PAUSES.with(|pauses| std::mem::swap(&mut *pauses.borrow_mut(), &mut clock.stretches));
+	HOST_PAUSE.with(|signal| std::mem::swap(&mut *signal.borrow_mut(), &mut clock.signal));
 	let outer_slots =
 		PAUSE_SLOTS.with(|slots| slots.replace(Some(std::mem::take(&mut clock.slots))));
 	let _restore = Restore { clock, outer_slots };
@@ -320,28 +342,16 @@ pub(crate) fn polled_with_pause<R>(clock: &mut PauseClock, poll: impl FnOnce() -
 }
 
 /// The stretches a host's pause stopped a future, from when each pause began to when it ended.
-#[cfg(any(
-	feature = "uniffi",
-	feature = "wasm-full",
-	feature = "napi",
-	feature = "service-worker",
-	test
-))]
 #[derive(Debug, Default)]
 pub(crate) struct PauseClock {
 	since: Option<Instant>,
 	stretches: Vec<(Instant, Instant)>,
 	/// The file slots the future took, set aside while it is paused.
 	slots: Vec<SlotHandle>,
+	/// What pauses the future, for what it spawns (see [`host_pause`]), when a [`Pausable`]'s.
+	signal: Option<watch::Receiver<bool>>,
 }
 
-#[cfg(any(
-	feature = "uniffi",
-	feature = "wasm-full",
-	feature = "napi",
-	feature = "service-worker",
-	test
-))]
 impl PauseClock {
 	/// The host paused the future, or resumed it.
 	pub(crate) fn set(&mut self, paused: bool) {
@@ -354,12 +364,23 @@ impl PauseClock {
 					self.stretches.push((since, now));
 				}
 			}
-			_ => return,
+			// resumed and paused again since the last poll: the slots it was to take back are free
+			(true, Some(_)) => {}
+			(false, None) => return,
 		}
 		self.slots.retain(SlotHandle::is_live);
 		for slot in &self.slots {
-			slot.set_paused(paused);
+			slot.set_paused(paused, self.signal.as_ref());
 		}
+	}
+
+	/// Whether the host pauses the future now.
+	#[cfg(any(
+		not(all(target_family = "wasm", target_os = "unknown")),
+		feature = "wasm-full"
+	))]
+	fn is_paused(&self) -> bool {
+		self.since.is_some()
 	}
 }
 
@@ -427,6 +448,9 @@ pub(crate) struct TransferNet {
 	/// Its place in line among the transfers (see [`crate::schedule`]); a directory's files each
 	/// get their own (see [`TransferNet::next_file`]).
 	seq: u64,
+	/// What its host pauses it by, for a file that moves on a task of its own (see
+	/// [`TransferNet::is_paused`]).
+	pause: Option<JobControl>,
 }
 
 pub(crate) struct TransferNetInner {
@@ -608,6 +632,7 @@ impl TransferNet {
 			inner,
 			lane: Lane::File,
 			seq: next_seq(),
+			pause: None,
 		}
 	}
 
@@ -624,6 +649,46 @@ impl TransferNet {
 			inner: MaybeArc::clone(&self.inner),
 			lane: self.lane,
 			seq: next_seq(),
+			pause: self.pause.clone(),
+		}
+	}
+
+	/// [`current`](Self::current) for the files of a directory transfer, each moved on a task of
+	/// its own, with what the host pauses the future being polled by.
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	pub(crate) fn current_for_tasks() -> Option<Self> {
+		match host_pause() {
+			None => Self::current(),
+			signal => Some(Self {
+				pause: Some(JobControl::from_receivers(signal, None)),
+				..Self::current_or_new()
+			}),
+		}
+	}
+
+	/// Whether its host pauses it while it is polled on (see [`Pausable::draining`]): the requests
+	/// it has in flight go on to their answers, sent again as ever if they fail, and give back
+	/// what they hold; it takes no slot and no memory for more.
+	pub(crate) fn is_paused(&self) -> bool {
+		self.pause
+			.as_ref()
+			.is_some_and(JobControl::is_pause_requested)
+	}
+
+	/// Runs `wait`, a wait for something it is to hold, unless [paused](Self::is_paused): a pause
+	/// drops the wait, with whatever it was given, and the resume makes it anew.
+	pub(crate) async fn unless_paused<F: Future>(&self, wait: impl Fn() -> F) -> F::Output {
+		let Some(pause) = &self.pause else {
+			return wait().await;
+		};
+		loop {
+			// fails only for a job stopped or cancelled, which nothing asks of this one
+			let _ = pause.checkpoint().await;
+			tokio::select! {
+				biased;
+				() = pause.pause_changed(false) => {}
+				output = wait() => return output,
+			}
 		}
 	}
 
@@ -642,7 +707,7 @@ impl TransferNet {
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub(crate) async fn take_turn(&self, slots: &std::sync::Arc<FileSlots>) -> Option<FileSlot> {
 		let slot = self.file_slot(slots)?;
-		slot.admitted(self).await;
+		self.unless_paused(|| slot.admitted(self)).await;
 		Some(slot)
 	}
 
@@ -1053,7 +1118,9 @@ impl Drop for RestoreOnDrop<'_> {
 ///
 /// The pauses count as nominal, and an attempt as the time it took less the time its transfer was
 /// stopped (see [`TransferNet::note_stopped`]): a transfer the host paused spends nothing while it
-/// is stopped. A native clock does not run while the device sleeps.
+/// is stopped. What fails of one paused but polled on (see [`TransferNet::is_paused`]) spends
+/// nothing either, so that a pause never fails it. A native clock does not run while the device
+/// sleeps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OutageClock {
 	/// Time spent failing since the transfer last moved, offline time not included.
@@ -1101,7 +1168,10 @@ impl OutageClock {
 			self.progress = progress;
 			self.stretch = Duration::ZERO;
 		}
-		if let Some(start) = self.attempt.take() {
+		let paused = net.is_paused();
+		if let Some(start) = self.attempt.take()
+			&& !paused
+		{
 			let stopped = net.stopped().saturating_sub(start.stopped);
 			let spent = start.at.elapsed().saturating_sub(stopped);
 			self.total = self.total.saturating_add(spent);
@@ -1118,17 +1188,19 @@ impl OutageClock {
 		} else {
 			Duration::ZERO
 		};
-		if self
-			.total
-			.saturating_add(net.offline())
-			.saturating_add(delay)
-			>= TRANSFER_RETRY_CAP
-			|| self.stretch.saturating_add(delay) > TRANSFER_RETRY_BUDGET
-		{
-			return None;
+		if !paused {
+			if self
+				.total
+				.saturating_add(net.offline())
+				.saturating_add(delay)
+				>= TRANSFER_RETRY_CAP
+				|| self.stretch.saturating_add(delay) > TRANSFER_RETRY_BUDGET
+			{
+				return None;
+			}
+			self.total += delay;
+			self.stretch += delay;
 		}
-		self.total += delay;
-		self.stretch += delay;
 		let report = if online {
 			self.retries = self.retries.saturating_add(1);
 			(self.retries >= REPORTED_FROM_RETRY).then(|| TransferNetState::Retrying {
@@ -1225,7 +1297,9 @@ pub(crate) async fn wait_out(net: TransferNet, pause: Pause) {
 				.saturating_duration_since(started)
 				.saturating_sub(paused_between(started, now))
 				.min(OFFLINE_PROBE_INTERVAL);
-			net.charge_offline(waited);
+			if !net.is_paused() {
+				net.charge_offline(waited);
+			}
 			break;
 		}
 		let mut probing = net.inner.probing.subscribe();

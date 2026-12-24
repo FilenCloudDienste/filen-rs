@@ -423,7 +423,9 @@ fn single_chunk_reader_primes_a_fetch_within_a_sub_chunk_budget() {
 mod chunk_by_chunk {
 	use std::task::{Context, Poll, Waker};
 
-	use crate::fs::file::chunk::MemoryPermit;
+	use tokio::sync::watch;
+
+	use crate::{fs::file::chunk::MemoryPermit, network::Pausable};
 
 	use super::*;
 
@@ -493,6 +495,36 @@ mod chunk_by_chunk {
 			reader.poll_next_chunk(&mut cx).is_pending(),
 			"the second chunk waits for memory"
 		);
+	}
+
+	/// The memory of a chunk whose bytes are used fetches the next one only once the file is
+	/// resumed: until then the budget has it back.
+	#[tokio::test(start_paused = true)]
+	async fn a_chunk_handed_back_while_the_file_is_paused_gives_its_memory_back() {
+		let client = test_client();
+		let file = FakeFile::new(CHUNK_SIZE_U64 + 20, 2);
+		let (mut reader, held) = reader_with_a_queued_chunk(&client, &file, 0, file.size);
+		let (pause, signal) = watch::channel(false);
+		reader.net = Pausable::new(async { TransferNet::current_for_tasks() }, Some(signal))
+			.await
+			.expect("a host can pause the read");
+		reader.allocate_chunk_future = None;
+		let mut cx = Context::from_waker(Waker::noop());
+		let Poll::Ready(Ok(Some(chunk))) = reader.poll_next_chunk(&mut cx) else {
+			panic!("the queued chunk is ready");
+		};
+
+		pause.send_replace(true);
+		reader.recycle_chunk(chunk);
+		drop(held);
+		assert!(reader.poll_next_chunk(&mut cx).is_pending());
+		let memory = client.state().memory_semaphore();
+		assert_eq!(memory.available_permits(), memory.size());
+
+		pause.send_replace(false);
+		assert!(reader.poll_next_chunk(&mut cx).is_pending());
+		assert_eq!(reader.futures.len(), 1);
+		assert!(memory.available_permits() < memory.size());
 	}
 }
 

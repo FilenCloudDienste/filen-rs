@@ -466,7 +466,8 @@ impl<'a> FileReader<'a> {
 
 	fn try_allocate_next_chunk(&self) -> Option<Chunk<'a>> {
 		let chunk_size = self.next_chunk_size()?;
-		if !self.within_buffer_budget(chunk_size)
+		if self.net.is_paused()
+			|| !self.within_buffer_budget(chunk_size)
 			|| self.slot.as_ref().is_some_and(|slot| !slot.try_admit())
 		{
 			return None;
@@ -624,9 +625,12 @@ impl<'a> FileReader<'a> {
 	}
 
 	/// Fetches a later chunk with the memory of `chunk`, one from [`Self::poll_next_chunk`] whose
-	/// bytes are used.
+	/// bytes are used. While the file is paused the memory is given back instead, and taken again
+	/// once it is resumed.
 	pub(crate) fn recycle_chunk(&mut self, chunk: Chunk<'a>) {
-		self.push_fetch_next_chunk(chunk);
+		if !self.net.is_paused() {
+			self.push_fetch_next_chunk(chunk);
+		}
 	}
 }
 

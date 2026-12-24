@@ -11,6 +11,7 @@ use std::{
 };
 
 use futures::{StreamExt, stream::FuturesUnordered};
+use tokio::sync::watch;
 use tower::{ServiceBuilder, ServiceExt};
 
 use super::{
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::{
 	fs::file::chunk::{Chunk, Way},
-	network::{PauseClock, TransferNet, polled_with_pause},
+	network::{Pausable, PauseClock, TransferNet, polled_with_pause},
 	schedule::Lane,
 };
 
@@ -266,6 +267,46 @@ async fn a_paused_file_at_a_limit_of_one_on_the_smallest_budget_never_deadlocks(
 		state.memory_semaphore().available_permits(),
 		SMALLEST * FULL_CHUNK_BYTES
 	);
+}
+
+/// Two files of a directory hold all the memory and all the transfer places between them, which
+/// one alone may not.
+#[tokio::test(start_paused = true)]
+async fn the_files_of_a_paused_directory_give_back_all_they_hold_until_they_are_resumed() {
+	const CHUNKS: usize = 8;
+	let state = state(CHUNKS, CHUNKS, Some(2));
+	let failing = Mutex::new(HashSet::new());
+	let (pause, signal) = watch::channel(false);
+	let directory = Pausable::new(
+		async { TransferNet::current_for_tasks() },
+		Some(signal.clone()),
+	)
+	.await
+	.expect("a host can pause the directory");
+	let mut files: FuturesUnordered<_> = (0..3)
+		.map(|_| {
+			let file = transfer(&state, directory.next_file(), 20, &failing);
+			Pausable::draining(file, Some(signal.clone()))
+		})
+		.collect();
+	assert!(futures::poll!(files.next()).is_pending());
+	assert_eq!(state.memory_semaphore().available_permits(), 0);
+	assert_eq!(state.file_slots().running(), 2);
+
+	pause.send_replace(true);
+	let paused = tokio::time::timeout(Duration::from_secs(3600), files.next()).await;
+	assert!(paused.is_err(), "a paused file finished");
+	assert_eq!(
+		state.memory_semaphore().available_permits(),
+		CHUNKS * FULL_CHUNK_BYTES
+	);
+	assert_eq!(state.file_slots().running(), 0);
+	assert_eq!(state.file_slots().queued(), 0);
+	transfer(&state, TransferNet::new(None), 20, &failing).await;
+
+	pause.send_replace(false);
+	assert_eq!(files.collect::<Vec<_>>().await.len(), 3);
+	assert_eq!(state.file_slots().running(), 0);
 }
 
 #[tokio::test(start_paused = true)]

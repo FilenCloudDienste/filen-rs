@@ -108,7 +108,8 @@ impl<'a> Chunk<'a> {
 	/// Memory for a chunk of `chunk_size` bytes going `way` of a file of `net`, at its priority,
 	/// once the file has its `slot` when it takes one. On the web a file's chunk waits for the
 	/// bandwidth limit first, holding no memory while it is paced. The waits count as the
-	/// transfer's (see [`TransferNet::wait_turn`]).
+	/// transfer's (see [`TransferNet::wait_turn`]), and none goes on while the file is paused (see
+	/// [`TransferNet::unless_paused`]).
 	pub(crate) async fn reserve(
 		chunk_size: NonZeroU32,
 		state: &'a SharedClientState,
@@ -116,8 +117,20 @@ impl<'a> Chunk<'a> {
 		net: TransferNet,
 		way: Way,
 	) -> Chunk<'a> {
-		if let Some(slot) = &slot {
-			slot.admitted(&net).await;
+		net.unless_paused(|| Self::reserve_in_turn(chunk_size, state, slot.as_ref(), &net, way))
+			.await
+	}
+
+	/// [`Chunk::reserve`], whether or not the file is paused.
+	async fn reserve_in_turn(
+		chunk_size: NonZeroU32,
+		state: &'a SharedClientState,
+		slot: Option<&FileSlot>,
+		net: &TransferNet,
+		way: Way,
+	) -> Chunk<'a> {
+		if let Some(slot) = slot {
+			slot.admitted(net).await;
 		}
 		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
 		// given back if the reservation is dropped before its chunk is used
@@ -128,7 +141,7 @@ impl<'a> Chunk<'a> {
 		};
 		#[cfg(not(any(all(target_family = "wasm", target_os = "unknown"), test)))]
 		let _ = way;
-		let chunk = Self::wait_for_memory(chunk_size, state, &net).await;
+		let chunk = Self::wait_for_memory(chunk_size, state, net).await;
 		#[cfg(any(all(target_family = "wasm", target_os = "unknown"), test))]
 		let chunk = chunk.with_paid(paid);
 		chunk

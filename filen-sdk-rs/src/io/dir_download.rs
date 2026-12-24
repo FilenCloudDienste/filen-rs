@@ -7,7 +7,7 @@ use std::{
 	},
 };
 
-use crate::network::TransferNet;
+use crate::network::{Pausable, TransferNet, host_pause};
 use crate::{
 	Error,
 	auth::shared_client::SharedClient,
@@ -290,8 +290,10 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 		keep: KeepLocalWhen,
 		partial: PartialDownload,
 	) -> crate::runtime::TaskJoin<()> {
-		// The downloads run on tasks of their own, which the caller's transfer does not reach.
-		let net = TransferNet::current();
+		// The downloads run on tasks of their own, which neither the caller's transfer nor its
+		// host's pause reaches.
+		let net = TransferNet::current_for_tasks();
+		let pause = host_pause();
 		crate::runtime::spawn_erased(async move {
 			let mut join_set = tokio::task::JoinSet::new();
 			while let Some((remote_file, path)) = file_download_request_receiver.recv().await {
@@ -309,9 +311,8 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 				let entry_complete_sender = entry_complete_sender.clone();
 				let counts = Arc::clone(&counts);
 				// each file in line in the order it starts
-				join_set.spawn(TransferNet::within(
-					net.as_ref().map(TransferNet::next_file),
-					async move {
+				let download =
+					TransferNet::within(net.as_ref().map(TransferNet::next_file), async move {
 						let (res, _, file) = Self::download_file_to_path_in_dir_download(
 							&client,
 							remote_file,
@@ -329,8 +330,8 @@ pub(crate) trait CategoryDirDownloadExt: CategoryFSExt {
 								NonRootItemType::<Self>::File(Cow::Owned(file)),
 							))
 							.await;
-					},
-				));
+					});
+				join_set.spawn(Pausable::draining(download, pause.clone()));
 			}
 			join_set.join_all().await;
 		})
@@ -599,15 +600,39 @@ impl<T> CategoryDirDownloadExtPub for T where T: CategoryDirDownloadExt {}
 
 #[cfg(test)]
 mod tests {
-	use std::{borrow::Cow, sync::Arc, time::Duration};
+	use std::{
+		borrow::Cow,
+		num::NonZeroUsize,
+		path::{Path, PathBuf},
+		sync::Arc,
+		time::Duration,
+	};
 
 	use chrono::{DateTime, Utc};
 	use filen_types::fs::{ParentUuid, StableUuid};
+	use tokio::{
+		io::AsyncWriteExt,
+		net::TcpListener,
+		sync::{
+			mpsc::{self, error::TryRecvError},
+			watch,
+		},
+	};
 	use uuid::Uuid;
 
 	use super::{CategoryDirDownloadExt, DownloadCallbacks, ExistingLocalFile, PartialDownload};
 	use crate::{
-		auth::test_support::offline_client,
+		Error,
+		auth::{
+			Client,
+			http::{
+				ClientConfig,
+				test_support::{read_head, seen_in_time},
+			},
+			test_support::offline_client,
+			unauth::test_support::client_via_proxy,
+		},
+		consts::{CHUNK_SIZE_U64, FULL_CHUNK_BYTES},
 		crypto::{file::FileKey, shared::CreateRandom, v3::EncryptionKey},
 		fs::{
 			categories::{DirType, Normal},
@@ -617,7 +642,8 @@ mod tests {
 				meta::{DecryptedFileMeta, FileMeta},
 			},
 		},
-		io::fs_tree::test_support::tree_of_files,
+		io::{client_impl::IoSharedClientExt, fs_tree::test_support::tree_of_files},
+		network::Pausable,
 	};
 
 	/// More files than the walker can hand over before it blocks: the request channel and the
@@ -626,21 +652,22 @@ mod tests {
 
 	const ROOT: Uuid = Uuid::from_u128(0xD1);
 
-	fn file_in(parent: Uuid, n: u128) -> RemoteFile {
+	/// File `n` in [`ROOT`], of `size` bytes.
+	fn file(n: u128, size: u64) -> RemoteFile {
 		let uuid = Uuid::from_u128(n);
 		RemoteFile::from_meta(
 			uuid,
 			StableUuid::new_for_test(uuid),
-			ParentUuid::Uuid(parent),
-			1,
-			1,
+			ParentUuid::Uuid(ROOT),
+			size,
+			size.div_ceil(CHUNK_SIZE_U64),
 			"de-1",
 			"bucket",
 			DateTime::<Utc>::UNIX_EPOCH,
 			false,
 			FileMeta::Decoded(DecryptedFileMeta {
 				name: Cow::Owned(format!("file-{n}")),
-				size: 1,
+				size,
 				mime: Cow::Borrowed("application/octet-stream"),
 				key: FileKey::V3(EncryptionKey::generate()),
 				last_modified: DateTime::<Utc>::UNIX_EPOCH,
@@ -648,6 +675,44 @@ mod tests {
 				hash: None,
 			}),
 		)
+	}
+
+	/// Downloads `files`, a remote directory's, into the local directory `root`.
+	async fn download_files(
+		client: Arc<Client>,
+		root: PathBuf,
+		files: Vec<RemoteFile>,
+	) -> Result<(), Error> {
+		let target = RemoteDirectory::new_from_parts(
+			ROOT,
+			DecryptedDirectoryMeta {
+				name: Cow::Borrowed("root"),
+				created: None,
+			},
+			ParentUuid::Uuid(Uuid::from_u128(0xD0)),
+			DateTime::<Utc>::UNIX_EPOCH,
+		);
+		Normal::download_fs_tree_from_target_into_path(
+			client,
+			DownloadCallbacks {
+				errors: &mut |_| {},
+				progress: &mut |_, _, _| {},
+				skipped: &mut |_| {},
+				resumed: &mut |_| {},
+			},
+			root.into_os_string()
+				.into_string()
+				.expect("a UTF-8 temp dir"),
+			tree_of_files(ROOT, files),
+			DirType::Dir(Cow::Owned(target)),
+			ExistingLocalFile::ReplaceUnlessSame,
+			PartialDownload::Discard,
+		)
+		.await
+	}
+
+	fn files_in(dir: &Path) -> usize {
+		std::fs::read_dir(dir).map_or(0, Iterator::count)
 	}
 
 	#[test]
@@ -662,38 +727,10 @@ mod tests {
 			.expect("building a test runtime");
 		runtime.block_on(async {
 			let local = tempfile::tempdir().expect("creating a temp dir");
-			let root = RemoteDirectory::new_from_parts(
-				ROOT,
-				DecryptedDirectoryMeta {
-					name: Cow::Borrowed("root"),
-					created: None,
-				},
-				ParentUuid::Uuid(Uuid::from_u128(0xD0)),
-				DateTime::<Utc>::UNIX_EPOCH,
-			);
-			let files = (1..=FILES).map(|n| file_in(ROOT, n)).collect();
-			let tree = tree_of_files(ROOT, files);
-
-			let (mut on_errors, mut on_progress, mut on_skipped, mut on_resumed) =
-				(|_| {}, |_, _, _| {}, |_| {}, |_| {});
-			let mut download = Box::pin(Normal::download_fs_tree_from_target_into_path(
+			let mut download = Box::pin(download_files(
 				Arc::new(offline_client()),
-				DownloadCallbacks {
-					errors: &mut on_errors,
-					progress: &mut on_progress,
-					skipped: &mut on_skipped,
-					resumed: &mut on_resumed,
-				},
-				local
-					.path()
-					.join("root")
-					.into_os_string()
-					.into_string()
-					.expect("a UTF-8 temp dir"),
-				tree,
-				DirType::Dir(Cow::Owned(root)),
-				ExistingLocalFile::ReplaceUnlessSame,
-				PartialDownload::Discard,
+				local.path().join("root"),
+				(1..=FILES).map(|n| file(n, 1)).collect(),
 			));
 			// The first poll starts the walker and the downloads; nothing can finish.
 			assert!(futures::poll!(download.as_mut()).is_pending());
@@ -706,5 +743,115 @@ mod tests {
 				.expect("the dropped download's walker gave back its blocking thread")
 				.expect("the probe ran");
 		});
+	}
+
+	/// Empty files, which are downloaded without a request.
+	#[tokio::test(start_paused = true)]
+	async fn a_paused_dir_download_starts_no_file_until_it_is_resumed() {
+		// no more than the walker can hand over: one blocked on a full channel holds the clock
+		const FILES: u128 = 8;
+		let local = tempfile::tempdir().expect("creating a temp dir");
+		let root = local.path().join("root");
+		let (pause, signal) = watch::channel(false);
+		let mut download = Box::pin(Pausable::new(
+			download_files(
+				Arc::new(offline_client()),
+				root.clone(),
+				(1..=FILES).map(|n| file(n, 0)).collect(),
+			),
+			Some(signal),
+		));
+		// The first poll spawns the downloads, and the pause comes before any of them runs.
+		assert!(futures::poll!(download.as_mut()).is_pending());
+		pause.send(true).expect("the download watches the signal");
+
+		let waited = tokio::time::timeout(Duration::from_secs(3600), download.as_mut()).await;
+		assert!(waited.is_err(), "the paused download ended: {waited:?}");
+		assert_eq!(files_in(&root), 0);
+
+		pause.send(false).expect("the download watches the signal");
+		download.await.expect("the resumed download succeeds");
+		assert_eq!(files_in(&root), 8);
+	}
+
+	/// More files than move at once, of more chunks together than the client's memory and its
+	/// transfer places hold, so that those moving hold all of both when they are paused.
+	#[tokio::test(start_paused = true)]
+	async fn a_paused_dir_download_gives_back_all_it_holds_and_starts_nothing_until_resumed() {
+		const CHUNKS: usize = 8;
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let client = Arc::new(client_via_proxy(
+			ClientConfig::default()
+				.with_memory_budget(CHUNKS * FULL_CHUNK_BYTES)
+				.with_concurrency(CHUNKS)
+				.with_max_concurrent_files(NonZeroUsize::new(3)),
+			proxy.local_addr().unwrap(),
+		));
+		let local = tempfile::tempdir().expect("creating a temp dir");
+		let (pause, signal) = watch::channel(false);
+		let download = tokio::spawn(Pausable::new(
+			download_files(
+				Arc::clone(&client),
+				local.path().join("root"),
+				(1..=5).map(|n| file(n, 20 * CHUNK_SIZE_U64)).collect(),
+			),
+			Some(signal),
+		));
+		let mut chunks = Vec::new();
+		while chunks.len() < CHUNKS {
+			let (mut chunk, _) = proxy.accept().await.unwrap();
+			read_head(&mut chunk).await;
+			chunks.push(chunk);
+		}
+		let state = client.client().state();
+		let (memory, slots) = (state.memory_semaphore(), state.file_slots());
+		assert_eq!((memory.available_permits(), slots.running()), (0, 3));
+
+		pause.send(true).expect("the download watches the signal");
+		// Each chunk on its way is answered, by a refusal as all a proxy can give, and none follows.
+		let (sent, mut requests) = mpsc::unbounded_channel();
+		tokio::spawn(async move {
+			loop {
+				for mut chunk in chunks.drain(..) {
+					chunk
+						.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+						.await
+						.unwrap();
+				}
+				let (mut chunk, _) = proxy.accept().await.unwrap();
+				read_head(&mut chunk).await;
+				let _ = sent.send(());
+				chunks.push(chunk);
+			}
+		});
+		seen_in_time(|| (memory.available_permits() == CHUNKS * FULL_CHUNK_BYTES).then_some(()))
+			.await
+			.expect("the paused files give back all their memory");
+		assert_eq!((slots.running(), slots.queued()), (0, 0));
+
+		// what the refused chunks were sent again as, three times each, came before their memory
+		// was given back
+		let resent = std::iter::from_fn(|| requests.try_recv().ok()).count();
+		assert!(
+			resent <= 3 * CHUNKS,
+			"{resent} requests, more than the refused chunks'"
+		);
+		tokio::time::sleep(Duration::from_secs(3600)).await;
+		assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+
+		let other = file(9, CHUNK_SIZE_U64);
+		let mut other = Box::pin(client.download_file(&other));
+		tokio::select! {
+			sent = requests.recv() => assert_eq!(sent, Some(())),
+			ended = &mut other => panic!("the other download ended before its chunk was sent: {ended:?}"),
+		}
+		other.await.expect_err("its chunk is refused");
+
+		while requests.try_recv().is_ok() {}
+		pause.send(false).expect("the download watches the signal");
+		seen_in_time(|| requests.try_recv().ok())
+			.await
+			.expect("a file left waiting starts once resumed");
+		download.abort();
 	}
 }
