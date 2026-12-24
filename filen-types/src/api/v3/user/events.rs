@@ -174,8 +174,8 @@ pub struct BaseInfo<'a> {
 /// - `fileTrash`: `uuid`, `stable_uuid` and — on a versioning-disabled edit —
 ///   `new_uuid`, exactly as the socket twin carries them; see the field docs
 ///   for whose stable id that is
-/// - `deleteFilePermanently`: `uuid`, and `stable_uuid` only when the whole
-///   lineage died; a delete of archived versions carries `uuid` alone
+/// - `deleteFilePermanently`: `uuid`, `stable_uuid` and `versioned`, which says
+///   whether an archived version or the whole lineage died
 /// - `fileRm`: unverified (never observed live)
 ///
 /// Every identity field is absent on events logged before the server carried
@@ -188,11 +188,10 @@ pub struct FileMetadataInfo<'a> {
 	pub metadata: EncryptedString<'a>,
 	#[serde(default)]
 	pub uuid: Option<Uuid>,
-	/// The lineage's whole-life id, as the socket twins carry it. Omitted for
-	/// archived-version rows — on `deleteFilePermanently` that absence is the
-	/// signal that only old VERSIONS died and the live head stands, exactly as
-	/// [`super::super::socket::FileDeletedPermanent::stable_uuid`] means it.
-	/// Also absent on every event logged before the server carried the field —
+	/// The lineage's whole-life id, as the socket twins carry it, on
+	/// archived-version rows too: on `deleteFilePermanently` read it with
+	/// [`Self::versioned`].
+	/// Absent on every event logged before the server carried the field —
 	/// it began on 2026-09-01, and the log keeps older events forever — so a
 	/// replaying consumer must treat missing as "cannot replay", never as a
 	/// default. On a `fileTrash` with `new_uuid` set it is NOT the lineage's but
@@ -231,6 +230,11 @@ pub struct FileMetadataInfo<'a> {
 	/// restore replaced it with [`Self::uuid`].
 	#[serde(default, rename = "currentUUID")]
 	pub current_uuid: Option<Uuid>,
+	/// `deleteFilePermanently` only: `true` when an archived version died and the
+	/// live head stands, `false` when the file did. `None` on events logged
+	/// before the server carried it.
+	#[serde(default)]
+	pub versioned: Option<bool>,
 }
 
 /// `fileRenamed` and `fileMetadataChanged` (observed identical): both carry
@@ -525,22 +529,24 @@ mod tests {
 		assert_eq!(replaced.new_uuid, None);
 	}
 
-	/// `deleteFilePermanently` without a stable id is an archived-VERSION delete;
-	/// the live head stands. With one, the whole lineage is gone.
+	/// `deleteFilePermanently` carries the stable id for an archived version too;
+	/// only `versioned` tells it from the whole lineage.
 	#[test]
 	fn permanent_delete_separates_a_version_from_the_whole_lineage() {
-		let versions_only = file_info(
-			"deleteFilePermanently",
-			r#","uuid":"44444444-4444-4444-4444-444444444444""#,
-		);
-		assert!(versions_only.uuid.is_some());
-		assert_eq!(versions_only.stable_uuid, None);
-
-		let lineage = file_info(
-			"deleteFilePermanently",
-			r#","uuid":"44444444-4444-4444-4444-444444444444","stableUUID":"55555555-5555-5555-5555-555555555555""#,
-		);
-		assert!(lineage.stable_uuid.is_some());
+		for (extra, versioned) in [
+			(r#","versioned":true"#, Some(true)),
+			(r#","versioned":false"#, Some(false)),
+			("", None),
+		] {
+			let info = file_info(
+				"deleteFilePermanently",
+				&format!(
+					r#","uuid":"44444444-4444-4444-4444-444444444444","stableUUID":"55555555-5555-5555-5555-555555555555"{extra}"#
+				),
+			);
+			assert!(info.stable_uuid.is_some());
+			assert_eq!(info.versioned, versioned);
+		}
 	}
 
 	#[test]

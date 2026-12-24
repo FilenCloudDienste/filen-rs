@@ -764,8 +764,8 @@ pub(crate) fn apply_drive_event_local(
 				return Ok(LocalApply::ForgetFile(e.stable_uuid));
 			}
 		}
-		// `stable_uuid` absent means only archived VERSIONS died; the live head stands.
-		DecryptedDriveEvent::FileDeletedPermanent(e) => match e.stable_uuid {
+		// None: only an archived VERSION died; the live head stands.
+		DecryptedDriveEvent::FileDeletedPermanent(e) => match e.dead_lineage() {
 			Some(stable) => return Ok(LocalApply::ForgetFile(stable)),
 			None => false,
 		},

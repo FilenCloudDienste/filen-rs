@@ -128,6 +128,7 @@ fn file_info(uuid_: Option<u8>, stable: Option<u8>, parent: Option<u8>) -> UserE
 		favorited: None,
 		timestamp: None,
 		current_uuid: None,
+		versioned: None,
 	}
 }
 

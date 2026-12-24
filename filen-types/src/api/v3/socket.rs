@@ -1367,10 +1367,21 @@ pub struct ChatConversationParticipantNew<'a> {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct FileDeletedPermanent {
 	pub uuid: Uuid,
-	/// Present only when the whole file (live head + history) died. Absent for
-	/// archived-version-only deletes — never treat the file as gone then.
+	/// The lineage's whole-life id, sent for archived versions too: it alone
+	/// does not say that the file died, see [`Self::versioned`].
 	#[serde(rename = "stableUUID")]
 	pub stable_uuid: Option<StableUuid>,
+	/// `uuid` was an archived version and the lineage lives on. Never treat the
+	/// file as gone then.
+	#[serde(default)]
+	pub versioned: bool,
+}
+
+impl FileDeletedPermanent {
+	/// The lineage that died, `None` when only an archived version did.
+	pub fn dead_lineage(&self) -> Option<StableUuid> {
+		self.stable_uuid.filter(|_| !self.versioned)
+	}
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, CowHelpers)]
@@ -1661,18 +1672,39 @@ mod tests {
 	}
 
 	#[test]
-	fn deserialize_file_deleted_permanent_without_stable_is_version_only() {
-		// Archived-version-only delete: no stableUUID — the file itself lives.
-		let json = r#"["file-deleted-permanent",{"driveMessageId":46,"uuid":"11111111-1111-1111-1111-111111111111"}]"#;
-		let event: SocketEvent = serde_json::from_str(json).unwrap();
-		let SocketEvent::Drive {
-			inner: DriveEventType::FileDeletedPermanent(deleted),
-			..
-		} = event
-		else {
-			panic!("expected FileDeletedPermanent event, got {event:?}");
-		};
-		assert_eq!(deleted.stable_uuid, None);
+	fn a_permanent_delete_ends_the_lineage_only_when_it_was_no_archived_version() {
+		// The stable id comes with both; `versioned` tells them apart. Without either
+		// field no lineage is known to have died.
+		let stable = "22222222-2222-2222-2222-222222222222";
+		for (extra, died) in [
+			(
+				format!(r#","versioned":false,"stableUUID":"{stable}""#),
+				true,
+			),
+			(format!(r#","stableUUID":"{stable}""#), true),
+			(
+				format!(r#","versioned":true,"stableUUID":"{stable}""#),
+				false,
+			),
+			(String::new(), false),
+		] {
+			let json = format!(
+				r#"["file-deleted-permanent",{{"driveMessageId":46,"uuid":"11111111-1111-1111-1111-111111111111"{extra}}}]"#
+			);
+			let event: SocketEvent = serde_json::from_str(&json).unwrap();
+			let SocketEvent::Drive {
+				inner: DriveEventType::FileDeletedPermanent(deleted),
+				..
+			} = event
+			else {
+				panic!("expected FileDeletedPermanent event, got {event:?}");
+			};
+			assert_eq!(
+				deleted.dead_lineage().map(|id| Uuid::from(id).to_string()),
+				died.then(|| stable.to_owned()),
+				"{extra}"
+			);
+		}
 	}
 
 	#[test]

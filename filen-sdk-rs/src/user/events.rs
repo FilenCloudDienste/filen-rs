@@ -325,9 +325,7 @@ pub struct UserEventFileInfo {
 	pub user_agent: String,
 	pub metadata: FileMeta<'static>,
 	pub uuid: Option<Uuid>,
-	/// The lineage's whole-life id; `None` on archived-version rows and on
-	/// events predating the field. See the wire type for what its absence means
-	/// per kind.
+	/// The lineage's whole-life id; `None` on events predating the field.
 	pub stable_uuid: Option<StableUuid>,
 	/// Set iff `uuid` was superseded. Absent means a user trash on `fileTrash`
 	/// but a replaced lineage on `fileVersioned` — read it with the kind.
@@ -344,6 +342,9 @@ pub struct UserEventFileInfo {
 	/// `versionedFileRestored` only: the uuid that was current before the
 	/// restore replaced it with [`Self::uuid`].
 	pub current_uuid: Option<Uuid>,
+	/// `deleteFilePermanently` only: whether an archived version died and the
+	/// live head stands.
+	pub versioned: Option<bool>,
 }
 
 impl UserEventFileInfo {
@@ -369,6 +370,7 @@ impl UserEventFileInfo {
 			favorited: info.favorited,
 			timestamp: info.timestamp,
 			current_uuid: info.current_uuid,
+			versioned: info.versioned,
 		}
 	}
 }

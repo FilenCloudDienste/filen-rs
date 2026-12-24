@@ -136,6 +136,7 @@ pub struct UserEventFileInfo {
 	)]
 	pub timestamp: Option<DateTime<Utc>>,
 	pub current_uuid: Option<Uuid>,
+	pub versioned: Option<bool>,
 }
 
 #[js_type(export, no_deser)]
@@ -465,6 +466,7 @@ impl From<crate::user::events::UserEventFileInfo> for UserEventFileInfo {
 			favorited: info.favorited,
 			timestamp: info.timestamp,
 			current_uuid: info.current_uuid,
+			versioned: info.versioned,
 		}
 	}
 }

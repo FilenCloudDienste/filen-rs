@@ -165,6 +165,8 @@ pub struct FileDeletedPermanentNapi {
 	pub uuid: String,
 	#[napi(js_name = "stableUuid", ts_type = "string | undefined")]
 	pub stable_uuid: Option<String>,
+	#[napi(js_name = "versioned", ts_type = "boolean")]
+	pub versioned: bool,
 }
 
 #[deny(unsafe_code)]
@@ -178,6 +180,7 @@ impl IntoWire for FileDeletedPermanent {
 		FileDeletedPermanentNapi {
 			uuid: self.uuid.into_wire(),
 			stable_uuid: self.stable_uuid.into_wire(),
+			versioned: self.versioned,
 		}
 	}
 }

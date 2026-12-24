@@ -336,8 +336,9 @@ fn destructive_arms_defer_to_the_guarded_paths() {
 		apply(
 			&conn,
 			DecryptedDriveEvent::FileDeletedPermanent(ev::FileDeletedPermanent {
-				uuid: uuid(1),
-				stable_uuid: None,
+				uuid: uuid(3),
+				stable_uuid: Some(stable(2)),
+				versioned: true,
 			})
 		),
 		LocalApply::Applied(false),
@@ -349,6 +350,7 @@ fn destructive_arms_defer_to_the_guarded_paths() {
 			DecryptedDriveEvent::FileDeletedPermanent(ev::FileDeletedPermanent {
 				uuid: uuid(1),
 				stable_uuid: Some(stable(2)),
+				versioned: false,
 			})
 		),
 		LocalApply::ForgetFile(stable(2))

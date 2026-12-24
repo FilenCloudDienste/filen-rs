@@ -168,8 +168,8 @@ pub(crate) fn target_for(conn: &Connection, event: &DecryptedUserEvent) -> Event
 			};
 			(i.uuid, Some(Uuid::from(stable)), i.parent)
 		}
-		// The one kind whose missing stable id is a message rather than an age: only archived
-		// versions died, the live head stands, and the uuid it names resolves as usual.
+		// Never dropped for a missing stable id: its uuid resolves as usual. Of an archived version
+		// the stable id finds the live row, whose container is only listed again.
 		K::DeleteFilePermanently(i) => (i.uuid, i.stable_uuid.map(Uuid::from), i.parent),
 		// With `newUUID` set this is a versioning-disabled edit's retirement of the old uuid, and
 		// its stable id is the retired row's freshly minted one — never the lineage's, which lives
